@@ -263,6 +263,10 @@ struct State {
     streams: HashMap<String, StreamRecord>,
     #[serde(default)]
     servers: HashMap<String, ServerRecord>,
+    #[serde(default)]
+    typemap: String,
+    #[serde(default)]
+    triggers: String,
     next_change: u32,
 }
 
@@ -348,6 +352,8 @@ fn default_state() -> State {
         depots: HashMap::new(),
         streams: HashMap::new(),
         servers: HashMap::new(),
+        typemap: String::new(),
+        triggers: String::new(),
         next_change: 1,
     }
 }
@@ -1744,7 +1750,7 @@ fn handle_client(
 
             "user-add" => {
                 let args = msg.args();
-                let filetype = flag_value(&args, "-t").unwrap_or_else(|| "text".to_string());
+                let explicit_type = flag_value(&args, "-t");
                 let mut files = Vec::new();
                 let mut i = 0;
                 while i < args.len() {
@@ -1761,6 +1767,10 @@ fn handle_client(
                 for arg in files {
                     let depot = depot_for(&cwd, &arg);
                     let local = local_for(&cwd, &arg);
+                    let filetype = explicit_type.clone().unwrap_or_else(|| {
+                        let st = state.lock().unwrap();
+                        typemap_lookup(&st.typemap, &depot).unwrap_or_else(|| "text".to_string())
+                    });
                     {
                         let mut st = state.lock().unwrap();
                         st.opened.insert(
@@ -3183,11 +3193,87 @@ fn handle_client(
             }
 
             "user-typemap" => {
-                send_spec(&mut stream, "# A ForceCraft File Type Mapping Specification.\n#\n#  TypeMap:      a list of filetype mappings.\n#\n\nTypeMap:\n")?;
+                if msg.args().iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateTypeMapSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else {
+                    let stored = { state.lock().unwrap().typemap.clone() };
+                    let body = stored
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(|l| format!("\t{}", l.trim()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    send_spec(&mut stream, &format!(
+                        "# A ForceCraft File Type Mapping Specification.\n#\n#  TypeMap:      a list of filetype mappings.\n#\n\nTypeMap:\n{}\n",
+                        body
+                    ))?;
+                }
+            }
+
+            "dm-UpdateTypeMapSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let table = spec_field(&spec, "TypeMap").unwrap_or_default();
+                    state.lock().unwrap().typemap = table;
+                    send_message_line(&mut stream, "285219170", "%type% saved.", &[("type", "Typemap")])?;
+                }
+                send_release(&mut stream)?;
             }
 
             "user-triggers" => {
-                send_spec(&mut stream, "# A ForceCraft Trigger Specification.\n#\n#  Triggers:     submit and form validation triggers.\n#\n\nTriggers:\n")?;
+                if msg.args().iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateTriggerSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else {
+                    let stored = { state.lock().unwrap().triggers.clone() };
+                    let body = stored
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(|l| format!("\t{}", l.trim()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    send_spec(&mut stream, &format!(
+                        "# A ForceCraft Trigger Specification.\n#\n#  Triggers:     submit and form validation triggers.\n#\n\nTriggers:\n{}\n",
+                        body
+                    ))?;
+                }
+            }
+
+            "dm-UpdateTriggerSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let table = spec_field(&spec, "Triggers").unwrap_or_default();
+                    state.lock().unwrap().triggers = table;
+                    send_message_line(&mut stream, "268441952", "Triggers saved.", &[])?;
+                }
+                send_release(&mut stream)?;
             }
 
             "user-spec" => {
@@ -5711,6 +5797,32 @@ fn depot_path(file: &str) -> String {
     } else {
         format!("//depot/{}", basename(file))
     }
+}
+
+/// Resolve a file type from a typemap table for a depot path.
+fn typemap_lookup(table: &str, depot: &str) -> Option<String> {
+    for line in table.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(kind) = parts.next() else { continue };
+        let Some(pattern) = parts.next() else { continue };
+        let matched = if let Some(rest) = pattern.strip_prefix("//depot/") {
+            if let Some(stem) = rest.strip_prefix("....") {
+                depot.ends_with(&format!(".{}", stem))
+            } else if let Some(stem) = rest.strip_suffix("....") {
+                depot.contains(&format!("/{}", stem.trim_end_matches('.')))
+            } else {
+                depot_matches(pattern, depot)
+            }
+        } else if let Some(stem) = pattern.strip_prefix("....") {
+            depot.ends_with(&format!(".{}", stem))
+        } else {
+            depot_matches(pattern, depot)
+        };
+        if matched {
+            return Some(kind.to_string());
+        }
+    }
+    None
 }
 
 /// Match a depot path against a simple depot pattern (`...` and `*`).
