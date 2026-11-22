@@ -2371,26 +2371,57 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-diff" => {
-                let files = { state.lock().unwrap().files.clone() };
-                let mut list: Vec<(&String, &FileRecord)> = files.iter().collect();
-                list.sort_by_key(|(k, _)| k.as_str());
-                for (depot, rec) in list {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let unified = args.iter().any(|a| a == "-du" || a == "-u");
+                let patterns: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
+                let (files, opened) = {
+                    let st = state.lock().unwrap();
+                    (st.files.clone(), st.opened.clone())
+                };
+                // Default to opened files; otherwise match the arguments.
+                let selected: Vec<(String, String)> = if patterns.is_empty() {
+                    opened
+                        .values()
+                        .map(|o| (o.depot_file.clone(), o.local_file.clone()))
+                        .collect()
+                } else {
+                    let mut out = Vec::new();
+                    for p in &patterns {
+                        let depot = opened
+                            .values()
+                            .find(|o| o.local_file == *p || o.depot_file == *p || basename(&o.local_file) == basename(p))
+                            .map(|o| o.depot_file.clone())
+                            .unwrap_or_else(|| depot_for(&cwd, p));
+                        let local = opened
+                            .values()
+                            .find(|o| o.depot_file == depot)
+                            .map(|o| o.local_file.clone())
+                            .unwrap_or_else(|| local_for(&cwd, p));
+                        out.push((depot, local));
+                    }
+                    out
+                };
+                for (depot, local) in selected {
+                    let Some(rec) = files.get(&depot) else { continue };
                     let token = new_token();
-                    let depotrec = make_depot_rec(depot);
                     let digest = md5_hex(&rec.content);
                     let msg_blob = make_message(&format!(
                         "==== {}#{} - {} ====[ (%type%)]",
-                        depot, rec.head_rev, rec.client_file
+                        depot, rec.head_rev, local
                     ));
                     let mut ck = Message::new();
                     ck.put("message", msg_blob)
                         .put("func2", token.as_str())
-                        .put("path", rec.client_file.as_str())
-                        .put("type", "200")
-                        .put("depotRec", depotrec)
+                        .put("path", local.as_str())
+                        .put("type", "000")
+                        .put("depotRec", make_depot_rec(&depot))
                         .put("digest", digest.as_str())
                         .put("confirm", "server-DiffFile")
-                        .put("diffFlags", "")
+                        .put("diffFlags", if unified { "u" } else { "" })
                         .put("func", "client-CheckFile");
                     send(&mut stream, &ck)?;
                 }
@@ -2401,14 +2432,60 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "server-DiffFile" => {
-                let path = msg.get_str("path").unwrap_or_default();
-                let depot = format!("//depot/{}", basename(path));
-                send_message_line(
-                    &mut stream,
-                    "335550683",
-                    "==== %depotFile%%depotRev% - %localPath% ====[ (%type%)]",
-                    &[("depotFile", &depot), ("depotRev", "#1"), ("localPath", path), ("type", "")],
-                )?;
+                let path = msg.get_str("path").unwrap_or_default().to_string();
+                let unified = msg.get_str("diffFlags").map(|v| v.contains('u')).unwrap_or(false);
+                let opened = { state.lock().unwrap().opened.clone() };
+                let depot = opened
+                    .values()
+                    .find(|o| o.local_file == path)
+                    .map(|o| o.depot_file.clone())
+                    .unwrap_or_else(|| depot_for(&cwd, &path));
+                let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                let Some(rec) = rec else {
+                    send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let rev = format!("#{}", rec.head_rev);
+                if unified {
+                    let d1 = fmt_diff_date(rec.head_time);
+                    let d2 = d1.clone();
+                    send_message_line(
+                        &mut stream,
+                        "335550689",
+                        "--- %depotFile%\t%depotDate%\n+++ %depotFile2%\t%depotDate2%",
+                        &[
+                            ("depotFile", &depot),
+                            ("depotDate", &d1),
+                            ("depotFile2", &path),
+                            ("depotDate2", &d2),
+                        ],
+                    )?;
+                } else {
+                    send_message_line(
+                        &mut stream,
+                        "335550683",
+                        "==== %depotFile%%depotRev% - %localPath% ====[ (%type%)]",
+                        &[("depotFile", &depot), ("depotRev", &rev), ("localPath", &path), ("type", "")],
+                    )?;
+                }
+                let mut of = Message::new();
+                of.put("path", path.as_str())
+                    .put("type", "000")
+                    .put("diffFlags", if unified { "u" } else { "" })
+                    .put("handle", "diff")
+                    .put("func", "client-OpenDiff");
+                send(&mut stream, &of)?;
+                let mut wf = Message::new();
+                wf.put("data", rec.content.clone())
+                    .put("handle", "diff")
+                    .put("func", "client-WriteDiff");
+                send(&mut stream, &wf)?;
+                let mut cf = Message::new();
+                cf.put("data", "")
+                    .put("handle", "diff")
+                    .put("func", "client-CloseDiff");
+                send(&mut stream, &cf)?;
                 send_release(&mut stream)?;
             }
 
@@ -3910,6 +3987,11 @@ fn make_work_rec(client: &str, user: &str, local: &str, depot: &str) -> Vec<u8> 
 /// Key for the per-client have table.
 fn have_key(client: &str, depot: &str) -> String {
     format!("{}\u{1}{}", client, depot)
+}
+
+/// Format a timestamp the way `p4 diff -du` headers do.
+fn fmt_diff_date(t: i64) -> String {
+    format!("{}.000000000 0000", fmt_date_time(t).replace('/', "-"))
 }
 
 /// Render a local path relative to the workspace root.
