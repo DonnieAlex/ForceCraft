@@ -22,7 +22,7 @@ below are implemented and verified against the official `p4` client.
 **Read commands**
 
 - [x] `p4 info`, `p4 depots`, `p4 depot -o` / `-i` / `-d` (local & stream depots)
-- [x] `p4 files` (`-e`, `@label`), `p4 fstat`, `p4 filelog` (`-m`), `p4 annotate`, `p4 print` (patterns, `@label`, `-q`, `-a`, `-T attr`), `p4 diff` (`-du`), `p4 diff2`
+- [x] `p4 files` (`-e`, `-m`, `@label`), `p4 fstat`, `p4 filelog` (`-m`), `p4 annotate`, `p4 print` (patterns, `@label`, `-q`, `-a`, `-T attr`), `p4 diff` (`-du`), `p4 diff2`
 - [x] `p4 changes` (submitted/pending/shelved, file filters, `-l`/`-m`/`-c`/`-u`), `p4 change -o` / `-i` / `-d`, `p4 describe` (`-du`/`-ds`)
 - [x] `p4 opened`, `p4 have`, `p4 where`
 - [x] `p4 users`, `p4 user -o` / `-i` / `-d`, `p4 groups`, `p4 group -o` / `-i` / `-d` (nested subgroups)
@@ -43,7 +43,7 @@ below are implemented and verified against the official `p4` client.
 
 - [x] `p4 clients`, `p4 client -o` / `-i` / `-d` (client spec store, auto-registration)
 - [x] Client `View:` mapping and stream-generated views
-- [x] `p4 add` (multiple files, `-t`), `p4 edit`, `p4 open`, `p4 delete`, `p4 move`, `p4 revert` (`-k`/`-n`), `p4 reopen` (`-t`)
+- [x] `p4 add` (multiple files, `-t`/`-n`), `p4 edit`/`open`/`delete` (`-n`), `p4 move`, `p4 revert` (`-k`/`-n`), `p4 reopen` (`-t`)
 - [x] `p4 submit` (file subsets, `-c`, `-r`, depot archive + change/rev records)
 - [x] `p4 sync` (patterns, `@label`, `-f`/`-n`/`-k`/`-q`, per-client have state), `p4 flush`
 - [x] `p4 status`, `p4 reconcile` (`-n`)

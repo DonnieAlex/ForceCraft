@@ -2283,6 +2283,7 @@ fn handle_client(
             "user-add" => {
                 let args = msg.args();
                 let explicit_type = flag_value(&args, "-t");
+                let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let mut files = Vec::new();
                 let mut i = 0;
                 while i < args.len() {
@@ -2319,6 +2320,15 @@ fn handle_client(
                         let st = state.lock().unwrap();
                         typemap_lookup(&st.typemap, &depot).unwrap_or_else(|| "text".to_string())
                     });
+                    send_message_line(
+                        &mut stream,
+                        "318773544",
+                        "%depotFile%%workRev% - opened for %action%",
+                        &[("depotFile", &depot), ("workRev", "#1"), ("action", "add")],
+                    )?;
+                    if preview {
+                        continue;
+                    }
                     {
                         let mut st = state.lock().unwrap();
                         st.opened.insert(
@@ -2334,12 +2344,6 @@ fn handle_client(
                             },
                         );
                     }
-                    send_message_line(
-                        &mut stream,
-                        "318773544",
-                        "%depotFile%%workRev% - opened for %action%",
-                        &[("depotFile", &depot), ("workRev", "#1"), ("action", "add")],
-                    )?;
                     let token = new_token();
                     let workrec = make_work_rec(&client, &user, &local, &depot);
                     let mut ck = Message::new();
@@ -2359,11 +2363,15 @@ fn handle_client(
                     .put("fseq", fseq.to_string())
                     .put("func", "flush1");
                 send(&mut stream, &fl)?;
+                if preview {
+                    send_release(&mut stream)?;
+                }
             }
 
             "user-edit" | "user-open" | "user-delete" => {
                 let args = msg.args();
                 let filetype = flag_value(&args, "-t").unwrap_or_default();
+                let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let mut files = Vec::new();
                 let mut ai = 0;
                 while ai < args.len() {
@@ -2397,48 +2405,58 @@ fn handle_client(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                {
-                    let mut st = state.lock().unwrap();
-                    st.opened.insert(
-                        local.clone(),
-                        OpenedFile {
-                            depot_file: depot.clone(),
-                            action: action.to_string(),
-                            local_file: local.clone(),
-                            change: 0,
-                            locked: false,
-                            client: client.clone(),
-                            file_type: filetype.clone(),
-                        },
-                    );
-                }
+                let head_rev = {
+                    let st = state.lock().unwrap();
+                    st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1)
+                };
+                let rev_str = format!("#{}", head_rev);
                 send_message_line(
                     &mut stream,
                     "318773544",
                     "%depotFile%%workRev% - opened for %action%",
-                    &[("depotFile", &depot), ("workRev", "#1"), ("action", action)],
+                    &[("depotFile", &depot), ("workRev", &rev_str), ("action", action)],
                 )?;
-                let mut cm = Message::new();
-                cm.put("path", local.as_str())
-                    .put("type", "000")
-                    .put("perms", "rw")
-                    .put("func", "client-ChmodFile");
-                send(&mut stream, &cm)?;
-                fseq += 1;
-                let token = new_token();
-                let workrec = make_work_rec(&client, &user, &local, &depot);
-                let mut ack = Message::new();
-                ack.put("func2", token.as_str())
-                    .put("workRec", workrec)
-                    .put("confirm", "dm-OpenFile")
-                    .put("type", "text")
-                    .put("func", "client-Ack");
-                send(&mut stream, &ack)?;
+                if !preview {
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.opened.insert(
+                            local.clone(),
+                            OpenedFile {
+                                depot_file: depot.clone(),
+                                action: action.to_string(),
+                                local_file: local.clone(),
+                                change: 0,
+                                locked: false,
+                                client: client.clone(),
+                                file_type: filetype.clone(),
+                            },
+                        );
+                    }
+                    let mut cm = Message::new();
+                    cm.put("path", local.as_str())
+                        .put("type", "000")
+                        .put("perms", "rw")
+                        .put("func", "client-ChmodFile");
+                    send(&mut stream, &cm)?;
+                    fseq += 1;
+                    let token = new_token();
+                    let workrec = make_work_rec(&client, &user, &local, &depot);
+                    let mut ack = Message::new();
+                    ack.put("func2", token.as_str())
+                        .put("workRec", workrec)
+                        .put("confirm", "dm-OpenFile")
+                        .put("type", "text")
+                        .put("func", "client-Ack");
+                    send(&mut stream, &ack)?;
+                }
                 let mut fl = Message::new();
                 fl.put("himark", "0")
                     .put("fseq", fseq.to_string())
                     .put("func", "flush1");
                 send(&mut stream, &fl)?;
+                if preview {
+                    send_release(&mut stream)?;
+                }
                 }
             }
 
@@ -6486,6 +6504,9 @@ fn send_files(
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect();
     let exclude_deleted = args.iter().any(|a| a == "-e");
+    let max = flag_value(&msg.args(), "-m")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     if let Some(p) = patterns.first() {
         if let Some(rest) = p.strip_prefix("//") {
@@ -6566,6 +6587,7 @@ fn send_files(
         let st = state.lock().unwrap();
         has_read_access(&st, user, depot)
     });
+    selected.truncate(max);
     if selected.is_empty() {
         if had_match {
             return send_release(stream);
