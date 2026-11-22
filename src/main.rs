@@ -3282,6 +3282,49 @@ fn handle_client(
                 send_spec(&mut stream, &format!("# A ForceCraft {name} Specification.\n#\n\nFields:\n{}", fields))?;
             }
 
+            "user-archive" => {
+                send_message_line(&mut stream, "805379525", "Usage: %'archive -D depot [-n -h -p -q -t -z] files ...'%", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-restore" => {
+                send_message_line(&mut stream, "805379526", "Usage: %'restore -D depot [-n] files...'%", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-property" => {
+                send_message_line(&mut stream, "805379708", "Usage: %'property [ -a -n name -v value | -d -n name | -l [ -n name ] ] [ -s sequence ] [ -u user | -g group ] [ -A ] [ -F filter -T taglist -m max ]'%", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-interchanges" => {
+                let args = msg.args();
+                let branch = flag_value(&args, "-b").unwrap_or_default();
+                if !branch.is_empty() {
+                    let known = { state.lock().unwrap().branches.contains_key(&branch) };
+                    if !known {
+                        send_message_line(
+                            &mut stream,
+                            "855775267",
+                            "%type% '%name%' unknown - use '%command%' command to create it.",
+                            &[("type", "Branch"), ("name", &branch), ("command", "branch")],
+                        )?;
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-unsubmit" => {
+                // Match a default (unconfigured) server: this service is opt-in.
+                send_message_line(
+                    &mut stream,
+                    "805379871",
+                    "Server has not been configured to provide this service.",
+                    &[],
+                )?;
+                send_release(&mut stream)?;
+            }
+
             "user-verify" => {
                 let arg = first_arg(&msg);
                 let depot = depot_path(&arg);
