@@ -1246,7 +1246,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     .filter(|a| !a.starts_with('-'))
                     .last()
                     .and_then(|a| a.parse::<u32>().ok());
-                send_describe(&mut stream, state, num)?;
+                send_describe(&mut stream, state, num, &msg)?;
             }
 
             "user-grep" => {
@@ -1340,7 +1340,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-filelog" => {
                 let pattern = first_arg(&msg);
-                send_filelog(&mut stream, state, &pattern)?;
+                send_filelog(&mut stream, state, &pattern, &msg)?;
             }
 
             "user-annotate" => {
@@ -1354,7 +1354,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-where" => {
                 let pattern = first_arg(&msg);
-                send_where(&mut stream, state, &client, &pattern)?;
+                send_where(&mut stream, state, &client, &cwd, &pattern)?;
             }
 
             "user-change" => {
@@ -3806,6 +3806,122 @@ fn md5_hex(data: &[u8]) -> String {
     format!("{:X}", md5::compute(data))
 }
 
+/// Count added/deleted lines between two texts (approximate).
+fn diff_counts(a: &str, b: &str) -> (usize, usize) {
+    let la: Vec<&str> = a.lines().collect();
+    let lb: Vec<&str> = b.lines().collect();
+    let ops = diff_ops(&la, &lb);
+    let added = ops.iter().filter(|(t, _)| *t == '+').count();
+    let deleted = ops.iter().filter(|(t, _)| *t == '-').count();
+    (added, deleted)
+}
+
+/// Compute a line-level edit script via LCS (bounded for very large files).
+fn diff_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
+    let n = a.len();
+    let m = b.len();
+    if n.saturating_mul(m) > 4_000_000 {
+        let mut ops = Vec::new();
+        for l in a {
+            ops.push(('-', *l));
+        }
+        for l in b {
+            ops.push(('+', *l));
+        }
+        return ops;
+    }
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut ops = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            ops.push((' ', a[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            ops.push(('-', a[i]));
+            i += 1;
+        } else {
+            ops.push(('+', b[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push(('-', a[i]));
+        i += 1;
+    }
+    while j < m {
+        ops.push(('+', b[j]));
+        j += 1;
+    }
+    ops
+}
+
+/// Produce a unified diff with three lines of context.
+fn unified_diff(a: &str, b: &str) -> String {
+    let la: Vec<&str> = a.lines().collect();
+    let lb: Vec<&str> = b.lines().collect();
+    let ops = diff_ops(&la, &lb);
+    if ops.iter().all(|(t, _)| *t == ' ') {
+        return String::new();
+    }
+    let context = 3usize;
+    let mut out = String::new();
+    let mut k = 0;
+    while k < ops.len() {
+        if ops[k].0 == ' ' {
+            k += 1;
+            continue;
+        }
+        let start = k.saturating_sub(context);
+        let mut end = k;
+        // Extend the hunk across nearby changes.
+        while end < ops.len() {
+            if ops[end].0 != ' ' {
+                end += 1;
+            } else {
+                let mut run = 0;
+                while end + run < ops.len() && ops[end + run].0 == ' ' {
+                    run += 1;
+                }
+                if run > context * 2 && end + run < ops.len() {
+                    break;
+                }
+                end += run;
+            }
+        }
+        let stop = (end + context).min(ops.len());
+        // Count old/new lines before the hunk.
+        let old_before = ops[..start].iter().filter(|(t, _)| *t != '+').count();
+        let new_before = ops[..start].iter().filter(|(t, _)| *t != '-').count();
+        let old_count = ops[start..stop].iter().filter(|(t, _)| *t != '+').count();
+        let new_count = ops[start..stop].iter().filter(|(t, _)| *t != '-').count();
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_before + 1,
+            old_count,
+            new_before + 1,
+            new_count
+        ));
+        for (t, line) in &ops[start..stop] {
+            out.push(*t);
+            out.push_str(line);
+            out.push('\n');
+        }
+        k = stop;
+    }
+    out
+}
+
 /// A naive line-by-line diff in the "normal diff" format.
 fn simple_diff(a: &str, b: &str) -> String {
     let la: Vec<&str> = a.lines().collect();
@@ -4213,6 +4329,7 @@ fn send_describe(
     stream: &mut TcpStream,
     state: &Arc<Mutex<State>>,
     num: Option<u32>,
+    msg: &Message,
 ) -> std::io::Result<()> {
     let Some(num) = num else {
         return send_release(stream);
@@ -4280,7 +4397,42 @@ fn send_describe(
             )?;
         }
     }
-    send_output_text(stream, "\n")?;
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let show_diff = args.iter().any(|a| a.starts_with("-d") && a != "-ds");
+    let show_summary = args.iter().any(|a| a == "-ds");
+    send_output_text(stream, "\nDifferences ...\n")?;
+    let files = { state.lock().unwrap().files.clone() };
+    for depot in &rec.files {
+        let Some(f) = files.get(depot) else { continue };
+        let Some(cur) = f.revisions.iter().find(|r| r.change == num) else { continue };
+        if cur.action == "add" || cur.action == "branch" || cur.action == "move/add" {
+            continue;
+        }
+        let prev = f.revisions.iter().find(|r| r.rev + 1 == cur.rev);
+        let old = prev.map(|r| String::from_utf8_lossy(&r.content).into_owned()).unwrap_or_default();
+        let new = String::from_utf8_lossy(&cur.content).into_owned();
+        send_output_text(stream, &format!("\n==== {}#{} ({}) ====\n\n", depot, cur.rev, f.head_type))?;
+        if show_summary {
+            let (added, deleted) = diff_counts(&old, &new);
+            send_output_text(
+                stream,
+                &format!(
+                    "add {} chunks {} lines\ndeleted {} chunks {} lines\nchanged 0 chunks 0 / 0 lines\n",
+                    if added > 0 { 1 } else { 0 },
+                    added,
+                    if deleted > 0 { 1 } else { 0 },
+                    deleted
+                ),
+            )?;
+        } else if show_diff {
+            send_output_text(stream, &unified_diff(&old, &new))?;
+        }
+    }
+    send_output_text(stream, "")?;
     send_release(stream)
 }
 
@@ -4329,7 +4481,15 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
     send_release(stream)
 }
 
-fn send_filelog(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str) -> std::io::Result<()> {
+fn send_filelog(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    pattern: &str,
+    msg: &Message,
+) -> std::io::Result<()> {
+    let limit = flag_value(&msg.args(), "-m")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
     let files = { state.lock().unwrap().files.clone() };
     let changes = { state.lock().unwrap().changes.clone() };
     let mut selected: Vec<(String, FileRecord)> = files
@@ -4343,7 +4503,7 @@ fn send_filelog(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str
     }
     for (depot, rec) in selected {
         send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", &depot)])?;
-        for rev in rec.revisions.iter().rev() {
+        for rev in rec.revisions.iter().rev().take(limit) {
             let depot_rev = format!("#{}", rev.rev);
             let change = format!("change {}", rev.change);
             let date = fmt_date(rev.time);
@@ -4466,25 +4626,37 @@ fn send_where(
     stream: &mut TcpStream,
     state: &Arc<Mutex<State>>,
     client: &str,
+    cwd: &str,
     pattern: &str,
 ) -> std::io::Result<()> {
+    let depot_pat = depot_for(cwd, pattern);
     let files = { state.lock().unwrap().files.clone() };
-    let Some(rec) = files.get(pattern).cloned() else {
+    let mut selected: Vec<String> = files
+        .keys()
+        .filter(|d| depot_matches(&depot_pat, d) || basename(&depot_pat) == basename(d))
+        .cloned()
+        .collect();
+    selected.sort();
+    if selected.is_empty() {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
-    };
-    let client_file = format!("//{}/{}", client, basename(pattern));
-    send_message_line(
-        stream,
-        "335550828",
-        "%mapFlag%%depotFile% %clientFile% %localPath%",
-        &[
-            ("mapFlag", ""),
-            ("depotFile", pattern),
-            ("clientFile", &client_file),
-            ("localPath", &rec.client_file),
-        ],
-    )?;
+    }
+    for depot in selected {
+        let rel = depot.trim_start_matches("//depot/");
+        let client_file = format!("//{}/{}", client, rel);
+        let local = format!("{}/{}", cwd, rel);
+        send_message_line(
+            stream,
+            "335550828",
+            "%mapFlag%%depotFile% %clientFile% %localPath%",
+            &[
+                ("mapFlag", ""),
+                ("depotFile", &depot),
+                ("clientFile", &client_file),
+                ("localPath", &local),
+            ],
+        )?;
+    }
     send_release(stream)
 }
 

@@ -22,8 +22,8 @@ below are implemented and verified against the official `p4` client.
 **Read commands**
 
 - [x] `p4 info`, `p4 depots`, `p4 depot -o` / `-i` / `-d`
-- [x] `p4 files`, `p4 fstat`, `p4 filelog`, `p4 annotate`, `p4 print`, `p4 diff`, `p4 diff2`
-- [x] `p4 changes` (submitted/pending/shelved, `-l`/`-m`/`-c`/`-u`), `p4 change -o` / `-i` / `-d`, `p4 describe`
+- [x] `p4 files`, `p4 fstat`, `p4 filelog` (`-m`), `p4 annotate`, `p4 print` (patterns), `p4 diff`, `p4 diff2`
+- [x] `p4 changes` (submitted/pending/shelved, `-l`/`-m`/`-c`/`-u`), `p4 change -o` / `-i` / `-d`, `p4 describe` (`-du`/`-ds`)
 - [x] `p4 opened`, `p4 have`, `p4 where`
 - [x] `p4 users`, `p4 user -o` / `-i` / `-d`, `p4 groups`, `p4 group -o` / `-i` / `-d`
 - [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes` (`-s`), `p4 cstat`
