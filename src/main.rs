@@ -492,19 +492,38 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-revert" => {
                 let arg = first_arg(&msg);
-                let local = format!("{}/{}", cwd, arg);
+                let local = format!("{}/{}", cwd, basename(&arg));
                 let depot = format!("//depot/{}", basename(&arg));
                 let action = {
                     let st = state.lock().unwrap();
                     st.opened.get(&local).map(|o| o.action.clone()).unwrap_or_else(|| "edit".to_string())
                 };
                 state.lock().unwrap().opened.remove(&local);
-                send_message_line(
-                    &mut stream,
-                    "318773565",
-                    "%depotFile%%haveRev% - was %action%, reverted",
-                    &[("depotFile", &depot), ("haveRev", "#1"), ("action", &action)],
-                )?;
+                if action == "add" || action == "branch" || action == "delete" {
+                    // No prior revision: revert deletes the local file.
+                    send_message_line(
+                        &mut stream,
+                        "318773564",
+                        "%depotFile%%haveRev% - was %action%, deleted",
+                        &[("depotFile", &depot), ("haveRev", "#none"), ("action", &action)],
+                    )?;
+                    let mut df = Message::new();
+                    df.put("path", local.as_str()).put("func", "client-DeleteFile");
+                    send(&mut stream, &df)?;
+                } else {
+                    send_message_line(
+                        &mut stream,
+                        "318773565",
+                        "%depotFile%%haveRev% - was %action%, reverted",
+                        &[("depotFile", &depot), ("haveRev", "#1"), ("action", &action)],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-resolve" => {
+                let arg = last_nonflag_arg(&msg).unwrap_or_default();
+                send_message_line(&mut stream, "554768771", "[%argc% - no|No] file(s) to resolve.", &[("argc", &arg)])?;
                 send_release(&mut stream)?;
             }
 
@@ -583,7 +602,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-lock" | "user-unlock" => {
                 let arg = first_arg(&msg);
-                let local = format!("{}/{}", cwd, arg);
+                let local = format!("{}/{}", cwd, basename(&arg));
                 let depot = format!("//depot/{}", basename(&arg));
                 let opened = { state.lock().unwrap().opened.contains_key(&local) };
                 if !opened {

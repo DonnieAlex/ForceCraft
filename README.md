@@ -38,7 +38,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 submit` (depot archive + change/rev records)
 - [x] `p4 sync` (file transfer), `p4 flush`
 - [x] `p4 lock`, `p4 unlock`
-- [x] `p4 integrate`, `p4 copy` (branching)
+- [x] `p4 integrate`, `p4 copy`, `p4 resolve` (branching)
 
 **Authentication**
 
