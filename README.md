@@ -36,7 +36,7 @@ below are implemented and verified against the official `p4` client.
 
 **Workspace & write commands**
 
-- [x] `p4 client -o` / `-i` (client spec store)
+- [x] `p4 clients`, `p4 client -o` / `-i` (client spec store, auto-registration)
 - [x] `p4 add` (multiple files), `p4 edit`, `p4 delete`, `p4 move`, `p4 revert`, `p4 reopen`
 - [x] `p4 submit` (file subsets, `-c`, depot archive + change/rev records)
 - [x] `p4 sync` (patterns, `-f`/`-n`/`-q`, per-client have state), `p4 flush`

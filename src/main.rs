@@ -367,10 +367,18 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
         }
 
-        // Register the user the first time they speak.
+        // Register the user and client the first time they speak.
         if !user.is_empty() {
             let mut st = state.lock().unwrap();
             st.users.entry(user.clone()).or_insert_with(|| format!("{}@{}", user, client));
+            if !client.is_empty() && !cwd.is_empty() {
+                st.clients.entry(client.clone()).or_insert_with(|| {
+                    let now = fmt_date_time(unix_now());
+                    format!(
+                        "# A ForceCraft Client Specification.\n#\n\nClient:\t{client}\n\nUpdate:\t{now}\n\nAccess:\t{now}\n\nOwner:\t{user}\n\nHost:\t{host}\n\nDescription:\n\t\n\nRoot:\t{cwd}\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n"
+                    )
+                });
+            }
         }
 
         // Security levels 2+ require a successful ticket challenge.
@@ -3308,6 +3316,46 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 if revert_pending == 0 {
                     send_release(&mut stream)?;
                 }
+            }
+
+            "user-clients" => {
+                let args = msg.args();
+                let user_filter = flag_value(&args, "-u");
+                let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
+                let (_, date) = utc_now();
+                let clients = { state.lock().unwrap().clients.clone() };
+                let mut names: Vec<String> = clients.keys().cloned().collect();
+                names.sort();
+                let mut shown = 0;
+                for name in names {
+                    let spec = &clients[&name];
+                    let owner = spec_field(spec, "Owner").unwrap_or_default();
+                    if let Some(uf) = &user_filter {
+                        if &owner != uf {
+                            continue;
+                        }
+                    }
+                    if shown >= max {
+                        break;
+                    }
+                    let root = spec_field(spec, "Root").unwrap_or_default();
+                    let desc = spec_field(spec, "Description").unwrap_or_default();
+                    send_message_line(
+                        &mut stream,
+                        "352327909",
+                        "%domainType% %domainName% %updateDate% %'root'% %domainMount% '%description%'",
+                        &[
+                            ("domainType", "Client"),
+                            ("domainName", &name),
+                            ("updateDate", &date),
+                            ("root", "root"),
+                            ("domainMount", &root),
+                            ("description", &desc),
+                        ],
+                    )?;
+                    shown += 1;
+                }
+                send_release(&mut stream)?;
             }
 
             "user-client" => {
