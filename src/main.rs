@@ -60,6 +60,8 @@ struct ChangeRecord {
     status: String, // "pending" | "shelved" | "submitted" (empty = submitted)
     #[serde(default)]
     shelved: Vec<ShelvedFile>,
+    #[serde(default)]
+    unsubmitted: bool,
 }
 
 /// A file version stored in a pending changelist's shelf.
@@ -180,6 +182,22 @@ struct DepotRecord {
     stream_depth: String,
 }
 
+/// A graph-depot repo spec.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct RepoRecord {
+    name: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    created: i64,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    default_branch: String,
+    #[serde(default)]
+    options: String,
+}
+
 /// A server spec (for distributed/multi-server setups).
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct ServerRecord {
@@ -205,10 +223,12 @@ struct ViewCtx {
     client: String,
     root: String,
     rules: Vec<ViewRule>,
+    excludes: Vec<String>,
 }
 
 thread_local! {
     static VIEW_CTX: RefCell<ViewCtx> = RefCell::new(ViewCtx::default());
+    static CLIENT_HOST: RefCell<String> = RefCell::new(String::new());
 }
 
 /// Map `path` from `src` pattern to `dst` pattern (supports `...` and `*`).
@@ -259,6 +279,27 @@ fn map_pattern(src: &str, dst: &str, path: &str) -> Option<String> {
 }
 
 impl ViewCtx {
+    fn excluded(&self, depot: &str) -> bool {
+        self.excludes.iter().any(|e| depot_matches(e, depot))
+    }
+
+    fn allows_local(&self, arg: &str, cwd: &str) -> bool {
+        if arg.starts_with("//") {
+            return true;
+        }
+        let Some(cp) = self.client_path(arg, cwd) else {
+            return false;
+        };
+        for r in &self.rules {
+            if let Some(d) = map_pattern(&r.client, &r.depot, &cp) {
+                if !self.excluded(&d) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn client_path(&self, local: &str, cwd: &str) -> Option<String> {
         let abs = if local.starts_with('/') {
             local.to_string()
@@ -280,7 +321,9 @@ impl ViewCtx {
         if arg.starts_with("//") {
             for r in &self.rules {
                 if let Some(d) = map_pattern(&r.client, &r.depot, arg) {
-                    return Some(d);
+                    if !self.excluded(&d) {
+                        return Some(d);
+                    }
                 }
             }
             return None;
@@ -288,13 +331,18 @@ impl ViewCtx {
         let client_path = self.client_path(arg, cwd)?;
         for r in &self.rules {
             if let Some(d) = map_pattern(&r.client, &r.depot, &client_path) {
-                return Some(d);
+                if !self.excluded(&d) {
+                    return Some(d);
+                }
             }
         }
         None
     }
 
     fn depot_to_client(&self, depot: &str) -> Option<String> {
+        if self.excluded(depot) {
+            return None;
+        }
         for r in &self.rules {
             if let Some(cp) = map_pattern(&r.depot, &r.client, depot) {
                 return Some(cp);
@@ -304,6 +352,9 @@ impl ViewCtx {
     }
 
     fn depot_to_local(&self, depot: &str) -> Option<String> {
+        if self.excluded(depot) {
+            return None;
+        }
         for r in &self.rules {
             if let Some(cp) = map_pattern(&r.depot, &r.client, depot) {
                 let prefix = format!("//{}/", self.client);
@@ -334,6 +385,7 @@ fn refresh_view_ctx(state: &Arc<Mutex<State>>, client: &str, cwd: &str) {
         .and_then(|s| spec_field(s, "Root"))
         .unwrap_or_else(|| cwd.to_string());
     let mut rules: Vec<ViewRule> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
     let stream = spec
         .as_ref()
         .and_then(|s| spec_field(s, "Stream"))
@@ -388,6 +440,15 @@ fn refresh_view_ctx(state: &Arc<Mutex<State>>, client: &str, cwd: &str) {
                         };
                         rules.push(ViewRule { depot: source, client: client_pat });
                     }
+                    "exclude" => {
+                        let sub = path.trim_matches('.').trim_matches('/');
+                        let depot = if sub.is_empty() {
+                            format!("{}/...", stream)
+                        } else {
+                            format!("{}/{}/...", stream, sub)
+                        };
+                        excludes.push(depot);
+                    }
                     _ => {}
                 }
             }
@@ -418,6 +479,7 @@ fn refresh_view_ctx(state: &Arc<Mutex<State>>, client: &str, cwd: &str) {
             client: client.to_string(),
             root,
             rules,
+            excludes,
         }
     });
 }
@@ -523,6 +585,8 @@ struct State {
     #[serde(default)]
     triggers: String,
     #[serde(default)]
+    repos: HashMap<String, RepoRecord>,
+    #[serde(default)]
     label_revs: HashMap<String, HashMap<String, u32>>,
     #[serde(default)]
     properties: Vec<PropRecord>,
@@ -617,6 +681,7 @@ fn default_state() -> State {
         servers: HashMap::new(),
         typemap: String::new(),
         triggers: String::new(),
+        repos: HashMap::new(),
         label_revs: HashMap::new(),
         properties: Vec::new(),
         attributes: HashMap::new(),
@@ -751,6 +816,7 @@ fn handle_client(
             }
         }
 
+        CLIENT_HOST.with(|h| *h.borrow_mut() = host.clone());
         refresh_view_ctx(state, &client, &cwd);
 
         // Security levels 2+ require a successful ticket challenge.
@@ -2183,6 +2249,13 @@ fn handle_client(
                     i += 1;
                 }
                 for arg in files {
+                    let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
+                    if !in_view {
+                        let root = VIEW_CTX.with(|v| v.borrow().root.clone());
+                        send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &arg), ("root", &root)])?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     let depot = depot_for(&cwd, &arg);
                     let local = local_for(&cwd, &arg);
                     let allowed = {
@@ -2257,6 +2330,13 @@ fn handle_client(
                     ai += 1;
                 }
                 for arg in files {
+                let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&arg, &cwd)) };
+                if !in_view {
+                    let root = VIEW_CTX.with(|v| v.borrow().root.clone());
+                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &arg), ("root", &root)])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let action = if msg.func() == Some("user-delete") { "delete" } else { "edit" };
                 let depot = depot_for(&cwd, &arg);
                 let local = local_for(&cwd, &arg);
@@ -2322,6 +2402,13 @@ fn handle_client(
                 let to_depot = depot_for(&cwd, &to);
                 let from_local = local_for(&cwd, &from);
                 let to_local = local_for(&cwd, &to);
+                let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&from, &cwd) && v.borrow().allows_local(&to, &cwd)) };
+                if !in_view {
+                    let root = VIEW_CTX.with(|v| v.borrow().root.clone());
+                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &to), ("root", &root)])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let allowed = {
                     let st = state.lock().unwrap();
                     has_write_access(&st, &user, &from_depot) && has_write_access(&st, &user, &to_depot)
@@ -3301,6 +3388,13 @@ fn handle_client(
                 let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let from_depot = depot_for(&cwd, &from);
                 let to_depot = depot_for(&cwd, &to);
+                let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&to, &cwd)) };
+                if !in_view {
+                    let root = VIEW_CTX.with(|v| v.borrow().root.clone());
+                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &to), ("root", &root)])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let allowed = {
                     let st = state.lock().unwrap();
                     has_write_access(&st, &user, &to_depot)
@@ -4131,6 +4225,101 @@ fn handle_client(
                 send_release(&mut stream)?;
             }
 
+            "user-fetch" => {
+                send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-resubmit" => {
+                let list = msg.args().iter().any(|a| *a == b"-l".as_slice());
+                let mut changes: Vec<ChangeRecord> = {
+                    let st = state.lock().unwrap();
+                    st.changes.values().filter(|c| c.unsubmitted).cloned().collect()
+                };
+                changes.sort_by_key(|c| c.number);
+                if list {
+                    send_message_line(&mut stream, "268443392", "Unsubmitted changes:", &[])?;
+                    for c in changes {
+                        let desc = if c.description.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" '{}'", c.description)
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "352327886",
+                            "%change% on %date% by %user%@%client%%description%",
+                            &[
+                                ("change", &format!("Change {}", c.number)),
+                                ("date", &fmt_date_time(c.time)),
+                                ("user", &c.user),
+                                ("client", &c.client),
+                                ("description", &desc),
+                            ],
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                // Automatic mode: re-apply the shelf contents as new revisions.
+                let mut st = state.lock().unwrap();
+                let now = unix_now();
+                for c in changes.drain(..) {
+                    for sf in &c.shelved {
+                        if sf.action == "add" || !st.files.contains_key(&sf.depot_file) {
+                            st.files.insert(
+                                sf.depot_file.clone(),
+                                FileRecord {
+                                    head_rev: 1,
+                                    head_action: "add".to_string(),
+                                    head_type: "text".to_string(),
+                                    head_time: now,
+                                    head_change: c.number,
+                                    head_mod_time: now,
+                                    client_file: String::new(),
+                                    content: sf.content.clone(),
+                                    revisions: vec![Revision {
+                                        rev: 1,
+                                        action: "add".to_string(),
+                                        change: c.number,
+                                        time: now,
+                                        content: sf.content.clone(),
+                                    }],
+                                },
+                            );
+                        } else if let Some(f) = st.files.get_mut(&sf.depot_file) {
+                            let rev = f.head_rev + 1;
+                            f.head_rev = rev;
+                            f.head_action = sf.action.clone();
+                            f.head_change = c.number;
+                            f.head_time = now;
+                            f.head_mod_time = now;
+                            f.content = sf.content.clone();
+                            f.revisions.push(Revision {
+                                rev,
+                                action: sf.action.clone(),
+                                change: c.number,
+                                time: now,
+                                content: sf.content.clone(),
+                            });
+                        }
+                    }
+                    if let Some(rec) = st.changes.get_mut(&c.number) {
+                        rec.status = "submitted".to_string();
+                        rec.unsubmitted = false;
+                        rec.shelved.clear();
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "285219966",
+                        "%change% submitted.",
+                        &[("change", &format!("Change {}", c.number))],
+                    )?;
+                }
+                drop(st);
+                send_release(&mut stream)?;
+            }
+
             "user-unsubmit" => {
                 let enabled = {
                     let st = state.lock().unwrap();
@@ -4224,6 +4413,7 @@ fn handle_client(
                         if let Some(c) = st.changes.get_mut(&change) {
                             c.status = "shelved".to_string();
                             c.shelved = shelved;
+                            c.unsubmitted = true;
                         }
                     }
                     send_message_line(
@@ -4485,6 +4675,128 @@ fn handle_client(
                             ("elapsed", &elapsed),
                             ("function", func),
                             ("args", &p.args),
+                        ],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-repo" => {
+                let args = msg.args();
+                let valid_name = |n: &str| {
+                    n.starts_with("//") && n.trim_start_matches("//").split('/').count() >= 2
+                };
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateRepoSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let name = last_nonflag_arg(&msg).unwrap_or_default();
+                    if !valid_name(&name) {
+                        send_message_line(&mut stream, "822165610", "Repo name '%repo%' invalid. Specify name as //depot/repo/name.", &[("repo", &name)])?;
+                    } else if state.lock().unwrap().repos.remove(&name).is_some() {
+                        send_message_line(&mut stream, "285229160", "Repo %repoName% deleted.", &[("repoName", &name)])?;
+                    } else {
+                        send_message_line(&mut stream, "822231145", "Repo '%repo%' doesn't exist.", &[("repo", &name)])?;
+                    }
+                    send_release(&mut stream)?;
+                } else {
+                    let name = last_nonflag_arg(&msg).unwrap_or_default();
+                    if !name.is_empty() && !valid_name(&name) {
+                        send_message_line(&mut stream, "822165610", "Repo name '%repo%' invalid. Specify name as //depot/repo/name.", &[("repo", &name)])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let existing = if name.is_empty() {
+                        None
+                    } else {
+                        state.lock().unwrap().repos.get(&name).cloned()
+                    };
+                    let data = match existing {
+                        Some(r) => format!(
+                            "# A ForceCraft Repo Specification.\n#\n\nRepo:\t{}\n\nOwner:\t{}\n\nCreated:\t{}\n\nDescription:\n\t{}\n\nDefaultBranch:\t{}\n\nOptions:\t{}\n\nGconnMirrorStatus:\tdisabled\n\nGconnMirrorHideFetchUrl:\tfalse\n",
+                            r.name,
+                            r.owner,
+                            fmt_date_time(r.created),
+                            r.description,
+                            r.default_branch,
+                            if r.options.is_empty() { "lfs" } else { &r.options }
+                        ),
+                        None => format!(
+                            "# A ForceCraft Repo Specification.\n#\n\nRepo:\t{}\n\nOwner:\t{}\n\nCreated:\t{}\n\nDescription:\n\tCreated by {}.\n\nOptions:\tlfs\n\nGconnMirrorStatus:\tdisabled\n\nGconnMirrorHideFetchUrl:\tfalse\n",
+                            name,
+                            user,
+                            fmt_date_time(unix_now()),
+                            user
+                        ),
+                    };
+                    send_spec(&mut stream, &data)?;
+                }
+            }
+
+            "dm-UpdateRepoSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let name = spec_field(&spec, "Repo").unwrap_or_default();
+                    if !(name.starts_with("//") && name.trim_start_matches("//").split('/').count() >= 2) {
+                        send_message_line(&mut stream, "822165610", "Repo name '%repo%' invalid. Specify name as //depot/repo/name.", &[("repo", &name)])?;
+                    } else {
+                        let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
+                        let desc = spec_field(&spec, "Description").unwrap_or_default();
+                        let branch = spec_field(&spec, "DefaultBranch").unwrap_or_default();
+                        let options = spec_field(&spec, "Options").unwrap_or_else(|| "lfs".to_string());
+                        if options != "lfs" && options != "nolfs" {
+                            send_message_line(&mut stream, "838930475", "Value for field '%field%' must be one of %text%.", &[("field", "Options"), ("text", "lfs/nolfs")])?;
+                        } else {
+                            state.lock().unwrap().repos.insert(
+                                name.clone(),
+                                RepoRecord {
+                                    name: name.clone(),
+                                    owner,
+                                    created: unix_now(),
+                                    description: desc,
+                                    default_branch: branch,
+                                    options,
+                                },
+                            );
+                            send_message_line(&mut stream, "285229158", "Repo %repoName% saved.", &[("repoName", &name)])?;
+                        }
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-repos" => {
+                let mut repos: Vec<RepoRecord> = { state.lock().unwrap().repos.values().cloned().collect() };
+                repos.sort_by(|a, b| a.name.cmp(&b.name));
+                for r in repos {
+                    let desc = if r.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", r.description)
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "352338021",
+                        "%repo% %owner% %forked% %created% %description%",
+                        &[
+                            ("repo", &r.name),
+                            ("owner", &r.owner),
+                            ("forked", ""),
+                            ("created", &fmt_date_time(r.created)),
+                            ("description", &desc),
                         ],
                     )?;
                 }
@@ -4987,9 +5299,9 @@ fn handle_client(
                     &[("unlockedCount", &opened.len().to_string())],
                 )?;
                 let submitted_files: Vec<String> = opened.iter().map(|o| o.depot_file.clone()).collect();
-                if let Err((trigger, result)) =
-                    run_change_submit_triggers(state, change, &user, &client, &submitted_files)
-                {
+                let trigger_result = run_triggers(state, change, &user, &client, &submitted_files, "change-submit")
+                    .and_then(|_| run_triggers(state, change, &user, &client, &submitted_files, "change-content"));
+                if let Err((trigger, result)) = trigger_result {
                     {
                         let mut st = state.lock().unwrap();
                         let locals: Vec<String> = opened.iter().map(|o| o.local_file.clone()).collect();
@@ -5009,6 +5321,7 @@ fn handle_client(
                                 files: submitted_files.clone(),
                                 status: "pending".to_string(),
                                 shelved: Vec::new(),
+                                unsubmitted: false,
                             },
                         );
                     }
@@ -5308,6 +5621,7 @@ fn handle_client(
                                 files: files.iter().map(|(d, _)| d.clone()).collect(),
                                 status: "submitted".to_string(),
                                 shelved: Vec::new(),
+                                unsubmitted: false,
                             },
                         );
                         let mut closed_jobs = Vec::new();
@@ -5327,6 +5641,8 @@ fn handle_client(
                         st.counters.insert("change".to_string(), change.to_string());
                         st.counters.insert("maxCommitChange".to_string(), change.to_string());
                     }
+                    let committed: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
+                    let _ = run_triggers(state, change, &user, &client, &committed, "change-commit");
                     let change_str = format!("Change {}", change);
                     send_message_line(&mut stream, "285219966", "%change% submitted.", &[("change", &change_str)])?;
                     fseq += 1;
@@ -5475,6 +5791,7 @@ fn handle_client(
                                 files: Vec::new(),
                                 status: "pending".to_string(),
                                 shelved: Vec::new(),
+                                unsubmitted: false,
                             },
                         );
                         n
@@ -6580,12 +6897,13 @@ fn spec_fields(name: &str) -> &'static str {
 }
 
 /// Run configured change-submit triggers. Returns the failing trigger and result.
-fn run_change_submit_triggers(
+fn run_triggers(
     state: &Arc<Mutex<State>>,
     change: u32,
     user: &str,
     client: &str,
     files: &[String],
+    wanted: &str,
 ) -> Result<(), (String, String)> {
     let table = { state.lock().unwrap().triggers.clone() };
     if table.trim().is_empty() {
@@ -6597,7 +6915,7 @@ fn run_change_submit_triggers(
         let Some(kind) = parts.next() else { continue };
         let Some(path) = parts.next() else { continue };
         let Some(command) = parts.next() else { continue };
-        if kind != "change-submit" {
+        if kind != wanted {
             continue;
         }
         if !files.iter().any(|f| depot_matches(path, f)) {
@@ -7211,6 +7529,13 @@ fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> 
         if let Some(p) = pat.strip_prefix('-') {
             deny = true;
             pat = p;
+        }
+        let rule_host = parts[3];
+        if !rule_host.is_empty() && rule_host != "*" {
+            let host = CLIENT_HOST.with(|h| h.borrow().clone());
+            if rule_host != host {
+                continue;
+            }
         }
         if !who_matches(st, parts[1], parts[2], user) {
             continue;
