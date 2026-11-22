@@ -10,19 +10,44 @@ interoperable with the official `p4` command-line client.
 
 ## Status
 
-A working skeleton that speaks the protocol and serves a few read-only
-commands to the real `p4` client:
+A working, durable server that speaks the `p4` wire protocol. The commands
+below are implemented and verified against the official `p4` client.
 
-- [x] Wire protocol framing (checksum + length header, key/value records)
-- [x] Connection handshake (`protocol`)
-- [x] `p4 info`
-- [x] `p4 depots`
-- [x] `p4 client -o`
-- [ ] `p4 client -i` (create/edit workspace specs)
-- [ ] `p4 files` / `p4 fstat`
-- [ ] `p4 sync` (file transfer)
-- [ ] `p4 add` / `p4 submit`
-- [ ] B-tree database + journal
+**Protocol & foundation**
+
+- [x] Wire framing (checksum + length header, key/value records)
+- [x] Connection handshake (`protocol`, `user-discover`)
+- [x] Multi-revision file history (edit → submit creates a new revision)
+
+**Read commands**
+
+- [x] `p4 info`, `p4 depots`
+- [x] `p4 files`, `p4 fstat`, `p4 filelog`, `p4 annotate`, `p4 print`, `p4 diff`
+- [x] `p4 changes`, `p4 change -o`, `p4 describe`
+- [x] `p4 opened`, `p4 have`, `p4 where`
+- [x] `p4 users`, `p4 user`, `p4 groups`, `p4 group`
+- [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes`
+- [x] `p4 labels`, `p4 label`, `p4 branches`, `p4 branch`
+- [x] `p4 jobs`, `p4 job`, `p4 protects`, `p4 protect`
+
+**Workspace & write commands**
+
+- [x] `p4 client -o` / `-i` (client spec store)
+- [x] `p4 add`, `p4 edit`, `p4 delete`, `p4 revert`, `p4 reopen`
+- [x] `p4 submit` (depot archive + change/rev records)
+- [x] `p4 sync` (file transfer), `p4 flush`
+- [x] `p4 lock`, `p4 unlock`
+
+**Authentication**
+
+- [x] `p4 passwd`, `p4 login`, `p4 logout`
+
+**Persistence & build**
+
+- [x] On-disk persistence (JSON metadata + depot archives), reload on startup
+- [x] CI on every commit (`build.yaml`): Rocky 8/9, Ubuntu 24.04/26.04, portable tarball, Windows
+
+See [PLAN.md](PLAN.md) for the full parity roadmap and what remains.
 
 ## The wire protocol
 
