@@ -300,15 +300,22 @@ fn load_state(root: &str) -> State {
 
 /// Persist state atomically to `root/state.json`.
 fn save_state(root: &str, state: &Arc<Mutex<State>>) {
+    let _ = save_state_to(root, "state.json", state);
+}
+
+/// Persist state atomically to `root/<name>`.
+fn save_state_to(root: &str, name: &str, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
     let state = state.lock().unwrap();
-    if let Ok(json) = serde_json::to_string_pretty(&*state) {
-        let _ = std::fs::create_dir_all(root);
-        let tmp = format!("{}/state.json.tmp", root);
-        let dst = format!("{}/state.json", root);
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
-        }
-    }
+    let json = serde_json::to_string_pretty(&*state)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    std::fs::create_dir_all(root)?;
+    let tmp = format!("{}/{}.tmp", root, name);
+    let dst = format!("{}/{}", root, name);
+    std::fs::write(&tmp, &json)?;
+    std::fs::rename(&tmp, &dst)?;
+    let digest = md5_hex(json.as_bytes());
+    let _ = std::fs::write(format!("{}.md5", dst), format!("{} {}\n", digest, name));
+    Ok(())
 }
 
 fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
@@ -1264,8 +1271,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-print" => {
-                let pattern = first_arg(&msg);
-                send_print(&mut stream, state, &pattern)?;
+                send_print(&mut stream, state, &msg)?;
             }
 
             "user-filelog" => {
@@ -2727,6 +2733,46 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 }
             }
 
+            "user-admin" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                match args.first().map(|s| s.as_str()) {
+                    Some("checkpoint") => {
+                        let dir = std::path::Path::new(root);
+                        let mut n = 1u32;
+                        if let Ok(entries) = std::fs::read_dir(dir) {
+                            for e in entries.flatten() {
+                                let name = e.file_name().to_string_lossy().into_owned();
+                                if let Some(rest) = name.strip_prefix("checkpoint.") {
+                                    if let Some(num) = rest.split('.').next().and_then(|v| v.parse::<u32>().ok()) {
+                                        n = n.max(num + 1);
+                                    }
+                                }
+                            }
+                        }
+                        save_state_to(root, &format!("checkpoint.{}", n), state)?;
+                        send_release(&mut stream)?;
+                    }
+                    Some("journal") => {
+                        save_state_to(root, "journal", state)?;
+                        send_release(&mut stream)?;
+                    }
+                    Some("stop") | Some("restart") => {
+                        send_release(&mut stream)?;
+                        let _ = stream.flush();
+                        save_state(root, state);
+                        std::process::exit(0);
+                    }
+                    _ => {
+                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile }'%", &[])?;
+                        send_release(&mut stream)?;
+                    }
+                }
+            }
+
             "user-monitor" => {
                 send_message_line(&mut stream, "807607433", "Monitor not currently enabled.", &[])?;
                 send_release(&mut stream)?;
@@ -2843,6 +2889,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let args = msg.args();
                 let desc = submit_description(&args);
                 let requested_change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
+                let file_args = submit_file_args(&args);
                 let opened: Vec<OpenedFile> = {
                     let st = state.lock().unwrap();
                     st.opened
@@ -2850,6 +2897,14 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         .filter(|o| match requested_change {
                             Some(n) => o.change == n,
                             None => o.change == 0,
+                        })
+                        .filter(|o| {
+                            file_args.is_empty()
+                                || file_args.iter().any(|p| {
+                                    depot_matches(p, &o.depot_file)
+                                        || basename(p) == basename(&o.depot_file)
+                                        || o.local_file == *p
+                                })
                         })
                         .cloned()
                         .collect()
@@ -3568,23 +3623,27 @@ fn flag_value(args: &[&[u8]], flag: &str) -> Option<String> {
     None
 }
 
-/// Extract the changelist description from `submit` arguments (`-d <desc>` or a bare <desc>).
+/// Extract the changelist description from `submit` arguments (`-d <desc>`).
 fn submit_description(args: &[&[u8]]) -> String {
-    let mut desc = String::new();
+    flag_value(args, "-d").unwrap_or_default()
+}
+
+/// Positional file arguments of `submit`, skipping values of `-d` and `-c`.
+fn submit_file_args(args: &[&[u8]]) -> Vec<String> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        let a = String::from_utf8_lossy(args[i]);
-        if a == "-d" && i + 1 < args.len() {
-            desc = String::from_utf8_lossy(args[i + 1]).into_owned();
+        let a = String::from_utf8_lossy(args[i]).into_owned();
+        if a == "-d" || a == "-c" {
             i += 2;
-        } else if !a.starts_with('-') {
-            desc = a.into_owned();
-            i += 1;
-        } else {
-            i += 1;
+            continue;
         }
+        if !a.starts_with('-') {
+            out.push(a);
+        }
+        i += 1;
     }
-    desc
+    out
 }
 
 /// A minimal binary "depot record" (the client echoes it back verbatim).
@@ -4087,28 +4146,48 @@ fn send_describe(
     send_release(stream)
 }
 
-fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str) -> std::io::Result<()> {
+fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) -> std::io::Result<()> {
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let quiet = args.iter().any(|a| a == "-q");
+    let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     let files = { state.lock().unwrap().files.clone() };
-    let Some(rec) = files.get(pattern).cloned() else {
-        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
+    let mut selected: Vec<(String, FileRecord)> = files
+        .into_iter()
+        .filter(|(depot, _)| {
+            patterns.is_empty()
+                || patterns.iter().any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+        })
+        .collect();
+    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    if selected.is_empty() {
+        let path = patterns.first().cloned().unwrap_or_default();
+        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", &path)])?;
         return send_release(stream);
-    };
-    let rev = format!("#{}", rec.head_rev);
-    let change = format!("change {}", rec.head_change);
-    send_message_line(
-        stream,
-        "352327915",
-        "%depotFile%%depotRev% - %action% %change% (%type%)",
-        &[
-            ("depotFile", pattern),
-            ("depotRev", &rev),
-            ("action", &rec.head_action),
-            ("change", &change),
-            ("type", &rec.head_type),
-        ],
-    )?;
-    send_output_text(stream, &String::from_utf8_lossy(&rec.content))?;
-    send_output_text(stream, "")?;
+    }
+    for (depot, rec) in selected {
+        if !quiet {
+            let rev = format!("#{}", rec.head_rev);
+            let change = format!("change {}", rec.head_change);
+            send_message_line(
+                stream,
+                "352327915",
+                "%depotFile%%depotRev% - %action% %change% (%type%)",
+                &[
+                    ("depotFile", &depot),
+                    ("depotRev", &rev),
+                    ("action", &rec.head_action),
+                    ("change", &change),
+                    ("type", &rec.head_type),
+                ],
+            )?;
+        }
+        send_output_text(stream, &String::from_utf8_lossy(&rec.content))?;
+        send_output_text(stream, "")?;
+    }
     send_release(stream)
 }
 

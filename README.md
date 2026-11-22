@@ -32,13 +32,13 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
 - [x] `p4 protect -o` / `-i`, `p4 protects`, `p4 configure show` / `set` / `unset`
 - [x] `p4 typemap`, `p4 triggers`, `p4 spec`
-- [x] `p4 verify` (archive digests)
+- [x] `p4 verify` (archive digests), `p4 admin checkpoint` / `journal` / `stop`
 
 **Workspace & write commands**
 
 - [x] `p4 client -o` / `-i` (client spec store)
 - [x] `p4 add` (multiple files), `p4 edit`, `p4 delete`, `p4 move`, `p4 revert`, `p4 reopen`
-- [x] `p4 submit` (depot archive + change/rev records)
+- [x] `p4 submit` (file subsets, `-c`, depot archive + change/rev records)
 - [x] `p4 sync` (patterns, `-f`/`-n`/`-q`, per-client have state), `p4 flush`
 - [x] `p4 status`, `p4 reconcile` (`-n`)
 - [x] `p4 lock`, `p4 unlock`
