@@ -505,6 +505,37 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
+            "user-flush" => {
+                let arg = first_arg(&msg);
+                let depot = if arg.starts_with("//") { arg.clone() } else { format!("//depot/{}", basename(&arg)) };
+                let local = {
+                    state.lock().unwrap().files.get(&depot).map(|f| f.client_file.clone()).unwrap_or_default()
+                };
+                if !local.is_empty() {
+                    state.lock().unwrap().have.insert(depot.clone(), local);
+                }
+                send_message_line(&mut stream, "554768772", "[%argc% - file(s)|File(s)] up-to-date.", &[("argc", &depot)])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-reopen" => {
+                let file = last_nonflag_arg(&msg).unwrap_or_default();
+                let depot = format!("//depot/{}", basename(&file));
+                let mut type_arg = String::new();
+                let args = msg.args();
+                let mut iter = args.iter().map(|a| String::from_utf8_lossy(a));
+                while let Some(a) = iter.next() {
+                    if a == "-t" {
+                        type_arg = iter.next().map(|t| t.into_owned()).unwrap_or_default();
+                        break;
+                    }
+                }
+                send_message_line(&mut stream, "352328002", "%depotFile%%workRev% - reopened; type %type%", &[
+                    ("depotFile", &depot), ("workRev", "#1"), ("type", &type_arg),
+                ])?;
+                send_release(&mut stream)?;
+            }
+
             "user-lock" | "user-unlock" => {
                 let arg = first_arg(&msg);
                 let local = format!("{}/{}", cwd, arg);
