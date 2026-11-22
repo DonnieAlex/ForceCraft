@@ -84,23 +84,8 @@ fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port.parse::<u16>().unwrap_or(1666)))?;
     eprintln!("forcecraft: listening on port {} (root {})", port, root);
 
-    // Shared in-memory state (the on-disk store lands in Phase 6).
-    let state: Arc<Mutex<State>> = Arc::new(Mutex::new(State {
-        clients: HashMap::new(),
-        files: HashMap::new(),
-        changes: HashMap::new(),
-        opened: HashMap::new(),
-        have: HashMap::new(),
-        users: HashMap::new(),
-        counters: {
-            let mut c = HashMap::new();
-            c.insert("change".to_string(), "0".to_string());
-            c.insert("maxCommitChange".to_string(), "0".to_string());
-            c
-        },
-        passwords: HashMap::new(),
-        next_change: 1,
-    }));
+    // Shared state, loaded from disk if a previous run left one.
+    let state: Arc<Mutex<State>> = Arc::new(Mutex::new(load_state(&root)));
 
     for conn in listener.incoming() {
         match conn {
@@ -117,6 +102,48 @@ fn main() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The initial server state.
+fn default_state() -> State {
+    let mut counters = HashMap::new();
+    counters.insert("change".to_string(), "0".to_string());
+    counters.insert("maxCommitChange".to_string(), "0".to_string());
+    State {
+        clients: HashMap::new(),
+        files: HashMap::new(),
+        changes: HashMap::new(),
+        opened: HashMap::new(),
+        have: HashMap::new(),
+        users: HashMap::new(),
+        counters,
+        passwords: HashMap::new(),
+        next_change: 1,
+    }
+}
+
+/// Load persisted state, or a fresh one.
+fn load_state(root: &str) -> State {
+    let path = format!("{}/state.json", root);
+    if let Ok(json) = std::fs::read_to_string(&path) {
+        if let Ok(state) = serde_json::from_str::<State>(&json) {
+            return state;
+        }
+    }
+    default_state()
+}
+
+/// Persist state atomically to `root/state.json`.
+fn save_state(root: &str, state: &Arc<Mutex<State>>) {
+    let state = state.lock().unwrap();
+    if let Ok(json) = serde_json::to_string_pretty(&*state) {
+        let _ = std::fs::create_dir_all(root);
+        let tmp = format!("{}/state.json.tmp", root);
+        let dst = format!("{}/state.json", root);
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
 }
 
 fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
@@ -746,6 +773,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
         }
     }
+
+    save_state(root, state);
 
     Ok(())
 }
