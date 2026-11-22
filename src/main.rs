@@ -4281,6 +4281,55 @@ fn handle_client(
                 send_release(&mut stream)?;
             }
 
+            "user-review" => {
+                let start = flag_value(&msg.args(), "-c")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let (changes, specs, users) = {
+                    let st = state.lock().unwrap();
+                    (st.changes.clone(), st.user_specs.clone(), st.users.clone())
+                };
+                let mut list: Vec<u32> = changes
+                    .iter()
+                    .filter(|(n, c)| **n >= start && (c.status.is_empty() || c.status == "submitted"))
+                    .map(|(n, _)| *n)
+                    .collect();
+                list.sort();
+                for n in list {
+                    let c = &changes[&n];
+                    let (email, full) = match specs.get(&c.user) {
+                        Some(u) => (u.email.clone(), if u.full_name.is_empty() { c.user.clone() } else { u.full_name.clone() }),
+                        None => (users.get(&c.user).cloned().unwrap_or_default(), c.user.clone()),
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "335550793",
+                        "%change% %user% <%email%> (%fullName%)",
+                        &[
+                            ("change", &format!("Change {}", n)),
+                            ("user", &c.user),
+                            ("email", &email),
+                            ("fullName", &full),
+                        ],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-reviews" => {
+                send_release(&mut stream)?;
+            }
+
+            "user-populate" => {
+                send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-prune" => {
+                send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                send_release(&mut stream)?;
+            }
+
             "user-reshelve" => {
                 let args: Vec<String> = msg
                     .args()
