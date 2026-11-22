@@ -84,6 +84,22 @@ fn handle_client(mut stream: TcpStream, root: &str) -> std::io::Result<()> {
 
             "user-depots" => send_depots(&mut stream)?,
 
+            "user-client" => {
+                let args = msg.args();
+                let output = args.iter().any(|a| *a == b"-o".as_slice());
+                if output {
+                    send_client_spec(&mut stream, &host, &user, &client, &cwd)?;
+                } else {
+                    send_message_line(
+                        &mut stream,
+                        "822220069",
+                        "Editing client specs is not implemented yet.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                }
+            }
+
             // Client is done with this connection.
             "release2" => break,
 
@@ -193,6 +209,56 @@ fn send_info(
     )?;
     send_message_line(stream, "285219960", "Server license: %license%", &[("license", "none")])?;
     send_message_line(stream, "285220266", "Case Handling: %caseHandling%", &[("caseHandling", "sensitive")])?;
+    send_release(stream)
+}
+
+fn send_client_spec(
+    stream: &mut TcpStream,
+    host: &str,
+    user: &str,
+    client: &str,
+    cwd: &str,
+) -> std::io::Result<()> {
+    let owner = if user.is_empty() { "unknown" } else { user };
+    let name = if client.is_empty() { "unknown" } else { client };
+    let root = if cwd.is_empty() { "/tmp" } else { cwd };
+
+    let data = format!(
+        "# A Perforce Client Specification.\n\
+         #\n\
+         #  Client:      The client name.\n\
+         #  Owner:       The Perforce user name of the user who owns the client.\n\
+         #  Root:        The base directory of the client workspace.\n\
+         #  View:        Lines to map depot files into the client workspace.\n\
+         #\n\
+         Client:\t{name}\n\
+         \n\
+         Owner:\t{owner}\n\
+         \n\
+         Host:\t{host}\n\
+         \n\
+         Description:\n\
+         \tCreated by {owner}.\n\
+         \n\
+         Root:\t{root}\n\
+         \n\
+         Options:\tnoallwrite noclobber nocompress unlocked nomodtime normdir\n\
+         \n\
+         SubmitOptions:\tsubmitunchanged\n\
+         \n\
+         LineEnd:\tlocal\n\
+         \n\
+         View:\n\
+         \t//depot/... //{name}/...\n",
+        name = name,
+        owner = owner,
+        host = host,
+        root = root,
+    );
+
+    let mut m = Message::new();
+    m.put("data", data).put("func", "client-OutputData");
+    send(stream, &m)?;
     send_release(stream)
 }
 
