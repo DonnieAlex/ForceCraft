@@ -21,7 +21,7 @@ below are implemented and verified against the official `p4` client.
 
 **Read commands**
 
-- [x] `p4 info`, `p4 depots`
+- [x] `p4 info`, `p4 depots`, `p4 depot -o` / `-i` / `-d`
 - [x] `p4 files`, `p4 fstat`, `p4 filelog`, `p4 annotate`, `p4 print`, `p4 diff`, `p4 diff2`
 - [x] `p4 changes` (submitted/pending/shelved), `p4 change -o` / `-i` / `-d`, `p4 describe`
 - [x] `p4 opened`, `p4 have`, `p4 where`
@@ -37,7 +37,7 @@ below are implemented and verified against the official `p4` client.
 **Workspace & write commands**
 
 - [x] `p4 client -o` / `-i` (client spec store)
-- [x] `p4 add` (multiple files), `p4 edit`, `p4 delete`, `p4 revert`, `p4 reopen`
+- [x] `p4 add` (multiple files), `p4 edit`, `p4 delete`, `p4 move`, `p4 revert`, `p4 reopen`
 - [x] `p4 submit` (depot archive + change/rev records)
 - [x] `p4 sync` (file transfer), `p4 flush`
 - [x] `p4 lock`, `p4 unlock`

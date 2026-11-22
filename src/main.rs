@@ -157,6 +157,20 @@ struct GroupRecord {
     users: Vec<String>,
 }
 
+/// A depot spec.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct DepotRecord {
+    name: String,
+    #[serde(default)]
+    time: i64,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    map: String,
+}
+
 /// Shared server state, persisted to `root/state.json`.
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -188,6 +202,8 @@ struct State {
     config: HashMap<String, String>,
     #[serde(default)]
     tickets: HashMap<String, String>,
+    #[serde(default)]
+    depots: HashMap<String, DepotRecord>,
     next_change: u32,
 }
 
@@ -263,6 +279,7 @@ fn default_state() -> State {
         protects: String::new(),
         config: HashMap::new(),
         tickets: HashMap::new(),
+        depots: HashMap::new(),
         next_change: 1,
     }
 }
@@ -429,7 +446,87 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-info" => send_info(&mut stream, root, &peer, &local, &started, &host, &user, &client, &cwd)?,
 
-            "user-depots" => send_depots(&mut stream)?,
+            "user-depots" => send_depots(&mut stream, state)?,
+
+            "user-depot" => {
+                let args = msg.args();
+                let name = last_nonflag_arg(&msg).unwrap_or_else(|| "depot".to_string());
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateDepotSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let existed = state.lock().unwrap().depots.remove(&name).is_some();
+                    let fmt = if existed {
+                        "%domainType% %domainName% deleted."
+                    } else {
+                        "%domainType% '%domainName%' doesn't exist."
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "301996260",
+                        fmt,
+                        &[("domainType", "Depot"), ("domainName", &name)],
+                    )?;
+                    send_release(&mut stream)?;
+                } else {
+                    let existing = { state.lock().unwrap().depots.get(&name).cloned() };
+                    let data = match existing {
+                        Some(d) => format!(
+                            "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n\nType:\t{}\n\nMap:\t{}\n",
+                            d.name,
+                            fmt_date_time(d.time),
+                            d.description,
+                            if d.kind.is_empty() { "local" } else { &d.kind },
+                            d.map
+                        ),
+                        None if name == "depot" => format!(
+                            "# A ForceCraft Depot Specification.\n#\n\nDepot:\tdepot\n\nDate:\t{}\n\nDescription:\n\tDefault depot\n\nType:\tlocal\n\nMap:\tdepot/...\n",
+                            fmt_date_time(unix_now())
+                        ),
+                        None => format!(
+                            "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\t<enter description here>\n\nType:\tlocal\n\nMap:\t{}/...\n",
+                            name,
+                            fmt_date_time(unix_now()),
+                            name
+                        ),
+                    };
+                    send_spec(&mut stream, &data)?;
+                }
+            }
+
+            "dm-UpdateDepotSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let name = spec_field(&spec, "Depot").unwrap_or_else(|| "depot".to_string());
+                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let kind = spec_field(&spec, "Type").unwrap_or_else(|| "local".to_string());
+                    let map = spec_field(&spec, "Map").unwrap_or_else(|| format!("{}/...", name));
+                    state.lock().unwrap().depots.insert(
+                        name.clone(),
+                        DepotRecord { name: name.clone(), time: unix_now(), description: desc, kind, map },
+                    );
+                    send_message_line(
+                        &mut stream,
+                        "301996258",
+                        "%domainType% %domainName% saved.",
+                        &[("domainType", "Depot"), ("domainName", &name)],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
 
             "user-files" => {
                 let pattern = first_arg(&msg);
@@ -1270,7 +1367,11 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let arg = first_arg(&msg);
                 let action = if msg.func() == Some("user-edit") { "edit" } else { "delete" };
                 let depot = format!("//depot/{}", basename(&arg));
-                let local = format!("{}/{}", cwd, arg);
+                let local = if arg.starts_with("//") || arg.starts_with('/') {
+                    format!("{}/{}", cwd, basename(&arg))
+                } else {
+                    format!("{}/{}", cwd, arg)
+                };
                 {
                     let mut st = state.lock().unwrap();
                     st.opened.insert(
@@ -1312,6 +1413,47 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send(&mut stream, &fl)?;
             }
 
+            "user-move" => {
+                let args = msg.args();
+                let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let from_depot = depot_path(&from);
+                let to_depot = depot_path(&to);
+                let from_local = format!("{}/{}", cwd, basename(&from));
+                let to_local = format!("{}/{}", cwd, basename(&to));
+                {
+                    let mut st = state.lock().unwrap();
+                    if let Some(of) = st.opened.get_mut(&from_local) {
+                        of.action = "move/delete".to_string();
+                    }
+                    st.opened.insert(
+                        to_local.clone(),
+                        OpenedFile {
+                            depot_file: to_depot.clone(),
+                            action: "move/add".to_string(),
+                            local_file: to_local.clone(),
+                            change: 0,
+                        },
+                    );
+                }
+                send_message_line(
+                    &mut stream,
+                    "335550951",
+                    "%toFile%%toRev% - moved from %fromFile%%fromRev%",
+                    &[
+                        ("toFile", &to_depot),
+                        ("toRev", "#1"),
+                        ("fromFile", &from_depot),
+                        ("fromRev", "#1"),
+                    ],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "dm-MoveFile" => {
+                // The client has moved the workspace file; nothing to send back.
+            }
+
             "user-revert" => {
                 let args = msg.args();
                 let revert_all = args.iter().any(|a| {
@@ -1331,10 +1473,12 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 }
                 let mut touched = false;
                 for target in targets {
-                    let local = if target.starts_with('/') {
+                    let local = if target.starts_with("//") {
+                        format!("{}/{}", cwd, basename(&target))
+                    } else if target.starts_with('/') {
                         target.clone()
                     } else {
-                        format!("{}/{}", cwd, basename(&target))
+                        format!("{}/{}", cwd, target)
                     };
                     let depot = {
                         let st = state.lock().unwrap();
@@ -1349,7 +1493,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     };
                     state.lock().unwrap().opened.remove(&local);
                     let rec = { state.lock().unwrap().files.get(&depot).cloned() };
-                    if action == "add" || action == "branch" {
+                    if action == "add" || action == "branch" || action == "move/add" {
                         // No prior revision: revert deletes the local file.
                         send_message_line(
                             &mut stream,
@@ -3167,21 +3311,39 @@ fn new_token() -> String {
     s
 }
 
-fn send_depots(stream: &mut TcpStream) -> std::io::Result<()> {
+fn send_depots(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
     let (_, date) = utc_now();
-    send_message_line(
-        stream,
-        "369105109",
-        "%type% %depotName% %updateDate% %location% %map% '%description%'",
-        &[
-            ("type", "Depot"),
-            ("depotName", "depot"),
-            ("updateDate", &date),
-            ("location", "local"),
-            ("map", "depot/..."),
-            ("description", "Default depot"),
-        ],
-    )?;
+    let stored: Vec<DepotRecord> = { state.lock().unwrap().depots.values().cloned().collect() };
+    let has_default = stored.iter().any(|d| d.name == "depot");
+    let mut records = stored;
+    if !has_default {
+        records.push(DepotRecord {
+            name: "depot".to_string(),
+            time: 0,
+            description: "Default depot".to_string(),
+            kind: "local".to_string(),
+            map: "depot/...".to_string(),
+        });
+    }
+    records.sort_by(|a, b| a.name.cmp(&b.name));
+    for d in records {
+        let update_date = if d.time > 0 { fmt_date(d.time) } else { date.clone() };
+        let kind = if d.kind.is_empty() { "local" } else { &d.kind };
+        let map = if d.map.is_empty() { format!("{}/...", d.name) } else { d.map.clone() };
+        send_message_line(
+            stream,
+            "369105109",
+            "%type% %depotName% %updateDate% %location% %map% '%description%'",
+            &[
+                ("type", "Depot"),
+                ("depotName", &d.name),
+                ("updateDate", &update_date),
+                ("location", kind),
+                ("map", &map),
+                ("description", &d.description),
+            ],
+        )?;
+    }
     send_release(stream)
 }
 
@@ -3640,10 +3802,11 @@ fn send_annotate(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &st
 }
 
 fn send_opened(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
-    let (opened, files): (Vec<OpenedFile>, HashMap<String, FileRecord>) = {
+    let (mut opened, files): (Vec<OpenedFile>, HashMap<String, FileRecord>) = {
         let st = state.lock().unwrap();
         (st.opened.values().cloned().collect(), st.files.clone())
     };
+    opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
     for of in opened {
         let rev = files
             .get(&of.depot_file)
