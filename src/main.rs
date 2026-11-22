@@ -259,6 +259,48 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-sizes" => send_sizes(&mut stream, state)?,
 
+            "user-label" => {
+                let name = last_nonflag_arg(&msg).unwrap_or_else(|| "newlabel".to_string());
+                send_spec(&mut stream, &format!(
+                    "# A ForceCraft Label Specification.\n#\n\
+                     Label:\t{name}\n\nOwner:\t{user}\n\nDescription:\n\tCreated by {user}.\n\nOptions:\tunlocked noautoreload\n\nView:\n\t//depot/...\n",
+                    name = name, user = user
+                ))?;
+            }
+            "user-labels" => send_release(&mut stream)?,
+
+            "user-branch" => {
+                let name = last_nonflag_arg(&msg).unwrap_or_else(|| "newbranch".to_string());
+                send_spec(&mut stream, &format!(
+                    "# A ForceCraft Branch Specification.\n#\n\
+                     Branch:\t{name}\n\nOwner:\t{user}\n\nDescription:\n\tCreated by {user}.\n\nOptions:\tunlocked\n\nView:\n\t//depot/... //depot/...\n",
+                    name = name, user = user
+                ))?;
+            }
+            "user-branches" => send_release(&mut stream)?,
+
+            "user-job" => {
+                let name = last_nonflag_arg(&msg).unwrap_or_else(|| "newjob".to_string());
+                send_spec(&mut stream, &format!(
+                    "# A ForceCraft Job Specification.\n#\n\
+                     Job:\t{name}\n\nStatus:\topen\n\nUser:\t{user}\n\nDescription:\n\t<enter description here>\n\n",
+                    name = name, user = user
+                ))?;
+            }
+            "user-jobs" => send_release(&mut stream)?,
+
+            "user-protect" => {
+                send_spec(&mut stream, &format!(
+                    "# A ForceCraft Protections Specification.\n#\n\
+                     Protections:\n\twrite user * * //...\n\tsuper user {user} * //...\n",
+                    user = user
+                ))?;
+            }
+            "user-protects" => {
+                send_message_line(&mut stream, "285220000", "Protections table is empty.", &[])?;
+                send_release(&mut stream)?;
+            }
+
             "user-group" => {
                 let name = last_nonflag_arg(&msg).unwrap_or_default();
                 send_group_spec(&mut stream, &name)?;
@@ -1231,6 +1273,14 @@ fn send_output_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("data", text).put("func", "client-OutputText");
     send(stream, &m)
+}
+
+/// Send a spec form as `client-OutputData`, then the terminator.
+fn send_spec(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("data", data).put("func", "client-OutputData");
+    send(stream, &m)?;
+    send_release(stream)
 }
 
 fn send_describe(
