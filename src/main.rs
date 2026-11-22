@@ -1,8 +1,7 @@
 //! A minimal clean-room version-control server for the p4 wire protocol.
 //!
-//! Implements just enough of the wire protocol for the official `p4` client to
-//! complete a handshake and run a few read-only commands (`info`, `depots`).
-//! Each command arrives on its own connection.
+//! Implements the p4 wire protocol for the official `p4` client over plain TCP
+//! or TLS (`ssl:host:port`). Each command arrives on its own connection.
 
 mod protocol;
 
@@ -10,8 +9,10 @@ use protocol::{decode, encode, Message};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Write;
-use std::net::{TcpListener, TcpStream};
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::Duration;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,32 @@ const SERVER_VERSION_DATE: &str = "2026/11/22";
 // A fixed challenge salt for password hashing. Keeping it constant means the
 // client's hashed password is deterministic, so we can store and compare it.
 const PASSWORD_MANGLE: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+
+/// A client connection that can be cleanly finished (plain TCP or TLS).
+trait ClientIo: Read + Write {
+    fn finish(&mut self);
+    fn set_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
+}
+
+impl ClientIo for TcpStream {
+    fn finish(&mut self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+    fn set_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+}
+
+impl ClientIo for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    fn finish(&mut self) {
+        let _ = self.conn.send_close_notify();
+        let _ = self.flush();
+        let _ = self.sock.shutdown(Shutdown::Both);
+    }
+    fn set_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.sock.set_read_timeout(timeout)
+    }
+}
 
 /// One revision of a depot file.
 #[derive(Clone, Serialize, Deserialize)]
@@ -631,12 +658,60 @@ struct ShelveState {
     submitted: usize,
 }
 
+/// Load a rustls server configuration from PEM cert/key files.
+fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfig>>> {
+    let cert_env = std::env::var("FORCECRAFT_SSL_CERT").ok().filter(|v| !v.is_empty());
+    let key_env = std::env::var("FORCECRAFT_SSL_KEY").ok().filter(|v| !v.is_empty());
+    let requested = std::env::var("FORCECRAFT_SSL")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("ssl"))
+        .unwrap_or(false)
+        || cert_env.is_some()
+        || key_env.is_some();
+    if !requested {
+        return Ok(None);
+    }
+    let cert_path = cert_env.unwrap_or_else(|| format!("{}/ssl-cert.pem", root));
+    let key_path = key_env.unwrap_or_else(|| format!("{}/ssl-key.pem", root));
+
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+
+    let certs = rustls_pemfile::certs(&mut BufReader::new(File::open(&cert_path)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("no certificates found in {cert_path}"),
+        ));
+    }
+    let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(&key_path)?))?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("no private key found in {key_path}"),
+            )
+        })?;
+    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    eprintln!("forcecraft: TLS enabled (cert {cert_path}, key {key_path})");
+    Ok(Some(Arc::new(config)))
+}
+
 fn main() -> std::io::Result<()> {
     let port = std::env::var("FORCECRAFT_PORT").unwrap_or_else(|_| "1666".to_string());
     let root = std::env::var("FORCECRAFT_ROOT").unwrap_or_else(|_| "/tmp/forcecraft-root".to_string());
 
     let listener = TcpListener::bind(("0.0.0.0", port.parse::<u16>().unwrap_or(1666)))?;
-    eprintln!("forcecraft: listening on port {} (root {})", port, root);
+    let tls_config = load_tls_config(&root)?;
+    eprintln!(
+        "forcecraft: listening on port {} (root {}{})",
+        port,
+        root,
+        if tls_config.is_some() { ", TLS" } else { "" }
+    );
 
     // Shared state, loaded from disk if a previous run left one.
     let state: Arc<Mutex<State>> = Arc::new(Mutex::new(load_state(&root)));
@@ -646,16 +721,38 @@ fn main() -> std::io::Result<()> {
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
+                let peer = stream.peer_addr().ok();
+                let local = stream.local_addr().ok();
                 let root = root.clone();
                 let state = Arc::clone(&state);
                 let monitors = Arc::clone(&monitors);
                 conn_seq = conn_seq.wrapping_add(1);
                 let conn_id = std::process::id().wrapping_add(conn_seq);
-                std::thread::spawn(move || {
-                    if let Err(e) = handle_client(stream, &root, &state, &monitors, conn_id) {
-                        eprintln!("forcecraft: connection error: {e}");
+                match tls_config.clone() {
+                    Some(config) => match rustls::ServerConnection::new(config) {
+                        Ok(conn) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                            let tls_stream = rustls::StreamOwned::new(conn, stream);
+                            std::thread::spawn(move || {
+                                if let Err(e) = handle_client(
+                                    tls_stream, peer, local, &root, &state, &monitors, conn_id,
+                                ) {
+                                    eprintln!("forcecraft: connection error: {e}");
+                                }
+                            });
+                        }
+                        Err(e) => eprintln!("forcecraft: TLS setup error: {e}"),
+                    },
+                    None => {
+                        std::thread::spawn(move || {
+                            if let Err(e) =
+                                handle_client(stream, peer, local, &root, &state, &monitors, conn_id)
+                            {
+                                eprintln!("forcecraft: connection error: {e}");
+                            }
+                        });
                     }
-                });
+                }
             }
             Err(e) => eprintln!("forcecraft: accept error: {e}"),
         }
@@ -736,11 +833,78 @@ fn save_state_to(root: &str, name: &str, state: &Arc<Mutex<State>>) -> std::io::
     Ok(())
 }
 
+/// A stream to a replication peer (plain or TLS).
+enum PeerStream {
+    Plain(TcpStream),
+    Tls(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+}
+
+impl Read for PeerStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            PeerStream::Plain(s) => s.read(buf),
+            PeerStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PeerStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PeerStream::Plain(s) => s.write(buf),
+            PeerStream::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PeerStream::Plain(s) => s.flush(),
+            PeerStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// Open a replication connection, supporting `ssl:host:port` peers.
+fn peer_stream(addr: &str) -> Result<PeerStream, String> {
+    if let Some(rest) = addr.strip_prefix("ssl:") {
+        let (host, port) = rest
+            .rsplit_once(':')
+            .ok_or_else(|| "invalid ssl peer address".to_string())?;
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let ca_path = std::env::var("FORCECRAFT_SSL_CA").map_err(|_| {
+            "FORCECRAFT_SSL_CA must point to the peer CA/certificate for ssl replication".to_string()
+        })?;
+        let mut roots = rustls::RootCertStore::empty();
+        let certs = rustls_pemfile::certs(&mut BufReader::new(
+            File::open(&ca_path).map_err(|e| format!("{ca_path}: {e}"))?,
+        ))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+        for cert in certs {
+            roots.add(cert).map_err(|e| e.to_string())?;
+        }
+        let config = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|e| e.to_string())?;
+        let conn = rustls::ClientConnection::new(Arc::new(config), name)
+            .map_err(|e| e.to_string())?;
+        let tcp = TcpStream::connect((host, port.parse::<u16>().map_err(|e| e.to_string())?))
+            .map_err(|e| e.to_string())?;
+        tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        Ok(PeerStream::Tls(rustls::StreamOwned::new(conn, tcp)))
+    } else {
+        let tcp = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        Ok(PeerStream::Plain(tcp))
+    }
+}
+
 /// Pull a state snapshot from a master ForceCraft server.
 fn pull_remote_state(addr: &str) -> Result<State, String> {
-    use std::time::Duration;
-    let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let mut stream = peer_stream(addr)?;
     let mut hello = Message::new();
     hello.put("func", "protocol");
     stream.write_all(&encode(&hello)).map_err(|e| e.to_string())?;
@@ -765,10 +929,8 @@ fn pull_remote_state(addr: &str) -> Result<State, String> {
 
 /// Send this server's state snapshot to a peer.
 fn push_remote_state(addr: &str, state: &Arc<Mutex<State>>) -> Result<(), String> {
-    use std::time::Duration;
     let json = serde_json::to_string(&*state.lock().unwrap()).map_err(|e| e.to_string())?;
-    let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let mut stream = peer_stream(addr)?;
     let mut hello = Message::new();
     hello.put("func", "protocol");
     stream.write_all(&encode(&hello)).map_err(|e| e.to_string())?;
@@ -787,16 +949,16 @@ fn push_remote_state(addr: &str, state: &Arc<Mutex<State>>) -> Result<(), String
     }
 }
 
-fn handle_client(
-    mut stream: TcpStream,
+fn handle_client<S: ClientIo + Send>(
+    mut stream: S,
+    peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
     root: &str,
     state: &Arc<Mutex<State>>,
     monitors: &Arc<Mutex<Vec<MonProc>>>,
     conn_id: u32,
 ) -> std::io::Result<()> {
     let started = Instant::now();
-    let peer = stream.peer_addr().ok();
-    let local = stream.local_addr().ok();
     let mut fseq: u32 = 0;
     let mut submit: Option<Submit> = None;
     let mut shelve: Option<ShelveState> = None;
@@ -826,9 +988,41 @@ fn handle_client(
     'session: loop {
         let msg = match deferred.pop() {
             Some(m) => m,
-            None => match decode(&mut stream)? {
-                Some(m) => m,
-                None => break, // clean close
+            None => match decode(&mut stream) {
+                Ok(Some(m)) => {
+                    let _ = stream.set_timeout(None);
+                    if std::env::var("FORCECRAFT_DEBUG").is_ok() {
+                        eprintln!("forcecraft[{}]: <- {:?}", conn_id, m.func());
+                    }
+                    m
+                }
+                Ok(None) => {
+                    if std::env::var("FORCECRAFT_DEBUG").is_ok() {
+                        eprintln!("forcecraft[{}]: clean close", conn_id);
+                    }
+                    break
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    if std::env::var("FORCECRAFT_DEBUG").is_ok() {
+                        eprintln!("forcecraft[{}]: connection closed: {e}", conn_id);
+                    }
+                    break
+                }
+                Err(e) => {
+                    if std::env::var("FORCECRAFT_DEBUG").is_ok() {
+                        eprintln!("forcecraft[{}]: read error: {e}", conn_id);
+                    }
+                    return Err(e);
+                }
             },
         };
 
@@ -6870,17 +7064,18 @@ fn handle_client(
         }
     }
 
+    stream.finish();
     monitors.lock().unwrap().retain(|m| m.id != conn_id);
     save_state(root, state);
 
     Ok(())
 }
 
-fn send(stream: &mut TcpStream, msg: &Message) -> std::io::Result<()> {
+fn send(stream: &mut impl Write, msg: &Message) -> std::io::Result<()> {
     stream.write_all(&encode(msg))
 }
 
-fn send_release(stream: &mut TcpStream) -> std::io::Result<()> {
+fn send_release(stream: &mut impl Write) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("func", "release");
     send(stream, &m)
@@ -6888,7 +7083,7 @@ fn send_release(stream: &mut TcpStream) -> std::io::Result<()> {
 
 /// Ask the client to enumerate untracked files under the workspace.
 fn send_reconcile_adds(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     fseq: &mut u32,
     cwd: &str,
     _client: &str,
@@ -6916,7 +7111,7 @@ fn send_reconcile_adds(
 
 /// Emit one `client-Message` record (a single server→client info line).
 fn send_message_line(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     code: &str,
     fmt: &str,
     subs: &[(&str, &str)],
@@ -6930,7 +7125,7 @@ fn send_message_line(
     send(stream, &m)
 }
 
-fn send_protocol_reply(stream: &mut TcpStream, req: &Message, security: u32) -> std::io::Result<()> {
+fn send_protocol_reply(stream: &mut impl Write, req: &Message, security: u32) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("xfiles", "7")
         .put("server", "3")
@@ -6955,7 +7150,7 @@ fn send_protocol_reply(stream: &mut TcpStream, req: &Message, security: u32) -> 
 
 #[allow(clippy::too_many_arguments)]
 fn send_info(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     root: &str,
     peer: &Option<std::net::SocketAddr>,
     local: &Option<std::net::SocketAddr>,
@@ -7008,7 +7203,7 @@ fn send_info(
 }
 
 fn send_client_spec(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     host: &str,
     user: &str,
     client: &str,
@@ -7355,7 +7550,7 @@ fn new_token() -> String {
     s
 }
 
-fn send_depots(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+fn send_depots(stream: &mut impl Write, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
     let (_, date) = utc_now();
     let stored: Vec<DepotRecord> = { state.lock().unwrap().depots.values().cloned().collect() };
     let has_default = stored.iter().any(|d| d.name == "depot");
@@ -7406,7 +7601,7 @@ fn valid_depot_pattern(p: &str) -> bool {
 }
 
 fn send_files(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     client: &str,
     user: &str,
@@ -7542,7 +7737,7 @@ fn send_files(
 }
 
 fn send_fstat(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     client: &str,
     cwd: &str,
@@ -7623,7 +7818,7 @@ fn send_fstat(
 }
 
 fn send_changes(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     msg: &Message,
 ) -> std::io::Result<()> {
@@ -7744,7 +7939,7 @@ fn send_changes(
 }
 
 fn send_change_form(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     num: Option<u32>,
     client: &str,
@@ -7874,7 +8069,7 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
     None
 }
 
-fn send_output_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+fn send_output_text(stream: &mut impl Write, text: &str) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("data", text).put("func", "client-OutputText");
     send(stream, &m)
@@ -7951,7 +8146,7 @@ fn run_triggers(
 }
 
 /// Send a spec form as `client-OutputData`, then the terminator.
-fn send_spec(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
+fn send_spec(stream: &mut impl Write, data: &str) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("data", data).put("func", "client-OutputData");
     send(stream, &m)?;
@@ -7959,7 +8154,7 @@ fn send_spec(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
 }
 
 fn send_describe(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     num: Option<u32>,
     msg: &Message,
@@ -8079,7 +8274,7 @@ fn split_rev(p: &str) -> (&str, Option<u32>) {
 }
 
 fn send_print(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     user: &str,
     msg: &Message,
@@ -8224,7 +8419,7 @@ fn send_print(
 }
 
 fn send_filelog(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     pattern: &str,
     msg: &Message,
@@ -8273,7 +8468,7 @@ fn send_filelog(
     send_release(stream)
 }
 
-fn send_annotate(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str) -> std::io::Result<()> {
+fn send_annotate(stream: &mut impl Write, state: &Arc<Mutex<State>>, pattern: &str) -> std::io::Result<()> {
     let files = { state.lock().unwrap().files.clone() };
     let Some(rec) = files.get(pattern).cloned() else {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
@@ -8303,7 +8498,7 @@ fn send_annotate(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &st
 }
 
 fn send_opened(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     client: &str,
     msg: &Message,
@@ -8371,7 +8566,7 @@ fn send_opened(
 }
 
 fn send_have(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     client: &str,
 ) -> std::io::Result<()> {
@@ -8401,7 +8596,7 @@ fn send_have(
 }
 
 fn send_where(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     client: &str,
     cwd: &str,
@@ -8625,7 +8820,7 @@ fn depot_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn send_users(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     msg: &Message,
 ) -> std::io::Result<()> {
@@ -8679,7 +8874,7 @@ fn send_users(
     send_release(stream)
 }
 
-fn send_user_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str) -> std::io::Result<()> {
+fn send_user_spec(stream: &mut impl Write, state: &Arc<Mutex<State>>, name: &str) -> std::io::Result<()> {
     let (spec, email) = {
         let st = state.lock().unwrap();
         (
@@ -8724,7 +8919,7 @@ fn send_user_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str)
     send_spec(stream, &data)
 }
 
-fn send_group_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str) -> std::io::Result<()> {
+fn send_group_spec(stream: &mut impl Write, state: &Arc<Mutex<State>>, name: &str) -> std::io::Result<()> {
     if name.is_empty() {
         let mut m = Message::new();
         m.put("code0", "805372935")
@@ -8785,7 +8980,7 @@ fn send_group_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str
     send_spec(stream, &data)
 }
 
-fn send_counters(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+fn send_counters(stream: &mut impl Write, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
     let mut counters: Vec<(String, String)> = {
         state
             .lock()
@@ -8808,7 +9003,7 @@ fn send_counters(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::
 }
 
 fn send_counter(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     name: &str,
     value: Option<&str>,
@@ -8825,7 +9020,7 @@ fn send_counter(
 }
 
 fn send_sizes(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     msg: &Message,
 ) -> std::io::Result<()> {
@@ -8882,7 +9077,7 @@ fn send_sizes(
 
 #[allow(clippy::too_many_arguments)]
 fn send_prompt(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     fseq: &mut u32,
     code: &str,
     fmt: &str,

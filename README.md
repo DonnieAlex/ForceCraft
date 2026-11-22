@@ -94,13 +94,43 @@ cargo build --release
 FORCECRAFT_PORT=1666 FORCECRAFT_ROOT=/tmp/forcecraft-root ./target/release/forcecraft
 ```
 
-Replication peers can be configured with environment variables:
+### TLS (`ssl:host:port`)
+
+ForceCraft can serve the p4 protocol over TLS. Provide a PEM certificate chain
+and unencrypted PEM private key (or `FORCECRAFT_SSL=1` to use
+`$FORCECRAFT_ROOT/ssl-cert.pem` and `ssl-key.pem`):
 
 ```sh
-# replica that pulls from a master
-FORCECRAFT_MASTER=host:port ./target/release/forcecraft
-# server that pushes to an edge
-FORCECRAFT_EDGE=host:port ./target/release/forcecraft
+FORCECRAFT_PORT=1666 \
+FORCECRAFT_ROOT=/srv/forcecraft \
+FORCECRAFT_SSL_CERT=/etc/forcecraft/server.pem \
+FORCECRAFT_SSL_KEY=/etc/forcecraft/server.key \
+./target/release/forcecraft
+```
+
+Connect with the official client using its SSL syntax and establish trust:
+
+```sh
+p4 -p ssl:example-server.com:1666 trust -y
+p4 -p ssl:example-server.com:1666 info
+p4 -p ssl:example-server.com:1666 files //...
+```
+
+ForceCraft serves TLS 1.2 for compatibility with current `p4` clients. The
+client stores the server fingerprint in its trust file; use a CA-signed
+certificate for normal deployments, or `p4 trust` for a self-signed one.
+
+Replication peers can also use TLS. `FORCECRAFT_MASTER` / `FORCECRAFT_EDGE`
+accept `ssl:host:port`, and `FORCECRAFT_SSL_CA` must name the peer CA
+certificate:
+
+```sh
+# replica that pulls from a TLS master
+FORCECRAFT_MASTER=ssl:master.example.com:1666 \
+FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
+# server that pushes to a TLS edge
+FORCECRAFT_EDGE=ssl:edge.example.com:1666 \
+FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 ```
 
 Then, using any official `p4` client:
