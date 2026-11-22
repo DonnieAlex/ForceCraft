@@ -11,62 +11,63 @@ used only to confirm understanding — never to copy code.
 - **On-disk storage is ForceCraft's own design** (durability matters; the byte
   layout does not have to match). Currently JSON (`state.json`) + archives.
 - **Linux first, then Windows. No macOS.**
-- Each feature: implement, verify against the `p4` client, commit, push.
+- Each feature: implement, verify against the `p4` client, commit, push, update README.
 
 ## Phase 0 — Foundation (DONE)
 
 - [x] Wire framing: checksum + little-endian length + key/value records
 - [x] Connection handshake (`protocol`, `user-discover`)
-- [x] `p4 info`
-- [x] `p4 depots`
-- [x] `p4 client -o` and `p4 client -i` (in-memory client store)
+- [x] `p4 info`, `p4 depots`
+- [x] `p4 client -o` / `-i`
+- [x] Multi-revision file history
 
-## Phase 1 — Read commands
+## Phase 1 — Read commands (DONE)
 
-- [x] `p4 files`, `p4 fstat`, `p4 filelog`, `p4 annotate`, `p4 print`
-- [ ] `p4 diff`, `p4 diff2`
+- [x] `p4 files`, `p4 fstat`, `p4 filelog`, `p4 annotate`, `p4 print`, `p4 diff`
 - [x] `p4 changes`, `p4 change -o`, `p4 describe`
 - [x] `p4 opened`, `p4 have`, `p4 where`
 - [x] `p4 users`, `p4 user`, `p4 groups`, `p4 group`
 - [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes`
 - [x] `p4 labels`, `p4 label`, `p4 branches`, `p4 branch`
+- [x] `p4 jobs`, `p4 job`, `p4 fix`, `p4 fixes`, `p4 protects`, `p4 protect`
+- [x] `p4 typemap`, `p4 triggers`, `p4 spec`
+- [ ] `p4 diff2`
 
-## Phase 2 — Workspace lifecycle (write commands)
+## Phase 2 — Workspace lifecycle (DONE)
 
-- [x] `p4 add`, `p4 edit`, `p4 delete`, `p4 revert`
-- [x] `p4 submit` (multi-revision)
-- [x] `p4 sync`
+- [x] `p4 add`, `p4 edit`, `p4 delete`, `p4 revert`, `p4 reopen`
+- [x] `p4 submit` (multi-revision, depot archive)
+- [x] `p4 sync`, `p4 flush`
 - [x] `p4 lock`, `p4 unlock`
-- [ ] `p4 reopen`, `p4 flush`
-- [ ] `p4 resolve`, `p4 integrate`, `p4 copy`, `p4 merge`
-- [ ] `p4 shelve`, `p4 unshelve`
+- [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve`
+- [ ] `p4 shelve` / `p4 unshelve` (currently usage stubs)
 
 ## Phase 3 — Authentication & security
 
 - [x] `p4 login`, `p4 logout`, `p4 passwd`
 - [x] `p4 protects`, `p4 protect`
+- [x] `p4 triggers`, `p4 spec`, `p4 typemap`
 - [ ] Ticket enforcement on commands, security levels 0–4
-- [ ] `p4 triggers`, `p4 spec`, `p4 typemap`
 
-## Phase 4 — Branching, labels, jobs
+## Phase 4 — Branching, labels, jobs (DONE)
 
-- [x] `p4 branch`, `p4 branches`, `p4 label`, `p4 labels`
-- [x] `p4 jobs`, `p4 job`
-- [ ] `p4 integrate`/`copy`/`merge` (branching), `p4 labelsync`, `p4 tag`
-- [ ] `p4 fix`, `p4 fixes`
+- [x] `p4 branch`, `p4 branches`, `p4 integrate` / `copy` / `merge`
+- [x] `p4 label`, `p4 labels`, `p4 labelsync`, `p4 tag`
+- [x] `p4 jobs`, `p4 job`, `p4 fix`, `p4 fixes`
 
 ## Phase 5 — Streams & graph
 
-- [ ] `p4 stream`, `p4 streams`, `p4 switch`
+- [ ] `p4 stream`, `p4 streams`, `p4 switch` (currently not-supported stubs)
 - [ ] Graph depot (git-compatible)
 
 ## Phase 6 — Durability, admin, scale
 
 - [x] On-disk persistence (JSON + archive files), reload on startup
-- [ ] `p4 verify`, `p4 dbstat`, `p4 admin`, `p4 configure`, `p4 monitor`
-- [ ] `p4 pull`/`push`/`journalcopy` (replication), edge servers
+- [x] `p4 verify` (archive digests)
+- [ ] `p4 dbstat`, `p4 admin`, `p4 configure`, `p4 monitor` (currently stubs)
+- [ ] `p4 pull` / `push` / `journalcopy` (replication), edge servers
 
-## Packaging & CI
+## Packaging & CI (DONE)
 
 - [x] `build.yaml`: Rocky 9 → Rocky 8 → Ubuntu 26.04 → Ubuntu 24.04 → agnostic tarball, then Windows (no macOS)
 - [x] CI on every commit to the default branch (`master`)
