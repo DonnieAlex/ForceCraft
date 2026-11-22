@@ -1,11 +1,11 @@
 # ForceCraft
 
-A clean-room reimplementation of a [Perforce Helix Core](https://www.perforce.com/products/helix-core)
-server (`p4d`) in Rust, interoperable with the official `p4` client.
+A clean-room reimplementation of a version-control server in Rust,
+interoperable with the official `p4` command-line client.
 
-> **Clean-room**: no Perforce source code was decompiled or copied. Everything
-> here is written from scratch against the wire protocol as observed on the
-> socket between the official `p4` client and `p4d` (black-box), plus publicly
+> **Clean-room**: no proprietary source code was decompiled or copied. Everything
+> here is written from scratch against the `p4` wire protocol as observed on the
+> socket between the `p4` client and a running server (black-box), plus publicly
 > documented behavior.
 
 ## Status
@@ -17,11 +17,12 @@ commands to the real `p4` client:
 - [x] Connection handshake (`protocol`)
 - [x] `p4 info`
 - [x] `p4 depots`
-- [ ] `p4 client` (create/edit workspace specs)
+- [x] `p4 client -o`
+- [ ] `p4 client -i` (create/edit workspace specs)
 - [ ] `p4 files` / `p4 fstat`
 - [ ] `p4 sync` (file transfer)
 - [ ] `p4 add` / `p4 submit`
-- [ ] B-tree database + journal (the `db.*` files)
+- [ ] B-tree database + journal
 
 ## The wire protocol
 
@@ -48,7 +49,7 @@ See [`src/protocol.rs`](src/protocol.rs) for the implementation and tests.
 
 ```sh
 cargo build --release
-P4PORT=1666 P4ROOT=/tmp/forcecraft-root ./target/release/forcecraft
+FORCECRAFT_PORT=1666 FORCECRAFT_ROOT=/tmp/forcecraft-root ./target/release/forcecraft
 ```
 
 Then, using any official `p4` client:
@@ -56,12 +57,13 @@ Then, using any official `p4` client:
 ```sh
 p4 -p localhost:1666 info
 p4 -p localhost:1666 depots
+p4 -p localhost:1666 client -o testws
 ```
 
 ## Why "ForceCraft"
 
-A nod to the Perforce ("force") lineage and the ArtCraft application suite,
-built on Rust.
+A nod to the version-control lineage ("force") and the ArtCraft application
+suite, built on Rust.
 
 ## License
 

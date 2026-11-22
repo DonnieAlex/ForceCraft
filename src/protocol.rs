@@ -1,4 +1,4 @@
-//! Perforce wire protocol framing.
+//! Wire protocol framing for the p4 client/server protocol.
 //!
 //! Clean-room: this is derived from observing the client/server exchange on
 //! the wire (black-box), not from any decompiled source.
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn decodes_a_captured_release_frame() {
-        // A real `func=release` packet captured from p4d.
+        // A real `func=release` packet captured from a running server.
         let hex = "111100000066756e63000700000072656c6561736500";
         let raw: Vec<u8> = (0..hex.len())
             .step_by(2)

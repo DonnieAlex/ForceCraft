@@ -1,4 +1,4 @@
-//! A minimal clean-room Perforce server.
+//! A minimal clean-room version-control server for the p4 wire protocol.
 //!
 //! Implements just enough of the wire protocol for the official `p4` client to
 //! complete a handshake and run a few read-only commands (`info`, `depots`).
@@ -11,15 +11,15 @@ use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const SERVER_VERSION: &str = "P4D-RS/LINUX26X86_64/0.1.0";
+const SERVER_VERSION: &str = "ForceCraft/LINUX26X86_64/0.1.0";
 const SERVER_VERSION_DATE: &str = "2026/11/22";
 
 fn main() -> std::io::Result<()> {
-    let port = std::env::var("P4PORT").unwrap_or_else(|_| "1666".to_string());
-    let root = std::env::var("P4ROOT").unwrap_or_else(|_| "/tmp/p4d-rs-root".to_string());
+    let port = std::env::var("FORCECRAFT_PORT").unwrap_or_else(|_| "1666".to_string());
+    let root = std::env::var("FORCECRAFT_ROOT").unwrap_or_else(|_| "/tmp/forcecraft-root".to_string());
 
     let listener = TcpListener::bind(("0.0.0.0", port.parse::<u16>().unwrap_or(1666)))?;
-    eprintln!("p4d-rs: listening on port {} (root {})", port, root);
+    eprintln!("forcecraft: listening on port {} (root {})", port, root);
 
     for conn in listener.incoming() {
         match conn {
@@ -27,11 +27,11 @@ fn main() -> std::io::Result<()> {
                 let root = root.clone();
                 std::thread::spawn(move || {
                     if let Err(e) = handle_client(stream, &root) {
-                        eprintln!("p4d-rs: connection error: {e}");
+                        eprintln!("forcecraft: connection error: {e}");
                     }
                 });
             }
-            Err(e) => eprintln!("p4d-rs: accept error: {e}"),
+            Err(e) => eprintln!("forcecraft: accept error: {e}"),
         }
     }
     Ok(())
@@ -224,10 +224,10 @@ fn send_client_spec(
     let root = if cwd.is_empty() { "/tmp" } else { cwd };
 
     let data = format!(
-        "# A Perforce Client Specification.\n\
+        "# A ForceCraft Client Specification.\n\
          #\n\
          #  Client:      The client name.\n\
-         #  Owner:       The Perforce user name of the user who owns the client.\n\
+         #  Owner:       The user who owns the client.\n\
          #  Root:        The base directory of the client workspace.\n\
          #  View:        Lines to map depot files into the client workspace.\n\
          #\n\
