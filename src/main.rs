@@ -2494,8 +2494,28 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let f1 = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let f2 = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let files = { state.lock().unwrap().files.clone() };
-                let (c1, r1) = files.get(&f1).map(|r| (String::from_utf8_lossy(&r.content).into_owned(), r.head_rev)).unwrap_or_default();
-                let (c2, r2) = files.get(&f2).map(|r| (String::from_utf8_lossy(&r.content).into_owned(), r.head_rev)).unwrap_or_default();
+                let (p1, want1) = split_rev(&f1);
+                let (p2, want2) = split_rev(&f2);
+                let (c1, r1) = files
+                    .get(p1)
+                    .map(|r| {
+                        let rev = want1.and_then(|w| r.revisions.iter().find(|x| x.rev == w)).cloned();
+                        match rev {
+                            Some(x) => (String::from_utf8_lossy(&x.content).into_owned(), x.rev),
+                            None => (String::from_utf8_lossy(&r.content).into_owned(), r.head_rev),
+                        }
+                    })
+                    .unwrap_or_default();
+                let (c2, r2) = files
+                    .get(p2)
+                    .map(|r| {
+                        let rev = want2.and_then(|w| r.revisions.iter().find(|x| x.rev == w)).cloned();
+                        match rev {
+                            Some(x) => (String::from_utf8_lossy(&x.content).into_owned(), x.rev),
+                            None => (String::from_utf8_lossy(&r.content).into_owned(), r.head_rev),
+                        }
+                    })
+                    .unwrap_or_default();
                 let rev1 = format!("#{}", r1);
                 let rev2 = format!("#{}", r2);
                 send_message_line(
@@ -2503,10 +2523,10 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     "369105118",
                     "==== %depotFile%%depotRev% (%type%) - %depotFile2%%depotRev2% (%type2%) ==== content",
                     &[
-                        ("depotFile", &f1),
+                        ("depotFile", p1),
                         ("depotRev", &rev1),
                         ("type", "text"),
-                        ("depotFile2", &f2),
+                        ("depotFile2", p2),
                         ("depotRev2", &rev2),
                         ("type2", "text"),
                     ],
@@ -4710,6 +4730,15 @@ fn send_describe(
     send_release(stream)
 }
 
+fn split_rev(p: &str) -> (&str, Option<u32>) {
+    if let Some((path, rev)) = p.rsplit_once('#') {
+        if let Ok(n) = rev.parse::<u32>() {
+            return (path, Some(n));
+        }
+    }
+    (p, None)
+}
+
 fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) -> std::io::Result<()> {
     let args: Vec<String> = msg
         .args()
@@ -4719,23 +4748,38 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
     let quiet = args.iter().any(|a| a == "-q");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     let files = { state.lock().unwrap().files.clone() };
-    let mut selected: Vec<(String, FileRecord)> = files
-        .into_iter()
-        .filter(|(depot, _)| {
-            patterns.is_empty()
-                || patterns.iter().any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
-        })
-        .collect();
-    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
+    if patterns.is_empty() {
+        selected = files.into_iter().map(|(d, r)| (d, r, None)).collect();
+    } else {
+        for p in &patterns {
+            let (path, rev) = split_rev(p);
+            for (depot, rec) in &files {
+                if depot_matches(path, depot) || basename(path) == basename(depot) || path == depot {
+                    selected.push((depot.clone(), rec.clone(), rev));
+                }
+            }
+        }
+    }
+    selected.sort_by(|a, b| (a.0.as_str(), a.2).cmp(&(b.0.as_str(), b.2)));
+    selected.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
     if selected.is_empty() {
         let path = patterns.first().cloned().unwrap_or_default();
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", &path)])?;
         return send_release(stream);
     }
-    for (depot, rec) in selected {
+    for (depot, rec, want_rev) in selected {
+        let revision = match want_rev {
+            Some(r) => rec.revisions.iter().find(|rv| rv.rev == r).cloned(),
+            None => rec.revisions.iter().find(|rv| rv.rev == rec.head_rev).cloned(),
+        };
+        let Some(revision) = revision else {
+            send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
+            continue;
+        };
         if !quiet {
-            let rev = format!("#{}", rec.head_rev);
-            let change = format!("change {}", rec.head_change);
+            let rev = format!("#{}", revision.rev);
+            let change = format!("change {}", revision.change);
             send_message_line(
                 stream,
                 "352327915",
@@ -4743,13 +4787,13 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
                 &[
                     ("depotFile", &depot),
                     ("depotRev", &rev),
-                    ("action", &rec.head_action),
+                    ("action", &revision.action),
                     ("change", &change),
                     ("type", &rec.head_type),
                 ],
             )?;
         }
-        send_output_text(stream, &String::from_utf8_lossy(&rec.content))?;
+        send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
         send_output_text(stream, "")?;
     }
     send_release(stream)
