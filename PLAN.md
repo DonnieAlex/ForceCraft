@@ -9,7 +9,7 @@ used only to confirm understanding — never to copy code.
 - **Wire-protocol parity is the target.** The `p4` client must be able to do
   everything it can do against the reference server.
 - **On-disk storage is ForceCraft's own design** (durability matters; the byte
-  layout does not have to match).
+  layout does not have to match). Currently JSON (`state.json`) + archives.
 - **Linux first, then Windows. No macOS.**
 - Each feature: implement, verify against the `p4` client, commit, push.
 
@@ -23,35 +23,37 @@ used only to confirm understanding — never to copy code.
 
 ## Phase 1 — Read commands
 
-- [x] `p4 files`, `p4 fstat` — [ ] `p4 filelog`
-- [ ] `p4 print`, `p4 annotate`, `p4 diff`, `p4 diff2`
-- [x] `p4 changes`, `p4 change -o` — [ ] `p4 change -i`, `p4 describe`
-- [ ] `p4 opened`, `p4 have`, `p4 where`
-- [ ] `p4 users`, `p4 user`, `p4 groups`, `p4 group`
-- [ ] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes`
-- [ ] `p4 labels`, `p4 label`, `p4 branches`, `p4 branch`
+- [x] `p4 files`, `p4 fstat`, `p4 filelog`, `p4 annotate`, `p4 print`
+- [ ] `p4 diff`, `p4 diff2`
+- [x] `p4 changes`, `p4 change -o`, `p4 describe`
+- [x] `p4 opened`, `p4 have`, `p4 where`
+- [x] `p4 users`, `p4 user`, `p4 groups`, `p4 group`
+- [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes`
+- [x] `p4 labels`, `p4 label`, `p4 branches`, `p4 branch`
 
 ## Phase 2 — Workspace lifecycle (write commands)
 
-- [x] `p4 add` — [ ] `p4 edit`, `p4 delete`, `p4 revert`
-- [x] `p4 submit` — [ ] `p4 reopen`
-- [x] `p4 sync` — [ ] `p4 flush`, compression/delta transfer
+- [x] `p4 add`, `p4 edit`, `p4 delete`, `p4 revert`
+- [x] `p4 submit` (multi-revision)
+- [x] `p4 sync`
+- [x] `p4 lock`, `p4 unlock`
+- [ ] `p4 reopen`, `p4 flush`
 - [ ] `p4 resolve`, `p4 integrate`, `p4 copy`, `p4 merge`
-- [ ] `p4 lock`, `p4 unlock`
 - [ ] `p4 shelve`, `p4 unshelve`
 
 ## Phase 3 — Authentication & security
 
-- [ ] `p4 login`, `p4 logout`, `p4 passwd`, `p4 login -s`
-- [ ] Ticket sessions; security levels 0–4
-- [ ] `p4 protects`, `p4 protect`
+- [x] `p4 login`, `p4 logout`, `p4 passwd`
+- [x] `p4 protects`, `p4 protect`
+- [ ] Ticket enforcement on commands, security levels 0–4
 - [ ] `p4 triggers`, `p4 spec`, `p4 typemap`
 
 ## Phase 4 — Branching, labels, jobs
 
-- [ ] `p4 branch`, `p4 branches`, `p4 integrate`/`copy`/`merge` refinements
-- [ ] `p4 label`, `p4 labelsync`, `p4 tag`
-- [ ] `p4 jobs`, `p4 job`, `p4 fix`, `p4 fixes`
+- [x] `p4 branch`, `p4 branches`, `p4 label`, `p4 labels`
+- [x] `p4 jobs`, `p4 job`
+- [ ] `p4 integrate`/`copy`/`merge` (branching), `p4 labelsync`, `p4 tag`
+- [ ] `p4 fix`, `p4 fixes`
 
 ## Phase 5 — Streams & graph
 
@@ -60,7 +62,7 @@ used only to confirm understanding — never to copy code.
 
 ## Phase 6 — Durability, admin, scale
 
-- [ ] B-tree database + journal (on-disk persistence), checkpoint/recovery
+- [x] On-disk persistence (JSON + archive files), reload on startup
 - [ ] `p4 verify`, `p4 dbstat`, `p4 admin`, `p4 configure`, `p4 monitor`
 - [ ] `p4 pull`/`push`/`journalcopy` (replication), edge servers
 
