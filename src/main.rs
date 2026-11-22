@@ -405,6 +405,29 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
+            "user-lock" | "user-unlock" => {
+                let arg = first_arg(&msg);
+                let local = format!("{}/{}", cwd, arg);
+                let depot = format!("//depot/{}", basename(&arg));
+                let opened = { state.lock().unwrap().opened.contains_key(&local) };
+                if !opened {
+                    send_message_line(
+                        &mut stream,
+                        "554768766",
+                        "[%argc% - file(s)|File(s)] not opened on this client.",
+                        &[("argc", &arg)],
+                    )?;
+                } else {
+                    let fmt = if msg.func() == Some("user-lock") {
+                        "%depotFile% - locking"
+                    } else {
+                        "%depotFile% - unlocking"
+                    };
+                    send_message_line(&mut stream, "285219096", fmt, &[("depotFile", &depot)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
             "dm-OpenFile" => {
                 // Client acknowledged the file open; nothing more to send.
                 send_release(&mut stream)?;

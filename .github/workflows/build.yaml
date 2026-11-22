@@ -57,7 +57,9 @@ jobs:
           if command -v dnf >/dev/null 2>&1; then
             dnf install -y --setopt=install_weak_deps=False gcc git
           else
-            apt-get update && apt-get install -y --no-install-recommends build-essential git
+            # Ubuntu images ship without ca-certificates, so cargo cannot verify
+            # TLS when fetching crates from crates.io (md5). Install it explicitly.
+            apt-get update && apt-get install -y --no-install-recommends build-essential git ca-certificates
           fi
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
