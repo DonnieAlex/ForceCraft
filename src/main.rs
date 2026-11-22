@@ -99,6 +99,8 @@ struct OpenedFile {
     change: u32, // 0 = the "default" changelist
     #[serde(default)]
     locked: bool,
+    #[serde(default)]
+    client: String,
 }
 
 /// A branch mapping spec.
@@ -1409,7 +1411,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_annotate(&mut stream, state, &pattern)?;
             }
 
-            "user-opened" => send_opened(&mut stream, state)?,
+            "user-opened" => send_opened(&mut stream, state, &client, &msg)?,
 
             "user-have" => send_have(&mut stream, state, &client)?,
 
@@ -1621,6 +1623,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 local_file: local.clone(),
                                 change: 0,
                                 locked: false,
+                                client: client.clone(),
                             },
                         );
                     }
@@ -1666,6 +1669,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             local_file: local.clone(),
                             change: 0,
                             locked: false,
+                            client: client.clone(),
                         },
                     );
                 }
@@ -1719,6 +1723,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             local_file: to_local.clone(),
                             change: 0,
                             locked: false,
+                            client: client.clone(),
                         },
                     );
                 }
@@ -1747,7 +1752,14 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     s == "-a" || s.contains("...")
                 }) || args.is_empty();
                 let mut targets: Vec<String> = if revert_all {
-                    state.lock().unwrap().opened.values().map(|o| o.local_file.clone()).collect()
+                    state
+                        .lock()
+                        .unwrap()
+                        .opened
+                        .values()
+                        .filter(|o| o.client.is_empty() || o.client == client)
+                        .map(|o| o.local_file.clone())
+                        .collect()
                 } else {
                     args.iter()
                         .map(|a| String::from_utf8_lossy(a).into_owned())
@@ -1755,7 +1767,14 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         .collect()
                 };
                 if targets.is_empty() && !revert_all {
-                    targets = state.lock().unwrap().opened.values().map(|o| o.local_file.clone()).collect();
+                    targets = state
+                        .lock()
+                        .unwrap()
+                        .opened
+                        .values()
+                        .filter(|o| o.client.is_empty() || o.client == client)
+                        .map(|o| o.local_file.clone())
+                        .collect();
                 }
                 let mut touched = false;
                 for target in targets {
@@ -2039,6 +2058,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     local_file: local.clone(),
                                     change: 0,
                                     locked: false,
+                                    client: client.clone(),
                                 },
                             );
                         }
@@ -2053,6 +2073,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 local_file: path.clone(),
                                 change: 0,
                                 locked: false,
+                                client: client.clone(),
                             },
                         );
                     }
@@ -2083,6 +2104,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             local_file: local,
                             change: 0,
                             locked: false,
+                            client: client.clone(),
                         },
                     );
                 }
@@ -2243,6 +2265,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     local_file: local.clone(),
                                     change: 0,
                                     locked: false,
+                                    client: client.clone(),
                                 },
                             );
                             send_message_line(
@@ -2659,6 +2682,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     local_file: local.clone(),
                                     change: 0,
                                     locked: false,
+                                    client: client.clone(),
                                 },
                             );
                         }
@@ -3395,6 +3419,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     let st = state.lock().unwrap();
                     st.opened
                         .values()
+                        .filter(|o| o.client.is_empty() || o.client == client)
                         .filter(|o| match requested_change {
                             Some(n) => o.change == n,
                             None => o.change == 0,
@@ -5075,10 +5100,23 @@ fn send_annotate(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &st
     send_release(stream)
 }
 
-fn send_opened(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+fn send_opened(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    client: &str,
+    msg: &Message,
+) -> std::io::Result<()> {
+    let all = msg.args().iter().any(|a| *a == b"-a".as_slice());
     let (mut opened, files): (Vec<OpenedFile>, HashMap<String, FileRecord>) = {
         let st = state.lock().unwrap();
-        (st.opened.values().cloned().collect(), st.files.clone())
+        (
+            st.opened
+                .values()
+                .filter(|o| all || o.client.is_empty() || o.client == client)
+                .cloned()
+                .collect(),
+            st.files.clone(),
+        )
     };
     opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
     for of in opened {
