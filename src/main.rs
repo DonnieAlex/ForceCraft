@@ -1156,12 +1156,53 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-jobs" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let max = flag_value(&msg.args(), "-m")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(usize::MAX);
+                let long = args.iter().any(|a| a == "-l");
+                let mut filters: Vec<String> = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    if args[i] == "-e" {
+                        if let Some(v) = args.get(i + 1) {
+                            filters.push(v.clone());
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
                 let jobs: Vec<JobRecord> = { state.lock().unwrap().jobs.values().cloned().collect() };
-                let mut jobs = jobs;
+                let mut jobs: Vec<JobRecord> = jobs
+                    .into_iter()
+                    .filter(|j| {
+                        filters.is_empty()
+                            || filters.iter().any(|f| {
+                                if let Some((field, value)) = f.split_once('=') {
+                                    match field.to_ascii_lowercase().as_str() {
+                                        "status" => j.status == value,
+                                        "user" => j.user == value,
+                                        "description" => j.description.contains(value),
+                                        _ => true,
+                                    }
+                                } else {
+                                    true
+                                }
+                            })
+                    })
+                    .collect();
                 jobs.sort_by(|a, b| a.name.cmp(&b.name));
+                jobs.truncate(max);
                 for j in jobs {
                     let desc = if j.description.is_empty() {
                         String::new()
+                    } else if long {
+                        format!("\n\n\t{}\n", j.description.replace('\n', "\n\t"))
                     } else {
                         format!(" '{} '", j.description)
                     };
