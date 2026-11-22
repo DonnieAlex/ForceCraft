@@ -101,6 +101,8 @@ struct OpenedFile {
     locked: bool,
     #[serde(default)]
     client: String,
+    #[serde(default)]
+    file_type: String,
 }
 
 /// A branch mapping spec.
@@ -1676,8 +1678,21 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-add" => {
                 let args = msg.args();
-                for a in &args {
-                    let arg = String::from_utf8_lossy(a).into_owned();
+                let filetype = flag_value(&args, "-t").unwrap_or_else(|| "text".to_string());
+                let mut files = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    let a = String::from_utf8_lossy(args[i]).into_owned();
+                    if a == "-t" {
+                        i += 2;
+                        continue;
+                    }
+                    if !a.starts_with('-') {
+                        files.push(a);
+                    }
+                    i += 1;
+                }
+                for arg in files {
                     let depot = depot_for(&cwd, &arg);
                     let local = local_for(&cwd, &arg);
                     {
@@ -1691,6 +1706,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 change: 0,
                                 locked: false,
                                 client: client.clone(),
+                                file_type: filetype.clone(),
                             },
                         );
                     }
@@ -1722,7 +1738,22 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-edit" | "user-open" | "user-delete" => {
-                let arg = first_arg(&msg);
+                let args = msg.args();
+                let filetype = flag_value(&args, "-t").unwrap_or_default();
+                let mut files = Vec::new();
+                let mut ai = 0;
+                while ai < args.len() {
+                    let a = String::from_utf8_lossy(args[ai]).into_owned();
+                    if a == "-t" {
+                        ai += 2;
+                        continue;
+                    }
+                    if !a.starts_with('-') {
+                        files.push(a);
+                    }
+                    ai += 1;
+                }
+                for arg in files {
                 let action = if msg.func() == Some("user-delete") { "delete" } else { "edit" };
                 let depot = depot_for(&cwd, &arg);
                 let local = local_for(&cwd, &arg);
@@ -1737,6 +1768,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             change: 0,
                             locked: false,
                             client: client.clone(),
+                            file_type: filetype.clone(),
                         },
                     );
                 }
@@ -1767,6 +1799,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     .put("fseq", fseq.to_string())
                     .put("func", "flush1");
                 send(&mut stream, &fl)?;
+                }
             }
 
             "user-move" => {
@@ -1791,6 +1824,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             change: 0,
                             locked: false,
                             client: client.clone(),
+                            file_type: String::new(),
                         },
                     );
                 }
@@ -2126,6 +2160,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     change: 0,
                                     locked: false,
                                     client: client.clone(),
+                                    file_type: String::new(),
                                 },
                             );
                         }
@@ -2141,6 +2176,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 change: 0,
                                 locked: false,
                                 client: client.clone(),
+                                file_type: String::new(),
                             },
                         );
                     }
@@ -2172,6 +2208,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             change: 0,
                             locked: false,
                             client: client.clone(),
+                            file_type: String::new(),
                         },
                     );
                 }
@@ -2336,6 +2373,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     change: target_change,
                                     locked: false,
                                     client: client.clone(),
+                                    file_type: String::new(),
                                 },
                             );
                             let rev = {
@@ -2477,6 +2515,9 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 } else {
                     if let Some(o) = state.lock().unwrap().opened.get_mut(&local) {
                         o.change = new_change;
+                        if !type_arg.is_empty() {
+                            o.file_type = type_arg.clone();
+                        }
                     }
                     let change = if new_change > 0 { format!("change {}", new_change) } else { String::new() };
                     send_message_line(
@@ -2757,6 +2798,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     change: 0,
                                     locked: false,
                                     client: client.clone(),
+                                    file_type: String::new(),
                                 },
                             );
                         }
@@ -3784,11 +3826,15 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         let mut st = state.lock().unwrap();
                         for (depot, local) in &files {
                             let data = content.get(depot).cloned().unwrap_or_default();
-                            let action = st
-                                .opened
-                                .get(local)
+                            let opened = st.opened.get(local).cloned();
+                            let action = opened
+                                .as_ref()
                                 .map(|o| o.action.clone())
                                 .unwrap_or_else(|| "add".to_string());
+                            let ftype = opened
+                                .as_ref()
+                                .map(|o| o.file_type.clone())
+                                .unwrap_or_default();
                             if let Some(rec) = st.files.get_mut(depot) {
                                 // A later edit/delete: append a new revision.
                                 let rev = rec.head_rev + 1;
@@ -3797,6 +3843,9 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 rec.head_time = now;
                                 rec.head_change = change;
                                 rec.head_mod_time = now;
+                                if !ftype.is_empty() {
+                                    rec.head_type = ftype.clone();
+                                }
                                 rec.content = data.clone();
                                 rec.revisions.push(Revision {
                                     rev,
@@ -3812,7 +3861,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     FileRecord {
                                         head_rev: 1,
                                         head_action: action.clone(),
-                                        head_type: "text".to_string(),
+                                        head_type: if ftype.is_empty() { "text".to_string() } else { ftype.clone() },
                                         head_time: now,
                                         head_change: change,
                                         head_mod_time: now,
@@ -5268,6 +5317,11 @@ fn send_opened(
         } else {
             format!("change {}", of.change)
         };
+        let ftype = if !of.file_type.is_empty() {
+            of.file_type.clone()
+        } else {
+            files.get(&of.depot_file).map(|r| r.head_type.clone()).unwrap_or_else(|| "text".to_string())
+        };
         let (code, fmt) = if of.locked {
             ("352327984", "%depotFile%%workRev% - %action% %change% (%type%) *locked*")
         } else {
@@ -5282,7 +5336,7 @@ fn send_opened(
                 ("workRev", &rev),
                 ("action", &of.action),
                 ("change", &change),
-                ("type", "text"),
+                ("type", &ftype),
             ],
         )?;
     }
