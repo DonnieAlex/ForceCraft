@@ -402,7 +402,32 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
         if !user.is_empty() {
             let mut st = state.lock().unwrap();
             st.users.entry(user.clone()).or_insert_with(|| format!("{}@{}", user, client));
-            if !client.is_empty() && !cwd.is_empty() {
+            let workspace_func = matches!(
+                msg.func().unwrap_or(""),
+                "user-add"
+                    | "user-edit"
+                    | "user-delete"
+                    | "user-move"
+                    | "user-revert"
+                    | "user-submit"
+                    | "user-sync"
+                    | "user-flush"
+                    | "user-opened"
+                    | "user-have"
+                    | "user-where"
+                    | "user-status"
+                    | "user-reconcile"
+                    | "user-integrate"
+                    | "user-copy"
+                    | "user-merge"
+                    | "user-resolve"
+                    | "user-lock"
+                    | "user-unlock"
+                    | "user-reopen"
+                    | "user-shelve"
+                    | "user-unshelve"
+            );
+            if workspace_func && !client.is_empty() && !cwd.is_empty() {
                 st.clients.entry(client.clone()).or_insert_with(|| {
                     let now = fmt_date_time(unix_now());
                     format!(
