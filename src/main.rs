@@ -601,6 +601,89 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
+            "user-integrate" => {
+                let args = msg.args();
+                let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let source = { state.lock().unwrap().files.get(&from).cloned() };
+                match source {
+                    Some(source) => {
+                        let local = format!("{}/{}", cwd, basename(&to));
+                        let digest = md5_hex(&source.content);
+                        let size = source.content.len().to_string();
+                        let mut of = Message::new();
+                        of.put("path", local.as_str())
+                            .put("perms", "ro")
+                            .put("type", "000")
+                            .put("serverSize", size.as_str())
+                            .put("digest", digest.as_str())
+                            .put("handle", "integ")
+                            .put("func", "client-OpenFile");
+                        send(&mut stream, &of)?;
+                        let mut wf = Message::new();
+                        wf.put("data", source.content.clone())
+                            .put("handle", "integ")
+                            .put("func", "client-WriteFile");
+                        send(&mut stream, &wf)?;
+                        let mut cf = Message::new();
+                        cf.put("data", "")
+                            .put("commit", "")
+                            .put("handle", "integ")
+                            .put("func", "client-CloseFile");
+                        send(&mut stream, &cf)?;
+                        let token = new_token();
+                        let integrec = make_integ_rec(&to, &from);
+                        let mut ack = Message::new();
+                        ack.put("func2", token.as_str())
+                            .put("handle", "integ")
+                            .put("integRec", integrec)
+                            .put("confirm", "dm-IntegFile")
+                            .put("decline", "dm-IntegFileFailed")
+                            .put("func", "client-Ack");
+                        send(&mut stream, &ack)?;
+                        send_message_line(
+                            &mut stream,
+                            "352327942",
+                            "%depotFile%%workRev% - %action%/%'sync'% from %fromFile%%fromRev%",
+                            &[
+                                ("depotFile", &to),
+                                ("workRev", "#1"),
+                                ("action", "branch"),
+                                ("fromFile", &from),
+                                ("fromRev", "#1"),
+                            ],
+                        )?;
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.opened.insert(
+                                local.clone(),
+                                OpenedFile {
+                                    depot_file: to.clone(),
+                                    action: "branch".to_string(),
+                                    local_file: local.clone(),
+                                },
+                            );
+                        }
+                        fseq += 1;
+                        let mut fl = Message::new();
+                        fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                        send(&mut stream, &fl)?;
+                    }
+                    None => {
+                        send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &from)])?;
+                        send_release(&mut stream)?;
+                    }
+                }
+            }
+
+            "dm-IntegFile" => {
+                send_release(&mut stream)?;
+            }
+
+            "dm-IntegFileFailed" => {
+                send_release(&mut stream)?;
+            }
+
             "user-passwd" => {
                 send_prompt(&mut stream, &mut fseq, "268443531", "Enter new password: ", "56", None, &user, "dm-Passwd")?;
             }
@@ -1148,6 +1231,17 @@ fn make_depot_rec(depot: &str) -> Vec<u8> {
     v.extend_from_slice(depot.as_bytes());
     v.push(0);
     v.extend_from_slice(&[0u8; 64]);
+    v
+}
+
+/// A minimal "integ record" for a branch/sync operation.
+fn make_integ_rec(to: &str, from: &str) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(to.as_bytes());
+    v.push(0);
+    v.extend_from_slice(from.as_bytes());
+    v.push(0);
+    v.extend_from_slice(&[0u8; 16]);
     v
 }
 
