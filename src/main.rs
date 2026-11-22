@@ -22,6 +22,7 @@ const SERVER_VERSION_DATE: &str = "2026/11/22";
 // A fixed challenge salt for password hashing. Keeping it constant means the
 // client's hashed password is deterministic, so we can store and compare it.
 const PASSWORD_MANGLE: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+const TICKET_CHALLENGE: &str = "forcecraft.fixed.ticket.challenge.v1";
 
 /// A client connection that can be cleanly finished (plain TCP or TLS).
 trait ClientIo: Read + Write {
@@ -604,9 +605,13 @@ struct State {
     #[serde(default)]
     protects: String,
     #[serde(default)]
+    protects_seeded: bool,
+    #[serde(default)]
     config: HashMap<String, String>,
     #[serde(default)]
     tickets: HashMap<String, String>,
+    #[serde(default)]
+    ticket_checks: HashMap<String, String>,
     #[serde(default)]
     depots: HashMap<String, DepotRecord>,
     #[serde(default)]
@@ -658,6 +663,41 @@ struct ShelveState {
     submitted: usize,
 }
 
+/// Compare secrets without an early-exit timing side channel.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validate a client's challenge response against the ticket established at login.
+fn validate_ticket_response(
+    state: &Arc<Mutex<State>>,
+    user: &str,
+    token: &str,
+) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let mut st = state.lock().unwrap();
+    if !st.tickets.contains_key(user) {
+        return false;
+    }
+    match st.ticket_checks.get(user) {
+        Some(expected) => constant_time_eq(expected.as_bytes(), token.as_bytes()),
+        None => {
+            // First authenticated use after an older login record: remember it.
+            st.ticket_checks.insert(user.to_string(), token.to_string());
+            true
+        }
+    }
+}
+
 /// Load a rustls server configuration from PEM cert/key files.
 fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfig>>> {
     let cert_env = std::env::var("FORCECRAFT_SSL_CERT").ok().filter(|v| !v.is_empty());
@@ -684,6 +724,15 @@ fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfi
             std::io::ErrorKind::InvalidData,
             format!("no certificates found in {cert_path}"),
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&key_path) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                eprintln!("forcecraft: warning: TLS private key {key_path} is accessible by group/others");
+            }
+        }
     }
     let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(&key_path)?))?
         .ok_or_else(|| {
@@ -744,6 +793,7 @@ fn main() -> std::io::Result<()> {
                         Err(e) => eprintln!("forcecraft: TLS setup error: {e}"),
                     },
                     None => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                         std::thread::spawn(move || {
                             if let Err(e) =
                                 handle_client(stream, peer, local, &root, &state, &monitors, conn_id)
@@ -783,8 +833,10 @@ fn default_state() -> State {
         user_specs: HashMap::new(),
         groups: HashMap::new(),
         protects: String::new(),
+        protects_seeded: false,
         config: HashMap::new(),
         tickets: HashMap::new(),
+        ticket_checks: HashMap::new(),
         depots: HashMap::new(),
         streams: HashMap::new(),
         servers: HashMap::new(),
@@ -824,10 +876,20 @@ fn save_state_to(root: &str, name: &str, state: &Arc<Mutex<State>>) -> std::io::
     let json = serde_json::to_string_pretty(&*state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     std::fs::create_dir_all(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+    }
     let tmp = format!("{}/{}.tmp", root, name);
     let dst = format!("{}/{}", root, name);
     std::fs::write(&tmp, &json)?;
     std::fs::rename(&tmp, &dst)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+    }
     let digest = md5_hex(json.as_bytes());
     let _ = std::fs::write(format!("{}.md5", dst), format!("{} {}\n", digest, name));
     Ok(())
@@ -971,6 +1033,7 @@ fn handle_client<S: ClientIo + Send>(
     let mut auth_ok = false;
     let mut auth_failed = false;
     let mut challenge_sent = false;
+    let mut login_crypto_pending = false;
     let mut deferred: Vec<Message> = Vec::new();
     let mut reconcile_mode = false;
     let mut reconcile_seen: Vec<(String, String)> = Vec::new(); // local path -> status
@@ -1042,6 +1105,17 @@ fn handle_client<S: ClientIo + Send>(
         if !user.is_empty() {
             let mut st = state.lock().unwrap();
             st.users.entry(user.clone()).or_insert_with(|| format!("{}@{}", user, client));
+            if !st.protects_seeded {
+                let superuser = std::env::var("FORCECRAFT_SUPERUSER")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| user.clone());
+                st.protects = format!(
+                    "super user {} * //...\nwrite user * * //...",
+                    superuser
+                );
+                st.protects_seeded = true;
+            }
             let workspace_func = matches!(
                 msg.func().unwrap_or(""),
                 "user-add"
@@ -1142,7 +1216,7 @@ fn handle_client<S: ClientIo + Send>(
             let server_addr = local
                 .map(|l| l.to_string())
                 .unwrap_or_else(|| "127.0.0.1:1666".to_string());
-            let token = format!("127.0.0.1.{}", unix_now());
+            let token = TICKET_CHALLENGE.to_string();
             let mut ck = Message::new();
             ck.put("serverAddress", server_addr.as_str())
                 .put("token", token.as_str())
@@ -1162,10 +1236,10 @@ fn handle_client<S: ClientIo + Send>(
                 match m.func().unwrap_or("") {
                     "crypto" => {
                         let token = m.get_str("token").unwrap_or_default();
-                        if token.is_empty() {
-                            auth_failed = true;
-                        } else {
+                        if validate_ticket_response(state, &user, token) {
                             auth_ok = true;
+                        } else {
+                            auth_failed = true;
                         }
                         break;
                     }
@@ -1180,7 +1254,12 @@ fn handle_client<S: ClientIo + Send>(
             "fc-dumpstate" => {
                 let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
                 let got = msg.get_str("secret").unwrap_or_default().to_string();
-                if !expected.is_empty() && got != expected {
+                if expected.is_empty() {
+                    send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if !constant_time_eq(expected.as_bytes(), got.as_bytes()) {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
                     send_release(&mut stream)?;
                     continue;
@@ -1198,7 +1277,12 @@ fn handle_client<S: ClientIo + Send>(
             "fc-loadstate" => {
                 let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
                 let got = msg.get_str("secret").unwrap_or_default().to_string();
-                if !expected.is_empty() && got != expected {
+                if expected.is_empty() {
+                    send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if !constant_time_eq(expected.as_bytes(), got.as_bytes()) {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
                     send_release(&mut stream)?;
                     continue;
@@ -1253,6 +1337,9 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 let name = last_nonflag_arg(&msg).unwrap_or_else(|| "depot".to_string());
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
                     fseq += 1;
                     let token = new_token();
                     let mut id = Message::new();
@@ -1269,6 +1356,9 @@ fn handle_client<S: ClientIo + Send>(
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
                     let has_repos = {
                         let st = state.lock().unwrap();
                         let prefix = format!("//{}/", name);
@@ -1359,6 +1449,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateDepotSpec" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Depot").unwrap_or_else(|| "depot".to_string());
@@ -1416,6 +1509,11 @@ fn handle_client<S: ClientIo + Send>(
             "user-user" => {
                 let args = msg.args();
                 let name = last_nonflag_arg(&msg).unwrap_or_else(|| user.clone());
+                if name != user && (args.iter().any(|a| *a == b"-i".as_slice()) || args.iter().any(|a| *a == b"-d".as_slice())) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
+                }
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     fseq += 1;
                     let token = new_token();
@@ -1454,6 +1552,9 @@ fn handle_client<S: ClientIo + Send>(
                     let name = spec_field(&spec, "User").unwrap_or_else(|| user.clone());
                     let email = spec_field(&spec, "Email").unwrap_or_default();
                     let full_name = spec_field(&spec, "FullName").unwrap_or_default();
+                    if name != user && !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
                     let requested = msg.get_str("user").unwrap_or_default().to_string();
                     if !requested.is_empty() && requested != name {
                         send_message_line(
@@ -1538,7 +1639,7 @@ fn handle_client<S: ClientIo + Send>(
                 send_release(&mut stream)?;
             }
 
-            "user-sizes" => send_sizes(&mut stream, state, &msg)?,
+            "user-sizes" => send_sizes(&mut stream, state, &msg, &user)?,
 
             "user-label" => {
                 let args = msg.args();
@@ -1965,6 +2066,9 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-protect" => {
                 if msg.args().iter().any(|a| *a == b"-i".as_slice()) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
                     fseq += 1;
                     let token = new_token();
                     let mut id = Message::new();
@@ -2000,6 +2104,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateProtectSpec" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let table = spec_field(&spec, "Protections").unwrap_or_default();
@@ -2045,6 +2152,11 @@ fn handle_client<S: ClientIo + Send>(
             "user-group" => {
                 let args = msg.args();
                 let name = last_nonflag_arg(&msg).unwrap_or_default();
+                if args.iter().any(|a| *a == b"-i".as_slice() || *a == b"-d".as_slice()) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
+                }
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     fseq += 1;
                     let token = new_token();
@@ -2075,6 +2187,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateGroupSpec" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Group").unwrap_or_default();
@@ -2121,7 +2236,7 @@ fn handle_client<S: ClientIo + Send>(
                     .filter(|a| !a.starts_with('-'))
                     .last()
                     .and_then(|a| a.parse::<u32>().ok());
-                send_describe(&mut stream, state, num, &msg)?;
+                send_describe(&mut stream, state, num, &msg, &user)?;
             }
 
             "user-grep" => {
@@ -2171,6 +2286,10 @@ fn handle_client<S: ClientIo + Send>(
                     .filter(|(depot, _)| files.iter().any(|p| depot_matches(p, depot)))
                     .collect();
                 paths.sort_by(|a, b| a.0.cmp(&b.0));
+                paths.retain(|(depot, _)| {
+                    let st = state.lock().unwrap();
+                    has_read_access(&st, &user, depot)
+                });
                 for (depot, rec) in paths {
                     let text = String::from_utf8_lossy(&rec.content);
                     let mut matched_any = false;
@@ -2215,12 +2334,12 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-filelog" => {
                 let pattern = first_arg(&msg);
-                send_filelog(&mut stream, state, &pattern, &msg)?;
+                send_filelog(&mut stream, state, &pattern, &msg, &user)?;
             }
 
             "user-annotate" => {
                 let pattern = first_arg(&msg);
-                send_annotate(&mut stream, state, &pattern)?;
+                send_annotate(&mut stream, state, &pattern, &user)?;
             }
 
             "user-opened" => send_opened(&mut stream, state, &client, &msg)?,
@@ -2243,6 +2362,13 @@ fn handle_client<S: ClientIo + Send>(
                     let rec = st.changes.get(&n).cloned();
                     match rec {
                         Some(rec) if rec.status == "pending" || rec.status == "shelved" => {
+                            let superuser = is_super_user(&st, &user);
+                            if rec.user != user && !superuser {
+                                drop(st);
+                                send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
                             let count = st.opened.values().filter(|o| o.change == n).count();
                             if count > 0 {
                                 drop(st);
@@ -2351,6 +2477,13 @@ fn handle_client<S: ClientIo + Send>(
                     revs.sort();
                     let mut up_to_date = true;
                     for (depot, target_rev) in revs {
+                        let readable = {
+                            let st = state.lock().unwrap();
+                            has_read_access(&st, &user, &depot)
+                        };
+                        if !readable {
+                            continue;
+                        }
                         let Some(rec) = files.get(&depot) else { continue };
                         let Some(rv) = rec.revisions.iter().find(|r| r.rev == target_rev).cloned() else {
                             continue;
@@ -2492,6 +2625,13 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let mut up_to_date = true;
                 for (depot, rec) in list {
+                    let readable = {
+                        let st = state.lock().unwrap();
+                        has_read_access(&st, &user, &depot)
+                    };
+                    if !readable {
+                        continue;
+                    }
                     let Some(local) = VIEW_CTX.with(|v| v.borrow().depot_to_local(&depot)) else {
                         continue;
                     };
@@ -3311,8 +3451,12 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let (opened, exists) = {
                     let st = state.lock().unwrap();
-                    let opened: Vec<OpenedFile> =
-                        st.opened.values().filter(|o| o.change == n).cloned().collect();
+                    let opened: Vec<OpenedFile> = st
+                        .opened
+                        .values()
+                        .filter(|o| o.change == n && (o.client.is_empty() || o.client == client))
+                        .cloned()
+                        .collect();
                     (opened, st.changes.contains_key(&n))
                 };
                 if !exists {
@@ -3385,6 +3529,17 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 };
                 let rec = { state.lock().unwrap().changes.get(&n).cloned() };
+                let is_super = {
+                    let st = state.lock().unwrap();
+                    is_super_user(&st, &user)
+                };
+                if let Some(r) = &rec {
+                    if r.user != user && !is_super {
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 match rec {
                     Some(rec) if !rec.shelved.is_empty() => {
                         let files = rec.shelved.clone();
@@ -3570,7 +3725,7 @@ fn handle_client<S: ClientIo + Send>(
                     (st.files.clone(), st.opened.clone())
                 };
                 // Default to opened files; otherwise match the arguments.
-                let selected: Vec<(String, String)> = if patterns.is_empty() {
+                let mut selected: Vec<(String, String)> = if patterns.is_empty() {
                     opened
                         .values()
                         .map(|o| (o.depot_file.clone(), o.local_file.clone()))
@@ -3592,6 +3747,10 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     out
                 };
+                selected.retain(|(depot, _)| {
+                    let st = state.lock().unwrap();
+                    has_read_access(&st, &user, depot)
+                });
                 for (depot, local) in selected {
                     let Some(rec) = files.get(&depot) else { continue };
                     let token = new_token();
@@ -3683,6 +3842,14 @@ fn handle_client<S: ClientIo + Send>(
                 let files = { state.lock().unwrap().files.clone() };
                 let (p1, want1) = split_rev(&f1);
                 let (p2, want2) = split_rev(&f2);
+                {
+                    let st = state.lock().unwrap();
+                    if !has_read_access(&st, &user, p1) || !has_read_access(&st, &user, p2) {
+                        send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &f1)])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 let (c1, r1) = files
                     .get(p1)
                     .map(|r| {
@@ -4220,6 +4387,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateTypeMapSpec" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let table = spec_field(&spec, "TypeMap").unwrap_or_default();
@@ -4231,6 +4401,9 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-triggers" => {
                 if msg.args().iter().any(|a| *a == b"-i".as_slice()) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
                     fseq += 1;
                     let token = new_token();
                     let mut id = Message::new();
@@ -4262,6 +4435,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateTriggerSpec" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let table = spec_field(&spec, "Triggers").unwrap_or_default();
@@ -4278,6 +4454,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-archive" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 let args: Vec<String> = msg
                     .args()
                     .iter()
@@ -4354,6 +4533,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-restore" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 let args: Vec<String> = msg
                     .args()
                     .iter()
@@ -4410,6 +4592,9 @@ fn handle_client<S: ClientIo + Send>(
                 let name = flag_value(&msg.args(), "-n").unwrap_or_default();
                 let value = flag_value(&msg.args(), "-v");
                 let force = args.iter().any(|a| a == "-f");
+                if force && !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 let mut files = Vec::new();
                 let mut i = 0;
                 while i < args.len() {
@@ -4536,6 +4721,14 @@ fn handle_client<S: ClientIo + Send>(
                         send_message_line(&mut stream, "554768782", "[%argc% - no|No] file(s) at that revision.", &[("argc", &spec)])?;
                         continue;
                     };
+                    let writable = {
+                        let st = state.lock().unwrap();
+                        has_write_access(&st, &user, &depot)
+                    };
+                    if !writable {
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        continue;
+                    }
                     let Some(rev) = want.filter(|r| rec.revisions.iter().any(|x| x.rev == *r)) else {
                         send_message_line(&mut stream, "554768782", "[%argc% - no|No] file(s) at that revision.", &[("argc", &spec)])?;
                         continue;
@@ -4735,6 +4928,15 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
+                {
+                    let st = state.lock().unwrap();
+                    if !plan.iter().all(|(_, to, _, _)| has_write_access(&st, &user, to)) {
+                        drop(st);
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 if preview {
                     send_message_line(&mut stream, "301997647", "%fileCount% files branched[ (change %change%)].", &[("fileCount", &plan.len().to_string()), ("change", "")])?;
                     send_release(&mut stream)?;
@@ -4809,6 +5011,15 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let prefix = format!("{}/", stream_name.trim_end_matches('/'));
+                {
+                    let st = state.lock().unwrap();
+                    if !has_write_access(&st, &user, prefix.trim_end_matches('/')) {
+                        drop(st);
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 let mut victims: Vec<(String, u32)> = {
                     let st = state.lock().unwrap();
                     st.files
@@ -4885,6 +5096,12 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 };
                 let mut st = state.lock().unwrap();
+                if src.user != user && !is_super_user(&st, &user) {
+                    drop(st);
+                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let target = match target_arg {
                     Some(t) => t,
                     None => {
@@ -5052,6 +5269,9 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 };
+                if (delete || positional.len() >= 2) && !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if delete {
                     state.lock().unwrap().keys.remove(name);
                     send_message_line(&mut stream, "285220466", "Key %counterName% deleted.", &[("counterName", name)])?;
@@ -5090,6 +5310,9 @@ fn handle_client<S: ClientIo + Send>(
                 if !(add || delete || list) {
                     send_message_line(&mut stream, "805379708", "Usage: %'property [ -a -n name -v value | -d -n name | -l [ -n name ] ] [ -s sequence ] [ -u user | -g group ] [ -A ] [ -F filter -T taglist -m max ]'%", &[])?;
                     send_release(&mut stream)?;
+                    continue;
+                }
+                if (add || delete) && !require_super(&mut stream, state, &user)? {
                     continue;
                 }
                 let name = flag_value(&msg.args(), "-n").unwrap_or_default();
@@ -5280,6 +5503,12 @@ fn handle_client<S: ClientIo + Send>(
                 let mut st = state.lock().unwrap();
                 let now = unix_now();
                 for c in changes.drain(..) {
+                    if c.user != user && !is_super_user(&st, &user) {
+                        drop(st);
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     for sf in &c.shelved {
                         if sf.action == "add" || !st.files.contains_key(&sf.depot_file) {
                             st.files.insert(
@@ -5444,6 +5673,15 @@ fn handle_client<S: ClientIo + Send>(
             "user-verify" => {
                 let arg = first_arg(&msg);
                 let depot = depot_path(&arg);
+                let readable = {
+                    let st = state.lock().unwrap();
+                    has_read_access(&st, &user, &depot)
+                };
+                if !readable {
+                    send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let rec = { state.lock().unwrap().files.get(&depot).cloned() };
                 if let Some(rec) = rec {
                     let rev = format!("#{}", rec.head_rev);
@@ -5570,6 +5808,9 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                     }
                     Some("set") => {
+                        if !require_super(&mut stream, state, &user)? {
+                            continue;
+                        }
                         let assignment = args.get(1).cloned().unwrap_or_default();
                         if let Some((name, value)) = assignment.split_once('=') {
                             state.lock().unwrap().config.insert(name.to_string(), value.to_string());
@@ -5585,6 +5826,9 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                     }
                     Some("unset") => {
+                        if !require_super(&mut stream, state, &user)? {
+                            continue;
+                        }
                         let name = args.get(1).cloned().unwrap_or_default();
                         let existed = state.lock().unwrap().config.remove(&name).is_some();
                         let fmt = if existed {
@@ -5616,6 +5860,9 @@ fn handle_client<S: ClientIo + Send>(
                     .iter()
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .collect();
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 match args.first().map(|s| s.as_str()) {
                     Some("checkpoint") => {
                         let dir = std::path::Path::new(root);
@@ -5735,16 +5982,23 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let rel = repo.trim_start_matches("//").replace('/', "/");
+                let Some(rel) = safe_rel_path(repo.trim_start_matches("//")) else {
+                    send_message_line(&mut stream, "822231145", "Repo '%repo%' doesn't exist.", &[("repo", &repo)])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
                 let gitdir = format!("{}/graph/{}.git", root, rel);
                 match sub.as_str() {
                     "log" | "rev-list" => {
-                        let refname = args
+                        let mut refname = args
                             .iter()
                             .filter(|a| !a.starts_with('-') && *a != &sub && *a != &repo)
                             .next()
                             .cloned()
                             .unwrap_or_else(|| "refs/heads/master".to_string());
+                        if refname.starts_with('-') || refname.contains('\0') {
+                            refname = "refs/heads/master".to_string();
+                        }
                         let verify = std::process::Command::new("git")
                             .arg(format!("--git-dir={}", gitdir))
                             .args(["rev-parse", "--verify", &format!("{}^{{commit}}", refname)])
@@ -5778,6 +6032,18 @@ fn handle_client<S: ClientIo + Send>(
                         let positional: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
                         let sha = positional.last().cloned().unwrap_or_default();
                         let is_type = args.iter().any(|a| a == "-t");
+                        let valid_sha = (sha.len() == 40 || sha.len() == 64)
+                            && sha.chars().all(|c| c.is_ascii_hexdigit());
+                        if !valid_sha {
+                            send_message_line(
+                                &mut stream,
+                                "824262808",
+                                "Blob data not found in archives for sha %sha%.",
+                                &[("sha", &sha)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
                         let out = std::process::Command::new("git")
                             .arg(format!("--git-dir={}", gitdir))
                             .args(["cat-file", if is_type { "-t" } else { "blob" }, &sha])
@@ -5808,8 +6074,15 @@ fn handle_client<S: ClientIo + Send>(
             "user-repo" => {
                 let args = msg.args();
                 let valid_name = |n: &str| {
-                    n.starts_with("//") && n.trim_start_matches("//").split('/').count() >= 2
+                    n.starts_with("//")
+                        && n.trim_start_matches("//").split('/').count() >= 2
+                        && safe_rel_path(n.trim_start_matches("//")).is_some()
                 };
+                if args.iter().any(|a| *a == b"-i".as_slice() || *a == b"-d".as_slice()) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
+                }
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     fseq += 1;
                     let token = new_token();
@@ -5871,10 +6144,16 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateRepoSpec" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Repo").unwrap_or_default();
-                    if !(name.starts_with("//") && name.trim_start_matches("//").split('/').count() >= 2) {
+                    if !(name.starts_with("//")
+                        && name.trim_start_matches("//").split('/').count() >= 2
+                        && safe_rel_path(name.trim_start_matches("//")).is_some())
+                    {
                         send_message_line(&mut stream, "822165610", "Repo name '%repo%' invalid. Specify name as //depot/repo/name.", &[("repo", &name)])?;
                     } else {
                         let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
@@ -5895,7 +6174,7 @@ fn handle_client<S: ClientIo + Send>(
                                     options,
                                 },
                             );
-                            let rel = name.trim_start_matches("//").replace('/', "/");
+                            let rel = safe_rel_path(name.trim_start_matches("//")).unwrap_or_default();
                             let gitdir = format!("{}/graph/{}.git", root, rel);
                             if let Some(parent) = std::path::Path::new(&gitdir).parent() {
                                 let _ = std::fs::create_dir_all(parent);
@@ -5942,6 +6221,11 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-server" => {
                 let args = msg.args();
+                if args.iter().any(|a| *a == b"-i".as_slice() || *a == b"-d".as_slice()) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
+                }
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     fseq += 1;
                     let token = new_token();
@@ -5991,6 +6275,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateServerSpec" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let id = spec_field(&spec, "ServerID").unwrap_or_else(|| "newserver".to_string());
@@ -6079,6 +6366,11 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-stream" => {
                 let args = msg.args();
+                if args.iter().any(|a| *a == b"-i".as_slice() || *a == b"-d".as_slice()) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
+                }
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     fseq += 1;
                     let token = new_token();
@@ -6175,6 +6467,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateStreamSpec" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Stream").unwrap_or_default();
@@ -6316,7 +6611,12 @@ fn handle_client<S: ClientIo + Send>(
                 } else {
                     let first = passwd_first.take().unwrap();
                     if data == first {
-                        state.lock().unwrap().passwords.insert(user.clone(), data);
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.passwords.insert(user.clone(), data);
+                            st.tickets.remove(&user);
+                            st.ticket_checks.remove(&user);
+                        }
                         send_message_line(&mut stream, "268442745", "Password updated.", &[])?;
                     } else {
                         send_message_line(&mut stream, "822220069", "Passwords don't match.", &[])?;
@@ -6363,7 +6663,11 @@ fn handle_client<S: ClientIo + Send>(
                             .map(|l| l.to_string())
                             .unwrap_or_else(|| "127.0.0.1:1666".to_string());
                         let ticket = md5_hex(format!("{}:{}:{}", user, p, unix_now()).as_bytes());
-                        state.lock().unwrap().tickets.insert(user.clone(), ticket.clone());
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.tickets.insert(user.clone(), ticket.clone());
+                            st.ticket_checks.remove(&user);
+                        }
                         let mut sp = Message::new();
                         sp.put("serverAddress", server_addr.as_str())
                             .put("data", ticket.as_str())
@@ -6371,8 +6675,19 @@ fn handle_client<S: ClientIo + Send>(
                             .put("data2", "login")
                             .put("func", "client-SetPassword");
                         send(&mut stream, &sp)?;
-                        send_message_line(&mut stream, "285220165", "User %user% logged in.", &[("user", &user)])?;
-                        send_release(&mut stream)?;
+                        let mut ck = Message::new();
+                        ck.put("serverAddress", server_addr.as_str())
+                            .put("token", TICKET_CHALLENGE)
+                            .put("confirm", "crypto")
+                            .put("user", user.as_str())
+                            .put("func", "client-Crypto");
+                        send(&mut stream, &ck)?;
+                        fseq += 1;
+                        let mut fl = Message::new();
+                        fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                        send(&mut stream, &fl)?;
+                        login_crypto_pending = true;
+                        continue;
                     }
                     Some(_) => {
                         send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
@@ -6382,9 +6697,20 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "crypto" => {
-                // Challenge response on a security-enabled server; nothing to print.
+                // Challenge response on a security-enabled server.
                 let token = msg.get_str("token").unwrap_or_default().to_string();
-                if !token.is_empty() {
+                if login_crypto_pending {
+                    login_crypto_pending = false;
+                    if token.is_empty() {
+                        send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
+                        send_release(&mut stream)?;
+                    } else {
+                        state.lock().unwrap().ticket_checks.insert(user.clone(), token);
+                        auth_ok = true;
+                        send_message_line(&mut stream, "285220165", "User %user% logged in.", &[("user", &user)])?;
+                        send_release(&mut stream)?;
+                    }
+                } else if validate_ticket_response(state, &user, &token) {
                     auth_ok = true;
                 } else {
                     auth_failed = true;
@@ -6402,7 +6728,11 @@ fn handle_client<S: ClientIo + Send>(
                     .put("data2", "logout")
                     .put("func", "client-SetPassword");
                 send(&mut stream, &sp)?;
-                state.lock().unwrap().tickets.remove(&user);
+                {
+                    let mut st = state.lock().unwrap();
+                    st.tickets.remove(&user);
+                    st.ticket_checks.remove(&user);
+                }
                 send_message_line(&mut stream, "301997371", "User %user% logged out[ on host %target%].", &[("user", &user), ("target", "")])?;
                 send_release(&mut stream)?;
             }
@@ -6447,6 +6777,20 @@ fn handle_client<S: ClientIo + Send>(
                     )?;
                     send_release(&mut stream)?;
                     continue;
+                }
+                if let Some(n) = requested_change {
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        match st.changes.get(&n) {
+                            Some(c) => c.user == user || is_super_user(&st, &user),
+                            None => true,
+                        }
+                    };
+                    if !allowed {
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                 }
                 let denied = {
                     let st = state.lock().unwrap();
@@ -6931,6 +7275,9 @@ fn handle_client<S: ClientIo + Send>(
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let name = last_nonflag_arg(&msg).unwrap_or_else(|| client.clone());
+                    if name != client && !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
                     let existed = state.lock().unwrap().clients.remove(&name).is_some();
                     let fmt = if existed {
                         "%domainType% %domainName% deleted."
@@ -7524,13 +7871,49 @@ fn unix_now() -> i64 {
 }
 
 /// Persist a submitted file's content under `root/archive/<depot-path>`.
+/// Convert an untrusted depot/git path into a safe relative filesystem path.
+fn safe_rel_path(path: &str) -> Option<String> {
+    let rel = path.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    for component in rel.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.contains('\\')
+            || component.contains(':')
+            || component.contains('\0')
+        {
+            return None;
+        }
+    }
+    Some(rel.to_string())
+}
+
+/// Quote a value for safe interpolation into a POSIX shell command.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn write_archive(root: &str, depot: &str, content: &[u8]) -> std::io::Result<()> {
-    let rel = depot.trim_start_matches('/');
+    let rel = safe_rel_path(depot).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe depot path for archive storage",
+        )
+    })?;
     let path = format!("{}/archive/{}", root, rel);
     if let Some(parent) = std::path::Path::new(&path).parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, content)
+    std::fs::write(&path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// A 64-hex-char correlation token for `dm-*` round-trips.
@@ -7767,6 +8150,10 @@ fn send_fstat(
         .filter(|(depot, _)| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
         .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
+    selected.retain(|(depot, _)| {
+        let st = state.lock().unwrap();
+        has_read_access(&st, user, depot)
+    });
     for (depot_path, rec) in &selected {
         let rel = depot_path.trim_start_matches("//depot/");
         let local = VIEW_CTX
@@ -8122,9 +8509,12 @@ fn run_triggers(
             .trim()
             .trim_matches('"')
             .replace("%changelist%", &change.to_string())
-            .replace("%user%", user)
-            .replace("%client%", client)
-            .replace("%depotFile%", files.first().map(|s| s.as_str()).unwrap_or(""));
+            .replace("%user%", &shell_quote(user))
+            .replace("%client%", &shell_quote(client))
+            .replace(
+                "%depotFile%",
+                &shell_quote(files.first().map(|s| s.as_str()).unwrap_or("")),
+            );
         let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(&cmd)
@@ -8158,6 +8548,7 @@ fn send_describe(
     state: &Arc<Mutex<State>>,
     num: Option<u32>,
     msg: &Message,
+    user: &str,
 ) -> std::io::Result<()> {
     let Some(num) = num else {
         return send_release(stream);
@@ -8235,6 +8626,13 @@ fn send_describe(
     send_output_text(stream, "\nDifferences ...\n")?;
     let files = { state.lock().unwrap().files.clone() };
     for depot in &rec.files {
+        let readable = {
+            let st = state.lock().unwrap();
+            has_read_access(&st, &user, depot)
+        };
+        if !readable {
+            continue;
+        }
         let Some(f) = files.get(depot) else { continue };
         let Some(cur) = f.revisions.iter().find(|r| r.change == num) else { continue };
         if cur.action == "add" || cur.action == "branch" || cur.action == "move/add" {
@@ -8423,6 +8821,7 @@ fn send_filelog(
     state: &Arc<Mutex<State>>,
     pattern: &str,
     msg: &Message,
+    user: &str,
 ) -> std::io::Result<()> {
     let limit = flag_value(&msg.args(), "-m")
         .and_then(|v| v.parse::<usize>().ok())
@@ -8434,6 +8833,10 @@ fn send_filelog(
         .filter(|(depot, _)| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
         .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
+    selected.retain(|(depot, _)| {
+        let st = state.lock().unwrap();
+        has_read_access(&st, user, depot)
+    });
     if selected.is_empty() {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
@@ -8468,12 +8871,24 @@ fn send_filelog(
     send_release(stream)
 }
 
-fn send_annotate(stream: &mut impl Write, state: &Arc<Mutex<State>>, pattern: &str) -> std::io::Result<()> {
+fn send_annotate(
+    stream: &mut impl Write,
+    state: &Arc<Mutex<State>>,
+    pattern: &str,
+    user: &str,
+) -> std::io::Result<()> {
     let files = { state.lock().unwrap().files.clone() };
     let Some(rec) = files.get(pattern).cloned() else {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
     };
+    {
+        let st = state.lock().unwrap();
+        if !has_read_access(&st, user, pattern) {
+            send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
+            return send_release(stream);
+        }
+    }
     let rev = format!("#{}", rec.head_rev);
     let change = format!("change {}", rec.head_change);
     send_message_line(
@@ -8758,6 +9173,58 @@ fn has_write_access(st: &State, user: &str, path: &str) -> bool {
     )
 }
 
+/// Whether `user` has server-administrator (super/admin) access.
+fn is_super_user(st: &State, user: &str) -> bool {
+    if let Ok(env) = std::env::var("FORCECRAFT_SUPERUSER") {
+        if !env.is_empty() && env == user {
+            return true;
+        }
+    }
+    for line in st.protects.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let perm = parts[0].trim_start_matches('-');
+        if perm != "super" && perm != "admin" {
+            continue;
+        }
+        let rule_host = parts[3];
+        if !rule_host.is_empty() && rule_host != "*" {
+            let host = CLIENT_HOST.with(|h| h.borrow().clone());
+            if rule_host != host {
+                continue;
+            }
+        }
+        // Only a server-wide rule grants administrative command access.
+        let pat = parts[4].trim_start_matches('-');
+        if pat != "//..." && pat != "//" {
+            continue;
+        }
+        if who_matches(st, parts[1], parts[2], user) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Emit a denial and release if `user` is not a server administrator.
+fn require_super(
+    stream: &mut impl Write,
+    state: &Arc<Mutex<State>>,
+    user: &str,
+) -> std::io::Result<bool> {
+    let ok = {
+        let st = state.lock().unwrap();
+        is_super_user(&st, user)
+    };
+    if !ok {
+        send_message_line(stream, "805705769", "You don't have permission for this operation.", &[])?;
+        send_release(stream)?;
+    }
+    Ok(ok)
+}
+
 /// Whether `user` may read `path`.
 fn has_read_access(st: &State, user: &str, path: &str) -> bool {
     matches!(
@@ -9023,6 +9490,7 @@ fn send_sizes(
     stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
     msg: &Message,
+    user: &str,
 ) -> std::io::Result<()> {
     let args: Vec<String> = msg
         .args()
@@ -9040,6 +9508,10 @@ fn send_sizes(
         })
         .collect();
     list.sort_by(|a, b| a.0.cmp(&b.0));
+    list.retain(|(depot, _)| {
+        let st = state.lock().unwrap();
+        has_read_access(&st, user, depot)
+    });
     if summary {
         let count = list.len().to_string();
         let total: usize = list.iter().map(|(_, r)| r.content.len()).sum();

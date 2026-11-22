@@ -22,6 +22,9 @@
 
 use std::io::{self, Read};
 
+/// Hard cap on a single wire frame to prevent unauthenticated memory exhaustion.
+pub const MAX_FRAME_SIZE: usize = 256 * 1024 * 1024;
+
 /// One RPC message: an ordered list of key/value pairs.
 ///
 /// Keys may repeat and order is significant; an empty key marks a positional
@@ -125,6 +128,12 @@ pub fn decode(reader: &mut impl Read) -> io::Result<Option<Message>> {
     }
 
     let len = u32::from_le_bytes(bytes) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wire frame exceeds the maximum permitted size",
+        ));
+    }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     Ok(Some(parse_body(&body)))
@@ -191,6 +200,15 @@ mod tests {
             .collect();
         let m = decode(&mut io::Cursor::new(raw)).unwrap().unwrap();
         assert_eq!(m.func(), Some("release"));
+    }
+
+    #[test]
+    fn rejects_oversized_frame_before_allocating() {
+        let len = (MAX_FRAME_SIZE as u32 + 1).to_le_bytes();
+        let mut raw = vec![len[0] ^ len[1] ^ len[2] ^ len[3]];
+        raw.extend_from_slice(&len);
+        let err = decode(&mut io::Cursor::new(raw)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

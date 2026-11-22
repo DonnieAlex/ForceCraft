@@ -120,18 +120,35 @@ ForceCraft serves TLS 1.2 for compatibility with current `p4` clients. The
 client stores the server fingerprint in its trust file; use a CA-signed
 certificate for normal deployments, or `p4 trust` for a self-signed one.
 
-Replication peers can also use TLS. `FORCECRAFT_MASTER` / `FORCECRAFT_EDGE`
-accept `ssl:host:port`, and `FORCECRAFT_SSL_CA` must name the peer CA
-certificate:
+Replication peers must share a strong `FORCECRAFT_REPL_SECRET`; the internal
+state endpoints are disabled unless it is set. `FORCECRAFT_MASTER` /
+`FORCECRAFT_EDGE` also accept `ssl:host:port`, with `FORCECRAFT_SSL_CA` naming
+the peer CA certificate:
 
 ```sh
 # replica that pulls from a TLS master
+FORCECRAFT_REPL_SECRET=change-me \
 FORCECRAFT_MASTER=ssl:master.example.com:1666 \
 FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 # server that pushes to a TLS edge
+FORCECRAFT_REPL_SECRET=change-me \
 FORCECRAFT_EDGE=ssl:edge.example.com:1666 \
 FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 ```
+
+### Security settings
+
+- The first connected user becomes the initial super user. Set
+  `FORCECRAFT_SUPERUSER=<name>` before first start to choose explicitly.
+- Administrative commands (`protect`, `triggers`, `configure`, depot/stream/
+  server/repo specs, groups, `admin`, keys/properties, archive/restore) require
+  super access.
+- Server state and archive files are written with mode `0600`; the root
+  directory is `0700`.
+- Wire frames are capped at 256 MiB; unsafe depot/repo paths are rejected.
+- Trigger substitutions (`%user%`, `%client%`, `%depotFile%`) are shell-quoted.
+- Use TLS for any non-loopback deployment; plain TCP and plain replication are
+  supported for trusted/internal networks.
 
 Then, using any official `p4` client:
 

@@ -62,6 +62,9 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 login`, `p4 logout`, `p4 passwd`
 - [x] Ticket storage and `security=2..4` challenge
 - [x] Protections write/read enforcement, host-aware rules, nested groups
+- [x] Super-user authorization for administrative commands
+- [x] Validated ticket challenge responses, frame-size cap, safe path handling
+- [x] `0600` state/archive permissions, quoted trigger substitutions
 - [x] Trigger execution (`change-submit` / `change-content` / `change-commit`)
 - [x] `p4 pull` / `p4 push` state replication and `FORCECRAFT_MASTER` / `FORCECRAFT_EDGE`
 - [x] Multi-server specs (`p4 server`, `p4 servers`)
