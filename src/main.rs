@@ -3215,7 +3215,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 lines.push(format!("P4ROOT={} (-r)", root));
                                 lines.push(format!("P4PORT={} (-p)", port));
                                 lines.push("threadingmode=true (-d)".to_string());
-                                lines.push("server: 1 (P4DEBUG)".to_string());
+                                lines.push("server: 1 (debug)".to_string());
                                 let cfg = { state.lock().unwrap().config.clone() };
                                 let mut keys: Vec<_> = cfg.keys().cloned().collect();
                                 keys.sort();
@@ -3512,7 +3512,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         send_message_line(
                             &mut stream,
                             "807672853",
-                            "Perforce password (%'P4PASSWD'%) invalid or unset.",
+                            "Password ('P4PASSWD') invalid or unset.",
                             &[],
                         )?;
                     }
