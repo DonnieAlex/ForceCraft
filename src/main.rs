@@ -99,6 +99,36 @@ struct OpenedFile {
     change: u32, // 0 = the "default" changelist
 }
 
+/// A branch mapping spec.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct BranchRecord {
+    name: String,
+    owner: String,
+    #[serde(default)]
+    time: i64,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    options: String,
+    #[serde(default)]
+    view: String,
+}
+
+/// A label spec.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct LabelRecord {
+    name: String,
+    owner: String,
+    #[serde(default)]
+    time: i64,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    options: String,
+    #[serde(default)]
+    view: String,
+}
+
 /// Shared server state, persisted to `root/state.json`.
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -116,6 +146,10 @@ struct State {
     jobs: HashMap<String, JobRecord>,
     #[serde(default)]
     fixes: HashMap<String, Vec<FixRecord>>, // job name -> fixes
+    #[serde(default)]
+    branches: HashMap<String, BranchRecord>,
+    #[serde(default)]
+    label_specs: HashMap<String, LabelRecord>,
     next_change: u32,
 }
 
@@ -184,6 +218,8 @@ fn default_state() -> State {
         labels: HashMap::new(),
         jobs: HashMap::new(),
         fixes: HashMap::new(),
+        branches: HashMap::new(),
+        label_specs: HashMap::new(),
         next_change: 1,
     }
 }
@@ -320,24 +356,270 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "user-sizes" => send_sizes(&mut stream, state)?,
 
             "user-label" => {
-                let name = last_nonflag_arg(&msg).unwrap_or_else(|| "newlabel".to_string());
-                send_spec(&mut stream, &format!(
-                    "# A ForceCraft Label Specification.\n#\n\
-                     Label:\t{name}\n\nOwner:\t{user}\n\nDescription:\n\tCreated by {user}.\n\nOptions:\tunlocked noautoreload\n\nView:\n\t//depot/...\n",
-                    name = name, user = user
-                ))?;
+                let args = msg.args();
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateLabelSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else {
+                    let name = last_nonflag_arg(&msg);
+                    if args.iter().any(|a| *a == b"-d".as_slice()) {
+                        let deleted = name
+                            .as_ref()
+                            .map(|n| {
+                                let mut st = state.lock().unwrap();
+                                st.labels.remove(n);
+                                st.label_specs.remove(n).is_some()
+                            })
+                            .unwrap_or(false);
+                        if deleted {
+                            send_message_line(
+                                &mut stream,
+                                "301996260",
+                                "%domainType% %domainName% deleted.",
+                                &[("domainType", "Label"), ("domainName", name.as_deref().unwrap_or(""))],
+                            )?;
+                        } else {
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "%name% - no such label.",
+                                &[("name", name.as_deref().unwrap_or(""))],
+                            )?;
+                        }
+                        send_release(&mut stream)?;
+                    } else {
+                        let existing = name
+                            .as_ref()
+                            .and_then(|n| state.lock().unwrap().label_specs.get(n).cloned());
+                        let data = match existing {
+                            Some(l) => format!(
+                                "# A ForceCraft Label Specification.\n#\n\nLabel:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nView:\n{}\n",
+                                l.name,
+                                fmt_date_time(l.time),
+                                fmt_date_time(l.time),
+                                l.owner,
+                                l.description,
+                                if l.options.is_empty() { "unlocked noautoreload" } else { &l.options },
+                                l.view.lines().map(|s| format!("\t{}", s.trim())).collect::<Vec<_>>().join("\n")
+                            ),
+                            None => format!(
+                                "# A ForceCraft Label Specification.\n#\n\nLabel:\t{}\n\nOwner:\t{}\n\nDescription:\n\tCreated by {}.\n\nOptions:\tunlocked noautoreload\n\nView:\n\t//depot/...\n",
+                                name.unwrap_or_else(|| "newlabel".to_string()),
+                                user,
+                                user
+                            ),
+                        };
+                        send_spec(&mut stream, &data)?;
+                    }
+                }
             }
-            "user-labels" => send_release(&mut stream)?,
+
+            "dm-UpdateLabelSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let name = spec_field(&spec, "Label").unwrap_or_else(|| "newlabel".to_string());
+                    let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
+                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let mut options = spec_field(&spec, "Options").unwrap_or_else(|| "unlocked noautoreload".to_string());
+                    if !options.contains("noautoreload") {
+                        options = format!("{} noautoreload", options.trim());
+                    }
+                    let view = spec_field(&spec, "View").unwrap_or_else(|| "//depot/...".to_string());
+                    state.lock().unwrap().label_specs.insert(
+                        name.clone(),
+                        LabelRecord {
+                            name: name.clone(),
+                            owner,
+                            time: unix_now(),
+                            description: desc,
+                            options,
+                            view,
+                        },
+                    );
+                    send_message_line(
+                        &mut stream,
+                        "301996258",
+                        "%domainType% %domainName% saved.",
+                        &[("domainType", "Label"), ("domainName", &name)],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-labels" => {
+                let (mut specs, files) = {
+                    let st = state.lock().unwrap();
+                    (st.label_specs.clone(), st.labels.clone())
+                };
+                // Labels created implicitly by labelsync/tag get a default spec.
+                for name in files.keys() {
+                    specs.entry(name.clone()).or_insert_with(|| LabelRecord {
+                        name: name.clone(),
+                        owner: user.clone(),
+                        time: unix_now(),
+                        description: format!("Created by {}.", user),
+                        options: "unlocked noautoreload".to_string(),
+                        view: "//depot/...".to_string(),
+                    });
+                }
+                let mut specs: Vec<LabelRecord> = specs.into_values().collect();
+                specs.sort_by(|a, b| a.name.cmp(&b.name));
+                for l in specs {
+                    let desc = if l.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", l.description)
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "335550694",
+                        "%domainType% %domainName% %updateDate% '%description%'",
+                        &[
+                            ("domainType", "Label"),
+                            ("domainName", &l.name),
+                            ("updateDate", &fmt_date(l.time)),
+                            ("description", &desc),
+                        ],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
 
             "user-branch" => {
-                let name = last_nonflag_arg(&msg).unwrap_or_else(|| "newbranch".to_string());
-                send_spec(&mut stream, &format!(
-                    "# A ForceCraft Branch Specification.\n#\n\
-                     Branch:\t{name}\n\nOwner:\t{user}\n\nDescription:\n\tCreated by {user}.\n\nOptions:\tunlocked\n\nView:\n\t//depot/... //depot/...\n",
-                    name = name, user = user
-                ))?;
+                let args = msg.args();
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateBranchSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else {
+                    let name = last_nonflag_arg(&msg);
+                    if args.iter().any(|a| *a == b"-d".as_slice()) {
+                        let deleted = name
+                            .as_ref()
+                            .map(|n| state.lock().unwrap().branches.remove(n).is_some())
+                            .unwrap_or(false);
+                        if deleted {
+                            send_message_line(
+                                &mut stream,
+                                "301996260",
+                                "%domainType% %domainName% deleted.",
+                                &[("domainType", "Branch"), ("domainName", name.as_deref().unwrap_or(""))],
+                            )?;
+                        } else {
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "%name% - no such branch.",
+                                &[("name", name.as_deref().unwrap_or(""))],
+                            )?;
+                        }
+                        send_release(&mut stream)?;
+                    } else {
+                        let existing = name
+                            .as_ref()
+                            .and_then(|n| state.lock().unwrap().branches.get(n).cloned());
+                        let data = match existing {
+                            Some(b) => format!(
+                                "# A ForceCraft Branch Specification.\n#\n\nBranch:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nView:\n{}\n",
+                                b.name,
+                                fmt_date_time(b.time),
+                                fmt_date_time(b.time),
+                                b.owner,
+                                b.description,
+                                if b.options.is_empty() { "unlocked" } else { &b.options },
+                                b.view.lines().map(|l| format!("\t{}", l.trim())).collect::<Vec<_>>().join("\n")
+                            ),
+                            None => format!(
+                                "# A ForceCraft Branch Specification.\n#\n\nBranch:\t{}\n\nOwner:\t{}\n\nDescription:\n\tCreated by {}.\n\nOptions:\tunlocked\n\nView:\n\t//depot/... //depot/...\n",
+                                name.unwrap_or_else(|| "newbranch".to_string()),
+                                user,
+                                user
+                            ),
+                        };
+                        send_spec(&mut stream, &data)?;
+                    }
+                }
             }
-            "user-branches" => send_release(&mut stream)?,
+
+            "dm-UpdateBranchSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let name = spec_field(&spec, "Branch").unwrap_or_else(|| "newbranch".to_string());
+                    let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
+                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let options = spec_field(&spec, "Options").unwrap_or_else(|| "unlocked".to_string());
+                    let view = spec_field(&spec, "View").unwrap_or_default();
+                    state.lock().unwrap().branches.insert(
+                        name.clone(),
+                        BranchRecord {
+                            name: name.clone(),
+                            owner,
+                            time: unix_now(),
+                            description: desc,
+                            options,
+                            view,
+                        },
+                    );
+                    send_message_line(
+                        &mut stream,
+                        "301996258",
+                        "%domainType% %domainName% saved.",
+                        &[("domainType", "Branch"), ("domainName", &name)],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-branches" => {
+                let branches: Vec<BranchRecord> =
+                    { state.lock().unwrap().branches.values().cloned().collect() };
+                let mut branches = branches;
+                branches.sort_by(|a, b| a.name.cmp(&b.name));
+                for b in branches {
+                    let desc = if b.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", b.description)
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "335550694",
+                        "%domainType% %domainName% %updateDate% '%description%'",
+                        &[
+                            ("domainType", "Branch"),
+                            ("domainName", &b.name),
+                            ("updateDate", &fmt_date(b.time)),
+                            ("description", &desc),
+                        ],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
 
             "user-job" => {
                 let args = msg.args();
@@ -1380,6 +1662,14 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let depot = depot_path(&file);
                 let added = {
                     let mut st = state.lock().unwrap();
+                    st.label_specs.entry(label.clone()).or_insert_with(|| LabelRecord {
+                        name: label.clone(),
+                        owner: user.clone(),
+                        time: unix_now(),
+                        description: format!("Created by {}.", user),
+                        options: "unlocked noautoreload".to_string(),
+                        view: "//depot/...".to_string(),
+                    });
                     let files = st.labels.entry(label.clone()).or_insert_with(Vec::new);
                     if files.contains(&depot) {
                         false
