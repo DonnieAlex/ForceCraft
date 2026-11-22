@@ -495,7 +495,19 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
-            "user-info" => send_info(&mut stream, root, &peer, &local, &started, &host, &user, &client, &cwd)?,
+            "user-info" => {
+                let (client_root, client_known) = {
+                    let st = state.lock().unwrap();
+                    match st.clients.get(&client) {
+                        Some(spec) => (spec_field(spec, "Root").unwrap_or_else(|| cwd.clone()), true),
+                        None => (cwd.clone(), false),
+                    }
+                };
+                send_info(
+                    &mut stream, root, &peer, &local, &started, &host, &user, &client, &cwd,
+                    &client_root, client_known,
+                )?;
+            }
 
             "user-depots" => send_depots(&mut stream, state)?,
 
@@ -3288,7 +3300,28 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-login" => {
-                send_prompt(&mut stream, &mut fseq, "268443529", "Enter password: ", "24", None, &user, "dm-Login")?;
+                let status_only = msg.args().iter().any(|a| *a == b"-s".as_slice());
+                if status_only {
+                    let has_ticket = { state.lock().unwrap().tickets.contains_key(&user) };
+                    if has_ticket {
+                        send_message_line(
+                            &mut stream,
+                            "318774598",
+                            "User %user% ticket expires in %hours% hours %minutes% minutes.",
+                            &[("user", &user), ("hours", "12"), ("minutes", "0")],
+                        )?;
+                    } else {
+                        send_message_line(
+                            &mut stream,
+                            "807672853",
+                            "Perforce password (%'P4PASSWD'%) invalid or unset.",
+                            &[],
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                } else {
+                    send_prompt(&mut stream, &mut fseq, "268443529", "Enter password: ", "24", None, &user, "dm-Login")?;
+                }
             }
 
             "dm-Login" => {
@@ -4004,6 +4037,8 @@ fn send_info(
     user: &str,
     client: &str,
     cwd: &str,
+    client_root: &str,
+    client_known: bool,
 ) -> std::io::Result<()> {
     let peer_str = peer.map(|p| p.to_string()).unwrap_or_default();
     let client_ip = peer
@@ -4017,7 +4052,11 @@ fn send_info(
     send_message_line(stream, "285219949", "User name: %user%", &[("user", user)])?;
     send_message_line(stream, "285219951", "Client name: %client%", &[("client", client)])?;
     send_message_line(stream, "285219953", "Client host: %host%", &[("host", host)])?;
-    send_message_line(stream, "268442761", "Client unknown.", &[])?;
+    if client_known {
+        send_message_line(stream, "285219961", "Client root: %clientRoot%", &[("clientRoot", client_root)])?;
+    } else {
+        send_message_line(stream, "268442761", "Client unknown.", &[])?;
+    }
     send_message_line(stream, "285219954", "Current directory: %dirName%", &[("dirName", cwd)])?;
     send_message_line(stream, "285220424", "Peer address: %peerAddr%", &[("peerAddr", &peer_str)])?;
     send_message_line(stream, "285219955", "Client address: %clientAddr%", &[("clientAddr", &client_ip)])?;
