@@ -527,6 +527,71 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
+            "user-merge" => {
+                let args = msg.args();
+                let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let local = format!("{}/{}", cwd, basename(&to));
+                {
+                    let mut st = state.lock().unwrap();
+                    st.opened.insert(
+                        local.clone(),
+                        OpenedFile {
+                            depot_file: to.clone(),
+                            action: "branch".to_string(),
+                            local_file: local,
+                        },
+                    );
+                }
+                send_message_line(
+                    &mut stream,
+                    "402659755",
+                    "%depotFile%%workRev% - %'sync'%/%action% from %fromFile%%fromRev%[ using base %baseFile%][%baseRev%][ (remapped from %remappedFrom%)]",
+                    &[
+                        ("depotFile", &to),
+                        ("workRev", "#1"),
+                        ("action", "delete"),
+                        ("fromFile", &from),
+                        ("fromRev", "#1"),
+                        ("baseFile", ""),
+                        ("baseRev", ""),
+                        ("remappedFrom", ""),
+                    ],
+                )?;
+                send_message_line(
+                    &mut stream,
+                    "352393926",
+                    "must resolve %resolveType% from %fromFile%%fromRev%[ using base %baseFile%][%baseRev%]",
+                    &[
+                        ("resolveType", "branch"),
+                        ("fromFile", &from),
+                        ("fromRev", "#1"),
+                        ("baseFile", ""),
+                        ("baseRev", ""),
+                    ],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-shelve" => {
+                send_message_line(&mut stream, "805379471", "Usage: %'shelve [ -a option -p ] [ -i [ -f | -r ] | [ -a option -p ] -r -c changelist | -c changelist [ -d ] [ -f ] [ -As | [ -Af ] [ file ... ] ] ] [ -As | [ -Af ] [ files ] ]'%", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-unshelve" => {
+                let mut num = String::new();
+                let args = msg.args();
+                let mut iter = args.iter().map(|a| String::from_utf8_lossy(a));
+                while let Some(a) = iter.next() {
+                    if a == "-s" {
+                        num = iter.next().map(|t| t.into_owned()).unwrap_or_default();
+                    }
+                }
+                let change = format!("Change {}", num);
+                send_message_line(&mut stream, "822286363", "%change% is already committed.", &[("change", &change)])?;
+                send_release(&mut stream)?;
+            }
+
             "user-flush" => {
                 let arg = first_arg(&msg);
                 let depot = if arg.starts_with("//") { arg.clone() } else { format!("//depot/{}", basename(&arg)) };
