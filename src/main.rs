@@ -76,6 +76,8 @@ struct State {
     users: HashMap<String, String>, // user name -> email
     counters: HashMap<String, String>,
     passwords: HashMap<String, String>, // user name -> hashed password
+    #[serde(default)]
+    labels: HashMap<String, Vec<String>>, // label name -> depot files
     next_change: u32,
 }
 
@@ -130,6 +132,7 @@ fn default_state() -> State {
         users: HashMap::new(),
         counters,
         passwords: HashMap::new(),
+        labels: HashMap::new(),
         next_change: 1,
     }
 }
@@ -601,7 +604,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
-            "user-integrate" => {
+            "user-integrate" | "user-copy" => {
                 let args = msg.args();
                 let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
@@ -683,6 +686,47 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "dm-IntegFileFailed" => {
                 send_release(&mut stream)?;
             }
+
+            "user-labelsync" => {
+                let (label, file) = label_and_file(&msg);
+                let depot = depot_path(&file);
+                let added = {
+                    let mut st = state.lock().unwrap();
+                    let files = st.labels.entry(label.clone()).or_insert_with(Vec::new);
+                    if files.contains(&depot) {
+                        false
+                    } else {
+                        files.push(depot.clone());
+                        true
+                    }
+                };
+                if added {
+                    send_message_line(&mut stream, "301996304", "%depotFile%%haveRev% - added", &[("depotFile", &depot), ("haveRev", "#1")])?;
+                } else {
+                    send_message_line(&mut stream, "554768763", "[%argc% - label|Label] in sync.", &[("argc", &depot)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-tag" => {
+                let (label, file) = label_and_file(&msg);
+                let delete = msg.args().iter().any(|a| *a == b"-d".as_slice());
+                let depot = depot_path(&file);
+                let mut st = state.lock().unwrap();
+                let files = st.labels.entry(label.clone()).or_insert_with(Vec::new);
+                if delete {
+                    files.retain(|f| f != &depot);
+                    send_message_line(&mut stream, "301996305", "%depotFile%%haveRev% - deleted", &[("depotFile", &depot), ("haveRev", "#1")])?;
+                } else {
+                    if !files.contains(&depot) {
+                        files.push(depot.clone());
+                    }
+                    send_message_line(&mut stream, "301996304", "%depotFile%%haveRev% - added", &[("depotFile", &depot), ("haveRev", "#1")])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-fixes" => send_release(&mut stream)?,
 
             "user-passwd" => {
                 send_prompt(&mut stream, &mut fseq, "268443531", "Enter new password: ", "56", None, &user, "dm-Passwd")?;
@@ -1668,6 +1712,31 @@ fn last_nonflag_arg(msg: &Message) -> Option<String> {
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .filter(|a| !a.starts_with('-'))
         .last()
+}
+
+/// Extract the `-l <label>` and the file argument from a label/tag command.
+fn label_and_file(msg: &Message) -> (String, String) {
+    let mut label = String::new();
+    let mut file = String::new();
+    let args = msg.args();
+    let mut iter = args.iter().map(|a| String::from_utf8_lossy(a));
+    while let Some(a) = iter.next() {
+        if a == "-l" {
+            label = iter.next().map(|t| t.into_owned()).unwrap_or_default();
+        } else if !a.starts_with('-') {
+            file = a.into_owned();
+        }
+    }
+    (label, file)
+}
+
+/// Normalize a file argument to a depot path.
+fn depot_path(file: &str) -> String {
+    if file.starts_with("//") {
+        file.to_string()
+    } else {
+        format!("//depot/{}", basename(file))
+    }
 }
 
 fn send_users(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {

@@ -27,8 +27,8 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 opened`, `p4 have`, `p4 where`
 - [x] `p4 users`, `p4 user`, `p4 groups`, `p4 group`
 - [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes`
-- [x] `p4 labels`, `p4 label`, `p4 branches`, `p4 branch`
-- [x] `p4 jobs`, `p4 job`, `p4 protects`, `p4 protect`
+- [x] `p4 labels`, `p4 label`, `p4 labelsync`, `p4 tag`, `p4 branches`, `p4 branch`
+- [x] `p4 jobs`, `p4 job`, `p4 fixes`, `p4 protects`, `p4 protect`
 
 **Workspace & write commands**
 
@@ -37,7 +37,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 submit` (depot archive + change/rev records)
 - [x] `p4 sync` (file transfer), `p4 flush`
 - [x] `p4 lock`, `p4 unlock`
-- [x] `p4 integrate` (branching)
+- [x] `p4 integrate`, `p4 copy` (branching)
 
 **Authentication**
 
