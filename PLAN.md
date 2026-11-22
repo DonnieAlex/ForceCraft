@@ -68,7 +68,8 @@ used only to confirm understanding — never to copy code.
 - [x] On-disk persistence (JSON + archive files), reload on startup
 - [x] `p4 verify` (archive digests)
 - [x] `p4 admin checkpoint` / `journal` / `stop`, `p4 configure show` / `set` / `unset`
-- [ ] `p4 dbstat -a`, `p4 monitor` (currently stubs)
+- [x] `p4 dbstat -a`
+- [ ] `p4 monitor` (currently a stub)
 - [ ] `p4 pull` / `push` / `journalcopy` (replication), edge servers
 
 ## Packaging & CI (DONE)

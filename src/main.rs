@@ -3086,7 +3086,65 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-dbstat" => {
-                send_message_line(&mut stream, "805379416", "Usage: %'dbstat [ -h -f | -p [ -w worklevel ] [ -n numfiles ] ] { -a | dbtable ... }\n       dbstat -s'%", &[])?;
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let all = args.iter().any(|a| a == "-a");
+                let wanted: Vec<String> = args
+                    .iter()
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|a| a.trim_start_matches("db.").to_string())
+                    .collect();
+                if !all && wanted.is_empty() {
+                    send_message_line(&mut stream, "805379416", "Usage: %'dbstat [ -h -f | -p [ -w worklevel ] [ -n numfiles ] ] { -a | dbtable ... }\n       dbstat -s'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let counts: HashMap<String, usize> = {
+                    let st = state.lock().unwrap();
+                    let mut m = HashMap::new();
+                    m.insert("config".to_string(), st.config.len());
+                    m.insert("counters".to_string(), st.counters.len());
+                    m.insert("user".to_string(), st.users.len() + st.user_specs.len());
+                    m.insert("group".to_string(), st.groups.len());
+                    m.insert("depot".to_string(), st.depots.len() + 1);
+                    m.insert("stream".to_string(), st.streams.len());
+                    m.insert("change".to_string(), st.changes.len());
+                    m.insert("desc".to_string(), st.changes.len());
+                    m.insert("job".to_string(), st.jobs.len());
+                    m.insert("fix".to_string(), st.fixes.len());
+                    m.insert("label".to_string(), st.labels.len() + st.label_specs.len());
+                    m.insert("have".to_string(), st.have.len());
+                    m.insert("locks".to_string(), st.opened.values().filter(|o| o.locked).count());
+                    m.insert("protect".to_string(), st.protects.lines().count());
+                    m.insert("view".to_string(), st.clients.len());
+                    m.insert("rev".to_string(), st.files.len());
+                    m.insert("bodtext".to_string(), st.files.len());
+                    m.insert("monitor".to_string(), 1);
+                    m.insert("ticket".to_string(), st.tickets.len());
+                    m
+                };
+                let mut names: Vec<String> = if all {
+                    counts.keys().cloned().collect()
+                } else {
+                    wanted
+                };
+                names.sort();
+                for name in names {
+                    let count = counts.get(&name).copied().unwrap_or(0);
+                    let digest = md5_hex(format!("{}:{}", name, count).as_bytes());
+                    let checksum = u32::from_str_radix(&digest[..8], 16).unwrap_or(0);
+                    let text = format!(
+                        "db.{}\n\tinternal+leaf 0+1\n\tpage size 8k end page {}\n\tgeneration {} levels 1 fanout 0\n\tChecksum {}\n",
+                        name,
+                        (count + 1).max(1),
+                        count + 3,
+                        checksum
+                    );
+                    send_message_line(&mut stream, "268435456", "%text%", &[("text", &text)])?;
+                }
                 send_release(&mut stream)?;
             }
 
