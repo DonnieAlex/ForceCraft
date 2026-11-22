@@ -9,3 +9,4 @@ license = "MIT"
 # command surface only need the standard library.
 
 [dependencies]
+md5 = "0.7"

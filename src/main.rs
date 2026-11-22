@@ -26,6 +26,7 @@ struct FileRecord {
     head_change: u32,
     head_mod_time: i64,
     client_file: String,
+    content: Vec<u8>,
 }
 
 /// A submitted changelist (what `changes`/`describe` report).
@@ -52,6 +53,17 @@ struct State {
     files: HashMap<String, FileRecord>,
     changes: HashMap<u32, ChangeRecord>,
     opened: HashMap<String, OpenedFile>,
+    next_change: u32,
+}
+
+/// In-flight submit on a single connection.
+struct Submit {
+    change: u32,
+    desc: String,
+    files: Vec<(String, String)>, // (depot path, local path)
+    current: Option<String>,       // depot path currently receiving content
+    content: HashMap<String, Vec<u8>>,
+    final_fseq: Option<u32>,
 }
 
 fn main() -> std::io::Result<()> {
@@ -67,6 +79,7 @@ fn main() -> std::io::Result<()> {
         files: HashMap::new(),
         changes: HashMap::new(),
         opened: HashMap::new(),
+        next_change: 1,
     }));
 
     for conn in listener.incoming() {
@@ -91,6 +104,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
     let peer = stream.peer_addr().ok();
     let local = stream.local_addr().ok();
     let mut fseq: u32 = 0;
+    let mut submit: Option<Submit> = None;
 
     // Client identity, gathered from the protocol handshake and command frames.
     let mut host = String::new();
@@ -194,6 +208,170 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
+            "user-submit" => {
+                let args = msg.args();
+                let desc = submit_description(&args);
+                let opened: Vec<OpenedFile> = { state.lock().unwrap().opened.values().cloned().collect() };
+                let change = {
+                    let mut st = state.lock().unwrap();
+                    let c = st.next_change;
+                    st.next_change += 1;
+                    c
+                };
+                send_message_line(
+                    &mut stream,
+                    "285219968",
+                    "Submitting change %change%.",
+                    &[("change", &change.to_string())],
+                )?;
+                send_message_line(
+                    &mut stream,
+                    "285219965",
+                    "Locking %unlockedCount% files ...",
+                    &[("unlockedCount", &opened.len().to_string())],
+                )?;
+                let mut files = Vec::new();
+                for of in &opened {
+                    send_message_line(
+                        &mut stream,
+                        "318773583",
+                        "%action% %depotFile%%depotRev%",
+                        &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", "#1")],
+                    )?;
+                    let token = new_token();
+                    let depotrec = make_depot_rec(&of.depot_file);
+                    let workrec = make_work_rec(&client, &user, &of.local_file, &of.depot_file);
+                    let mut sf = Message::new();
+                    sf.put("path", of.local_file.as_str())
+                        .put("type", "000")
+                        .put("perms", "ro")
+                        .put("func2", token.as_str())
+                        .put("handle", "submit")
+                        .put("depotRec", depotrec)
+                        .put("workRec", workrec)
+                        .put("open", "dm-LbrOpen")
+                        .put("write", "lbr-WriteFile")
+                        .put("confirm", "dm-SubmitFile")
+                        .put("decline", "lbr-ForsakeFile")
+                        .put("func", "client-SendFile");
+                    send(&mut stream, &sf)?;
+                    files.push((of.depot_file.clone(), of.local_file.clone()));
+                }
+                fseq += 1;
+                let mut fl = Message::new();
+                fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                send(&mut stream, &fl)?;
+                submit = Some(Submit {
+                    change,
+                    desc,
+                    files,
+                    current: None,
+                    content: HashMap::new(),
+                    final_fseq: None,
+                });
+            }
+
+            "dm-LbrOpen" => {
+                if let Some(s) = submit.as_mut() {
+                    if let Some(path) = msg.get_str("path") {
+                        s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
+                    }
+                }
+            }
+
+            "lbr-WriteFile" => {
+                if let Some(s) = submit.as_mut() {
+                    if let (Some(depot), Some(data)) = (s.current.clone(), msg.get(b"data")) {
+                        s.content.insert(depot, data.to_vec());
+                    }
+                }
+            }
+
+            "dm-SubmitFile" => {
+                if let Some(s) = submit.as_mut() {
+                    let checksum = s
+                        .current
+                        .as_ref()
+                        .and_then(|d| s.content.get(d))
+                        .map(|c| md5_hex(c))
+                        .unwrap_or_default();
+                    let token = new_token();
+                    let mut ack = Message::new();
+                    ack.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("func2", token.as_str())
+                        .put("checkSum", checksum.as_str())
+                        .put("handle", "submit")
+                        .put("changeNo", s.change.to_string())
+                        .put("lbrChange", "unset")
+                        .put("confirm", "dm-CommitSubmit")
+                        .put("decline", "dm-AbortCommand")
+                        .put("doFiles", "")
+                        .put("func", "client-Ack");
+                    send(&mut stream, &ack)?;
+                    fseq += 1;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                }
+            }
+
+            "dm-CommitSubmit" => {
+                if let Some(s) = submit.as_mut() {
+                    let now = unix_now();
+                    let (_, date) = utc_now();
+                    let change = s.change;
+                    let desc = s.desc.clone();
+                    let files = s.files.clone();
+                    let content = s.content.clone();
+                    {
+                        let mut st = state.lock().unwrap();
+                        for (depot, local) in &files {
+                            let data = content.get(depot).cloned().unwrap_or_default();
+                            st.files.insert(
+                                depot.clone(),
+                                FileRecord {
+                                    head_rev: 1,
+                                    head_action: "add".to_string(),
+                                    head_type: "text".to_string(),
+                                    head_time: now,
+                                    head_change: change,
+                                    head_mod_time: now,
+                                    client_file: local.clone(),
+                                    content: data.clone(),
+                                },
+                            );
+                            st.opened.remove(local);
+                            write_archive(root, depot, &data)?;
+                        }
+                        st.changes.insert(
+                            change,
+                            ChangeRecord {
+                                number: change,
+                                user: user.clone(),
+                                client: client.clone(),
+                                date,
+                                description: desc,
+                            },
+                        );
+                    }
+                    let change_str = format!("Change {}", change);
+                    send_message_line(&mut stream, "285219966", "%change% submitted.", &[("change", &change_str)])?;
+                    fseq += 1;
+                    s.final_fseq = Some(fseq);
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                }
+            }
+
+            "dm-AbortCommand" => {
+                submit = None;
+                send_release(&mut stream)?;
+            }
+
             "user-client" => {
                 let args = msg.args();
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
@@ -239,8 +417,22 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
-            // Client's flush acknowledgement; nothing to send back.
-            "flush2" => {}
+            // Flush acknowledgements: only the final one (after "submitted") triggers release.
+            "flush2" => {
+                let got = msg.get_str("fseq").and_then(|v| v.parse::<u32>().ok());
+                let should_release = submit
+                    .as_ref()
+                    .and_then(|s| s.final_fseq)
+                    .map(|ff| got == Some(ff))
+                    .unwrap_or(false);
+                if should_release {
+                    send_release(&mut stream)?;
+                    submit = None;
+                }
+            }
+
+            // Client reports transfer stats at the end; nothing to send back.
+            "client-Stats" => {}
 
             // Client is done with this connection.
             "release2" => break,
@@ -434,6 +626,57 @@ fn basename(p: &str) -> &str {
         Some(i) => &p[i + 1..],
         None => p,
     }
+}
+
+/// Extract the changelist description from `submit` arguments (`-d <desc>` or a bare <desc>).
+fn submit_description(args: &[&[u8]]) -> String {
+    let mut desc = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = String::from_utf8_lossy(args[i]);
+        if a == "-d" && i + 1 < args.len() {
+            desc = String::from_utf8_lossy(args[i + 1]).into_owned();
+            i += 2;
+        } else if !a.starts_with('-') {
+            desc = a.into_owned();
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    desc
+}
+
+/// A minimal binary "depot record" (the client echoes it back verbatim).
+fn make_depot_rec(depot: &str) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(depot.as_bytes());
+    v.push(0);
+    v.extend_from_slice(&[0u8; 64]);
+    v
+}
+
+/// Uppercase hex MD5 of `data`.
+fn md5_hex(data: &[u8]) -> String {
+    format!("{:X}", md5::compute(data))
+}
+
+/// Current unix timestamp in seconds.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Persist a submitted file's content under `root/archive/<depot-path>`.
+fn write_archive(root: &str, depot: &str, content: &[u8]) -> std::io::Result<()> {
+    let rel = depot.trim_start_matches('/');
+    let path = format!("{}/archive/{}", root, rel);
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
 }
 
 /// A 64-hex-char correlation token for `dm-*` round-trips.
