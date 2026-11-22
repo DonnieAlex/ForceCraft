@@ -289,6 +289,69 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send(&mut stream, &fl)?;
             }
 
+            "user-edit" | "user-delete" => {
+                let arg = first_arg(&msg);
+                let action = if msg.func() == Some("user-edit") { "edit" } else { "delete" };
+                let depot = format!("//depot/{}", basename(&arg));
+                let local = format!("{}/{}", cwd, arg);
+                {
+                    let mut st = state.lock().unwrap();
+                    st.opened.insert(
+                        local.clone(),
+                        OpenedFile {
+                            depot_file: depot.clone(),
+                            action: action.to_string(),
+                            local_file: local.clone(),
+                        },
+                    );
+                }
+                send_message_line(
+                    &mut stream,
+                    "318773544",
+                    "%depotFile%%workRev% - opened for %action%",
+                    &[("depotFile", &depot), ("workRev", "#1"), ("action", action)],
+                )?;
+                let mut cm = Message::new();
+                cm.put("path", local.as_str())
+                    .put("type", "000")
+                    .put("perms", "rw")
+                    .put("func", "client-ChmodFile");
+                send(&mut stream, &cm)?;
+                fseq += 1;
+                let token = new_token();
+                let workrec = make_work_rec(&client, &user, &local, &depot);
+                let mut ack = Message::new();
+                ack.put("func2", token.as_str())
+                    .put("workRec", workrec)
+                    .put("confirm", "dm-OpenFile")
+                    .put("type", "text")
+                    .put("func", "client-Ack");
+                send(&mut stream, &ack)?;
+                let mut fl = Message::new();
+                fl.put("himark", "0")
+                    .put("fseq", fseq.to_string())
+                    .put("func", "flush1");
+                send(&mut stream, &fl)?;
+            }
+
+            "user-revert" => {
+                let arg = first_arg(&msg);
+                let local = format!("{}/{}", cwd, arg);
+                let depot = format!("//depot/{}", basename(&arg));
+                let action = {
+                    let st = state.lock().unwrap();
+                    st.opened.get(&local).map(|o| o.action.clone()).unwrap_or_else(|| "edit".to_string())
+                };
+                state.lock().unwrap().opened.remove(&local);
+                send_message_line(
+                    &mut stream,
+                    "318773565",
+                    "%depotFile%%haveRev% - was %action%, reverted",
+                    &[("depotFile", &depot), ("haveRev", "#1"), ("action", &action)],
+                )?;
+                send_release(&mut stream)?;
+            }
+
             "dm-OpenFile" => {
                 // Client acknowledged the file open; nothing more to send.
                 send_release(&mut stream)?;
