@@ -64,7 +64,10 @@ below are implemented and verified against the official `p4` client.
 - [x] On-disk persistence (JSON metadata + depot archives), reload on startup
 - [x] CI on every commit (`build.yaml`): Rocky 8/9, Ubuntu 24.04/26.04, portable tarball, Windows
 
-See [PLAN.md](PLAN.md) for the full parity roadmap and what remains.
+See [PLAN.md](PLAN.md) for the full parity roadmap and what remains, and
+[INSTALLATION_INSTRUCTIONS.md](INSTALLATION_INSTRUCTIONS.md) for a complete
+production installation, TLS, first-super-user, user/group, protection, and
+reverse-proxy setup guide.
 
 ## The wire protocol
 
@@ -140,6 +143,9 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 
 - The first connected user becomes the initial super user. Set
   `FORCECRAFT_SUPERUSER=<name>` before first start to choose explicitly.
+- Bind with `FORCECRAFT_BIND` (default `0.0.0.0`); behind a proxy use
+  `127.0.0.1`. Set `FORCECRAFT_ADVERTISE_ADDR=host:port` when the public
+  address differs from the backend address.
 - Administrative commands (`protect`, `triggers`, `configure`, depot/stream/
   server/repo specs, groups, `admin`, keys/properties, archive/restore) require
   super access.

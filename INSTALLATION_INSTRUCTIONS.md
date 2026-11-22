@@ -1,0 +1,616 @@
+# ForceCraft Installation & First-Run Guide
+
+This guide takes a clean Linux host to a ForceCraft server that is:
+
+- running under systemd with a dedicated service account,
+- protected by TLS,
+- administered by an explicit super user,
+- populated with real users/groups and an access-control table,
+- ready to sit behind a TCP/SNI reverse proxy for Internet access.
+
+> **Important:** the `p4` protocol is a custom binary TCP protocol, **not HTTP**.
+> A normal HTTP virtual-host reverse proxy will not work. Use a **Layer-4 TCP**
+> proxy (HAProxy `mode tcp`, nginx `stream { ... }`, or equivalent), either
+> passing TLS through or terminating TLS at the proxy.
+
+---
+
+## 1. Requirements
+
+| Component | Notes |
+|---|---|
+| Linux | x86_64. CI covers Rocky 8/9 and Ubuntu 24.04/26.04. |
+| Rust toolchain | Only when building from source (`cargo`, `rustc`). |
+| Official `p4` client | Needed on the admin workstation for every administrative command. |
+| OpenSSL | To create certificates or inspect them. |
+| Git | Required only for graph-depot repositories. |
+| DNS name | e.g. `p4.example.com`; must match the TLS certificate. |
+
+Build prerequisites on Debian/Ubuntu:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config perl git openssl curl ca-certificates
+```
+
+On Rocky/Alma/RHEL:
+
+```sh
+sudo dnf groupinstall -y "Development Tools"
+sudo dnf install -y perl git openssl curl ca-certificates
+```
+
+Install Rust if needed:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+```
+
+---
+
+## 2. Build and install the binary
+
+```sh
+git clone https://github.com/DonnieAlex/ForceCraft.git
+cd ForceCraft
+cargo build --release
+./target/release/forcecraft --help 2>/dev/null || true
+```
+
+Install the binary and create the service account/directories:
+
+```sh
+sudo install -m 0755 target/release/forcecraft /usr/local/bin/forcecraft
+
+sudo useradd --system \
+  --home-dir /var/lib/forcecraft \
+  --create-home \
+  --shell /usr/sbin/nologin \
+  forcecraft
+
+sudo install -d -m 0700 -o forcecraft -g forcecraft /var/lib/forcecraft
+sudo install -d -m 0700 -o root -g root /etc/forcecraft
+```
+
+ForceCraft writes its state to `FORCECRAFT_ROOT`:
+
+- `state.json` — metadata, users, protections, changes, file revisions
+- `archive/` — depot file content
+- `checkpoint.N`, `journal` — admin snapshots
+
+The server enforces `0700` on the state root and `0600` on state/archive files.
+
+---
+
+## 3. TLS certificates
+
+Use a certificate whose **CN/SAN matches the public hostname**, for example
+`p4.example.com`. A CA-signed certificate is recommended.
+
+### Option A — CA-signed certificate
+
+Install the certificate chain and key:
+
+```sh
+sudo install -m 0644 fullchain.pem /etc/forcecraft/fullchain.pem
+sudo install -m 0640 -g forcecraft privkey.pem /etc/forcecraft/privkey.pem
+```
+
+### Option B — self-signed certificate (testing only)
+
+```sh
+sudo openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 365 \
+  -keyout /etc/forcecraft/privkey.pem \
+  -out /etc/forcecraft/fullchain.pem \
+  -subj "/CN=p4.example.com" \
+  -addext "subjectAltName=DNS:p4.example.com"
+
+sudo chmod 0644 /etc/forcecraft/fullchain.pem
+sudo chmod 0640 /etc/forcecraft/privkey.pem
+sudo chgrp forcecraft /etc/forcecraft/privkey.pem
+```
+
+ForceCraft serves **TLS 1.2**, which is the interoperable mode for current
+`p4` clients.
+
+---
+
+## 4. Server environment file
+
+Create `/etc/forcecraft/forcecraft.env`:
+
+```sh
+sudo install -m 0600 /dev/null /etc/forcecraft/forcecraft.env
+sudoedit /etc/forcecraft/forcecraft.env
+```
+
+### 4a. ForceCraft terminates TLS (direct or TCP-passthrough proxy)
+
+```ini
+FORCECRAFT_PORT=1666
+FORCECRAFT_BIND=127.0.0.1
+FORCECRAFT_ROOT=/var/lib/forcecraft
+FORCECRAFT_SUPERUSER=admin
+
+FORCECRAFT_SSL_CERT=/etc/forcecraft/fullchain.pem
+FORCECRAFT_SSL_KEY=/etc/forcecraft/privkey.pem
+```
+
+With `FORCECRAFT_BIND=127.0.0.1`, only the local reverse proxy can reach the
+server. Use `0.0.0.0` or a specific interface IP only when exposing ForceCraft
+directly.
+
+### 4b. The reverse proxy terminates TLS
+
+Run ForceCraft as plain TCP on loopback, and advertise the public address:
+
+```ini
+FORCECRAFT_PORT=1666
+FORCECRAFT_BIND=127.0.0.1
+FORCECRAFT_ROOT=/var/lib/forcecraft
+FORCECRAFT_SUPERUSER=admin
+FORCECRAFT_ADVERTISE_ADDR=p4.example.com:1666
+
+# No FORCECRAFT_SSL_* variables in this mode.
+```
+
+`FORCECRAFT_ADVERTISE_ADDR` is the address ForceCraft reports in login/ticket
+and `p4 info` responses; it must match what clients use (`P4PORT` without the
+`ssl:` prefix).
+
+### 4c. Replication (optional)
+
+Set the same strong secret on every peer. Internal state endpoints are
+disabled when this is unset.
+
+```ini
+FORCECRAFT_REPL_SECRET=replace-with-a-long-random-secret
+
+# Replica that pulls from a TLS master:
+# FORCECRAFT_MASTER=ssl:p4-master.example.com:1666
+# FORCECRAFT_SSL_CA=/etc/forcecraft/master-ca.pem
+#
+# Server that pushes to a TLS edge:
+# FORCECRAFT_EDGE=ssl:p4-edge.example.com:1666
+# FORCECRAFT_SSL_CA=/etc/forcecraft/edge-ca.pem
+```
+
+Replication is plaintext unless the peer address begins with `ssl:`; use
+`ssl:` plus `FORCECRAFT_SSL_CA` on production links.
+
+---
+
+## 5. systemd service
+
+Create `/etc/systemd/system/forcecraft.service`:
+
+```ini
+[Unit]
+Description=ForceCraft version-control server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=forcecraft
+Group=forcecraft
+EnvironmentFile=/etc/forcecraft/forcecraft.env
+ExecStart=/usr/local/bin/forcecraft
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+# Hardening. ForceCraft needs write access only to its state root.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/forcecraft
+
+[Install]
+WantedBy=multi-user.target
+```
+
+> If you use server-side triggers, they run as `forcecraft` and may need access
+> to additional paths or programs. Adjust `ProtectSystem`/`ReadWritePaths` for
+> those trusted triggers only.
+
+Enable and start:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now forcecraft
+sudo systemctl status forcecraft --no-pager
+sudo journalctl -u forcecraft -n 100 --no-pager
+```
+
+Look for:
+
+```text
+forcecraft: listening on 127.0.0.1:1666 (root /var/lib/forcecraft, TLS)
+```
+
+or, in proxy-terminates-TLS mode, without `, TLS`.
+
+---
+
+## 6. First super user
+
+Before the first client connects, make sure `FORCECRAFT_SUPERUSER=admin` is in
+the environment file. The first user that connects becomes the initial super
+user if this is unset.
+
+The examples below assume direct TLS on `p4.example.com:1666`. For a local
+bootstrap before DNS/proxy is ready, temporarily use `localhost:1666`.
+
+### 6a. Establish TLS trust
+
+```sh
+p4 -p ssl:p4.example.com:1666 trust -y
+p4 -p ssl:p4.example.com:1666 trust -l
+```
+
+For a self-signed certificate, inspect the fingerprint shown by the first
+command before accepting it.
+
+### 6b. Register and verify the super user
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin info
+
+p4 -p ssl:p4.example.com:1666 -u admin protect -o
+```
+
+The protections table should contain a `super user admin * //...` rule. If it
+does not, stop and check `FORCECRAFT_SUPERUSER` and the service environment.
+
+### 6c. Set the super-user password
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin passwd
+```
+
+Use a strong, unique password. The client prompts twice without echo.
+
+Then log in to obtain a ticket:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin login
+p4 -p ssl:p4.example.com:1666 -u admin login -s
+```
+
+`login -s` should report a ticket expiry.
+
+---
+
+## 7. Create users
+
+Create users while the super user has an active ticket:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin user -i <<'EOF'
+User:	alice
+Email:	alice@example.com
+FullName:	Alice Anderson
+EOF
+```
+
+ForceCraft stores the user spec without a password. Set passwords centrally as
+the super user:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin passwd alice
+p4 -p ssl:p4.example.com:1666 -u admin passwd bob
+```
+
+Alternatively each user can set their own password before `security` is raised:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u alice passwd
+```
+
+> Set every user's password **before** increasing `security` above 0.
+> Otherwise a user without a password cannot log in and cannot set one.
+
+Verify:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin users
+```
+
+---
+
+## 8. Create groups (optional but recommended)
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin group -i <<'EOF'
+Group:	developers
+Description:
+	Development team
+Owners:
+	admin
+Users:
+	alice
+	bob
+EOF
+```
+
+Nested groups are supported through `Subgroups:` in the group spec.
+
+---
+
+## 9. Configure protections
+
+ForceCraft evaluates protection rules in file order; the **last matching rule
+wins**. A practical table is:
+
+```text
+Protections:
+	read user * * //...
+	write user developers * //depot/...
+	super user admin * //...
+```
+
+Apply it:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin protect -i <<'EOF'
+Protections:
+	read user * * //...
+	write user developers * //depot/...
+	super user admin * //...
+EOF
+```
+
+Check it:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin protects
+```
+
+Notes:
+
+- `super` is required for administrative commands (`protect`, `triggers`,
+  `configure`, depots, streams, servers, repos, groups, admin, archive/restore,
+  keys/properties).
+- Put broad `read`/`write` rules first and the `super` rule last.
+- Restrict depot subtrees with paths such as `//depot/team-a/...`.
+- A host-specific super rule is only effective from that reported client host;
+  avoid relying on host restrictions as a security boundary.
+
+---
+
+## 10. Raise authentication requirements
+
+once every user has a password and protections are in place:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin configure set security=2
+```
+
+`security=2..4` make ForceCraft challenge every command for a valid ticket.
+Confirm the super user still works:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u admin files //...
+p4 -p ssl:p4.example.com:1666 -u admin login -s
+```
+
+Then verify a normal user:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u alice login
+p4 -p ssl:p4.example.com:1666 -u alice files //...
+```
+
+Logout/remove a ticket with:
+
+```sh
+p4 -p ssl:p4.example.com:1666 -u alice logout
+```
+
+---
+
+## 11. Reverse proxy configuration
+
+Only the proxy needs a public listener. ForceCraft should stay on
+`127.0.0.1:1666`.
+
+### 11a. TLS passthrough (recommended)
+
+ForceCraft terminates TLS using its certificate. The proxy forwards raw TCP.
+
+HAProxy example:
+
+```haproxy
+frontend p4_front
+    bind *:1666
+    mode tcp
+    default_backend p4_back
+
+backend p4_back
+    mode tcp
+    server forcecraft 127.0.0.1:1666 check
+```
+
+nginx `stream` example:
+
+```nginx
+stream {
+    upstream forcecraft {
+        server 127.0.0.1:1666;
+    }
+
+    server {
+        listen 1666;
+        proxy_pass forcecraft;
+        proxy_timeout 1h;
+    }
+}
+```
+
+In this mode, keep the `FORCECRAFT_SSL_*` variables enabled and do **not** set
+`FORCECRAFT_ADVERTISE_ADDR` unless the backend address differs from the public
+name.
+
+### 11b. Proxy terminates TLS
+
+ForceCraft runs plain TCP on loopback. The proxy serves the certificate.
+
+nginx `stream` example:
+
+```nginx
+stream {
+    upstream forcecraft_plain {
+        server 127.0.0.1:1666;
+    }
+
+    server {
+        listen 1666 ssl;
+        ssl_certificate     /etc/nginx/tls/p4.example.com/fullchain.pem;
+        ssl_certificate_key /etc/nginx/tls/p4.example.com/privkey.pem;
+        ssl_protocols       TLSv1.2;
+        proxy_pass forcecraft_plain;
+        proxy_timeout 1h;
+    }
+}
+```
+
+Then:
+
+- omit `FORCECRAFT_SSL_CERT` / `FORCECRAFT_SSL_KEY` from the service env,
+- set `FORCECRAFT_ADVERTISE_ADDR=p4.example.com:1666`,
+- restart ForceCraft and the proxy.
+
+### 11c. Firewall and DNS
+
+- Publish `p4.example.com` to the proxy.
+- Allow TCP `1666` only on the proxy.
+- Keep the backend port closed externally (loopback binding does this).
+- On SELinux hosts, permit nginx to connect locally if needed, e.g.
+  `setsebool -P httpd_can_network_connect 1`.
+
+---
+
+## 12. Client setup and final verification
+
+On the admin workstation:
+
+```sh
+export P4PORT=ssl:p4.example.com:1666
+
+p4 trust -y
+p4 -u admin login
+p4 -u admin info
+p4 -u admin login -s
+p4 -u admin protect -o
+p4 -u admin files //...
+```
+
+Expected:
+
+- `p4 info` shows the public server address.
+- `p4 login -s` shows a ticket.
+- `p4 protect -o` shows the expected table.
+- `p4 files //...` succeeds inside the ACL.
+
+Server-side checks:
+
+```sh
+sudo systemctl status forcecraft --no-pager
+sudo journalctl -u forcecraft -n 50 --no-pager
+sudo stat -c '%a %U:%G %n' /var/lib/forcecraft /var/lib/forcecraft/state.json
+sudo find /var/lib/forcecraft/archive -type f -printf '%m %u:%g %p\n' | head
+```
+
+Expected permissions:
+
+```text
+700 forcecraft:forcecraft /var/lib/forcecraft
+600 forcecraft:forcecraft /var/lib/forcecraft/state.json
+600 forcecraft:forcecraft .../archive/...
+```
+
+Create a checkpoint:
+
+```sh
+p4 -u admin admin checkpoint
+sudo ls -l /var/lib/forcecraft/checkpoint.*
+```
+
+---
+
+## 13. Backups
+
+With the service running:
+
+```sh
+p4 -u admin admin checkpoint
+```
+
+With the service stopped (for a cold copy):
+
+```sh
+sudo systemctl stop forcecraft
+sudo tar -C /var/lib -czf /root/forcecraft-$(date +%F).tar.gz forcecraft
+sudo systemctl start forcecraft
+```
+
+Protect backups like the live state: they contain file content, password
+hashes, and tickets.
+
+Restore while the service is stopped, then start it and verify with `p4 info`,
+`p4 files`, and `p4 login -s`.
+
+---
+
+## 14. Replication (optional)
+
+On all peers, set the same strong `FORCECRAFT_REPL_SECRET`, then:
+
+- replica: `FORCECRAFT_MASTER=ssl:master.example.com:1666` and
+  `FORCECRAFT_SSL_CA=/etc/forcecraft/master-ca.pem`
+- edge/master: `FORCECRAFT_EDGE=ssl:edge.example.com:1666` and
+  `FORCECRAFT_SSL_CA=/etc/forcecraft/edge-ca.pem`
+
+Run:
+
+```sh
+p4 -u admin pull    # on the replica
+p4 -u admin push    # on the server that pushes to its edge
+```
+
+`FORCECRAFT_REPL_SECRET` is mandatory; without it the internal state endpoints
+are disabled.
+
+---
+
+## 15. Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| `Connect to server failed` | Service running? Correct bind address/port? Firewall/proxy? |
+| TLS handshake or fingerprint failure | Certificate CN/SAN, TLS 1.2 support, `p4 trust -l`, `P4TRUST` file. |
+| `Password must be set before access can be granted` | Set the user's password before raising `security`. |
+| `You don't have permission for this operation` | User is not super, or protections table denies it. |
+| `Your session has expired, please login again` | Ticket missing/removed; run `p4 login`. |
+| `Partner exited unexpectedly` | Read `journalctl -u forcecraft`; usually TLS/trust or a protocol error. |
+| Proxy connects but client fails | The proxy must be L4 TCP, not HTTP; TLS passthrough/termination must match env settings. |
+| `p4 info` shows wrong server address | Set `FORCECRAFT_ADVERTISE_ADDR` to the public `host:port`. |
+
+---
+
+## 16. Security checklist before exposure
+
+- [ ] `FORCECRAFT_SUPERUSER` set explicitly before first start.
+- [ ] TLS certificate valid for the public hostname; key mode `0600`/`0640`.
+- [ ] ForceCraft bound to `127.0.0.1` behind a proxy, or firewalled.
+- [ ] Proxy is L4 TCP, not HTTP.
+- [ ] Super-user password set; all users have passwords.
+- [ ] `security=2` (or higher) enabled.
+- [ ] Protections table reviewed with a final `super` rule.
+- [ ] `state.json`/archive permissions are `0600`; root is `0700`.
+- [ ] `FORCECRAFT_REPL_SECRET` set if replication is used.
+- [ ] Backups configured and tested.
+- [ ] `p4 admin checkpoint` succeeds as the super user.

@@ -698,6 +698,18 @@ fn validate_ticket_response(
     }
 }
 
+/// Public address advertised to clients (for reverse-proxy deployments).
+fn advertised_addr(local: &Option<std::net::SocketAddr>) -> String {
+    if let Ok(v) = std::env::var("FORCECRAFT_ADVERTISE_ADDR") {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    local
+        .map(|l| l.to_string())
+        .unwrap_or_else(|| "127.0.0.1:1666".to_string())
+}
+
 /// Load a rustls server configuration from PEM cert/key files.
 fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfig>>> {
     let cert_env = std::env::var("FORCECRAFT_SSL_CERT").ok().filter(|v| !v.is_empty());
@@ -753,10 +765,12 @@ fn main() -> std::io::Result<()> {
     let port = std::env::var("FORCECRAFT_PORT").unwrap_or_else(|_| "1666".to_string());
     let root = std::env::var("FORCECRAFT_ROOT").unwrap_or_else(|_| "/tmp/forcecraft-root".to_string());
 
-    let listener = TcpListener::bind(("0.0.0.0", port.parse::<u16>().unwrap_or(1666)))?;
+    let bind_addr = std::env::var("FORCECRAFT_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let listener = TcpListener::bind((bind_addr.as_str(), port.parse::<u16>().unwrap_or(1666)))?;
     let tls_config = load_tls_config(&root)?;
     eprintln!(
-        "forcecraft: listening on port {} (root {}{})",
+        "forcecraft: listening on {}:{} (root {}{})",
+        bind_addr,
         port,
         root,
         if tls_config.is_some() { ", TLS" } else { "" }
@@ -1041,6 +1055,7 @@ fn handle_client<S: ClientIo + Send>(
     let mut clean_mode = false;
     let mut clean_preview = false;
     let mut passwd_first: Option<String> = None;
+    let mut passwd_target: Option<String> = None;
 
     // Client identity, gathered from the protocol handshake and command frames.
     let mut host = String::new();
@@ -1213,9 +1228,7 @@ fn handle_client<S: ClientIo + Send>(
             }
             deferred.push(msg);
             challenge_sent = true;
-            let server_addr = local
-                .map(|l| l.to_string())
-                .unwrap_or_else(|| "127.0.0.1:1666".to_string());
+            let server_addr = advertised_addr(&local);
             let token = TICKET_CHALLENGE.to_string();
             let mut ck = Message::new();
             ck.put("serverAddress", server_addr.as_str())
@@ -1556,7 +1569,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     let requested = msg.get_str("user").unwrap_or_default().to_string();
-                    if !requested.is_empty() && requested != name {
+                    if name == user && !requested.is_empty() && requested != name {
                         send_message_line(
                             &mut stream,
                             "822155348",
@@ -6595,11 +6608,17 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-passwd" => {
-                send_prompt(&mut stream, &mut fseq, "268443531", "Enter new password: ", "56", None, &user, "dm-Passwd")?;
+                let target = last_nonflag_arg(&msg).unwrap_or_else(|| user.clone());
+                if target != user && !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
+                passwd_target = Some(target.clone());
+                send_prompt(&mut stream, &mut fseq, "268443531", "Enter new password: ", "56", None, &target, "dm-Passwd")?;
             }
 
             "dm-Passwd" => {
                 let data = msg.get_str("data").unwrap_or_default().to_string();
+                let target = passwd_target.clone().unwrap_or_else(|| user.clone());
                 if passwd_first.is_none() {
                     if data.len() < 8 {
                         send_message_line(&mut stream, "822353439", "Password should be at least %size% characters in length.", &[("size", "8")])?;
@@ -6607,20 +6626,21 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     passwd_first = Some(data.clone());
-                    send_prompt(&mut stream, &mut fseq, "268443532", "Re-enter new password: ", "48", Some(&data), &user, "dm-Passwd")?;
+                    send_prompt(&mut stream, &mut fseq, "268443532", "Re-enter new password: ", "48", Some(&data), &target, "dm-Passwd")?;
                 } else {
                     let first = passwd_first.take().unwrap();
                     if data == first {
                         {
                             let mut st = state.lock().unwrap();
-                            st.passwords.insert(user.clone(), data);
-                            st.tickets.remove(&user);
-                            st.ticket_checks.remove(&user);
+                            st.passwords.insert(target.clone(), data);
+                            st.tickets.remove(&target);
+                            st.ticket_checks.remove(&target);
                         }
                         send_message_line(&mut stream, "268442745", "Password updated.", &[])?;
                     } else {
                         send_message_line(&mut stream, "822220069", "Passwords don't match.", &[])?;
                     }
+                    passwd_target = None;
                     send_release(&mut stream)?;
                 }
             }
@@ -6718,9 +6738,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-logout" => {
-                let server_addr = local
-                    .map(|l| l.to_string())
-                    .unwrap_or_else(|| "127.0.0.1:1666".to_string());
+                let server_addr = advertised_addr(&local);
                 let mut sp = Message::new();
                 sp.put("serverAddress", server_addr.as_str())
                     .put("data", "")
@@ -7513,7 +7531,7 @@ fn send_info(
     let client_ip = peer
         .map(|p| p.ip().to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    let server_str = local.map(|l| l.to_string()).unwrap_or_else(|| "127.0.0.1:1666".to_string());
+    let server_str = advertised_addr(local);
 
     let (date, _) = utc_now();
     let uptime = format_uptime(started.elapsed().as_secs());
