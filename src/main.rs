@@ -3845,7 +3845,12 @@ fn send_fstat(
         return send_release(stream);
     }
     let files = { state.lock().unwrap().files.clone() };
-    for (depot_path, rec) in &files {
+    let mut selected: Vec<(String, FileRecord)> = files
+        .into_iter()
+        .filter(|(depot, _)| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
+        .collect();
+    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    for (depot_path, rec) in &selected {
         let mut m = Message::new();
         m.put("depotFile", depot_path.as_str())
             .put("clientFile", rec.client_file.as_str())
@@ -4193,35 +4198,42 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
 
 fn send_filelog(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str) -> std::io::Result<()> {
     let files = { state.lock().unwrap().files.clone() };
-    let Some(rec) = files.get(pattern).cloned() else {
+    let changes = { state.lock().unwrap().changes.clone() };
+    let mut selected: Vec<(String, FileRecord)> = files
+        .into_iter()
+        .filter(|(depot, _)| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
+        .collect();
+    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    if selected.is_empty() {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
-    };
-    send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", pattern)])?;
-    let changes = { state.lock().unwrap().changes.clone() };
-    for rev in rec.revisions.iter().rev() {
-        let depot_rev = format!("#{}", rev.rev);
-        let change = format!("change {}", rev.change);
-        let date = fmt_date(rev.time);
-        let (cu, cc, cdesc) = match changes.get(&rev.change) {
-            Some(c) => (c.user.clone(), c.client.clone(), format!(" '{}'", c.description)),
-            None => (String::new(), String::new(), String::new()),
-        };
-        send_message_line(
-            stream,
-            "402725097",
-            "%depotRev% %change% %action% on %date% by %user%@%client% (%type%)%description%",
-            &[
-                ("depotRev", &depot_rev),
-                ("change", &change),
-                ("action", &rev.action),
-                ("date", &date),
-                ("user", &cu),
-                ("client", &cc),
-                ("type", "text"),
-                ("description", &cdesc),
-            ],
-        )?;
+    }
+    for (depot, rec) in selected {
+        send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", &depot)])?;
+        for rev in rec.revisions.iter().rev() {
+            let depot_rev = format!("#{}", rev.rev);
+            let change = format!("change {}", rev.change);
+            let date = fmt_date(rev.time);
+            let (cu, cc, cdesc) = match changes.get(&rev.change) {
+                Some(c) => (c.user.clone(), c.client.clone(), format!(" '{}'", c.description)),
+                None => (String::new(), String::new(), String::new()),
+            };
+            send_message_line(
+                stream,
+                "402725097",
+                "%depotRev% %change% %action% on %date% by %user%@%client% (%type%)%description%",
+                &[
+                    ("depotRev", &depot_rev),
+                    ("change", &change),
+                    ("action", &rev.action),
+                    ("date", &date),
+                    ("user", &cu),
+                    ("client", &cc),
+                    ("type", "text"),
+                    ("description", &cdesc),
+                ],
+            )?;
+        }
     }
     send_release(stream)
 }
