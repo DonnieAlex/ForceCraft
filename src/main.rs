@@ -162,6 +162,63 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-change" => send_change_spec(&mut stream, &client, &user)?,
 
+            "user-sync" => {
+                let files = { state.lock().unwrap().files.clone() };
+                let mut list: Vec<(&String, &FileRecord)> = files.iter().collect();
+                list.sort_by_key(|(k, _)| k.as_str());
+                for (depot, rec) in list {
+                    let rev = format!("#{}", rec.head_rev);
+                    send_message_line(
+                        &mut stream,
+                        "318773594",
+                        "%depotFile%%depotRev% - refreshing %localPath%",
+                        &[("depotFile", depot), ("depotRev", &rev), ("localPath", &rec.client_file)],
+                    )?;
+                    let digest = md5_hex(&rec.content);
+                    let size = rec.content.len().to_string();
+                    let mut of = Message::new();
+                    of.put("path", rec.client_file.as_str())
+                        .put("perms", "ro")
+                        .put("type", "000")
+                        .put("serverSize", size.as_str())
+                        .put("digest", digest.as_str())
+                        .put("handle", "sync")
+                        .put("func", "client-OpenFile");
+                    send(&mut stream, &of)?;
+                    let mut wf = Message::new();
+                    wf.put("data", rec.content.clone())
+                        .put("handle", "sync")
+                        .put("func", "client-WriteFile");
+                    send(&mut stream, &wf)?;
+                    let mut cf = Message::new();
+                    cf.put("data", "")
+                        .put("commit", "")
+                        .put("handle", "sync")
+                        .put("func", "client-CloseFile");
+                    send(&mut stream, &cf)?;
+                    let token = new_token();
+                    let mut have = Vec::new();
+                    have.extend_from_slice(format!("//{}/{}", client, basename(&rec.client_file)).as_bytes());
+                    have.push(0);
+                    have.extend_from_slice(depot.as_bytes());
+                    have.push(0);
+                    have.extend_from_slice(&[0u8; 12]);
+                    let mut ack = Message::new();
+                    ack.put("haveRec", have)
+                        .put("action", "add")
+                        .put("func2ext", "haveRec,action")
+                        .put("func2", token.as_str())
+                        .put("confirm", "dm-TookFile")
+                        .put("handle", "sync")
+                        .put("func", "client-Ack");
+                    send(&mut stream, &ack)?;
+                }
+                fseq += 1;
+                let mut fl = Message::new();
+                fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                send(&mut stream, &fl)?;
+            }
+
             "user-add" => {
                 let arg = first_arg(&msg);
                 let depot = format!("//depot/{}", basename(&arg));
@@ -369,6 +426,10 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "dm-AbortCommand" => {
                 submit = None;
+                send_release(&mut stream)?;
+            }
+
+            "dm-TookFile" => {
                 send_release(&mut stream)?;
             }
 
