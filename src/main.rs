@@ -970,6 +970,21 @@ fn handle_client(
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let has_repos = {
+                        let st = state.lock().unwrap();
+                        let prefix = format!("//{}/", name);
+                        st.repos.keys().any(|r| r.starts_with(&prefix))
+                    };
+                    if has_repos {
+                        send_message_line(
+                            &mut stream,
+                            "839204982",
+                            "Depot %depot% isn't empty of repos. One or more repos are still present in the depot directory. Display the existing repos with p4 repos -e //%depot%/.... Delete those repos using p4 repo -d, then retry the depot deletion.",
+                            &[("depot", &name)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     let has_streams = {
                         let st = state.lock().unwrap();
                         let prefix = format!("//{}/", name);
@@ -4822,7 +4837,12 @@ fn handle_client(
             }
 
             "user-repos" => {
+                let filter = flag_value(&msg.args(), "-e");
                 let mut repos: Vec<RepoRecord> = { state.lock().unwrap().repos.values().cloned().collect() };
+                if let Some(pat) = &filter {
+                    let base = pat.trim_end_matches('.').trim_end_matches('/');
+                    repos.retain(|r| r.name.starts_with(base));
+                }
                 repos.sort_by(|a, b| a.name.cmp(&b.name));
                 for r in repos {
                     let desc = if r.description.is_empty() {
