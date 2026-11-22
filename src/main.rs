@@ -943,6 +943,18 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     let mut fl = Message::new();
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
+                } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let name = last_nonflag_arg(&msg).unwrap_or_default();
+                    let mut st = state.lock().unwrap();
+                    let existed = st.jobs.remove(&name).is_some();
+                    st.fixes.remove(&name);
+                    drop(st);
+                    if existed {
+                        send_message_line(&mut stream, "285219084", "Job %job% deleted.", &[("job", &name)])?;
+                    } else {
+                        send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &name)])?;
+                    }
+                    send_release(&mut stream)?;
                 } else {
                     let name = last_nonflag_arg(&msg);
                     let existing = name.as_ref().and_then(|n| state.lock().unwrap().jobs.get(n).cloned());
@@ -2560,6 +2572,36 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let args = msg.args();
                 let job = last_nonflag_arg(&msg).unwrap_or_default();
                 let change_num = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
+                if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let change = change_num.unwrap_or(0);
+                    let removed = {
+                        let mut st = state.lock().unwrap();
+                        match st.fixes.get_mut(&job) {
+                            Some(list) => {
+                                let before = list.len();
+                                list.retain(|f| f.change != change);
+                                let removed = list.len() != before;
+                                if list.is_empty() {
+                                    st.fixes.remove(&job);
+                                }
+                                removed
+                            }
+                            None => false,
+                        }
+                    };
+                    if removed {
+                        send_message_line(
+                            &mut stream,
+                            "301996270",
+                            "Deleted fix %job% by %change%.",
+                            &[("job", &job), ("change", &format!("change {}", change))],
+                        )?;
+                    } else {
+                        send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &job)])?;
+                    }
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let job_exists = { state.lock().unwrap().jobs.contains_key(&job) };
                 if !job_exists {
                     send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &job)])?;
@@ -3876,6 +3918,7 @@ fn send_changes(
     let mut client_filter: Option<String> = None;
     let mut user_filter: Option<String> = None;
     let mut max = usize::MAX;
+    let long = msg.args().iter().any(|a| *a == b"-l".as_slice());
     let args = msg.args();
     let mut i = 0;
     while i < args.len() {
@@ -3922,7 +3965,15 @@ fn send_changes(
 
     for c in list {
         let change = format!("Change {}", c.number);
-        let desc = if c.description.is_empty() {
+        let desc = if long {
+            let body = c
+                .description
+                .lines()
+                .map(|l| format!("\t{}", l))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("\n\n{}\n", body)
+        } else if c.description.is_empty() {
             String::new()
         } else {
             format!(" '{}'", c.description)

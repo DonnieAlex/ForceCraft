@@ -23,12 +23,12 @@ below are implemented and verified against the official `p4` client.
 
 - [x] `p4 info`, `p4 depots`, `p4 depot -o` / `-i` / `-d`
 - [x] `p4 files`, `p4 fstat`, `p4 filelog`, `p4 annotate`, `p4 print`, `p4 diff`, `p4 diff2`
-- [x] `p4 changes` (submitted/pending/shelved), `p4 change -o` / `-i` / `-d`, `p4 describe`
+- [x] `p4 changes` (submitted/pending/shelved, `-l`/`-m`/`-c`/`-u`), `p4 change -o` / `-i` / `-d`, `p4 describe`
 - [x] `p4 opened`, `p4 have`, `p4 where`
 - [x] `p4 users`, `p4 user -o` / `-i` / `-d`, `p4 groups`, `p4 group -o` / `-i` / `-d`
 - [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes`
 - [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync`, `p4 tag`
-- [x] `p4 jobs`, `p4 job -o` / `-i`, `p4 fix`, `p4 fixes`, `p4 protects`, `p4 protect`
+- [x] `p4 jobs`, `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`, `p4 protects`, `p4 protect`
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
 - [x] `p4 protect -o` / `-i`, `p4 protects`, `p4 configure show` / `set` / `unset`
 - [x] `p4 typemap`, `p4 triggers`, `p4 spec`
