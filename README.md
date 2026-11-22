@@ -26,7 +26,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 changes` (submitted/pending/shelved, `-l`/`-m`/`-c`/`-u`), `p4 change -o` / `-i` / `-d`, `p4 describe`
 - [x] `p4 opened`, `p4 have`, `p4 where`
 - [x] `p4 users`, `p4 user -o` / `-i` / `-d`, `p4 groups`, `p4 group -o` / `-i` / `-d`
-- [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes`
+- [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes` (`-s`), `p4 cstat`
 - [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync`, `p4 tag`
 - [x] `p4 jobs`, `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`, `p4 protects`, `p4 protect`
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`

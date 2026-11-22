@@ -552,6 +552,26 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_fstat(&mut stream, state, &client, &pattern)?;
             }
 
+            "user-cstat" => {
+                let mut changes: Vec<u32> = {
+                    let st = state.lock().unwrap();
+                    st.changes
+                        .iter()
+                        .filter(|(_, c)| c.status.is_empty() || c.status == "submitted")
+                        .map(|(n, _)| *n)
+                        .collect()
+                };
+                changes.sort();
+                for n in changes {
+                    let mut m = Message::new();
+                    m.put("change", n.to_string())
+                        .put("status", "have")
+                        .put("func", "client-FstatInfo");
+                    send(&mut stream, &m)?;
+                }
+                send_release(&mut stream)?;
+            }
+
             "user-changes" => send_changes(&mut stream, state, &msg)?,
 
             "user-users" => send_users(&mut stream, state)?,
@@ -657,7 +677,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
-            "user-sizes" => send_sizes(&mut stream, state)?,
+            "user-sizes" => send_sizes(&mut stream, state, &msg)?,
 
             "user-label" => {
                 let args = msg.args();
@@ -4643,24 +4663,58 @@ fn send_counter(
     send_release(stream)
 }
 
-fn send_sizes(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+fn send_sizes(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    msg: &Message,
+) -> std::io::Result<()> {
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let summary = args.iter().any(|a| a == "-s");
+    let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     let files = { state.lock().unwrap().files.clone() };
-    let mut list: Vec<(&String, &FileRecord)> = files.iter().collect();
-    list.sort_by_key(|(k, _)| k.as_str());
-    for (depot, rec) in list {
-        let rev = format!("#{}", rec.head_rev);
-        let size = rec.content.len().to_string();
+    let mut list: Vec<(String, FileRecord)> = files
+        .into_iter()
+        .filter(|(depot, _)| {
+            patterns.is_empty()
+                || patterns.iter().any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+        })
+        .collect();
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    if summary {
+        let count = list.len().to_string();
+        let total: usize = list.iter().map(|(_, r)| r.content.len()).sum();
+        let path = patterns.first().cloned().unwrap_or_default();
         send_message_line(
             stream,
-            "335550918",
-            "%depotFile%%depotRev% %fileSize% bytes [%blockCount% blocks]",
+            "335550910",
+            "%path% %fileCount% files %fileSize% bytes [%blockCount% blocks]",
             &[
-                ("depotFile", depot),
-                ("depotRev", &rev),
-                ("fileSize", &size),
+                ("path", &path),
+                ("fileCount", &count),
+                ("fileSize", &total.to_string()),
                 ("blockCount", ""),
             ],
         )?;
+    } else {
+        for (depot, rec) in list {
+            let rev = format!("#{}", rec.head_rev);
+            let size = rec.content.len().to_string();
+            send_message_line(
+                stream,
+                "335550918",
+                "%depotFile%%depotRev% %fileSize% bytes [%blockCount% blocks]",
+                &[
+                    ("depotFile", &depot),
+                    ("depotRev", &rev),
+                    ("fileSize", &size),
+                    ("blockCount", ""),
+                ],
+            )?;
+        }
     }
     send_release(stream)
 }
