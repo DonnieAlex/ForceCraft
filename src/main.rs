@@ -55,6 +55,18 @@ struct ChangeRecord {
     time: i64,
     description: String,
     files: Vec<String>,
+    #[serde(default)]
+    status: String, // "pending" | "shelved" | "submitted" (empty = submitted)
+    #[serde(default)]
+    shelved: Vec<ShelvedFile>,
+}
+
+/// A file version stored in a pending changelist's shelf.
+#[derive(Clone, Serialize, Deserialize)]
+struct ShelvedFile {
+    depot_file: String,
+    action: String,
+    content: Vec<u8>,
 }
 
 /// A file opened in a client workspace (pending, not yet submitted).
@@ -63,6 +75,8 @@ struct OpenedFile {
     depot_file: String,
     action: String,
     local_file: String,
+    #[serde(default)]
+    change: u32, // 0 = the "default" changelist
 }
 
 /// Shared server state, persisted to `root/state.json`.
@@ -91,6 +105,15 @@ struct Submit {
     final_fseq: Option<u32>,
     submitted: usize, // number of files the client has finished sending
     committed: bool,  // whether dm-CommitSubmit has already been applied
+}
+
+/// An in-progress `p4 shelve` transfer.
+struct ShelveState {
+    change: u32,
+    files: Vec<(String, String)>, // (depot path, local path)
+    current: Option<String>,
+    content: HashMap<String, Vec<u8>>,
+    submitted: usize,
 }
 
 fn main() -> std::io::Result<()> {
@@ -169,6 +192,12 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
     let local = stream.local_addr().ok();
     let mut fseq: u32 = 0;
     let mut submit: Option<Submit> = None;
+    let mut shelve: Option<ShelveState> = None;
+    let mut unshelve_pending: usize = 0;
+    let mut revert_pending: usize = 0;
+    let mut revert_waiting = false;
+    let mut revert_restored = 0usize;
+    let mut revert_targets: HashMap<String, (String, String)> = HashMap::new(); // local -> (depot, action)
     let mut passwd_first: Option<String> = None;
 
     // Client identity, gathered from the protocol handshake and command frames.
@@ -229,7 +258,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_fstat(&mut stream, state, &client, &pattern)?;
             }
 
-            "user-changes" => send_changes(&mut stream, state)?,
+            "user-changes" => send_changes(&mut stream, state, &msg)?,
 
             "user-users" => send_users(&mut stream, state)?,
 
@@ -346,7 +375,69 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_where(&mut stream, state, &client, &pattern)?;
             }
 
-            "user-change" => send_change_spec(&mut stream, &client, &user)?,
+            "user-change" => {
+                let args = msg.args();
+                let is_input = args.iter().any(|a| *a == b"-i".as_slice());
+                let is_delete = args.iter().any(|a| *a == b"-d".as_slice());
+                let num = change_number_arg(&args);
+                if is_delete {
+                    let n = num.unwrap_or(0);
+                    let mut st = state.lock().unwrap();
+                    let rec = st.changes.get(&n).cloned();
+                    match rec {
+                        Some(rec) if rec.status == "pending" || rec.status == "shelved" => {
+                            let count = st.opened.values().filter(|o| o.change == n).count();
+                            if count > 0 {
+                                drop(st);
+                                send_message_line(
+                                    &mut stream,
+                                    "301996234",
+                                    "%change% has %count% open file(s) associated with it and can't be deleted.",
+                                    &[("change", &format!("Change {}", n)), ("count", &count.to_string())],
+                                )?;
+                            } else {
+                                st.changes.remove(&n);
+                                drop(st);
+                                send_message_line(
+                                    &mut stream,
+                                    "301996235",
+                                    "%change% deleted.",
+                                    &[("change", &format!("Change {}", n))],
+                                )?;
+                            }
+                        }
+                        _ => {
+                            drop(st);
+                            send_message_line(
+                                &mut stream,
+                                "554768749",
+                                "[%argc% - no|No] such changelist.",
+                                &[("argc", &n.to_string())],
+                            )?;
+                        }
+                    }
+                    send_release(&mut stream)?;
+                } else if is_input {
+                    // Ask the client for the change spec; it replies via `dm-UpdateChangeSpec`.
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateChangeSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else {
+                    send_change_form(&mut stream, state, num, &client, &user)?;
+                }
+            }
 
             "user-sync" => {
                 let files = { state.lock().unwrap().files.clone() };
@@ -388,7 +479,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     have.push(0);
                     have.extend_from_slice(depot.as_bytes());
                     have.push(0);
-                    have.extend_from_slice(&[0u8; 12]);
+                    have.extend_from_slice(&rec.head_rev.to_le_bytes());
+                    have.extend_from_slice(&[0u8; 8]);
                     let mut ack = Message::new();
                     ack.put("haveRec", have)
                         .put("action", "add")
@@ -420,6 +512,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 depot_file: depot.clone(),
                                 action: "add".to_string(),
                                 local_file: local.clone(),
+                                change: 0,
                             },
                         );
                     }
@@ -463,6 +556,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             depot_file: depot.clone(),
                             action: action.to_string(),
                             local_file: local.clone(),
+                            change: 0,
                         },
                     );
                 }
@@ -496,34 +590,156 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-revert" => {
-                let arg = first_arg(&msg);
-                let local = format!("{}/{}", cwd, basename(&arg));
-                let depot = format!("//depot/{}", basename(&arg));
-                let action = {
-                    let st = state.lock().unwrap();
-                    st.opened.get(&local).map(|o| o.action.clone()).unwrap_or_else(|| "edit".to_string())
-                };
-                state.lock().unwrap().opened.remove(&local);
-                if action == "add" || action == "branch" || action == "delete" {
-                    // No prior revision: revert deletes the local file.
-                    send_message_line(
-                        &mut stream,
-                        "318773564",
-                        "%depotFile%%haveRev% - was %action%, deleted",
-                        &[("depotFile", &depot), ("haveRev", "#none"), ("action", &action)],
-                    )?;
-                    let mut df = Message::new();
-                    df.put("path", local.as_str()).put("func", "client-DeleteFile");
-                    send(&mut stream, &df)?;
+                let args = msg.args();
+                let revert_all = args.iter().any(|a| {
+                    let s = String::from_utf8_lossy(a);
+                    s == "-a" || s.contains("...")
+                }) || args.is_empty();
+                let mut targets: Vec<String> = if revert_all {
+                    state.lock().unwrap().opened.values().map(|o| o.local_file.clone()).collect()
                 } else {
-                    send_message_line(
-                        &mut stream,
-                        "318773565",
-                        "%depotFile%%haveRev% - was %action%, reverted",
-                        &[("depotFile", &depot), ("haveRev", "#1"), ("action", &action)],
-                    )?;
+                    args.iter()
+                        .map(|a| String::from_utf8_lossy(a).into_owned())
+                        .filter(|a| !a.starts_with('-'))
+                        .collect()
+                };
+                if targets.is_empty() && !revert_all {
+                    targets = state.lock().unwrap().opened.values().map(|o| o.local_file.clone()).collect();
                 }
-                send_release(&mut stream)?;
+                let mut touched = false;
+                for target in targets {
+                    let local = if target.starts_with('/') {
+                        target.clone()
+                    } else {
+                        format!("{}/{}", cwd, basename(&target))
+                    };
+                    let depot = {
+                        let st = state.lock().unwrap();
+                        st.opened
+                            .get(&local)
+                            .map(|o| o.depot_file.clone())
+                            .unwrap_or_else(|| format!("//depot/{}", basename(&target)))
+                    };
+                    let action = {
+                        let st = state.lock().unwrap();
+                        st.opened.get(&local).map(|o| o.action.clone()).unwrap_or_else(|| "edit".to_string())
+                    };
+                    state.lock().unwrap().opened.remove(&local);
+                    let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                    if action == "add" || action == "branch" {
+                        // No prior revision: revert deletes the local file.
+                        send_message_line(
+                            &mut stream,
+                            "318773564",
+                            "%depotFile%%haveRev% - was %action%, deleted",
+                            &[("depotFile", &depot), ("haveRev", "#none"), ("action", &action)],
+                        )?;
+                        let mut df = Message::new();
+                        df.put("path", local.as_str()).put("func", "client-DeleteFile");
+                        send(&mut stream, &df)?;
+                    } else {
+                        // Preflight: ask the client to release the file to us.
+                        if let Some(rec) = &rec {
+                            let token = new_token();
+                            let digest = md5_hex(&rec.content);
+                            let mut ck = Message::new();
+                            ck.put("func2", token.as_str())
+                                .put("path", local.as_str())
+                                .put("type", "000")
+                                .put("handle", "revert")
+                                .put("digest", digest.as_str())
+                                .put("confirm", "server-ReleaseFile")
+                                .put("func", "client-CheckFile");
+                            send(&mut stream, &ck)?;
+                            revert_targets.insert(local.clone(), (depot.clone(), action.clone()));
+                        }
+                    }
+                    touched = true;
+                }
+                if !revert_targets.is_empty() {
+                    revert_waiting = true;
+                    revert_restored = 0;
+                    revert_pending = revert_targets.len();
+                }
+                if touched {
+                    fseq += 1;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                }
+                if revert_pending == 0 {
+                    send_release(&mut stream)?;
+                }
+            }
+
+            "server-ReleaseFile" => {
+                let path = msg.get_str("path").unwrap_or_default().to_string();
+                let target = if let Some(t) = revert_targets.remove(&path) {
+                    Some(t)
+                } else {
+                    let base = basename(&path);
+                    let key = revert_targets
+                        .keys()
+                        .find(|k| basename(k) == base)
+                        .cloned();
+                    key.and_then(|k| revert_targets.remove(&k))
+                };
+                if let Some((depot, action)) = target {
+                    let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                    if let Some(rec) = rec {
+                        let status = msg.get_str("status").unwrap_or_default().to_string();
+                        let rev = rec.head_rev;
+                        send_message_line(
+                            &mut stream,
+                            "318773565",
+                            "%depotFile%%haveRev% - was %action%, reverted",
+                            &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("action", &action)],
+                        )?;
+                        if status != "same" {
+                            let digest = md5_hex(&rec.content);
+                            let size = rec.content.len().to_string();
+                            let mut of = Message::new();
+                            of.put("path", path.as_str())
+                                .put("perms", "ro")
+                                .put("type", "000")
+                                .put("serverSize", size.as_str())
+                                .put("digest", digest.as_str())
+                                .put("handle", "revert")
+                                .put("func", "client-OpenFile");
+                            send(&mut stream, &of)?;
+                            let mut wf = Message::new();
+                            wf.put("data", rec.content.clone())
+                                .put("handle", "revert")
+                                .put("func", "client-WriteFile");
+                            send(&mut stream, &wf)?;
+                            let mut cf = Message::new();
+                            cf.put("data", "")
+                                .put("commit", "")
+                                .put("handle", "revert")
+                                .put("func", "client-CloseFile");
+                            send(&mut stream, &cf)?;
+                        }
+                        let mut chmod = Message::new();
+                        chmod.put("path", path.as_str())
+                            .put("perms", "ro")
+                            .put("type", "000")
+                            .put("func", "client-ChmodFile");
+                        send(&mut stream, &chmod)?;
+                        let token = new_token();
+                        let mut ack = Message::new();
+                        ack.put("func2", token.as_str())
+                            .put("handle", "revert")
+                            .put("confirm", "dm-ReleaseFile")
+                            .put("func", "client-Ack");
+                        send(&mut stream, &ack)?;
+                        revert_restored += 1;
+                        state.lock().unwrap().have.insert(depot.clone(), path.clone());
+                    }
+                    fseq += 1;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                }
             }
 
             "user-resolve" => {
@@ -545,6 +761,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             depot_file: to.clone(),
                             action: "branch".to_string(),
                             local_file: local,
+                            change: 0,
                         },
                     );
                 }
@@ -579,22 +796,212 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-shelve" => {
-                send_message_line(&mut stream, "805379471", "Usage: %'shelve [ -a option -p ] [ -i [ -f | -r ] | [ -a option -p ] -r -c changelist | -c changelist [ -d ] [ -f ] [ -As | [ -Af ] [ file ... ] ] ] [ -As | [ -Af ] [ files ] ]'%", &[])?;
-                send_release(&mut stream)?;
+                let args = msg.args();
+                let change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
+                let delete = args.iter().any(|a| *a == b"-d".as_slice());
+                let Some(n) = change else {
+                    send_message_line(&mut stream, "805379471", "Usage: %'shelve [ -a option -p ] [ -i [ -f | -r ] | [ -a option -p ] -r -c changelist | -c changelist [ -d ] [ -f ] [ -As | [ -Af ] [ file ... ] ] ] [ -As | [ -Af ] [ files ] ]'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                if delete {
+                    let mut st = state.lock().unwrap();
+                    let removed = if let Some(rec) = st.changes.get_mut(&n) {
+                        let had = !rec.shelved.is_empty();
+                        rec.shelved.clear();
+                        if rec.status == "shelved" {
+                            rec.status = "pending".to_string();
+                        }
+                        had
+                    } else {
+                        false
+                    };
+                    drop(st);
+                    if removed {
+                        send_message_line(
+                            &mut stream,
+                            "285220253",
+                            "%change% shelved files deleted.",
+                            &[("change", &format!("Change {}", n))],
+                        )?;
+                    } else {
+                        send_message_line(
+                            &mut stream,
+                            "285220254",
+                            "%change% has no shelved files.",
+                            &[("change", &format!("Change {}", n))],
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let (opened, exists) = {
+                    let st = state.lock().unwrap();
+                    let opened: Vec<OpenedFile> =
+                        st.opened.values().filter(|o| o.change == n).cloned().collect();
+                    (opened, st.changes.contains_key(&n))
+                };
+                if !exists {
+                    send_message_line(
+                        &mut stream,
+                        "554768749",
+                        "[%argc% - no|No] such changelist.",
+                        &[("argc", &n.to_string())],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                send_message_line(
+                    &mut stream,
+                    "285220241",
+                    "Shelving files for change %change%.",
+                    &[("change", &n.to_string())],
+                )?;
+                let mut files = Vec::new();
+                for of in &opened {
+                    send_message_line(
+                        &mut stream,
+                        "318773583",
+                        "%action% %depotFile%%depotRev%",
+                        &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", "#1")],
+                    )?;
+                    let token = new_token();
+                    let depotrec = make_depot_rec(&of.depot_file);
+                    let workrec = make_work_rec(&client, &user, &of.local_file, &of.depot_file);
+                    let mut sf = Message::new();
+                    sf.put("path", of.local_file.as_str())
+                        .put("type", "000")
+                        .put("perms", "ro")
+                        .put("func2", token.as_str())
+                        .put("handle", "shelve")
+                        .put("depotRec", depotrec)
+                        .put("workRec", workrec)
+                        .put("open", "dm-ShelveOpen")
+                        .put("write", "lbr-WriteFile")
+                        .put("confirm", "dm-SubmitFile")
+                        .put("decline", "lbr-ForsakeFile")
+                        .put("func", "client-SendFile");
+                    send(&mut stream, &sf)?;
+                    files.push((of.depot_file.clone(), of.local_file.clone()));
+                }
+                fseq += 1;
+                let mut fl = Message::new();
+                fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                send(&mut stream, &fl)?;
+                shelve = Some(ShelveState {
+                    change: n,
+                    files,
+                    current: None,
+                    content: HashMap::new(),
+                    submitted: 0,
+                });
             }
 
             "user-unshelve" => {
-                let mut num = String::new();
                 let args = msg.args();
-                let mut iter = args.iter().map(|a| String::from_utf8_lossy(a));
-                while let Some(a) = iter.next() {
-                    if a == "-s" {
-                        num = iter.next().map(|t| t.into_owned()).unwrap_or_default();
+                let num = flag_value(&args, "-s")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .or_else(|| change_number_arg(&args));
+                let Some(n) = num else {
+                    send_message_line(&mut stream, "805379472", "Usage: unshelve [ -s changelist ] [ -c changelist ] [ -f ] [ files ... ]", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let rec = { state.lock().unwrap().changes.get(&n).cloned() };
+                match rec {
+                    Some(rec) if !rec.shelved.is_empty() => {
+                        let files = rec.shelved.clone();
+                        unshelve_pending = files.len();
+                        for f in &files {
+                            let local = format!("{}/{}", cwd, basename(&f.depot_file));
+                            state.lock().unwrap().opened.insert(
+                                local.clone(),
+                                OpenedFile {
+                                    depot_file: f.depot_file.clone(),
+                                    action: f.action.clone(),
+                                    local_file: local.clone(),
+                                    change: 0,
+                                },
+                            );
+                            send_message_line(
+                                &mut stream,
+                                "318773759",
+                                "%depotFile%%depotRev% - unshelved, opened for %action%",
+                                &[
+                                    ("depotFile", &f.depot_file),
+                                    ("depotRev", "#1"),
+                                    ("action", &f.action),
+                                ],
+                            )?;
+                            let digest = md5_hex(&f.content);
+                            let size = f.content.len().to_string();
+                            let mut of = Message::new();
+                            of.put("path", local.as_str())
+                                .put("perms", "rw")
+                                .put("type", "000")
+                                .put("serverSize", size.as_str())
+                                .put("digest", digest.as_str())
+                                .put("handle", "unshelve")
+                                .put("func", "client-OpenFile");
+                            send(&mut stream, &of)?;
+                            let mut wf = Message::new();
+                            wf.put("data", f.content.clone())
+                                .put("handle", "unshelve")
+                                .put("func", "client-WriteFile");
+                            send(&mut stream, &wf)?;
+                            let mut cf = Message::new();
+                            cf.put("data", "")
+                                .put("commit", "")
+                                .put("handle", "unshelve")
+                                .put("func", "client-CloseFile");
+                            send(&mut stream, &cf)?;
+                            let token = new_token();
+                            let workrec = make_work_rec(&client, &user, &local, &f.depot_file);
+                            let mut have = Vec::new();
+                            have.extend_from_slice(format!("//{}/{}", client, basename(&local)).as_bytes());
+                            have.push(0);
+                            have.extend_from_slice(f.depot_file.as_bytes());
+                            have.push(0);
+                            have.extend_from_slice(&1u32.to_le_bytes());
+                            have.extend_from_slice(&[0u8; 8]);
+                            let shelve_file = format!("//{}/{}", n, f.depot_file.trim_start_matches("//"));
+                            let mut ack = Message::new();
+                            ack.put("func2", token.as_str())
+                                .put("workRec", workrec)
+                                .put("haveRec", have)
+                                .put("shelveFile", shelve_file.as_str())
+                                .put("checkSum", "")
+                                .put("confirm", "dm-UnshelveFile")
+                                .put("decline", "dm-UnshelveFileFailed")
+                                .put("handle", "unshelve")
+                                .put("dataHandle", "unshelvedata")
+                                .put("func", "client-Ack");
+                            send(&mut stream, &ack)?;
+                        }
+                        fseq += 1;
+                        let mut fl = Message::new();
+                        fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                        send(&mut stream, &fl)?;
+                    }
+                    Some(_) => {
+                        send_message_line(
+                            &mut stream,
+                            "285220254",
+                            "%change% has no shelved files.",
+                            &[("change", &format!("Change {}", n))],
+                        )?;
+                        send_release(&mut stream)?;
+                    }
+                    None => {
+                        send_message_line(
+                            &mut stream,
+                            "822286363",
+                            "%change% is already committed.",
+                            &[("change", &format!("Change {}", n))],
+                        )?;
+                        send_release(&mut stream)?;
                     }
                 }
-                let change = format!("Change {}", num);
-                send_message_line(&mut stream, "822286363", "%change% is already committed.", &[("change", &change)])?;
-                send_release(&mut stream)?;
             }
 
             "user-flush" => {
@@ -612,19 +1019,50 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-reopen" => {
                 let file = last_nonflag_arg(&msg).unwrap_or_default();
-                let depot = format!("//depot/{}", basename(&file));
+                let depot = depot_path(&file);
+                let local = format!("{}/{}", cwd, basename(&file));
+                let mut change_arg: Option<u32> = None;
                 let mut type_arg = String::new();
                 let args = msg.args();
                 let mut iter = args.iter().map(|a| String::from_utf8_lossy(a));
                 while let Some(a) = iter.next() {
-                    if a == "-t" {
-                        type_arg = iter.next().map(|t| t.into_owned()).unwrap_or_default();
-                        break;
+                    match a.as_ref() {
+                        "-c" => change_arg = iter.next().and_then(|t| t.parse::<u32>().ok()),
+                        "-t" => type_arg = iter.next().map(|t| t.into_owned()).unwrap_or_default(),
+                        _ => {}
                     }
                 }
-                send_message_line(&mut stream, "352328002", "%depotFile%%workRev% - reopened; type %type%", &[
-                    ("depotFile", &depot), ("workRev", "#1"), ("type", &type_arg),
-                ])?;
+                let opened = { state.lock().unwrap().opened.get(&local).cloned() };
+                let Some(of) = opened else {
+                    send_message_line(
+                        &mut stream,
+                        "554768766",
+                        "[%argc% - file(s)|File(s)] not opened on this client.",
+                        &[("argc", &depot)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let new_change = change_arg.unwrap_or(of.change);
+                if new_change == of.change && type_arg.is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "352328003",
+                        "%depotFile%%workRev% - nothing changed[; user %user%][; type %type%][; %change%]",
+                        &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", ""), ("change", "")],
+                    )?;
+                } else {
+                    if let Some(o) = state.lock().unwrap().opened.get_mut(&local) {
+                        o.change = new_change;
+                    }
+                    let change = if new_change > 0 { format!("change {}", new_change) } else { String::new() };
+                    send_message_line(
+                        &mut stream,
+                        "352328002",
+                        "%depotFile%%workRev% - reopened[; user %user%][; type %type%][; %change%]",
+                        &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", &type_arg), ("change", &change)],
+                    )?;
+                }
                 send_release(&mut stream)?;
             }
 
@@ -780,6 +1218,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     depot_file: to.clone(),
                                     action: "branch".to_string(),
                                     local_file: local.clone(),
+                                    change: 0,
                                 },
                             );
                         }
@@ -800,6 +1239,20 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "dm-IntegFileFailed" => {
+                send_release(&mut stream)?;
+            }
+
+            "dm-UnshelveFile" => {
+                if unshelve_pending > 0 {
+                    unshelve_pending -= 1;
+                }
+                if unshelve_pending == 0 {
+                    send_release(&mut stream)?;
+                }
+            }
+
+            "dm-UnshelveFileFailed" => {
+                unshelve_pending = 0;
                 send_release(&mut stream)?;
             }
 
@@ -987,12 +1440,36 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "user-submit" => {
                 let args = msg.args();
                 let desc = submit_description(&args);
-                let opened: Vec<OpenedFile> = { state.lock().unwrap().opened.values().cloned().collect() };
-                let change = {
-                    let mut st = state.lock().unwrap();
-                    let c = st.next_change;
-                    st.next_change += 1;
-                    c
+                let requested_change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
+                let opened: Vec<OpenedFile> = {
+                    let st = state.lock().unwrap();
+                    st.opened
+                        .values()
+                        .filter(|o| match requested_change {
+                            Some(n) => o.change == n,
+                            None => o.change == 0,
+                        })
+                        .cloned()
+                        .collect()
+                };
+                if opened.is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "805379471",
+                        "No files to submit.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let change = match requested_change {
+                    Some(n) => n,
+                    None => {
+                        let mut st = state.lock().unwrap();
+                        let c = st.next_change;
+                        st.next_change += 1;
+                        c
+                    }
                 };
                 send_message_line(
                     &mut stream,
@@ -1068,11 +1545,75 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 }
             }
 
+            "dm-ShelveOpen" => {
+                if let Some(s) = shelve.as_mut() {
+                    if let Some(path) = msg.get_str("path") {
+                        s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
+                    }
+                }
+            }
+
             "lbr-WriteFile" => {
-                if let Some(s) = submit.as_mut() {
+                let handle = msg.get_str("handle").unwrap_or_default();
+                if handle == "shelve" {
+                    if let Some(s) = shelve.as_mut() {
+                        if let (Some(depot), Some(data)) = (s.current.clone(), msg.get(b"data")) {
+                            s.content.insert(depot, data.to_vec());
+                        }
+                    }
+                } else if let Some(s) = submit.as_mut() {
                     if let (Some(depot), Some(data)) = (s.current.clone(), msg.get(b"data")) {
                         s.content.insert(depot, data.to_vec());
                     }
+                }
+            }
+
+            "dm-SubmitFile" if msg.get_str("handle").as_deref() == Some("shelve") => {
+                let done = shelve
+                    .as_mut()
+                    .map(|s| {
+                        s.submitted += 1;
+                        s.submitted >= s.files.len()
+                    })
+                    .unwrap_or(false);
+                if done {
+                    if let Some(s) = shelve.take() {
+                        let mut shelved = Vec::new();
+                        {
+                            let st = state.lock().unwrap();
+                            for (depot, local) in &s.files {
+                                let action = st
+                                    .opened
+                                    .get(local)
+                                    .map(|o| o.action.clone())
+                                    .unwrap_or_else(|| "edit".to_string());
+                                shelved.push(ShelvedFile {
+                                    depot_file: depot.clone(),
+                                    action,
+                                    content: s.content.get(depot).cloned().unwrap_or_default(),
+                                });
+                            }
+                        }
+                        {
+                            let mut st = state.lock().unwrap();
+                            if let Some(rec) = st.changes.get_mut(&s.change) {
+                                rec.shelved = shelved;
+                                rec.status = "shelved".to_string();
+                                rec.files = s.files.iter().map(|(d, _)| d.clone()).collect();
+                            }
+                        }
+                        send_message_line(
+                            &mut stream,
+                            "285220252",
+                            "%change% files shelved.",
+                            &[("change", &format!("Change {}", s.change))],
+                        )?;
+                    }
+                    fseq += 1;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                    send_release(&mut stream)?;
                 }
             }
 
@@ -1175,6 +1716,11 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             st.opened.remove(local);
                             write_archive(root, depot, &data)?;
                         }
+                        let desc = if desc.is_empty() {
+                            st.changes.get(&change).map(|c| c.description.clone()).unwrap_or_default()
+                        } else {
+                            desc
+                        };
                         st.changes.insert(
                             change,
                             ChangeRecord {
@@ -1184,6 +1730,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 time: now,
                                 description: desc,
                                 files: files.iter().map(|(d, _)| d.clone()).collect(),
+                                status: "submitted".to_string(),
+                                shelved: Vec::new(),
                             },
                         );
                         st.counters.insert("change".to_string(), change.to_string());
@@ -1205,7 +1753,21 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "dm-TookFile" => {
-                send_release(&mut stream)?;
+                if revert_pending > 0 {
+                    revert_pending -= 1;
+                }
+                if revert_pending == 0 {
+                    send_release(&mut stream)?;
+                }
+            }
+
+            "dm-ReleaseFile" => {
+                if revert_pending > 0 {
+                    revert_pending -= 1;
+                }
+                if revert_pending == 0 {
+                    send_release(&mut stream)?;
+                }
             }
 
             "user-client" => {
@@ -1239,6 +1801,59 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 }
             }
 
+            "dm-UpdateChangeSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let change_field = spec_field(&spec, "Change").unwrap_or_default();
+                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let mut st = state.lock().unwrap();
+                    let num = if change_field == "new" || change_field.is_empty() {
+                        let n = st.next_change;
+                        st.next_change += 1;
+                        // Files opened in the default changelist join the new one.
+                        for of in st.opened.values_mut() {
+                            if of.change == 0 {
+                                of.change = n;
+                            }
+                        }
+                        st.changes.insert(
+                            n,
+                            ChangeRecord {
+                                number: n,
+                                user: user.clone(),
+                                client: client.clone(),
+                                time: unix_now(),
+                                description: desc.clone(),
+                                files: Vec::new(),
+                                status: "pending".to_string(),
+                                shelved: Vec::new(),
+                            },
+                        );
+                        n
+                    } else {
+                        let n = change_field.parse::<u32>().unwrap_or(0);
+                        if let Some(rec) = st.changes.get_mut(&n) {
+                            rec.description = desc.clone();
+                        }
+                        n
+                    };
+                    let count = st.opened.values().filter(|o| o.change == num).count();
+                    drop(st);
+                    let work = if count > 0 { count.to_string() } else { String::new() };
+                    send_message_line(
+                        &mut stream,
+                        "318773448",
+                        "%change% created[ with %workCount% open file(s)][ fixing %jobCount% job(s)].",
+                        &[
+                            ("change", &format!("Change {}", num)),
+                            ("workCount", &work),
+                            ("jobCount", ""),
+                        ],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
             "dm-UpdateClientSpec" => {
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
@@ -1256,6 +1871,16 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             // Flush acknowledgements: only the final one (after "submitted") triggers release.
             "flush2" => {
                 let got = msg.get_str("fseq").and_then(|v| v.parse::<u32>().ok());
+                if revert_waiting {
+                    revert_waiting = false;
+                    if revert_restored == 0 && revert_pending > 0 {
+                        // The client did not release its files; don't stall.
+                        revert_pending = 0;
+                        revert_targets.clear();
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 let should_release = submit
                     .as_ref()
                     .and_then(|s| s.final_fseq)
@@ -1464,6 +2089,18 @@ fn basename(p: &str) -> &str {
         Some(i) => &p[i + 1..],
         None => p,
     }
+}
+
+/// The value following a `-x` flag, as text.
+fn flag_value(args: &[&[u8]], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag.as_bytes() {
+            return args.get(i + 1).map(|v| String::from_utf8_lossy(v).into_owned());
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Extract the changelist description from `submit` arguments (`-d <desc>` or a bare <desc>).
@@ -1683,56 +2320,199 @@ fn send_fstat(
     send_release(stream)
 }
 
-fn send_changes(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+fn send_changes(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    msg: &Message,
+) -> std::io::Result<()> {
+    let mut status_filter: Option<String> = None;
+    let mut client_filter: Option<String> = None;
+    let mut user_filter: Option<String> = None;
+    let mut max = usize::MAX;
+    let args = msg.args();
+    let mut i = 0;
+    while i < args.len() {
+        let a = String::from_utf8_lossy(&args[i]).into_owned();
+        let next = args.get(i + 1).map(|v| String::from_utf8_lossy(v).into_owned());
+        match a.as_str() {
+            "-s" => {
+                status_filter = next.clone();
+                i += 2;
+            }
+            "-c" => {
+                client_filter = next.clone();
+                i += 2;
+            }
+            "-u" => {
+                user_filter = next.clone();
+                i += 2;
+            }
+            "-m" => {
+                if let Some(n) = next.as_deref().and_then(|v| v.parse::<usize>().ok()) {
+                    max = n;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
     let mut list: Vec<ChangeRecord> = { state.lock().unwrap().changes.values().cloned().collect() };
-    list.sort_by_key(|c| c.number);
+    list.retain(|c| {
+        let status = if c.status.is_empty() { "submitted" } else { c.status.as_str() };
+        let ok_status = match status_filter.as_deref() {
+            Some("pending") => status == "pending",
+            Some("shelved") => status == "shelved" || (status == "pending" && !c.shelved.is_empty()),
+            Some("submitted") | None => status == "submitted",
+            Some(other) => status == other,
+        };
+        let ok_client = client_filter.as_deref().map(|v| c.client == v).unwrap_or(true);
+        let ok_user = user_filter.as_deref().map(|v| c.user == v).unwrap_or(true);
+        ok_status && ok_client && ok_user
+    });
+    list.sort_by(|a, b| b.number.cmp(&a.number));
+    list.truncate(max);
+
     for c in list {
         let change = format!("Change {}", c.number);
-        let desc = format!(" '{}'", c.description);
-        send_message_line(
-            stream,
-            "352327886",
-            "%change% on %date% by %user%@%client%%description%",
-            &[
-                ("change", &change),
-                ("date", &fmt_date(c.time)),
-                ("user", &c.user),
-                ("client", &c.client),
-                ("description", &desc),
-            ],
-        )?;
+        let desc = if c.description.is_empty() {
+            String::new()
+        } else {
+            format!(" '{}'", c.description)
+        };
+        let status = if c.status.is_empty() { "submitted" } else { c.status.as_str() };
+        let date = fmt_date(c.time);
+        if status == "submitted" {
+            send_message_line(
+                stream,
+                "352327886",
+                "%change% on %date% by %user%@%client%%description%",
+                &[
+                    ("change", &change),
+                    ("date", &date),
+                    ("user", &c.user),
+                    ("client", &c.client),
+                    ("description", &desc),
+                ],
+            )?;
+        } else {
+            send_message_line(
+                stream,
+                "352327887",
+                "%change% on %date% by %user%@%client% *pending*%description%",
+                &[
+                    ("change", &change),
+                    ("date", &date),
+                    ("user", &c.user),
+                    ("client", &c.client),
+                    ("description", &desc),
+                ],
+            )?;
+        }
     }
     send_release(stream)
 }
 
-fn send_change_spec(stream: &mut TcpStream, client: &str, user: &str) -> std::io::Result<()> {
-    let data = format!(
-        "# A ForceCraft Change Specification.\n\
-         #\n\
-         #  Change:      The change number. 'new' on a new changelist.\n\
-         #  Client:      The client on which the changelist was created.\n\
-         #  User:        The user who created the changelist.\n\
-         #  Status:      Either 'pending' or 'submitted'.\n\
-         #  Description: Comments about the changelist. Required.\n\
-         #\n\
-         Change:\tnew\n\
-         \n\
-         Client:\t{client}\n\
-         \n\
-         User:\t{user}\n\
-         \n\
-         Status:\tnew\n\
-         \n\
-         Description:\n\
-         \t<enter description here>\n",
-        client = client,
-        user = user,
-    );
+fn send_change_form(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    num: Option<u32>,
+    client: &str,
+    user: &str,
+) -> std::io::Result<()> {
+    let header = |change: &str, date: &str, client: &str, user: &str, status: &str, desc: &str| {
+        format!(
+            "# A ForceCraft Change Specification.\n\
+             #\n\
+             #  Change:      The change number. 'new' on a new changelist.\n\
+             #  Date:        The date this specification was last modified.\n\
+             #  Client:      The client on which the changelist was created.\n\
+             #  User:        The user who created the changelist.\n\
+             #  Status:      Either 'pending' or 'submitted'.\n\
+             #  Description: Comments about the changelist. Required.\n\
+             #\n\
+             Change:\t{change}\n\
+             \n\
+             Date:\t{date}\n\
+             \n\
+             Client:\t{client}\n\
+             \n\
+             User:\t{user}\n\
+             \n\
+             Status:\t{status}\n\
+             \n\
+             Description:\n\
+             \t{desc}\n"
+        )
+    };
+
+    let data = match num {
+        Some(n) => {
+            let rec = { state.lock().unwrap().changes.get(&n).cloned() };
+            match rec {
+                Some(rec) => {
+                    let status = if rec.status.is_empty() { "submitted" } else { &rec.status };
+                    header(
+                        &n.to_string(),
+                        &fmt_date_time(rec.time),
+                        &rec.client,
+                        &rec.user,
+                        status,
+                        &rec.description,
+                    )
+                }
+                None => {
+                    send_message_line(
+                        stream,
+                        "554768749",
+                        "[%argc% - no|No] such changelist.",
+                        &[("argc", &n.to_string())],
+                    )?;
+                    return send_release(stream);
+                }
+            }
+        }
+        None => header("new", "", client, user, "new", "<enter description here>"),
+    };
 
     let mut m = Message::new();
     m.put("data", data).put("func", "client-OutputData");
     send(stream, &m)?;
     send_release(stream)
+}
+
+/// Extract a numeric argument (changelist number) from a command line.
+fn change_number_arg(args: &[&[u8]]) -> Option<u32> {
+    args.iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .find_map(|a| a.parse::<u32>().ok())
+}
+
+/// Read a single-line spec field, e.g. `Description: hello`.
+fn spec_field(data: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    let mut lines = data.lines();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let first = rest.trim();
+            if !first.is_empty() {
+                return Some(first.to_string());
+            }
+            // Multi-line value: gather indented continuation lines.
+            let mut parts = Vec::new();
+            for next in lines.by_ref() {
+                if next.starts_with('\t') || next.starts_with("    ") {
+                    parts.push(next.trim().to_string());
+                } else if next.trim().is_empty() {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            return Some(parts.join("\n"));
+        }
+    }
+    None
 }
 
 fn send_output_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
@@ -1883,17 +2663,29 @@ fn send_annotate(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &st
 }
 
 fn send_opened(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
-    let opened: Vec<OpenedFile> = { state.lock().unwrap().opened.values().cloned().collect() };
+    let (opened, files): (Vec<OpenedFile>, HashMap<String, FileRecord>) = {
+        let st = state.lock().unwrap();
+        (st.opened.values().cloned().collect(), st.files.clone())
+    };
     for of in opened {
+        let rev = files
+            .get(&of.depot_file)
+            .map(|r| format!("#{}", r.head_rev))
+            .unwrap_or_else(|| "#1".to_string());
+        let change = if of.change == 0 {
+            "default change".to_string()
+        } else {
+            format!("change {}", of.change)
+        };
         send_message_line(
             stream,
             "352327982",
             "%depotFile%%workRev% - %action% %change% (%type%)",
             &[
                 ("depotFile", &of.depot_file),
-                ("workRev", "#1"),
+                ("workRev", &rev),
                 ("action", &of.action),
-                ("change", "default change"),
+                ("change", &change),
                 ("type", "text"),
             ],
         )?;

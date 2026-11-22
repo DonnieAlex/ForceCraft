@@ -31,7 +31,7 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 labels`, `p4 label`, `p4 branches`, `p4 branch`
 - [x] `p4 jobs`, `p4 job`, `p4 fix`, `p4 fixes`, `p4 protects`, `p4 protect`
 - [x] `p4 typemap`, `p4 triggers`, `p4 spec`
-- [ ] `p4 diff2`
+- [x] `p4 diff2`
 
 ## Phase 2 — Workspace lifecycle (DONE)
 
@@ -40,7 +40,7 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 sync`, `p4 flush`
 - [x] `p4 lock`, `p4 unlock`
 - [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve`
-- [ ] `p4 shelve` / `p4 unshelve` (currently usage stubs)
+- [x] `p4 shelve` / `p4 unshelve` (with pending changelists)
 
 ## Phase 3 — Authentication & security
 
