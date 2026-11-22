@@ -129,6 +129,34 @@ struct LabelRecord {
     view: String,
 }
 
+/// A user spec.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct UserRecord {
+    name: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    full_name: String,
+    #[serde(default)]
+    update: i64,
+    #[serde(default)]
+    access: i64,
+}
+
+/// A group spec.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct GroupRecord {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    max_results: String,
+    #[serde(default)]
+    owners: Vec<String>,
+    #[serde(default)]
+    users: Vec<String>,
+}
+
 /// Shared server state, persisted to `root/state.json`.
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -150,6 +178,10 @@ struct State {
     branches: HashMap<String, BranchRecord>,
     #[serde(default)]
     label_specs: HashMap<String, LabelRecord>,
+    #[serde(default)]
+    user_specs: HashMap<String, UserRecord>,
+    #[serde(default)]
+    groups: HashMap<String, GroupRecord>,
     next_change: u32,
 }
 
@@ -220,6 +252,8 @@ fn default_state() -> State {
         fixes: HashMap::new(),
         branches: HashMap::new(),
         label_specs: HashMap::new(),
+        user_specs: HashMap::new(),
+        groups: HashMap::new(),
         next_change: 1,
     }
 }
@@ -325,11 +359,83 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "user-users" => send_users(&mut stream, state)?,
 
             "user-user" => {
+                let args = msg.args();
                 let name = last_nonflag_arg(&msg).unwrap_or_else(|| user.clone());
-                send_user_spec(&mut stream, state, &name)?;
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("user", name.as_str())
+                        .put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateUserSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let exists = {
+                        let mut st = state.lock().unwrap();
+                        st.user_specs.remove(&name).is_some() | st.users.remove(&name).is_some()
+                    };
+                    if exists {
+                        send_message_line(&mut stream, "285219171", "User %user% deleted.", &[("user", &name)])?;
+                    } else {
+                        send_message_line(&mut stream, "822221158", "User %user% doesn't exist.", &[("user", &name)])?;
+                    }
+                    send_release(&mut stream)?;
+                } else {
+                    send_user_spec(&mut stream, state, &name)?;
+                }
             }
 
-            "user-groups" => send_release(&mut stream)?,
+            "dm-UpdateUserSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let name = spec_field(&spec, "User").unwrap_or_else(|| user.clone());
+                    let email = spec_field(&spec, "Email").unwrap_or_default();
+                    let full_name = spec_field(&spec, "FullName").unwrap_or_default();
+                    let requested = msg.get_str("user").unwrap_or_default().to_string();
+                    if !requested.is_empty() && requested != name {
+                        send_message_line(
+                            &mut stream,
+                            "822155348",
+                            "User name can't be changed from '%user%'.",
+                            &[("user", &requested)],
+                        )?;
+                    } else {
+                        let mut st = state.lock().unwrap();
+                        let time = unix_now();
+                        st.user_specs.insert(
+                            name.clone(),
+                            UserRecord {
+                                name: name.clone(),
+                                email: email.clone(),
+                                full_name,
+                                update: time,
+                                access: time,
+                            },
+                        );
+                        st.users.insert(name.clone(), email);
+                        drop(st);
+                        send_message_line(&mut stream, "285219172", "User %user% saved.", &[("user", &name)])?;
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-groups" => {
+                let mut groups: Vec<String> = { state.lock().unwrap().groups.keys().cloned().collect() };
+                groups.sort();
+                for g in groups {
+                    send_message_line(&mut stream, "285219062", "%group%", &[("group", &g)])?;
+                }
+                send_release(&mut stream)?;
+            }
 
             "user-counters" => send_counters(&mut stream, state)?,
 
@@ -737,8 +843,70 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-group" => {
+                let args = msg.args();
                 let name = last_nonflag_arg(&msg).unwrap_or_default();
-                send_group_spec(&mut stream, &name)?;
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("user", user.as_str())
+                        .put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateGroupSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let existed = state.lock().unwrap().groups.remove(&name).is_some();
+                    if existed {
+                        send_message_line(&mut stream, "285219059", "Group %group% deleted.", &[("group", &name)])?;
+                    } else {
+                        send_message_line(&mut stream, "822220872", "Group '%group%' doesn't exist.", &[("group", &name)])?;
+                    }
+                    send_release(&mut stream)?;
+                } else {
+                    send_group_spec(&mut stream, state, &name)?;
+                }
+            }
+
+            "dm-UpdateGroupSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let name = spec_field(&spec, "Group").unwrap_or_default();
+                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let max_results = spec_field(&spec, "MaxResults").unwrap_or_else(|| "unset".to_string());
+                    let owners = spec_field(&spec, "Owners")
+                        .map(|v| v.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                        .unwrap_or_default();
+                    let members = spec_field(&spec, "Users")
+                        .map(|v| v.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                        .unwrap_or_default();
+                    let mut st = state.lock().unwrap();
+                    let created = !st.groups.contains_key(&name);
+                    st.groups.insert(
+                        name.clone(),
+                        GroupRecord {
+                            name: name.clone(),
+                            description: desc,
+                            max_results,
+                            owners,
+                            users: members,
+                        },
+                    );
+                    drop(st);
+                    let (code, fmt) = if created {
+                        ("285219057", "Group %group% created.")
+                    } else {
+                        ("285219058", "Group %group% saved.")
+                    };
+                    send_message_line(&mut stream, code, fmt, &[("group", &name)])?;
+                }
+                send_release(&mut stream)?;
             }
 
             "user-describe" => {
@@ -3326,38 +3494,58 @@ fn depot_path(file: &str) -> String {
 }
 
 fn send_users(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
-    let mut users: Vec<(String, String)> = {
-        state
-            .lock()
-            .unwrap()
-            .users
-            .iter()
-            .map(|(n, e)| (n.clone(), e.clone()))
-            .collect()
+    let (specs, implicit): (HashMap<String, UserRecord>, HashMap<String, String>) = {
+        let st = state.lock().unwrap();
+        (st.user_specs.clone(), st.users.clone())
     };
-    users.sort();
-    let (_, date) = utc_now();
-    for (name, email) in users {
+    let mut names: Vec<String> = specs.keys().cloned().collect();
+    for n in implicit.keys() {
+        if !specs.contains_key(n) {
+            names.push(n.clone());
+        }
+    }
+    names.sort();
+    let (_, today) = utc_now();
+    for name in names {
+        let (email, full_name, access) = match specs.get(&name) {
+            Some(u) => (
+                u.email.clone(),
+                if u.full_name.is_empty() { name.clone() } else { u.full_name.clone() },
+                if u.access > 0 { fmt_date(u.access) } else { today.clone() },
+            ),
+            None => (implicit.get(&name).cloned().unwrap_or_default(), name.clone(), today.clone()),
+        };
         send_message_line(
             stream,
             "335550825",
             "%user% <%email%> (%fullName%) accessed %accessDate%",
-            &[("user", &name), ("email", &email), ("fullName", &name), ("accessDate", &date)],
+            &[("user", &name), ("email", &email), ("fullName", &full_name), ("accessDate", &access)],
         )?;
     }
     send_release(stream)
 }
 
 fn send_user_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str) -> std::io::Result<()> {
-    let email = {
-        state
-            .lock()
-            .unwrap()
-            .users
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| format!("{}@unknown", name))
+    let (spec, email) = {
+        let st = state.lock().unwrap();
+        (
+            st.user_specs.get(name).cloned(),
+            st.users.get(name).cloned(),
+        )
     };
+    if let Some(spec) = spec {
+        let data = format!(
+            "# A ForceCraft User Specification.\n#\n\
+             User:\t{name}\n\nEmail:\t{email}\n\nUpdate:\t{up}\n\nAccess:\t{acc}\n\nFullName:\t{full}\n",
+            name = spec.name,
+            email = spec.email,
+            up = fmt_date_time(spec.update),
+            acc = fmt_date_time(spec.access),
+            full = spec.full_name,
+        );
+        return send_spec(stream, &data);
+    }
+    let email = email.unwrap_or_else(|| format!("{}@unknown", name));
     let (full, _) = utc_now();
     let data = format!(
         "# A ForceCraft User Specification.\n\
@@ -3379,13 +3567,10 @@ fn send_user_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str)
         email = email,
         full = full,
     );
-    let mut m = Message::new();
-    m.put("data", data).put("func", "client-OutputData");
-    send(stream, &m)?;
-    send_release(stream)
+    send_spec(stream, &data)
 }
 
-fn send_group_spec(stream: &mut TcpStream, name: &str) -> std::io::Result<()> {
+fn send_group_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str) -> std::io::Result<()> {
     if name.is_empty() {
         let mut m = Message::new();
         m.put("code0", "805372935")
@@ -3395,6 +3580,18 @@ fn send_group_spec(stream: &mut TcpStream, name: &str) -> std::io::Result<()> {
         send(stream, &m)?;
         return send_release(stream);
     }
+    let existing = { state.lock().unwrap().groups.get(name).cloned() };
+    let (desc, max_results, owners, users) = match existing {
+        Some(g) => (g.description, g.max_results, g.owners, g.users),
+        None => (String::new(), "unset".to_string(), Vec::new(), Vec::new()),
+    };
+    let list = |v: &[String]| {
+        if v.is_empty() {
+            String::new()
+        } else {
+            v.iter().map(|s| format!("\t{}", s)).collect::<Vec<_>>().join("\n")
+        }
+    };
     let data = format!(
         "# A ForceCraft Group Specification.\n\
          #\n\
@@ -3403,19 +3600,34 @@ fn send_group_spec(stream: &mut TcpStream, name: &str) -> std::io::Result<()> {
          #\n\
          Group:\t{name}\n\
          \n\
-         MaxResults:\tunset\n\
+         Description:\n\t{desc}\n\
          \n\
-         Subgroups:\n\
+         MaxResults:\t{max_results}\n\
          \n\
-         Owners:\n\
+         MaxScanRows:\tunset\n\
          \n\
-         Users:\n",
+         MaxLockTime:\tunset\n\
+         \n\
+         MaxOpenFiles:\tunset\n\
+         \n\
+         MaxMemory:\tunset\n\
+         \n\
+         Timeout:\tunset\n\
+         \n\
+         IdleTimeout:\tunset\n\
+         \n\
+         PasswordTimeout:\tunset\n\
+         \n\
+         Subgroups:\n\n\
+         Owners:\n{owners}\n\n\
+         Users:\n{users}\n",
         name = name,
+        desc = desc,
+        max_results = max_results,
+        owners = list(&owners),
+        users = list(&users),
     );
-    let mut m = Message::new();
-    m.put("data", data).put("func", "client-OutputData");
-    send(stream, &m)?;
-    send_release(stream)
+    send_spec(stream, &data)
 }
 
 fn send_counters(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
