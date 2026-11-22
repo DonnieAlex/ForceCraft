@@ -728,6 +728,25 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-fixes" => send_release(&mut stream)?,
 
+            "user-fix" => {
+                let job = last_nonflag_arg(&msg).unwrap_or_default();
+                send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &job)])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-typemap" => {
+                send_spec(&mut stream, "# A ForceCraft File Type Mapping Specification.\n#\n#  TypeMap:      a list of filetype mappings.\n#\n\nTypeMap:\n")?;
+            }
+
+            "user-triggers" => {
+                send_spec(&mut stream, "# A ForceCraft Trigger Specification.\n#\n#  Triggers:     submit and form validation triggers.\n#\n\nTriggers:\n")?;
+            }
+
+            "user-spec" => {
+                let name = last_nonflag_arg(&msg).unwrap_or_default();
+                send_spec(&mut stream, &format!("# A ForceCraft {name} Specification.\n#\n\nFields:\n"))?;
+            }
+
             "user-passwd" => {
                 send_prompt(&mut stream, &mut fseq, "268443531", "Enter new password: ", "56", None, &user, "dm-Passwd")?;
             }
