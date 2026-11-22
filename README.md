@@ -22,7 +22,7 @@ below are implemented and verified against the official `p4` client.
 **Read commands**
 
 - [x] `p4 info`, `p4 depots`, `p4 depot -o` / `-i` / `-d` (local & stream depots)
-- [x] `p4 files` (`-e`, `@label`), `p4 fstat`, `p4 filelog` (`-m`), `p4 annotate`, `p4 print` (patterns, `@label`, `-q`, `-a`), `p4 diff` (`-du`), `p4 diff2`
+- [x] `p4 files` (`-e`, `@label`), `p4 fstat`, `p4 filelog` (`-m`), `p4 annotate`, `p4 print` (patterns, `@label`, `-q`, `-a`, `-T attr`), `p4 diff` (`-du`), `p4 diff2`
 - [x] `p4 changes` (submitted/pending/shelved, file filters, `-l`/`-m`/`-c`/`-u`), `p4 change -o` / `-i` / `-d`, `p4 describe` (`-du`/`-ds`)
 - [x] `p4 opened`, `p4 have`, `p4 where`
 - [x] `p4 users`, `p4 user -o` / `-i` / `-d`, `p4 groups`, `p4 group -o` / `-i` / `-d`
@@ -32,9 +32,9 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
 - [x] `p4 servers`, `p4 server -o` / `-i` / `-d`
-- [x] `p4 protect -o` / `-i`, `p4 protects`, `p4 configure show` / `set` / `unset` (incl. `security`)
+- [x] `p4 protect -o` / `-i`, `p4 protects` (write/read enforcement), `p4 configure show` / `set` / `unset` (incl. `security`)
 - [x] `p4 typemap -o` / `-i` (applied on add), `p4 triggers -o` / `-i`, `p4 spec -o <type>` (field definitions)
-- [x] `p4 property -a` / `-d` / `-l`, `p4 attribute -n` (shown via `fstat -Oa`)
+- [x] `p4 property -a` / `-d` / `-l`, `p4 attribute -n` (shown via `fstat -Oa` / `print -T`)
 - [x] `p4 archive -D`, `p4 restore -D` (archive depots)
 - [x] `p4 verify` (archive digests), `p4 dbstat -a`, `p4 monitor show` / `clear`, `p4 admin checkpoint` / `journal` / `stop`
 
@@ -51,7 +51,7 @@ below are implemented and verified against the official `p4` client.
 
 **Authentication**
 
-- [x] `p4 passwd`, `p4 login`, `p4 logout` (tickets, `security=2` challenge)
+- [x] `p4 passwd`, `p4 login`, `p4 logout` (tickets, `security=2..4` challenge)
 
 **Persistence & build**
 

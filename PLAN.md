@@ -49,8 +49,10 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 protects`, `p4 protect`
 - [x] `p4 triggers`, `p4 spec`, `p4 typemap`
 - [x] Ticket challenge enforcement (`security >= 2`); levels 0–2
-- [ ] Security levels 3–4 (password policy details)
-- [x] Protections/triggers spec storage
+- [x] Security levels 2–4 ticket challenge
+- [ ] Security levels 3–4 password-policy details (client sends only a hash)
+- [x] Protections write/read enforcement
+- [x] Trigger execution (`change-submit`)
 - [x] Server properties and per-file attributes
 - [x] Archive depots, `p4 archive` / `p4 restore`
 
@@ -73,7 +75,8 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 admin checkpoint` / `journal` / `stop`, `p4 configure show` / `set` / `unset`
 - [x] `p4 dbstat -a`
 - [x] `p4 monitor show` / `clear`
-- [ ] `p4 pull` / `push` / `journalcopy` (replication), edge servers
+- [x] Default non-replica responses for `pull` / `push` / `journalcopy` / `broker`
+- [ ] Actual replication and edge servers
 
 ## Packaging & CI (DONE)
 

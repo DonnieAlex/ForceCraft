@@ -459,7 +459,7 @@ fn handle_client(
     let mut client = String::new();
     let mut cwd = String::new();
 
-    loop {
+    'session: loop {
         let msg = match deferred.pop() {
             Some(m) => m,
             None => match decode(&mut stream)? {
@@ -766,7 +766,7 @@ fn handle_client(
             }
 
             "user-files" => {
-                send_files(&mut stream, state, &client, &msg)?;
+                send_files(&mut stream, state, &client, &user, &msg)?;
             }
 
             "user-fstat" => {
@@ -1591,7 +1591,7 @@ fn handle_client(
             }
 
             "user-print" => {
-                send_print(&mut stream, state, &msg)?;
+                send_print(&mut stream, state, &user, &msg)?;
             }
 
             "user-filelog" => {
@@ -1948,6 +1948,15 @@ fn handle_client(
                 for arg in files {
                     let depot = depot_for(&cwd, &arg);
                     let local = local_for(&cwd, &arg);
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        has_write_access(&st, &user, &depot)
+                    };
+                    if !allowed {
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     let filetype = explicit_type.clone().unwrap_or_else(|| {
                         let st = state.lock().unwrap();
                         typemap_lookup(&st.typemap, &depot).unwrap_or_else(|| "text".to_string())
@@ -2014,6 +2023,15 @@ fn handle_client(
                 let action = if msg.func() == Some("user-delete") { "delete" } else { "edit" };
                 let depot = depot_for(&cwd, &arg);
                 let local = local_for(&cwd, &arg);
+                let allowed = {
+                    let st = state.lock().unwrap();
+                    has_write_access(&st, &user, &depot)
+                };
+                if !allowed {
+                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 {
                     let mut st = state.lock().unwrap();
                     st.opened.insert(
@@ -2067,6 +2085,15 @@ fn handle_client(
                 let to_depot = depot_for(&cwd, &to);
                 let from_local = local_for(&cwd, &from);
                 let to_local = local_for(&cwd, &to);
+                let allowed = {
+                    let st = state.lock().unwrap();
+                    has_write_access(&st, &user, &from_depot) && has_write_access(&st, &user, &to_depot)
+                };
+                if !allowed {
+                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 {
                     let mut st = state.lock().unwrap();
                     if let Some(of) = st.opened.get_mut(&from_local) {
@@ -2994,6 +3021,17 @@ fn handle_client(
                 for arg in args {
                     let local = local_for(&cwd, &arg);
                     let depot = depot_for(&cwd, &arg);
+                    if lock {
+                        let allowed = {
+                            let st = state.lock().unwrap();
+                            has_write_access(&st, &user, &depot)
+                        };
+                        if !allowed {
+                            send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                    }
                     let opened = {
                         let mut st = state.lock().unwrap();
                         match st.opened.get_mut(&local) {
@@ -3026,6 +3064,15 @@ fn handle_client(
                 let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let from_depot = depot_for(&cwd, &from);
                 let to_depot = depot_for(&cwd, &to);
+                let allowed = {
+                    let st = state.lock().unwrap();
+                    has_write_access(&st, &user, &to_depot)
+                };
+                if !allowed {
+                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let source = { state.lock().unwrap().files.get(&from_depot).cloned() };
                 match source {
                     Some(source) => {
@@ -3825,6 +3872,28 @@ fn handle_client(
                 send_release(&mut stream)?;
             }
 
+            "user-pull" => {
+                if !msg.args().iter().any(|a| *a == b"-l".as_slice()) {
+                    send_message_line(&mut stream, "807607738", "Pull only allowed on replica servers.", &[])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-push" => {
+                send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-journalcopy" => {
+                send_message_line(&mut stream, "807608014", "This command must be used with a standby replica.", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-broker" => {
+                send_message_line(&mut stream, "805379098", "Unknown command.  Try '%'p4 help'%' for info.", &[])?;
+                send_release(&mut stream)?;
+            }
+
             "user-unsubmit" => {
                 // Match a default (unconfigured) server: this service is opt-in.
                 send_message_line(
@@ -4491,6 +4560,16 @@ fn handle_client(
                     send_release(&mut stream)?;
                     continue;
                 }
+                let denied = {
+                    let st = state.lock().unwrap();
+                    opened.iter().find(|o| !has_write_access(&st, &user, &o.depot_file)).cloned()
+                };
+                if let Some(o) = denied {
+                    let _ = o;
+                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let change = match requested_change {
                     Some(n) => n,
                     None => {
@@ -4512,6 +4591,47 @@ fn handle_client(
                     "Locking %unlockedCount% files ...",
                     &[("unlockedCount", &opened.len().to_string())],
                 )?;
+                let submitted_files: Vec<String> = opened.iter().map(|o| o.depot_file.clone()).collect();
+                if let Err((trigger, result)) =
+                    run_change_submit_triggers(state, change, &user, &client, &submitted_files)
+                {
+                    {
+                        let mut st = state.lock().unwrap();
+                        let locals: Vec<String> = opened.iter().map(|o| o.local_file.clone()).collect();
+                        for of in st.opened.values_mut() {
+                            if locals.contains(&of.local_file) {
+                                of.change = change;
+                            }
+                        }
+                        st.changes.insert(
+                            change,
+                            ChangeRecord {
+                                number: change,
+                                user: user.clone(),
+                                client: client.clone(),
+                                time: unix_now(),
+                                description: desc.clone(),
+                                files: submitted_files.clone(),
+                                status: "pending".to_string(),
+                                shelved: Vec::new(),
+                            },
+                        );
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "839195694",
+                        "Submit validation failed -- fix problems then use 'p4 submit -c %change%'.",
+                        &[("change", &change.to_string())],
+                    )?;
+                    send_message_line(
+                        &mut stream,
+                        "839195695",
+                        "'%trigger%' validation failed: %result%",
+                        &[("trigger", &trigger), ("result", &result)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let mut files = Vec::new();
                 let next_revs: HashMap<String, u32> = {
                     let st = state.lock().unwrap();
@@ -5582,6 +5702,7 @@ fn send_files(
     stream: &mut TcpStream,
     state: &Arc<Mutex<State>>,
     client: &str,
+    user: &str,
     msg: &Message,
 ) -> std::io::Result<()> {
     let args: Vec<String> = msg
@@ -5665,13 +5786,23 @@ fn send_files(
         })
         .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
-    if selected.is_empty() && !patterns.is_empty() {
-        send_message_line(
-            stream,
-            "838998116",
-            "%path% - must refer to client '%client%' or a depot.",
-            &[("path", &patterns[0]), ("client", client)],
-        )?;
+    let had_match = !selected.is_empty();
+    selected.retain(|(depot, _)| {
+        let st = state.lock().unwrap();
+        has_read_access(&st, user, depot)
+    });
+    if selected.is_empty() {
+        if had_match {
+            return send_release(stream);
+        }
+        if !patterns.is_empty() {
+            send_message_line(
+                stream,
+                "838998116",
+                "%path% - must refer to client '%client%' or a depot.",
+                &[("path", &patterns[0]), ("client", client)],
+            )?;
+        }
         return send_release(stream);
     }
     for (depot_path, rec) in &selected {
@@ -6022,6 +6153,57 @@ fn spec_fields(name: &str) -> &'static str {
     }
 }
 
+/// Run configured change-submit triggers. Returns the failing trigger and result.
+fn run_change_submit_triggers(
+    state: &Arc<Mutex<State>>,
+    change: u32,
+    user: &str,
+    client: &str,
+    files: &[String],
+) -> Result<(), (String, String)> {
+    let table = { state.lock().unwrap().triggers.clone() };
+    if table.trim().is_empty() {
+        return Ok(());
+    }
+    for line in table.lines() {
+        let mut parts = line.splitn(4, char::is_whitespace);
+        let Some(name) = parts.next() else { continue };
+        let Some(kind) = parts.next() else { continue };
+        let Some(path) = parts.next() else { continue };
+        let Some(command) = parts.next() else { continue };
+        if kind != "change-submit" {
+            continue;
+        }
+        if !files.iter().any(|f| depot_matches(path, f)) {
+            continue;
+        }
+        let cmd = command
+            .trim()
+            .trim_matches('"')
+            .replace("%changelist%", &change.to_string())
+            .replace("%user%", user)
+            .replace("%client%", client)
+            .replace("%depotFile%", files.first().map(|s| s.as_str()).unwrap_or(""));
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env("P4USER", user)
+            .env("P4CLIENT", client)
+            .env("P4CHANGE", change.to_string())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let result = if stderr.is_empty() { "no error message".to_string() } else { stderr };
+                return Err((name.to_string(), result));
+            }
+            Err(e) => return Err((name.to_string(), e.to_string())),
+        }
+    }
+    Ok(())
+}
+
 /// Send a spec form as `client-OutputData`, then the terminator.
 fn send_spec(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
     let mut m = Message::new();
@@ -6150,7 +6332,12 @@ fn split_rev(p: &str) -> (&str, Option<u32>) {
     (p, None)
 }
 
-fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) -> std::io::Result<()> {
+fn send_print(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    user: &str,
+    msg: &Message,
+) -> std::io::Result<()> {
     let args: Vec<String> = msg
         .args()
         .iter()
@@ -6159,10 +6346,11 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
     let quiet = args.iter().any(|a| a == "-q");
     let all_revs = args.iter().any(|a| a == "-a");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let (files, archives) = {
+    let (files, archives, attributes) = {
         let st = state.lock().unwrap();
-        (st.files.clone(), st.archives.clone())
+        (st.files.clone(), st.archives.clone(), st.attributes.clone())
     };
+    let trait_name = flag_value(&msg.args(), "-T").unwrap_or_default();
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
     let mut label_error = false;
     if !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@')) {
@@ -6230,12 +6418,35 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
             }
         };
         for revision in revisions {
+        let rev = format!("#{}", revision.rev);
+        let is_head = revision.rev == rec.head_rev;
+        let action = if is_head { rec.head_action.clone() } else { revision.action.clone() };
+        let change_no = if is_head { rec.head_change } else { revision.change };
+        let change = format!("change {}", change_no);
+        if !trait_name.is_empty() {
+            send_message_line(
+                stream,
+                "369118356",
+                "%depotFile%%depotRev% - %action% %change% (%type%) %trait%",
+                &[
+                    ("depotFile", &depot),
+                    ("depotRev", &rev),
+                    ("action", &action),
+                    ("change", &change),
+                    ("type", &rec.head_type),
+                    ("trait", &trait_name),
+                ],
+            )?;
+            let value = attributes
+                .get(&depot)
+                .and_then(|m| m.get(&trait_name))
+                .cloned()
+                .unwrap_or_default();
+            send_output_text(stream, &value)?;
+            send_output_text(stream, "")?;
+            continue;
+        }
         if !quiet {
-            let rev = format!("#{}", revision.rev);
-            let is_head = revision.rev == rec.head_rev;
-            let action = if is_head { rec.head_action.clone() } else { revision.action.clone() };
-            let change_no = if is_head { rec.head_change } else { revision.change };
-            let change = format!("change {}", change_no);
             send_message_line(
                 stream,
                 "352327915",
@@ -6523,6 +6734,67 @@ fn depot_path(file: &str) -> String {
     } else {
         format!("//depot/{}", basename(file))
     }
+}
+
+/// Whether a protection rule's user/group field matches `user`.
+fn who_matches(st: &State, isgroup: &str, who: &str, user: &str) -> bool {
+    if who == "*" || who == user {
+        return true;
+    }
+    if isgroup.starts_with("group") {
+        if let Some(g) = st.groups.get(who) {
+            return g.users.iter().any(|u| u == user) || g.owners.iter().any(|u| u == user);
+        }
+    }
+    false
+}
+
+/// The effective protection permission for `user` on `path` (last matching rule).
+fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> {
+    if st.protects.trim().is_empty() {
+        return Some("write");
+    }
+    let mut last: Option<&str> = None;
+    for line in st.protects.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let mut perm = parts[0];
+        let mut pat = parts[4];
+        let mut deny = false;
+        if let Some(p) = perm.strip_prefix('-') {
+            deny = true;
+            perm = p;
+        }
+        if let Some(p) = pat.strip_prefix('-') {
+            deny = true;
+            pat = p;
+        }
+        if !who_matches(st, parts[1], parts[2], user) {
+            continue;
+        }
+        if depot_matches(pat, path) {
+            last = Some(if deny { "none" } else { perm });
+        }
+    }
+    last
+}
+
+/// Whether `user` may modify `path`.
+fn has_write_access(st: &State, user: &str, path: &str) -> bool {
+    matches!(
+        protection_for(st, user, path),
+        Some("write") | Some("admin") | Some("super") | Some("open")
+    )
+}
+
+/// Whether `user` may read `path`.
+fn has_read_access(st: &State, user: &str, path: &str) -> bool {
+    matches!(
+        protection_for(st, user, path),
+        Some("read") | Some("write") | Some("admin") | Some("super") | Some("open") | Some("review")
+    )
 }
 
 /// Resolve a file type from a typemap table for a depot path.
