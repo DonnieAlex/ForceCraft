@@ -39,7 +39,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 client -o` / `-i` (client spec store)
 - [x] `p4 add` (multiple files), `p4 edit`, `p4 delete`, `p4 move`, `p4 revert`, `p4 reopen`
 - [x] `p4 submit` (depot archive + change/rev records)
-- [x] `p4 sync` (file transfer), `p4 flush`
+- [x] `p4 sync` (patterns, `-f`/`-n`/`-q`, per-client have state), `p4 flush`
 - [x] `p4 status`, `p4 reconcile` (`-n`)
 - [x] `p4 lock`, `p4 unlock`
 - [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve` (branching)

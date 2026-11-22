@@ -179,6 +179,8 @@ struct State {
     changes: HashMap<u32, ChangeRecord>,
     opened: HashMap<String, OpenedFile>,
     have: HashMap<String, String>, // depot path -> local path
+    #[serde(default)]
+    have_rev: HashMap<String, u32>, // depot path -> synced revision
     users: HashMap<String, String>, // user name -> email
     counters: HashMap<String, String>,
     passwords: HashMap<String, String>, // user name -> hashed password
@@ -266,6 +268,7 @@ fn default_state() -> State {
         changes: HashMap::new(),
         opened: HashMap::new(),
         have: HashMap::new(),
+        have_rev: HashMap::new(),
         users: HashMap::new(),
         counters,
         passwords: HashMap::new(),
@@ -317,6 +320,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
     let mut shelve: Option<ShelveState> = None;
     let mut unshelve_pending: usize = 0;
     let mut revert_pending: usize = 0;
+    let mut sync_pending: usize = 0;
     let mut revert_waiting = false;
     let mut revert_restored = 0usize;
     let mut revert_targets: HashMap<String, (String, String)> = HashMap::new(); // local -> (depot, action)
@@ -1174,6 +1178,91 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_describe(&mut stream, state, num)?;
             }
 
+            "user-grep" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let ignore_case = args.iter().any(|a| a == "-i");
+                let invert = args.iter().any(|a| a == "-v");
+                let show_numbers = args.iter().any(|a| a == "-n");
+                let names_only = args.iter().any(|a| a == "-l" || a == "-L");
+                let without_names = args.iter().any(|a| a == "-L");
+                let mut pattern = String::new();
+                let mut files: Vec<String> = Vec::new();
+                let mut i = 0;
+                let mut saw_e = false;
+                while i < args.len() {
+                    if args[i] == "-e" {
+                        if let Some(v) = args.get(i + 1) {
+                            pattern = v.clone();
+                            saw_e = true;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    if !args[i].starts_with('-') {
+                        if saw_e {
+                            files.push(args[i].clone());
+                        } else if pattern.is_empty() {
+                            pattern = args[i].clone();
+                        } else {
+                            files.push(args[i].clone());
+                        }
+                    }
+                    i += 1;
+                }
+                if pattern.is_empty() || files.is_empty() {
+                    send_message_line(&mut stream, "805379499", "Usage: %'grep [ -a -i -n -A after -B before -C context -t -s ] [ -v | -l | -L ] [ -F | -G ] -e pattern files ...'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let needle = if ignore_case { pattern.to_lowercase() } else { pattern.clone() };
+                let all_files = { state.lock().unwrap().files.clone() };
+                let mut paths: Vec<(String, FileRecord)> = all_files
+                    .into_iter()
+                    .filter(|(depot, _)| files.iter().any(|p| depot_matches(p, depot)))
+                    .collect();
+                paths.sort_by(|a, b| a.0.cmp(&b.0));
+                for (depot, rec) in paths {
+                    let text = String::from_utf8_lossy(&rec.content);
+                    let mut matched_any = false;
+                    for (n, line) in text.lines().enumerate() {
+                        let hay = if ignore_case { line.to_lowercase() } else { line.to_string() };
+                        let hit = hay.contains(&needle) != invert;
+                        if hit {
+                            matched_any = true;
+                            if names_only {
+                                break;
+                            }
+                            let rev = format!("#{}", rec.head_rev);
+                            if show_numbers {
+                                send_message_line(&mut stream, "369105429", "%depotFile%%depotRev%%separator1%%linenumber%%separator2%%linecontent%", &[
+                                    ("depotFile", &depot),
+                                    ("depotRev", &rev),
+                                    ("separator1", ":"),
+                                    ("linenumber", &(n + 1).to_string()),
+                                    ("separator2", ":"),
+                                    ("linecontent", line),
+                                ])?;
+                            } else {
+                                send_message_line(&mut stream, "335550995", "%depotFile%%depotRev%%separator%%linecontent%", &[
+                                    ("depotFile", &depot),
+                                    ("depotRev", &rev),
+                                    ("separator", ":"),
+                                    ("linecontent", line),
+                                ])?;
+                            }
+                        }
+                    }
+                    if names_only && matched_any != without_names {
+                        send_message_line(&mut stream, "301996564", "%depotFile%%depotRev%", &[("depotFile", &depot), ("depotRev", &format!("#{}", rec.head_rev))])?;
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
             "user-print" => {
                 let pattern = first_arg(&msg);
                 send_print(&mut stream, state, &pattern)?;
@@ -1191,7 +1280,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-opened" => send_opened(&mut stream, state)?,
 
-            "user-have" => send_have(&mut stream, state)?,
+            "user-have" => send_have(&mut stream, state, &client)?,
 
             "user-where" => {
                 let pattern = first_arg(&msg);
@@ -1263,21 +1352,68 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-sync" => {
-                let files = { state.lock().unwrap().files.clone() };
-                let mut list: Vec<(&String, &FileRecord)> = files.iter().collect();
-                list.sort_by_key(|(k, _)| k.as_str());
-                for (depot, rec) in list {
-                    let rev = format!("#{}", rec.head_rev);
+                let args = msg.args();
+                let force = args.iter().any(|a| *a == b"-f".as_slice());
+                let preview = args.iter().any(|a| *a == b"-n".as_slice());
+                let quiet = args.iter().any(|a| *a == b"-q".as_slice());
+                let patterns: Vec<String> = args
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .filter(|a| !a.starts_with('-'))
+                    .collect();
+                let (files, have, have_rev) = {
+                    let st = state.lock().unwrap();
+                    (st.files.clone(), st.have.clone(), st.have_rev.clone())
+                };
+                let mut list: Vec<(String, FileRecord)> = files
+                    .into_iter()
+                    .filter(|(depot, _)| {
+                        patterns.is_empty()
+                            || patterns.iter().any(|p| {
+                                depot_matches(p, depot)
+                                    || basename(p) == basename(depot)
+                                    || (p.contains('*') && depot_matches(p, depot))
+                            })
+                    })
+                    .collect();
+                list.sort_by(|a, b| a.0.cmp(&b.0));
+                if list.is_empty() && !patterns.is_empty() {
                     send_message_line(
                         &mut stream,
-                        "318773594",
-                        "%depotFile%%depotRev% - refreshing %localPath%",
-                        &[("depotFile", depot), ("depotRev", &rev), ("localPath", &rec.client_file)],
+                        "822220069",
+                        "%path% - no such file(s).",
+                        &[("path", &patterns[0])],
                     )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let mut up_to_date = true;
+                for (depot, rec) in list {
+                    let local = format!("{}/{}", cwd, basename(&depot));
+                    let hk = have_key(&client, &depot);
+                    let current = !force
+                        && have.contains_key(&hk)
+                        && have_rev.get(&hk) == Some(&rec.head_rev);
+                    if current {
+                        continue;
+                    }
+                    up_to_date = false;
+                    let rev = format!("#{}", rec.head_rev);
+                    if !quiet {
+                        send_message_line(
+                            &mut stream,
+                            "318773594",
+                            "%depotFile%%depotRev% - refreshing %localPath%",
+                            &[("depotFile", &depot), ("depotRev", &rev), ("localPath", &local)],
+                        )?;
+                    }
+                    if preview {
+                        continue;
+                    }
                     let digest = md5_hex(&rec.content);
                     let size = rec.content.len().to_string();
                     let mut of = Message::new();
-                    of.put("path", rec.client_file.as_str())
+                    of.put("path", local.as_str())
                         .put("perms", "ro")
                         .put("type", "000")
                         .put("serverSize", size.as_str())
@@ -1297,28 +1433,45 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         .put("func", "client-CloseFile");
                     send(&mut stream, &cf)?;
                     let token = new_token();
-                    let mut have = Vec::new();
-                    have.extend_from_slice(format!("//{}/{}", client, basename(&rec.client_file)).as_bytes());
-                    have.push(0);
-                    have.extend_from_slice(depot.as_bytes());
-                    have.push(0);
-                    have.extend_from_slice(&rec.head_rev.to_le_bytes());
-                    have.extend_from_slice(&[0u8; 8]);
+                    let mut have_rec = Vec::new();
+                    have_rec.extend_from_slice(format!("//{}/{}", client, basename(&local)).as_bytes());
+                    have_rec.push(0);
+                    have_rec.extend_from_slice(depot.as_bytes());
+                    have_rec.push(0);
+                    have_rec.extend_from_slice(&rec.head_rev.to_le_bytes());
+                    have_rec.extend_from_slice(&[0u8; 8]);
                     let mut ack = Message::new();
-                    ack.put("haveRec", have)
-                        .put("action", "add")
+                    ack.put("haveRec", have_rec)
+                        .put("action", rec.head_action.as_str())
                         .put("func2ext", "haveRec,action")
                         .put("func2", token.as_str())
                         .put("confirm", "dm-TookFile")
                         .put("handle", "sync")
                         .put("func", "client-Ack");
                     send(&mut stream, &ack)?;
-                    state.lock().unwrap().have.insert(depot.clone(), rec.client_file.clone());
+                    let mut st = state.lock().unwrap();
+                    let hk = have_key(&client, &depot);
+                    st.have.insert(hk.clone(), local.clone());
+                    st.have_rev.insert(hk, rec.head_rev);
+                    drop(st);
+                    sync_pending += 1;
+                }
+                if up_to_date && !quiet && !preview {
+                    let argc = patterns.first().cloned().unwrap_or_default();
+                    send_message_line(
+                        &mut stream,
+                        "554768772",
+                        "[%argc% - file(s)|File(s)] up-to-date.",
+                        &[("argc", &argc)],
+                    )?;
                 }
                 fseq += 1;
                 let mut fl = Message::new();
                 fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                 send(&mut stream, &fl)?;
+                if up_to_date || preview {
+                    send_release(&mut stream)?;
+                }
             }
 
             "user-add" => {
@@ -1603,7 +1756,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             .put("func", "client-Ack");
                         send(&mut stream, &ack)?;
                         revert_restored += 1;
-                        state.lock().unwrap().have.insert(depot.clone(), path.clone());
+                        let hk = have_key(&client, &depot);
+                        state.lock().unwrap().have.insert(hk.clone(), path.clone());
                     }
                     fseq += 1;
                     let mut fl = Message::new();
@@ -1618,7 +1772,12 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 reconcile_seen.clear();
                 let have: Vec<(String, String)> = {
                     let st = state.lock().unwrap();
-                    st.have.iter().map(|(d, l)| (d.clone(), l.clone())).collect()
+                    let prefix = format!("{}\u{1}", client);
+                    st.have
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(&prefix))
+                        .map(|(k, l)| (k[prefix.len()..].to_string(), l.clone()))
+                        .collect()
                 };
                 reconcile_expected = have.len();
                 if have.is_empty() {
@@ -1679,8 +1838,9 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     let Some((depot, rec)) = st
                         .have
                         .iter()
+                        .filter(|(k, _)| k.starts_with(&format!("{}\u{1}", client)))
                         .find(|(_, l)| *l == local)
-                        .map(|(d, _)| (d.clone(), st.files.get(d).cloned()))
+                        .map(|(k, _)| (k[format!("{}\u{1}", client).len()..].to_string(), st.files.get(&k[format!("{}\u{1}", client).len()..]).cloned()))
                     else {
                         continue;
                     };
@@ -1744,7 +1904,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         if status == "same" {
                             continue;
                         }
-                        if let Some((depot, _)) = st.have.iter().find(|(_, l)| *l == local).map(|(d, _)| (d.clone(), ())) {
+                        let prefix = format!("{}\u{1}", client);
+                        if let Some(depot) = st.have.iter().filter(|(k, _)| k.starts_with(&prefix)).find(|(_, l)| *l == local).map(|(k, _)| k[prefix.len()..].to_string()) {
                             let action = if status == "missing" || status == "deleted" { "delete" } else { "edit" };
                             st.opened.insert(
                                 local.clone(),
@@ -2042,7 +2203,11 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     state.lock().unwrap().files.get(&depot).map(|f| f.client_file.clone()).unwrap_or_default()
                 };
                 if !local.is_empty() {
-                    state.lock().unwrap().have.insert(depot.clone(), local);
+                    let rev = { state.lock().unwrap().files.get(&depot).map(|f| f.head_rev).unwrap_or(1) };
+                    let mut st = state.lock().unwrap();
+                    let hk = have_key(&client, &depot);
+                    st.have.insert(hk.clone(), local);
+                    st.have_rev.insert(hk, rev);
                 }
                 send_message_line(&mut stream, "554768772", "[%argc% - file(s)|File(s)] up-to-date.", &[("argc", &depot)])?;
                 send_release(&mut stream)?;
@@ -2951,6 +3116,10 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 );
                             }
                             st.opened.remove(local);
+                            let head_rev = st.files.get(depot).map(|r| r.head_rev).unwrap_or(1);
+                            let hk = have_key(&client, depot);
+                            st.have.insert(hk.clone(), local.clone());
+                            st.have_rev.insert(hk, head_rev);
                             write_archive(root, depot, &data)?;
                         }
                         let desc = if desc.is_empty() {
@@ -3004,10 +3173,13 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "dm-TookFile" => {
+                if sync_pending > 0 {
+                    sync_pending -= 1;
+                }
                 if revert_pending > 0 {
                     revert_pending -= 1;
                 }
-                if revert_pending == 0 {
+                if sync_pending == 0 && revert_pending == 0 {
                     send_release(&mut stream)?;
                 }
             }
@@ -3363,6 +3535,11 @@ fn make_work_rec(client: &str, user: &str, local: &str, depot: &str) -> Vec<u8> 
     v.push(0);
     v.extend_from_slice(&[0u8; 32]);
     v
+}
+
+/// Key for the per-client have table.
+fn have_key(client: &str, depot: &str) -> String {
+    format!("{}\u{1}{}", client, depot)
 }
 
 /// Render a local path relative to the workspace root.
@@ -4031,23 +4208,31 @@ fn send_opened(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Re
     send_release(stream)
 }
 
-fn send_have(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
-    let mut have: Vec<(String, String)> = {
-        state
-            .lock()
-            .unwrap()
-            .have
+fn send_have(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    client: &str,
+) -> std::io::Result<()> {
+    let prefix = format!("{}\u{1}", client);
+    let mut have: Vec<(String, String, u32)> = {
+        let st = state.lock().unwrap();
+        st.have
             .iter()
-            .map(|(d, l)| (d.clone(), l.clone()))
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, l)| {
+                let depot = k[prefix.len()..].to_string();
+                let rev = st.have_rev.get(k).copied().unwrap_or(1);
+                (depot, l.clone(), rev)
+            })
             .collect()
     };
     have.sort();
-    for (depot, local) in have {
+    for (depot, local, rev) in have {
         send_message_line(
             stream,
             "318773495",
             "%depotFile%%haveRev% - %lp%",
-            &[("depotFile", &depot), ("haveRev", "#1"), ("lp", &local)],
+            &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("lp", &local)],
         )?;
     }
     send_release(stream)
@@ -4111,6 +4296,33 @@ fn depot_path(file: &str) -> String {
     } else {
         format!("//depot/{}", basename(file))
     }
+}
+
+/// Match a depot path against a simple depot pattern (`...` and `*`).
+fn depot_matches(pattern: &str, path: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix("...") {
+        return path.starts_with(prefix);
+    }
+    if pattern.contains('*') {
+        let mut rest = path;
+        for (i, part) in pattern.split('*').enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            if i == 0 {
+                if !rest.starts_with(part) {
+                    return false;
+                }
+                rest = &rest[part.len()..];
+            } else if let Some(pos) = rest.find(part) {
+                rest = &rest[pos + part.len()..];
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    pattern == path
 }
 
 fn send_users(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
