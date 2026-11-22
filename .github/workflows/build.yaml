@@ -1,0 +1,78 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  # Linux distribution builds, in the required order:
+  # Rocky 9 -> Rocky 8 -> Ubuntu 26.04 -> Ubuntu 24.04
+  linux:
+    name: linux-${{ matrix.name }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: rocky9
+            container: rockylinux/rockylinux:9
+          - name: rocky8
+            container: rockylinux/rockylinux:8
+          - name: ubuntu26
+            container: ubuntu:26.04
+          - name: ubuntu24
+            container: ubuntu:24.04
+    steps:
+      - name: Install prerequisites
+        run: |
+          if command -v dnf >/dev/null 2>&1; then
+            dnf install -y --setopt=install_weak_deps=False gcc git
+          else
+            apt-get update && apt-get install -y --no-install-recommends build-essential git
+          fi
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forcecraft-${{ matrix.name }}
+          path: target/release/forcecraft
+
+  # Distribution-agnostic static tarball (musl), runnable on any Linux.
+  portable:
+    name: linux-portable-tarball
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build (musl static)
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/forcecraft dist/forcecraft
+          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forcecraft-linux-x86_64
+          path: forcecraft-linux-x86_64.tar.gz
+
+  windows:
+    name: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forcecraft-windows
+          path: target/release/forcecraft.exe

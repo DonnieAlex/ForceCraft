@@ -23,19 +23,19 @@ used only to confirm understanding — never to copy code.
 
 ## Phase 1 — Read commands
 
-- [ ] `p4 files`, `p4 fstat`, `p4 filelog`
+- [x] `p4 files`, `p4 fstat` — [ ] `p4 filelog`
 - [ ] `p4 print`, `p4 annotate`, `p4 diff`, `p4 diff2`
-- [ ] `p4 changes`, `p4 change -o`/`-i`, `p4 describe`
+- [x] `p4 changes`, `p4 change -o` — [ ] `p4 change -i`, `p4 describe`
 - [ ] `p4 opened`, `p4 have`, `p4 where`
-- [ ] `p4 users`, `p4 user -o`/`-i`, `p4 groups`, `p4 group -o`/`-i`
+- [ ] `p4 users`, `p4 user`, `p4 groups`, `p4 group`
 - [ ] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes`
 - [ ] `p4 labels`, `p4 label`, `p4 branches`, `p4 branch`
 
 ## Phase 2 — Workspace lifecycle (write commands)
 
-- [ ] `p4 add`, `p4 edit`, `p4 delete`, `p4 revert`
-- [ ] `p4 submit` (the core write path), `p4 reopen`
-- [ ] `p4 sync`, `p4 flush` (file transfer, compression, delta)
+- [x] `p4 add` — [ ] `p4 edit`, `p4 delete`, `p4 revert`
+- [x] `p4 submit` — [ ] `p4 reopen`
+- [x] `p4 sync` — [ ] `p4 flush`, compression/delta transfer
 - [ ] `p4 resolve`, `p4 integrate`, `p4 copy`, `p4 merge`
 - [ ] `p4 lock`, `p4 unlock`
 - [ ] `p4 shelve`, `p4 unshelve`
@@ -44,12 +44,12 @@ used only to confirm understanding — never to copy code.
 
 - [ ] `p4 login`, `p4 logout`, `p4 passwd`, `p4 login -s`
 - [ ] Ticket sessions; security levels 0–4
-- [ ] `p4 protects`, `p4 protect -o`/`-i`
+- [ ] `p4 protects`, `p4 protect`
 - [ ] `p4 triggers`, `p4 spec`, `p4 typemap`
 
 ## Phase 4 — Branching, labels, jobs
 
-- [ ] `p4 integrate`/`copy`/`merge` refinements, `p4 branch`, `p4 branches`
+- [ ] `p4 branch`, `p4 branches`, `p4 integrate`/`copy`/`merge` refinements
 - [ ] `p4 label`, `p4 labelsync`, `p4 tag`
 - [ ] `p4 jobs`, `p4 job`, `p4 fix`, `p4 fixes`
 
@@ -66,5 +66,5 @@ used only to confirm understanding — never to copy code.
 
 ## Packaging & CI
 
-- [ ] `build.yaml`: Rocky 9 → Rocky 8 → Ubuntu 26.04 → Ubuntu 24.04 → agnostic tarball, then Windows
-- [ ] CI on every commit to the default branch (`master`)
+- [x] `build.yaml`: Rocky 9 → Rocky 8 → Ubuntu 26.04 → Ubuntu 24.04 → agnostic tarball, then Windows (no macOS)
+- [x] CI on every commit to the default branch (`master`)
