@@ -4714,6 +4714,16 @@ fn handle_client(
                 send_release(&mut stream)?;
             }
 
+            "user-graph" => {
+                if let Some(flag) = msg.args().iter().find(|a| a.starts_with(b"-")) {
+                    let opt = String::from_utf8_lossy(flag).trim_start_matches('-').to_string();
+                    send_message_line(&mut stream, "822150148", "Invalid option: -%option%.", &[("option", &opt)])?;
+                } else {
+                    send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                }
+                send_release(&mut stream)?;
+            }
+
             "user-repo" => {
                 let args = msg.args();
                 let valid_name = |n: &str| {
