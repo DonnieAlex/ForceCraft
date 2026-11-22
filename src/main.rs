@@ -191,6 +191,17 @@ struct ServerRecord {
     description: String,
 }
 
+/// A revision moved to an archive depot.
+#[derive(Clone, Serialize, Deserialize)]
+struct ArchiveEntry {
+    depot: String,
+    rev: u32,
+    action: String,
+    change: u32,
+    content: Vec<u8>,
+    archive_path: String,
+}
+
 /// A server-side property (name/value/sequence, optionally user/group scoped).
 #[derive(Clone, Serialize, Deserialize)]
 struct PropRecord {
@@ -286,6 +297,8 @@ struct State {
     properties: Vec<PropRecord>,
     #[serde(default)]
     attributes: HashMap<String, HashMap<String, String>>, // depot -> name -> value
+    #[serde(default)]
+    archives: Vec<ArchiveEntry>,
     next_change: u32,
 }
 
@@ -376,6 +389,7 @@ fn default_state() -> State {
         label_revs: HashMap::new(),
         properties: Vec::new(),
         attributes: HashMap::new(),
+        archives: Vec::new(),
         next_change: 1,
     }
 }
@@ -665,6 +679,21 @@ fn handle_client(
                             &mut stream,
                             "822418159",
                             "Depot '%depot%' is the location of existing streams; cannot delete until they are removed.",
+                            &[("depot", &name)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let non_empty = {
+                        let st = state.lock().unwrap();
+                        st.files.keys().any(|d| d.starts_with(&format!("//{}/", name)))
+                            || st.archives.iter().any(|e| e.archive_path.starts_with(&format!("//{}/", name)))
+                    };
+                    if non_empty {
+                        send_message_line(
+                            &mut stream,
+                            "822417475",
+                            "Depot %depot% isn't empty. To delete a depot, all file revisions must be removed and all lazy copy references from other depots must be severed. Use 'p4 obliterate' or 'p4 snap' to break file linkages from other depots, then clear this depot with 'p4 obliterate', then retry the deletion.",
                             &[("depot", &name)],
                         )?;
                         send_release(&mut stream)?;
@@ -3482,12 +3511,126 @@ fn handle_client(
             }
 
             "user-archive" => {
-                send_message_line(&mut stream, "805379525", "Usage: %'archive -D depot [-n -h -p -q -t -z] files ...'%", &[])?;
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let Some(archive_depot) = flag_value(&msg.args(), "-D") else {
+                    send_message_line(&mut stream, "805379525", "Usage: %'archive -D depot [-n -h -p -q -t -z] files ...'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let patterns: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
+                let depot_ok = {
+                    let st = state.lock().unwrap();
+                    st.depots.get(&archive_depot).map(|d| d.kind == "archive").unwrap_or(archive_depot == "depot")
+                };
+                if !depot_ok {
+                    send_message_line(&mut stream, "822220069", "Depot '%depot%' is not an archive depot.", &[("depot", &archive_depot)])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let mut any = false;
+                let mut st = state.lock().unwrap();
+                let depots: Vec<String> = st.files.keys().cloned().collect();
+                for depot in depots {
+                    if !patterns.iter().any(|p| depot_matches(p, &depot) || basename(p) == basename(&depot)) {
+                        continue;
+                    }
+                    let Some(rec) = st.files.get(&depot).cloned() else { continue };
+                    if rec.head_action == "archive" {
+                        continue;
+                    }
+                    let archive_path = format!("//{}/{}", archive_depot, depot.trim_start_matches("//"));
+                    if rec.head_type.starts_with("text") {
+                        for rv in &rec.revisions {
+                            send_message_line(
+                                &mut stream,
+                                "301996597",
+                                "Not archiving %depotFile%%depotRev%: stored in delta format (+D).",
+                                &[("depotFile", &depot), ("depotRev", &format!("#{}", rv.rev))],
+                            )?;
+                        }
+                        continue;
+                    }
+                    for rv in &rec.revisions {
+                        st.archives.push(ArchiveEntry {
+                            depot: depot.clone(),
+                            rev: rv.rev,
+                            action: rv.action.clone(),
+                            change: rv.change,
+                            content: rv.content.clone(),
+                            archive_path: archive_path.clone(),
+                        });
+                        send_message_line(
+                            &mut stream,
+                            "318773807",
+                            "Archiving %depotFile%%depotRev% to %archiveFile%.",
+                            &[
+                                ("depotFile", &depot),
+                                ("depotRev", &format!("#{}", rv.rev)),
+                                ("archiveFile", &archive_path),
+                            ],
+                        )?;
+                        any = true;
+                    }
+                    if let Some(f) = st.files.get_mut(&depot) {
+                        f.head_action = "archive".to_string();
+                    }
+                }
+                if !any {
+                    send_message_line(&mut stream, "553720374", "[%argc% - no|No] revisions can be archived.", &[("argc", "")])?;
+                }
+                drop(st);
                 send_release(&mut stream)?;
             }
 
             "user-restore" => {
-                send_message_line(&mut stream, "805379526", "Usage: %'restore -D depot [-n] files...'%", &[])?;
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let Some(archive_depot) = flag_value(&msg.args(), "-D") else {
+                    send_message_line(&mut stream, "805379526", "Usage: %'restore -D depot [-n] files...'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let patterns: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
+                let mut st = state.lock().unwrap();
+                let mut any = false;
+                let depots: Vec<String> = st.files.keys().cloned().collect();
+                for depot in depots {
+                    if !patterns.iter().any(|p| depot_matches(p, &depot) || basename(p) == basename(&depot)) {
+                        continue;
+                    }
+                    let Some(idx) = st.archives.iter().rposition(|e| {
+                        e.depot == depot && e.archive_path.starts_with(&format!("//{}/", archive_depot))
+                    }) else {
+                        continue;
+                    };
+                    let entry = st.archives.remove(idx);
+                    if let Some(f) = st.files.get_mut(&depot) {
+                        f.head_action = entry.action.clone();
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "318773808",
+                        "Restoring %depotFile%%depotRev% from %archiveFile%.",
+                        &[
+                            ("depotFile", &depot),
+                            ("depotRev", &format!("#{}", entry.rev)),
+                            ("archiveFile", &entry.archive_path),
+                        ],
+                    )?;
+                    any = true;
+                }
+                if !any {
+                    let p = patterns.first().cloned().unwrap_or_default();
+                    send_message_line(&mut stream, "554768759", "[%argc% - no|No] such file(s).", &[("argc", &p)])?;
+                }
+                drop(st);
                 send_release(&mut stream)?;
             }
 
@@ -5448,6 +5591,19 @@ fn send_files(
         .collect();
     let exclude_deleted = args.iter().any(|a| a == "-e");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    if let Some(p) = patterns.first() {
+        if let Some(rest) = p.strip_prefix("//") {
+            if let Some(name) = rest.split('/').next() {
+                if name != "depot" {
+                    let known = { state.lock().unwrap().depots.contains_key(name) };
+                    if known {
+                        send_message_line(stream, "554768759", "[%argc% - no|No] such file(s).", &[("argc", p)])?;
+                        return send_release(stream);
+                    }
+                }
+            }
+        }
+    }
     // `@label` selects the revisions recorded in a label.
     if !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@')) {
         let (label_revs, labels, files): (
@@ -6003,7 +6159,10 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
     let quiet = args.iter().any(|a| a == "-q");
     let all_revs = args.iter().any(|a| a == "-a");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let files = { state.lock().unwrap().files.clone() };
+    let (files, archives) = {
+        let st = state.lock().unwrap();
+        (st.files.clone(), st.archives.clone())
+    };
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
     let mut label_error = false;
     if !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@')) {
@@ -6073,7 +6232,10 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
         for revision in revisions {
         if !quiet {
             let rev = format!("#{}", revision.rev);
-            let change = format!("change {}", revision.change);
+            let is_head = revision.rev == rec.head_rev;
+            let action = if is_head { rec.head_action.clone() } else { revision.action.clone() };
+            let change_no = if is_head { rec.head_change } else { revision.change };
+            let change = format!("change {}", change_no);
             send_message_line(
                 stream,
                 "352327915",
@@ -6081,13 +6243,18 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
                 &[
                     ("depotFile", &depot),
                     ("depotRev", &rev),
-                    ("action", &revision.action),
+                    ("action", &action),
                     ("change", &change),
                     ("type", &rec.head_type),
                 ],
             )?;
         }
-        send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
+        let archived = archives
+            .iter()
+            .any(|e| e.depot == depot && e.rev == revision.rev);
+        if !archived {
+            send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
+        }
         send_output_text(stream, "")?;
         }
     }

@@ -35,6 +35,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 protect -o` / `-i`, `p4 protects`, `p4 configure show` / `set` / `unset` (incl. `security`)
 - [x] `p4 typemap -o` / `-i` (applied on add), `p4 triggers -o` / `-i`, `p4 spec -o <type>` (field definitions)
 - [x] `p4 property -a` / `-d` / `-l`, `p4 attribute -n` (shown via `fstat -Oa`)
+- [x] `p4 archive -D`, `p4 restore -D` (archive depots)
 - [x] `p4 verify` (archive digests), `p4 dbstat -a`, `p4 monitor show` / `clear`, `p4 admin checkpoint` / `journal` / `stop`
 
 **Workspace & write commands**

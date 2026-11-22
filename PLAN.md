@@ -50,6 +50,9 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 triggers`, `p4 spec`, `p4 typemap`
 - [x] Ticket challenge enforcement (`security >= 2`); levels 0–2
 - [ ] Security levels 3–4 (password policy details)
+- [x] Protections/triggers spec storage
+- [x] Server properties and per-file attributes
+- [x] Archive depots, `p4 archive` / `p4 restore`
 
 ## Phase 4 — Branching, labels, jobs (DONE)
 
