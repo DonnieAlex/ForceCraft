@@ -3681,6 +3681,21 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         .put("fseq", fseq.to_string())
                         .put("func", "flush1");
                     send(&mut stream, &fl)?;
+                } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let name = last_nonflag_arg(&msg).unwrap_or_else(|| client.clone());
+                    let existed = state.lock().unwrap().clients.remove(&name).is_some();
+                    let fmt = if existed {
+                        "%domainType% %domainName% deleted."
+                    } else {
+                        "%domainType% '%domainName%' doesn't exist."
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "301996260",
+                        fmt,
+                        &[("domainType", "Client"), ("domainName", &name)],
+                    )?;
+                    send_release(&mut stream)?;
                 } else {
                     // `-o` (or plain `client`): emit the spec.
                     let existing = {
@@ -4412,6 +4427,19 @@ fn send_changes(
     let mut max = usize::MAX;
     let long = msg.args().iter().any(|a| *a == b"-l".as_slice());
     let args = msg.args();
+    let mut file_patterns: Vec<String> = Vec::new();
+    let mut fi = 0;
+    while fi < args.len() {
+        let a = String::from_utf8_lossy(args[fi]).into_owned();
+        if a == "-s" || a == "-c" || a == "-u" || a == "-m" {
+            fi += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            file_patterns.push(a);
+        }
+        fi += 1;
+    }
     let mut i = 0;
     while i < args.len() {
         let a = String::from_utf8_lossy(&args[i]).into_owned();
@@ -4450,7 +4478,13 @@ fn send_changes(
         };
         let ok_client = client_filter.as_deref().map(|v| c.client == v).unwrap_or(true);
         let ok_user = user_filter.as_deref().map(|v| c.user == v).unwrap_or(true);
-        ok_status && ok_client && ok_user
+        let ok_files = file_patterns.is_empty()
+            || file_patterns.iter().any(|p| {
+                c.files
+                    .iter()
+                    .any(|f| depot_matches(p, f) || basename(p) == basename(f))
+            });
+        ok_status && ok_client && ok_user && ok_files
     });
     list.sort_by(|a, b| b.number.cmp(&a.number));
     list.truncate(max);
