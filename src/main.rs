@@ -5776,7 +5776,34 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     let files = { state.lock().unwrap().files.clone() };
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
-    if patterns.is_empty() {
+    let mut label_error = false;
+    if !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@')) {
+        let (label_revs, labels): (HashMap<String, HashMap<String, u32>>, HashMap<String, Vec<String>>) = {
+            let st = state.lock().unwrap();
+            (st.label_revs.clone(), st.labels.clone())
+        };
+        for pat in &patterns {
+            let name = &pat[1..];
+            let known = label_revs.contains_key(name) || labels.contains_key(name);
+            if !known {
+                send_message_line(stream, "822351973", "Invalid changelist/client/label/date '@%arg%'.", &[("arg", name)])?;
+                label_error = true;
+                continue;
+            }
+            let revs: Vec<(String, u32)> = match label_revs.get(name) {
+                Some(m) => m.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                None => labels
+                    .get(name)
+                    .map(|list| list.iter().map(|d| (d.clone(), files.get(d).map(|r| r.head_rev).unwrap_or(1))).collect())
+                    .unwrap_or_default(),
+            };
+            for (depot, rev) in revs {
+                if let Some(rec) = files.get(&depot) {
+                    selected.push((depot, rec.clone(), Some(rev)));
+                }
+            }
+        }
+    } else if patterns.is_empty() {
         selected = files.into_iter().map(|(d, r)| (d, r, None)).collect();
     } else {
         for p in &patterns {
@@ -5791,6 +5818,9 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
     selected.sort_by(|a, b| (a.0.as_str(), a.2).cmp(&(b.0.as_str(), b.2)));
     selected.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
     if selected.is_empty() {
+        if label_error {
+            return send_release(stream);
+        }
         let path = patterns.first().cloned().unwrap_or_default();
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", &path)])?;
         return send_release(stream);
