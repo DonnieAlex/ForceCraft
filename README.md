@@ -30,6 +30,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync`, `p4 tag`
 - [x] `p4 jobs`, `p4 job -o` / `-i`, `p4 fix`, `p4 fixes`, `p4 protects`, `p4 protect`
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
+- [x] `p4 protect -o` / `-i`, `p4 protects`, `p4 configure show` / `set` / `unset`
 - [x] `p4 typemap`, `p4 triggers`, `p4 spec`
 - [x] `p4 verify` (archive digests)
 
@@ -45,7 +46,7 @@ below are implemented and verified against the official `p4` client.
 
 **Authentication**
 
-- [x] `p4 passwd`, `p4 login`, `p4 logout`
+- [x] `p4 passwd`, `p4 login`, `p4 logout` (tickets, `security=2` challenge)
 
 **Persistence & build**
 

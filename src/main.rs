@@ -182,6 +182,12 @@ struct State {
     user_specs: HashMap<String, UserRecord>,
     #[serde(default)]
     groups: HashMap<String, GroupRecord>,
+    #[serde(default)]
+    protects: String,
+    #[serde(default)]
+    config: HashMap<String, String>,
+    #[serde(default)]
+    tickets: HashMap<String, String>,
     next_change: u32,
 }
 
@@ -254,6 +260,9 @@ fn default_state() -> State {
         label_specs: HashMap::new(),
         user_specs: HashMap::new(),
         groups: HashMap::new(),
+        protects: String::new(),
+        config: HashMap::new(),
+        tickets: HashMap::new(),
         next_change: 1,
     }
 }
@@ -294,6 +303,10 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
     let mut revert_waiting = false;
     let mut revert_restored = 0usize;
     let mut revert_targets: HashMap<String, (String, String)> = HashMap::new(); // local -> (depot, action)
+    let mut auth_ok = false;
+    let mut auth_failed = false;
+    let mut challenge_sent = false;
+    let mut deferred: Vec<Message> = Vec::new();
     let mut passwd_first: Option<String> = None;
 
     // Client identity, gathered from the protocol handshake and command frames.
@@ -303,9 +316,12 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
     let mut cwd = String::new();
 
     loop {
-        let msg = match decode(&mut stream)? {
+        let msg = match deferred.pop() {
             Some(m) => m,
-            None => break, // clean close
+            None => match decode(&mut stream)? {
+                Some(m) => m,
+                None => break, // clean close
+            },
         };
 
         // Remember client facts whenever they are offered.
@@ -326,9 +342,80 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             st.users.entry(user.clone()).or_insert_with(|| format!("{}@{}", user, client));
         }
 
+        // Security levels 2+ require a successful ticket challenge.
+        let security: u32 = {
+            let st = state.lock().unwrap();
+            st.config.get("security").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let fname = msg.func().unwrap_or("").to_string();
+        let exempt = matches!(
+            fname.as_str(),
+            "protocol"
+                | "crypto"
+                | "user-login"
+                | "dm-Login"
+                | "user-info"
+                | "user-discover"
+                | "client-Stats"
+                | "release2"
+        );
+        if security >= 2 && !auth_ok && !exempt {
+            if auth_failed || challenge_sent {
+                send_message_line(
+                    &mut stream,
+                    "822286363",
+                    "Your session has expired, please login again.",
+                    &[],
+                )?;
+                send_release(&mut stream)?;
+                continue;
+            }
+            deferred.push(msg);
+            challenge_sent = true;
+            let server_addr = local
+                .map(|l| l.to_string())
+                .unwrap_or_else(|| "127.0.0.1:1666".to_string());
+            let token = format!("127.0.0.1.{}", unix_now());
+            let mut ck = Message::new();
+            ck.put("serverAddress", server_addr.as_str())
+                .put("token", token.as_str())
+                .put("confirm", "crypto")
+                .put("user", user.as_str())
+                .put("func", "client-Crypto");
+            send(&mut stream, &ck)?;
+            fseq += 1;
+            let mut fl = Message::new();
+            fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+            send(&mut stream, &fl)?;
+            loop {
+                let m = match decode(&mut stream)? {
+                    Some(m) => m,
+                    None => break,
+                };
+                match m.func().unwrap_or("") {
+                    "crypto" => {
+                        let token = m.get_str("token").unwrap_or_default();
+                        if token.is_empty() {
+                            auth_failed = true;
+                        } else {
+                            auth_ok = true;
+                        }
+                        break;
+                    }
+                    "release2" => return Ok(()),
+                    _ => deferred.push(m),
+                }
+            }
+            continue;
+        }
+
         match msg.func().unwrap_or("") {
             "protocol" => {
-                send_protocol_reply(&mut stream, &msg)?;
+                let sec: u32 = {
+                    let st = state.lock().unwrap();
+                    st.config.get("security").and_then(|v| v.parse().ok()).unwrap_or(0)
+                };
+                send_protocol_reply(&mut stream, &msg, sec)?;
             }
 
             // The client asks who it is (first contact for an unknown user).
@@ -831,14 +918,81 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-protect" => {
-                send_spec(&mut stream, &format!(
-                    "# A ForceCraft Protections Specification.\n#\n\
-                     Protections:\n\twrite user * * //...\n\tsuper user {user} * //...\n",
-                    user = user
-                ))?;
+                if msg.args().iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateProtectSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else {
+                    let stored = { state.lock().unwrap().protects.clone() };
+                    let table = if stored.trim().is_empty() {
+                        format!("write user * * //...\nsuper user {} * //...", user)
+                    } else {
+                        stored
+                    };
+                    let body = table
+                        .lines()
+                        .map(|l| format!("\t{}", l.trim()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    send_spec(&mut stream, &format!(
+                        "# A ForceCraft Protections Specification.\n#\n#  Protections: a list of access rules.\n#\n\nProtections:\n{}\n",
+                        body
+                    ))?;
+                }
             }
+
+            "dm-UpdateProtectSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let table = spec_field(&spec, "Protections").unwrap_or_default();
+                    state.lock().unwrap().protects = table;
+                    send_message_line(&mut stream, "268441906", "Protections saved.", &[])?;
+                }
+                send_release(&mut stream)?;
+            }
+
             "user-protects" => {
-                send_message_line(&mut stream, "285220000", "Protections table is empty.", &[])?;
+                let stored = { state.lock().unwrap().protects.clone() };
+                let table = if stored.trim().is_empty() {
+                    format!("write user * * //...\nsuper user {} * //...", user)
+                } else {
+                    stored
+                };
+                for line in table.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 5 {
+                        let perm = parts[0];
+                        let isgroup = parts[1];
+                        let who = parts[2];
+                        let ip = parts[3];
+                        let path = parts[4];
+                        send_message_line(
+                            &mut stream,
+                            "369105336",
+                            "%perm% %isgroup% %user% %ipaddr% %mapFlag%%depotFile%",
+                            &[
+                                ("perm", perm),
+                                ("isgroup", isgroup),
+                                ("user", who),
+                                ("ipaddr", ip),
+                                ("mapFlag", ""),
+                                ("depotFile", path),
+                            ],
+                        )?;
+                    }
+                }
                 send_release(&mut stream)?;
             }
 
@@ -2023,8 +2177,81 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-configure" => {
-                send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
-                send_release(&mut stream)?;
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                match args.first().map(|s| s.as_str()) {
+                    Some("show") => {
+                        let var = args.get(1);
+                        let port = std::env::var("FORCECRAFT_PORT").unwrap_or_else(|_| "1666".to_string());
+                        let mut lines = Vec::new();
+                        match var {
+                            Some(v) => {
+                                let val = {
+                                    let st = state.lock().unwrap();
+                                    st.config.get(v).cloned()
+                                };
+                                if let Some(val) = val {
+                                    lines.push(format!("{}={}", v, val));
+                                }
+                            }
+                            None => {
+                                lines.push(format!("P4ROOT={} (-r)", root));
+                                lines.push(format!("P4PORT={} (-p)", port));
+                                lines.push("threadingmode=true (-d)".to_string());
+                                lines.push("server: 1 (P4DEBUG)".to_string());
+                                let cfg = { state.lock().unwrap().config.clone() };
+                                let mut keys: Vec<_> = cfg.keys().cloned().collect();
+                                keys.sort();
+                                for k in keys {
+                                    lines.push(format!("{}={}", k, cfg[&k]));
+                                }
+                            }
+                        }
+                        send_output_text(&mut stream, &format!("{}\n", lines.join("\n")))?;
+                        send_release(&mut stream)?;
+                    }
+                    Some("set") => {
+                        let assignment = args.get(1).cloned().unwrap_or_default();
+                        if let Some((name, value)) = assignment.split_once('=') {
+                            state.lock().unwrap().config.insert(name.to_string(), value.to_string());
+                            send_message_line(
+                                &mut stream,
+                                "335551925",
+                                "For server '%serverName%', configuration variable '%variableName%' set to '%value%'",
+                                &[("serverName", "any"), ("variableName", name), ("value", value)],
+                            )?;
+                        } else {
+                            send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                        }
+                        send_release(&mut stream)?;
+                    }
+                    Some("unset") => {
+                        let name = args.get(1).cloned().unwrap_or_default();
+                        let existed = state.lock().unwrap().config.remove(&name).is_some();
+                        let fmt = if existed {
+                            "For server '%serverName%', configuration variable '%variableName%' unset."
+                        } else {
+                            "For server '%serverName%', configuration variable '%variableName%' is not set."
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "335551926",
+                            fmt,
+                            &[("serverName", "any"), ("variableName", &name)],
+                        )?;
+                        send_release(&mut stream)?;
+                    }
+                    Some("history") => {
+                        send_release(&mut stream)?;
+                    }
+                    _ => {
+                        send_message_line(&mut stream, "805379416", "Usage: configure { show [ allservers | <name> | <variable> ] | set [--comment=<comment>] [<name>#]variable=value | unset [--comment=<comment>] [<name>#]variable | history | help }", &[])?;
+                        send_release(&mut stream)?;
+                    }
+                }
             }
 
             "user-monitor" => {
@@ -2054,6 +2281,11 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "dm-Passwd" => {
                 let data = msg.get_str("data").unwrap_or_default().to_string();
                 if passwd_first.is_none() {
+                    if data.len() < 8 {
+                        send_message_line(&mut stream, "822353439", "Password should be at least %size% characters in length.", &[("size", "8")])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     passwd_first = Some(data.clone());
                     send_prompt(&mut stream, &mut fseq, "268443532", "Re-enter new password: ", "48", Some(&data), &user, "dm-Passwd")?;
                 } else {
@@ -2075,33 +2307,57 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "dm-Login" => {
                 let data = msg.get_str("data").unwrap_or_default().to_string();
                 let stored = { state.lock().unwrap().passwords.get(&user).cloned() };
-                if stored.as_deref() == Some(data.as_str()) {
-                    let server_addr = local.map(|l| l.to_string()).unwrap_or_else(|| "127.0.0.1:1666".to_string());
-                    let token = format!("127.0.0.1.{}", unix_now());
-                    let mut ck = Message::new();
-                    ck.put("serverAddress", server_addr.as_str())
-                        .put("token", token.as_str())
-                        .put("confirm", "crypto")
-                        .put("user", user.as_str())
-                        .put("func", "client-Crypto");
-                    send(&mut stream, &ck)?;
-                    fseq += 1;
-                    let mut fl = Message::new();
-                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
-                    send(&mut stream, &fl)?;
-                } else {
-                    send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
-                    send_release(&mut stream)?;
+                match stored {
+                    None => {
+                        send_message_line(&mut stream, "805379379", "Password must be set before access can be granted.", &[])?;
+                        send_release(&mut stream)?;
+                    }
+                    Some(p) if p == data => {
+                        let server_addr = local
+                            .map(|l| l.to_string())
+                            .unwrap_or_else(|| "127.0.0.1:1666".to_string());
+                        let ticket = md5_hex(format!("{}:{}:{}", user, p, unix_now()).as_bytes());
+                        state.lock().unwrap().tickets.insert(user.clone(), ticket.clone());
+                        let mut sp = Message::new();
+                        sp.put("serverAddress", server_addr.as_str())
+                            .put("data", ticket.as_str())
+                            .put("user", user.as_str())
+                            .put("data2", "login")
+                            .put("func", "client-SetPassword");
+                        send(&mut stream, &sp)?;
+                        send_message_line(&mut stream, "285220165", "User %user% logged in.", &[("user", &user)])?;
+                        send_release(&mut stream)?;
+                    }
+                    Some(_) => {
+                        send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
+                        send_release(&mut stream)?;
+                    }
                 }
             }
 
             "crypto" => {
-                send_message_line(&mut stream, "285219941", "%user% logged in.", &[("user", &user)])?;
-                send_release(&mut stream)?;
+                // Challenge response on a security-enabled server; nothing to print.
+                let token = msg.get_str("token").unwrap_or_default().to_string();
+                if !token.is_empty() {
+                    auth_ok = true;
+                } else {
+                    auth_failed = true;
+                }
             }
 
             "user-logout" => {
-                send_message_line(&mut stream, "285219941", "%user% logged out.", &[("user", &user)])?;
+                let server_addr = local
+                    .map(|l| l.to_string())
+                    .unwrap_or_else(|| "127.0.0.1:1666".to_string());
+                let mut sp = Message::new();
+                sp.put("serverAddress", server_addr.as_str())
+                    .put("data", "")
+                    .put("user", user.as_str())
+                    .put("data2", "logout")
+                    .put("func", "client-SetPassword");
+                send(&mut stream, &sp)?;
+                state.lock().unwrap().tickets.remove(&user);
+                send_message_line(&mut stream, "301997371", "User %user% logged out[ on host %target%].", &[("user", &user), ("target", "")])?;
                 send_release(&mut stream)?;
             }
 
@@ -2628,15 +2884,18 @@ fn send_message_line(
     send(stream, &m)
 }
 
-fn send_protocol_reply(stream: &mut TcpStream, req: &Message) -> std::io::Result<()> {
+fn send_protocol_reply(stream: &mut TcpStream, req: &Message, security: u32) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("xfiles", "7")
         .put("server", "3")
         .put("server2", "61")
         .put("serverID", "")
         .put("revver", "10")
-        .put("tzoffset", "0")
-        .put("extensionsEnabled", "1")
+        .put("tzoffset", "0");
+    if security > 0 {
+        m.put("security", security.to_string());
+    }
+    m.put("extensionsEnabled", "1")
         .put("clientStatsFunc", "client-Stats");
     // Echo the client's socket-buffer preferences so it can size its buffers.
     for key in ["sndbuf", "rcvbuf", "autoTune"] {

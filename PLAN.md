@@ -47,7 +47,8 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 login`, `p4 logout`, `p4 passwd`
 - [x] `p4 protects`, `p4 protect`
 - [x] `p4 triggers`, `p4 spec`, `p4 typemap`
-- [ ] Ticket enforcement on commands, security levels 0–4
+- [x] Ticket challenge enforcement (`security >= 2`); levels 0–2
+- [ ] Security levels 3–4 (password policy details)
 
 ## Phase 4 — Branching, labels, jobs (DONE)
 
