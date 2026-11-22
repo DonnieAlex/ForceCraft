@@ -582,7 +582,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-changes" => send_changes(&mut stream, state, &msg)?,
 
-            "user-users" => send_users(&mut stream, state)?,
+            "user-users" => send_users(&mut stream, state, &msg)?,
 
             "user-user" => {
                 let args = msg.args();
@@ -655,7 +655,16 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-groups" => {
-                let mut groups: Vec<String> = { state.lock().unwrap().groups.keys().cloned().collect() };
+                let member = last_nonflag_arg(&msg);
+                let records = { state.lock().unwrap().groups.clone() };
+                let mut groups: Vec<String> = records
+                    .into_iter()
+                    .filter(|(_, g)| match &member {
+                        Some(u) => g.users.iter().any(|m| m == u) || g.owners.iter().any(|m| m == u),
+                        None => true,
+                    })
+                    .map(|(name, _)| name)
+                    .collect();
                 groups.sort();
                 for g in groups {
                     send_message_line(&mut stream, "285219062", "%group%", &[("group", &g)])?;
@@ -681,6 +690,21 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         "Wildcard ... not allowed by 'p4 dirs'. Use * instead.",
                         &[],
                     )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let prefix = pattern.trim_end_matches('*');
+                let files = { state.lock().unwrap().files.clone() };
+                let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                for depot in files.keys() {
+                    if let Some(rest) = depot.strip_prefix(prefix) {
+                        if let Some(pos) = rest.find('/') {
+                            dirs.insert(format!("{}{}", prefix, &rest[..pos]));
+                        }
+                    }
+                }
+                for d in dirs {
+                    send_message_line(&mut stream, "285219025", "%dirName%", &[("dirName", &d)])?;
                 }
                 send_release(&mut stream)?;
             }
@@ -1435,7 +1459,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 }
                 let mut up_to_date = true;
                 for (depot, rec) in list {
-                    let local = format!("{}/{}", cwd, basename(&depot));
+                    let local = format!("{}/{}", cwd, depot.trim_start_matches("//depot/"));
                     let hk = have_key(&client, &depot);
                     let current = !force
                         && have.contains_key(&hk)
@@ -1524,8 +1548,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let args = msg.args();
                 for a in &args {
                     let arg = String::from_utf8_lossy(a).into_owned();
-                    let depot = format!("//depot/{}", basename(&arg));
-                    let local = format!("{}/{}", cwd, arg);
+                    let depot = depot_for(&cwd, &arg);
+                    let local = local_for(&cwd, &arg);
                     {
                         let mut st = state.lock().unwrap();
                         st.opened.insert(
@@ -1568,12 +1592,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "user-edit" | "user-delete" => {
                 let arg = first_arg(&msg);
                 let action = if msg.func() == Some("user-edit") { "edit" } else { "delete" };
-                let depot = format!("//depot/{}", basename(&arg));
-                let local = if arg.starts_with("//") || arg.starts_with('/') {
-                    format!("{}/{}", cwd, basename(&arg))
-                } else {
-                    format!("{}/{}", cwd, arg)
-                };
+                let depot = depot_for(&cwd, &arg);
+                let local = local_for(&cwd, &arg);
                 {
                     let mut st = state.lock().unwrap();
                     st.opened.insert(
@@ -1619,10 +1639,10 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let args = msg.args();
                 let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let from_depot = depot_path(&from);
-                let to_depot = depot_path(&to);
-                let from_local = format!("{}/{}", cwd, basename(&from));
-                let to_local = format!("{}/{}", cwd, basename(&to));
+                let from_depot = depot_for(&cwd, &from);
+                let to_depot = depot_for(&cwd, &to);
+                let from_local = local_for(&cwd, &from);
+                let to_local = local_for(&cwd, &to);
                 {
                     let mut st = state.lock().unwrap();
                     if let Some(of) = st.opened.get_mut(&from_local) {
@@ -1675,19 +1695,13 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 }
                 let mut touched = false;
                 for target in targets {
-                    let local = if target.starts_with("//") {
-                        format!("{}/{}", cwd, basename(&target))
-                    } else if target.starts_with('/') {
-                        target.clone()
-                    } else {
-                        format!("{}/{}", cwd, target)
-                    };
+                    let local = local_for(&cwd, &target);
                     let depot = {
                         let st = state.lock().unwrap();
                         st.opened
                             .get(&local)
                             .map(|o| o.depot_file.clone())
-                            .unwrap_or_else(|| format!("//depot/{}", basename(&target)))
+                            .unwrap_or_else(|| depot_for(&cwd, &target))
                     };
                     let action = {
                         let st = state.lock().unwrap();
@@ -2379,8 +2393,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-lock" | "user-unlock" => {
                 let arg = first_arg(&msg);
-                let local = format!("{}/{}", cwd, basename(&arg));
-                let depot = format!("//depot/{}", basename(&arg));
+                let local = local_for(&cwd, &arg);
+                let depot = depot_for(&cwd, &arg);
                 let opened = { state.lock().unwrap().opened.contains_key(&local) };
                 if !opened {
                     send_message_line(
@@ -4499,6 +4513,38 @@ fn label_and_file(msg: &Message) -> (String, String) {
     (label, file)
 }
 
+/// Convert a command file argument (client or depot path) to a depot path.
+fn depot_for(cwd: &str, arg: &str) -> String {
+    if let Some(rest) = arg.strip_prefix("//depot/") {
+        return format!("//depot/{}", rest);
+    }
+    if arg.starts_with("//") {
+        return arg.to_string();
+    }
+    let rel = if arg.starts_with('/') {
+        arg.strip_prefix(&format!("{}/", cwd)).unwrap_or(arg)
+    } else {
+        arg
+    };
+    format!("//depot/{}", rel.trim_start_matches('/'))
+}
+
+/// Convert a command file argument (client or depot path) to a local path.
+fn local_for(cwd: &str, arg: &str) -> String {
+    if let Some(rest) = arg.strip_prefix("//depot/") {
+        return format!("{}/{}", cwd, rest);
+    }
+    if arg.starts_with("//") {
+        // Another depot: map under the workspace by its last components.
+        return format!("{}/{}", cwd, basename(arg));
+    }
+    if arg.starts_with('/') {
+        arg.to_string()
+    } else {
+        format!("{}/{}", cwd, arg)
+    }
+}
+
 /// Normalize a file argument to a depot path.
 fn depot_path(file: &str) -> String {
     if file.starts_with("//") {
@@ -4535,7 +4581,26 @@ fn depot_matches(pattern: &str, path: &str) -> bool {
     pattern == path
 }
 
-fn send_users(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+fn send_users(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    msg: &Message,
+) -> std::io::Result<()> {
+    let args = msg.args();
+    let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
+    let mut pattern: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = String::from_utf8_lossy(args[i]).into_owned();
+        if a == "-m" || a == "-u" {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            pattern = Some(a);
+        }
+        i += 1;
+    }
     let (specs, implicit): (HashMap<String, UserRecord>, HashMap<String, String>) = {
         let st = state.lock().unwrap();
         (st.user_specs.clone(), st.users.clone())
@@ -4546,6 +4611,10 @@ fn send_users(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Res
             names.push(n.clone());
         }
     }
+    if let Some(p) = &pattern {
+        names.retain(|n| n.contains(p.as_str()));
+    }
+    names.truncate(max);
     names.sort();
     let (_, today) = utc_now();
     for name in names {
