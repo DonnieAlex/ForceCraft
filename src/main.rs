@@ -406,6 +406,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 msg.func().unwrap_or(""),
                 "user-add"
                     | "user-edit"
+                    | "user-open"
                     | "user-delete"
                     | "user-move"
                     | "user-revert"
@@ -1679,9 +1680,9 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send(&mut stream, &fl)?;
             }
 
-            "user-edit" | "user-delete" => {
+            "user-edit" | "user-open" | "user-delete" => {
                 let arg = first_arg(&msg);
-                let action = if msg.func() == Some("user-edit") { "edit" } else { "delete" };
+                let action = if msg.func() == Some("user-delete") { "delete" } else { "edit" };
                 let depot = depot_for(&cwd, &arg);
                 let local = local_for(&cwd, &arg);
                 {
