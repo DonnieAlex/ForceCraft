@@ -5951,6 +5951,7 @@ fn send_opened(
     msg: &Message,
 ) -> std::io::Result<()> {
     let all = msg.args().iter().any(|a| *a == b"-a".as_slice());
+    let client_filter = flag_value(&msg.args(), "-C");
     let change_filter = msg
         .args()
         .iter()
@@ -5962,7 +5963,12 @@ fn send_opened(
         (
             st.opened
                 .values()
-                .filter(|o| all || o.client.is_empty() || o.client == client)
+                .filter(|o| {
+                    client_filter
+                        .as_deref()
+                        .map(|c| o.client == c)
+                        .unwrap_or(all || o.client.is_empty() || o.client == client)
+                })
                 .filter(|o| change_filter.map(|c| o.change == c).unwrap_or(true))
                 .cloned()
                 .collect(),
