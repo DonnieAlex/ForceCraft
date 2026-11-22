@@ -3,7 +3,7 @@ name = "forcecraft"
 version = "0.1.0"
 edition = "2021"
 description = "ForceCraft: a clean-room reimplementation of a version-control server compatible with the official p4 client."
-license = "MIT"
+license = "Apache-2.0"
 
 # Intentionally dependency-free for now: the wire protocol and a minimal
 # command surface only need the standard library.
