@@ -3278,7 +3278,8 @@ fn handle_client(
 
             "user-spec" => {
                 let name = last_nonflag_arg(&msg).unwrap_or_default();
-                send_spec(&mut stream, &format!("# A ForceCraft {name} Specification.\n#\n\nFields:\n"))?;
+                let fields = spec_fields(&name);
+                send_spec(&mut stream, &format!("# A ForceCraft {name} Specification.\n#\n\nFields:\n{}", fields))?;
             }
 
             "user-verify" => {
@@ -5341,6 +5342,24 @@ fn send_output_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("data", text).put("func", "client-OutputText");
     send(stream, &m)
+}
+
+/// Field definitions for `p4 spec -o <name>`.
+fn spec_fields(name: &str) -> &'static str {
+    match name {
+        "client" => "\t301 Client word 32 key\n\t302 Update date 20 always\n\t303 Access date 20 always\n\t304 Owner word 32 optional\n\t305 Host word 32 optional\n\t306 Description text 128 optional\n\t307 Root line 64 required\n\t308 AltRoots llist 64 optional\n\t309 Options line 64 optional\n\t313 SubmitOptions select 25 optional\n\t310 LineEnd select 12 optional\n\t314 Stream line 64 optional\n\t316 StreamAtChange line 64 optional\n\t315 ServerID line 64 always\n\t318 Type select 10 optional\n\t319 Backup select 10 optional\n\t311 View wlist 64 optional\n\t317 ChangeView llist 64 optional\n\t320 LimitView llist 64 optional\n",
+        "depot" => "\t251 Depot word 32 key\n\t252 Owner word 32 optional\n\t253 Date date 20 always\n\t254 Description text 128 optional\n\t255 Type word 10 required\n\t256 Address word 64 optional\n\t258 Suffix word 64 optional\n\t260 StreamDepth word 64 optional\n\t257 Map word 64 required\n\t259 SpecMap wlist 64 optional\n",
+        "branch" => "\t301 Branch word 32 key\n\t302 Update date 20 always\n\t303 Access date 20 always\n\t304 Owner word 32 optional\n\t306 Description text 128 optional\n\t309 Options line 32 optional\n\t311 View wlist 64 optional\n",
+        "label" => "\t301 Label word 32 key\n\t302 Update date 20 always\n\t303 Access date 20 always\n\t304 Owner word 32 optional\n\t306 Description text 128 optional\n\t309 Options line 64 optional\n\t312 Revision word 64 optional\n\t315 ServerID line 64 always\n\t311 View wlist 64 optional\n",
+        "group" => "\t401 Group word 32 key\n\t415 Description text 0 optional\n\t402 MaxResults word 12 optional\n\t403 MaxScanRows word 12 optional\n\t407 MaxLockTime word 12 optional\n\t413 MaxOpenFiles word 12 optional\n\t416 MaxMemory word 12 optional\n\t406 Timeout word 12 optional\n\t417 IdleTimeout word 12 optional\n\t409 PasswordTimeout word 12 optional\n\t410 LdapConfig line 128 optional\n\t411 LdapSearchQuery line 128 optional\n\t412 LdapUserAttribute line 128 optional\n\t414 LdapUserDNAttribute line 128 optional\n\t404 Subgroups wlist 32 default\n\t408 Owners wlist 32 default\n\t405 Users wlist 32 default\n",
+        "user" => "\t651 User word 32 key\n\t659 Type word 10 always\n\t652 Email word 32 required\n\t653 Update date 20 always\n\t654 Access date 20 always\n\t655 FullName line 32 required\n\t656 JobView line 64 optional\n\t657 Password word 32 optional\n\t662 AuthMethod word 10 optional\n\t658 Reviews wlist 64 optional\n",
+        "job" => "\t101 Job word 32 required\n\t102 Status select 10 required\n\t103 User word 32 required\n\t104 Date date 20 always\n\t105 Description text 0 required\n",
+        "stream" => "\t701 Stream word 64 key\n\t705 Update date 20 always\n\t706 Access date 20 always\n\t704 Owner word 32 optional\n\t703 Name line 32 required\n\t702 Parent word 64 required\n\t708 Type select 32 required\n\t709 Description text 128 optional\n\t707 Options line 64 optional\n\t715 ParentView word 0 required\n\t716 Components wlist 64 optional\n\t710 Paths wlist 64 required\n\t711 Remapped wlist 64 optional\n\t712 Ignored wlist 64 optional\n\t713 View wlist 64 optional\n\t714 ChangeView llist 64 always\n",
+        "protect" => "\t502 SubPath word 64 always\n\t503 Update date 20 always\n\t501 Protections wlist 64 empty\n",
+        "server" => "\t751 ServerID word 32 key\n\t752 Type word 32 required\n\t753 Name line 32 optional\n\t754 Address line 32 optional\n\t755 ExternalAddress line 32 optional\n\t756 Services word 128 required\n\t764 Options line 32 optional\n\t765 ReplicatingFrom line 32 optional\n\t757 Description text 128 optional\n\t761 User line 64 optional\n\t763 AllowedAddresses wlist 64 optional\n\t766 UpdateCachedRepos wlist 64 optional\n\t758 ClientDataFilter wlist 64 optional\n\t759 RevisionDataFilter wlist 64 optional\n\t760 ArchiveDataFilter wlist 64 optional\n\t762 DistributedConfig text 128 optional\n",
+        "spec" => "\t351 Fields wlist 0 required\n\t352 Words wlist 0 optional\n\t353 Formats wlist 0 optional\n\t354 Values wlist 0 optional\n\t355 Presets wlist 0 optional\n\t362 Openable wlist 0 optional\n\t361 Maxwords wlist 0 optional\n\t356 Comments text 0 optional\n",
+        _ => "",
+    }
 }
 
 /// Send a spec form as `client-OutputData`, then the terminator.
