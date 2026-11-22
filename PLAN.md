@@ -69,7 +69,7 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 verify` (archive digests)
 - [x] `p4 admin checkpoint` / `journal` / `stop`, `p4 configure show` / `set` / `unset`
 - [x] `p4 dbstat -a`
-- [ ] `p4 monitor` (currently a stub)
+- [x] `p4 monitor show` / `clear`
 - [ ] `p4 pull` / `push` / `journalcopy` (replication), edge servers
 
 ## Packaging & CI (DONE)

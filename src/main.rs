@@ -191,6 +191,17 @@ struct ServerRecord {
     description: String,
 }
 
+/// An active server operation, shown by `p4 monitor`.
+struct MonProc {
+    id: u32,
+    user: String,
+    client: String,
+    host: String,
+    func: String,
+    args: String,
+    start: std::time::Instant,
+}
+
 /// A stream spec.
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct StreamRecord {
@@ -286,14 +297,19 @@ fn main() -> std::io::Result<()> {
 
     // Shared state, loaded from disk if a previous run left one.
     let state: Arc<Mutex<State>> = Arc::new(Mutex::new(load_state(&root)));
+    let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut conn_seq: u32 = 0;
 
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
                 let root = root.clone();
                 let state = Arc::clone(&state);
+                let monitors = Arc::clone(&monitors);
+                conn_seq = conn_seq.wrapping_add(1);
+                let conn_id = std::process::id().wrapping_add(conn_seq);
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_client(stream, &root, &state) {
+                    if let Err(e) = handle_client(stream, &root, &state, &monitors, conn_id) {
                         eprintln!("forcecraft: connection error: {e}");
                     }
                 });
@@ -367,7 +383,13 @@ fn save_state_to(root: &str, name: &str, state: &Arc<Mutex<State>>) -> std::io::
     Ok(())
 }
 
-fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+fn handle_client(
+    mut stream: TcpStream,
+    root: &str,
+    state: &Arc<Mutex<State>>,
+    monitors: &Arc<Mutex<Vec<MonProc>>>,
+    conn_id: u32,
+) -> std::io::Result<()> {
     let started = Instant::now();
     let peer = stream.peer_addr().ok();
     let local = stream.local_addr().ok();
@@ -462,6 +484,34 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             st.config.get("security").and_then(|v| v.parse().ok()).unwrap_or(0)
         };
         let fname = msg.func().unwrap_or("").to_string();
+        if !fname.is_empty()
+            && fname != "protocol"
+            && fname != "release2"
+            && fname != "client-Stats"
+            && fname != "crypto"
+        {
+            let argtext = msg
+                .args()
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut mons = monitors.lock().unwrap();
+            let entry = MonProc {
+                id: conn_id,
+                user: user.clone(),
+                client: client.clone(),
+                host: host.clone(),
+                func: fname.clone(),
+                args: argtext,
+                start: std::time::Instant::now(),
+            };
+            if let Some(slot) = mons.iter_mut().find(|m| m.id == conn_id) {
+                *slot = entry;
+            } else {
+                mons.push(entry);
+            }
+        }
         let exempt = matches!(
             fname.as_str(),
             "protocol"
@@ -3355,7 +3405,48 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-monitor" => {
-                send_message_line(&mut stream, "807607433", "Monitor not currently enabled.", &[])?;
+                let enabled = {
+                    let st = state.lock().unwrap();
+                    matches!(st.config.get("monitor").map(|v| v.as_str()), Some("1") | Some("true"))
+                };
+                if !enabled {
+                    send_message_line(&mut stream, "807607433", "Monitor not currently enabled.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let action = last_nonflag_arg(&msg).unwrap_or_else(|| "show".to_string());
+                if action == "clear" {
+                    let current = conn_id;
+                    monitors.lock().unwrap().retain(|m| m.id == current);
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if action != "show" {
+                    send_message_line(&mut stream, "805379416", "Usage: monitor show|clear", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let list: Vec<MonProc> = { monitors.lock().unwrap().iter().map(|m| MonProc { id: m.id, user: m.user.clone(), client: m.client.clone(), host: m.host.clone(), func: m.func.clone(), args: m.args.clone(), start: m.start }).collect() };
+                for p in list {
+                    let elapsed = format_uptime(p.start.elapsed().as_secs());
+                    let func = p.func.trim_start_matches("user-");
+                    send_message_line(
+                        &mut stream,
+                        "419436950",
+                        "%id% [%prog% ][%host% ][%runstate%|T] %user% [%client% ]%elapsed% %function% %args%",
+                        &[
+                            ("id", &p.id.to_string()),
+                            ("prog", ""),
+                            ("host", ""),
+                            ("runstate", "R"),
+                            ("user", &p.user),
+                            ("client", ""),
+                            ("elapsed", &elapsed),
+                            ("function", func),
+                            ("args", &p.args),
+                        ],
+                    )?;
+                }
                 send_release(&mut stream)?;
             }
 
@@ -4311,6 +4402,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
         }
     }
 
+    monitors.lock().unwrap().retain(|m| m.id != conn_id);
     save_state(root, state);
 
     Ok(())

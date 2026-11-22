@@ -34,7 +34,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 servers`, `p4 server -o` / `-i` / `-d`
 - [x] `p4 protect -o` / `-i`, `p4 protects`, `p4 configure show` / `set` / `unset` (incl. `security`)
 - [x] `p4 typemap`, `p4 triggers`, `p4 spec`
-- [x] `p4 verify` (archive digests), `p4 dbstat -a`, `p4 admin checkpoint` / `journal` / `stop`
+- [x] `p4 verify` (archive digests), `p4 dbstat -a`, `p4 monitor show` / `clear`, `p4 admin checkpoint` / `journal` / `stop`
 
 **Workspace & write commands**
 
