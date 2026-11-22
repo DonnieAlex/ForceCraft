@@ -7,8 +7,10 @@
 mod protocol;
 
 use protocol::{decode, encode, Message};
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const SERVER_VERSION: &str = "ForceCraft/LINUX26X86_64/0.1.0";
@@ -21,12 +23,16 @@ fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port.parse::<u16>().unwrap_or(1666)))?;
     eprintln!("forcecraft: listening on port {} (root {})", port, root);
 
+    // Shared in-memory state (client specs today; the depot database later).
+    let clients: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
                 let root = root.clone();
+                let clients = Arc::clone(&clients);
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_client(stream, &root) {
+                    if let Err(e) = handle_client(stream, &root, &clients) {
                         eprintln!("forcecraft: connection error: {e}");
                     }
                 });
@@ -37,10 +43,15 @@ fn main() -> std::io::Result<()> {
     Ok(())
 }
 
-fn handle_client(mut stream: TcpStream, root: &str) -> std::io::Result<()> {
+fn handle_client(
+    mut stream: TcpStream,
+    root: &str,
+    clients: &Arc<Mutex<HashMap<String, String>>>,
+) -> std::io::Result<()> {
     let started = Instant::now();
     let peer = stream.peer_addr().ok();
     let local = stream.local_addr().ok();
+    let mut fseq: u32 = 0;
 
     // Client identity, gathered from the protocol handshake and command frames.
     let mut host = String::new();
@@ -86,19 +97,51 @@ fn handle_client(mut stream: TcpStream, root: &str) -> std::io::Result<()> {
 
             "user-client" => {
                 let args = msg.args();
-                let output = args.iter().any(|a| *a == b"-o".as_slice());
-                if output {
-                    send_client_spec(&mut stream, &host, &user, &client, &cwd)?;
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    // Request the spec data; the client replies via dm-UpdateClientSpec.
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateClientSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0")
+                        .put("fseq", fseq.to_string())
+                        .put("func", "flush1");
+                    send(&mut stream, &fl)?;
                 } else {
-                    send_message_line(
-                        &mut stream,
-                        "822220069",
-                        "Editing client specs is not implemented yet.",
-                        &[],
-                    )?;
-                    send_release(&mut stream)?;
+                    // `-o` (or plain `client`): emit the spec.
+                    let existing = {
+                        let store = clients.lock().unwrap();
+                        store.get(&client).cloned()
+                    };
+                    send_client_spec(&mut stream, &host, &user, &client, &cwd, existing.as_deref())?;
                 }
             }
+
+            "dm-UpdateClientSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    clients.lock().unwrap().insert(client.clone(), spec);
+                }
+                send_message_line(
+                    &mut stream,
+                    "301996258",
+                    "%domainType% %domainName% saved.",
+                    &[("domainType", "Client"), ("domainName", &client)],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            // Client's flush acknowledgement; nothing to send back.
+            "flush2" => {}
 
             // Client is done with this connection.
             "release2" => break,
@@ -218,12 +261,25 @@ fn send_client_spec(
     user: &str,
     client: &str,
     cwd: &str,
+    existing: Option<&str>,
 ) -> std::io::Result<()> {
+    let data = match existing {
+        Some(spec) => spec.to_string(),
+        None => default_client_spec(host, user, client, cwd),
+    };
+
+    let mut m = Message::new();
+    m.put("data", data).put("func", "client-OutputData");
+    send(stream, &m)?;
+    send_release(stream)
+}
+
+fn default_client_spec(host: &str, user: &str, client: &str, cwd: &str) -> String {
     let owner = if user.is_empty() { "unknown" } else { user };
     let name = if client.is_empty() { "unknown" } else { client };
     let root = if cwd.is_empty() { "/tmp" } else { cwd };
 
-    let data = format!(
+    format!(
         "# A ForceCraft Client Specification.\n\
          #\n\
          #  Client:      The client name.\n\
@@ -254,12 +310,24 @@ fn send_client_spec(
         owner = owner,
         host = host,
         root = root,
-    );
+    )
+}
 
-    let mut m = Message::new();
-    m.put("data", data).put("func", "client-OutputData");
-    send(stream, &m)?;
-    send_release(stream)
+/// A 64-hex-char correlation token for `dm-*` round-trips.
+fn new_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut x = nanos;
+    let mut s = String::with_capacity(64);
+    for _ in 0..4 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.push_str(&format!("{x:016x}"));
+    }
+    s
 }
 
 fn send_depots(stream: &mut TcpStream) -> std::io::Result<()> {
