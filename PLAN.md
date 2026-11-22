@@ -41,7 +41,7 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 status`, `p4 reconcile`
 - [x] `p4 lock`, `p4 unlock`
 - [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve`
-- [x] `p4 shelve` / `p4 unshelve` (with pending changelists)
+- [x] `p4 shelve` / `p4 unshelve` / `p4 reshelve` (with pending changelists)
 
 ## Phase 3 — Authentication & security
 
@@ -66,7 +66,7 @@ used only to confirm understanding — never to copy code.
 
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
 - [x] `p4 switch`, stream `share` views, client `View:` mapping
-- [x] Stream `share`/`import`/`exclude` views
+- [x] Stream `share`/`import`/`exclude` views, `p4 istat`
 - [ ] Stream merge/copy-from semantics and graph views
 - [x] Graph depot specs and repo specs/listings
 - [ ] Git-compatible graph storage and `p4 graph` operations

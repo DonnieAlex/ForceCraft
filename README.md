@@ -30,7 +30,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync` (revisioned), `p4 tag`
 - [x] `p4 jobs` (`-e`/`-l`/`-m`), `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
-- [x] `p4 resolved`, `p4 integrated` (empty result on this server), `p4 login2`, `p4 logger`, `p4 streamspec`
+- [x] `p4 resolved`, `p4 integrated` (empty result), `p4 login2`, `p4 logger`, `p4 streamspec`, `p4 list`
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams`, `p4 switch` (share/import/exclude views)
 - [x] `p4 servers`, `p4 server -o` / `-i` / `-d`
 - [x] `p4 repos`, `p4 repo -o` / `-i` / `-d` (graph-depot repo specs)
@@ -50,7 +50,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 status`, `p4 reconcile` (`-n`), `p4 clean` (`-n`)
 - [x] `p4 lock`, `p4 unlock` (lock state shown in `opened`)
 - [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve` (branching)
-- [x] `p4 shelve`, `p4 unshelve` (pending changelists)
+- [x] `p4 shelve`, `p4 unshelve`, `p4 reshelve` (pending changelists)
 - [x] `p4 unsubmit` (`server.allowrewrite=1`; becomes a shelf), `p4 resubmit` (`-l`/automatic)
 
 **Authentication**

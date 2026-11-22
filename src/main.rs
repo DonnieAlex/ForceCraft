@@ -4221,6 +4221,129 @@ fn handle_client(
                 send_release(&mut stream)?;
             }
 
+            "user-reshelve" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let Some(source) = flag_value(&msg.args(), "-s").and_then(|v| v.parse::<u32>().ok()) else {
+                    send_message_line(&mut stream, "805379708", "Usage: %'reshelve [-p] -s changelist# [file ...]'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let target_arg = flag_value(&msg.args(), "-c").and_then(|v| v.parse::<u32>().ok());
+                let patterns: Vec<String> = args
+                    .iter()
+                    .filter(|a| !a.starts_with('-'))
+                    .filter(|a| a.parse::<u32>().ok() != Some(source) && a.parse::<u32>().ok() != target_arg)
+                    .cloned()
+                    .collect();
+                let src = { state.lock().unwrap().changes.get(&source).cloned() };
+                let Some(src) = src else {
+                    send_message_line(&mut stream, "554768749", "[%argc% - no|No] such changelist.", &[("argc", &source.to_string())])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let mut st = state.lock().unwrap();
+                let target = match target_arg {
+                    Some(t) => t,
+                    None => {
+                        let n = st.next_change;
+                        st.next_change += 1;
+                        n
+                    }
+                };
+                let mut copied: Vec<ShelvedFile> = src
+                    .shelved
+                    .iter()
+                    .filter(|sf| {
+                        patterns.is_empty()
+                            || patterns.iter().any(|p| depot_matches(p, &sf.depot_file) || basename(p) == basename(&sf.depot_file))
+                    })
+                    .cloned()
+                    .collect();
+                let mut files: Vec<String> = Vec::new();
+                for sf in &copied {
+                    let rev = st.files.get(&sf.depot_file).map(|r| r.head_rev).unwrap_or(1);
+                    send_message_line(
+                        &mut stream,
+                        "318773583",
+                        "%action% %depotFile%%depotRev%",
+                        &[("action", &sf.action), ("depotFile", &sf.depot_file), ("depotRev", &format!("#{}", rev))],
+                    )?;
+                    files.push(sf.depot_file.clone());
+                }
+                if let Some(rec) = st.changes.get_mut(&target) {
+                    rec.shelved.append(&mut copied);
+                    rec.status = "shelved".to_string();
+                    rec.unsubmitted = false;
+                } else {
+                    st.changes.insert(
+                        target,
+                        ChangeRecord {
+                            number: target,
+                            user: user.clone(),
+                            client: client.clone(),
+                            time: unix_now(),
+                            description: src.description.clone(),
+                            files,
+                            status: "shelved".to_string(),
+                            shelved: copied,
+                            unsubmitted: false,
+                        },
+                    );
+                }
+                drop(st);
+                send_message_line(
+                    &mut stream,
+                    "285220252",
+                    "%change% files shelved.",
+                    &[("change", &format!("Change {}", target))],
+                )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-list" => {
+                send_message_line(&mut stream, "805379659", "Usage: %'list [-l label [-d]] [-C] [-M] files...'%", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-istat" => {
+                let name = last_nonflag_arg(&msg).unwrap_or_default();
+                let (stream_rec, parent_rec) = {
+                    let st = state.lock().unwrap();
+                    let stream_rec = st.streams.get(&name).cloned();
+                    let parent_rec = stream_rec
+                        .as_ref()
+                        .and_then(|s| if s.parent.is_empty() || s.parent == "none" { None } else { st.streams.get(&s.parent).cloned() });
+                    (stream_rec, parent_rec)
+                };
+                let Some(stream_rec) = stream_rec else {
+                    send_message_line(&mut stream, "838998050", "%type% '%name%' doesn't exist.", &[("type", "Stream"), ("name", &name)])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let parent = if stream_rec.parent.is_empty() { "none".to_string() } else { stream_rec.parent.clone() };
+                let parent_type = parent_rec
+                    .as_ref()
+                    .map(|p| if p.kind.is_empty() { "mainline".to_string() } else { p.kind.clone() })
+                    .unwrap_or_else(|| "none".to_string());
+                let mut m = Message::new();
+                m.put("stream", stream_rec.name.as_str())
+                    .put("parent", parent.as_str())
+                    .put("type", if stream_rec.kind.is_empty() { "mainline" } else { stream_rec.kind.as_str() })
+                    .put("parentType", parent_type.as_str())
+                    .put("firmerThanParent", "false")
+                    .put("changeFlowsToParent", "false")
+                    .put("changeFlowsFromParent", "false")
+                    .put("integToParent", "false")
+                    .put("integToParentHow", "none")
+                    .put("func", "client-FstatInfo");
+                send(&mut stream, &m)?;
+                send_release(&mut stream)?;
+            }
+
             "user-resolved" => {
                 let arg = last_nonflag_arg(&msg).unwrap_or_default();
                 send_message_line(&mut stream, "554768769", "[%argc% - no|No] file(s) resolved.", &[("argc", &arg)])?;
