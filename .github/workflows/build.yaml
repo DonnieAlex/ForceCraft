@@ -55,7 +55,9 @@ jobs:
       - name: Install prerequisites
         run: |
           if command -v dnf >/dev/null 2>&1; then
-            dnf install -y --setopt=install_weak_deps=False gcc git curl
+            # Rocky images already ship curl (curl or curl-minimal); --nobest tolerates
+            # transient AppStream/BaseOS version drift when installing gcc.
+            dnf install -y --setopt=install_weak_deps=False --nobest gcc git
           else
             # Ubuntu images ship without ca-certificates or curl, which rustup and
             # cargo need (TLS for crates.io, and rustup's bootstrap fetch).
@@ -86,7 +88,7 @@ jobs:
         PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     steps:
       - name: Install prerequisites
-        run: dnf install -y --setopt=install_weak_deps=False gcc git curl
+        run: dnf install -y --setopt=install_weak_deps=False --nobest gcc git
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
