@@ -21,7 +21,17 @@ const SERVER_VERSION_DATE: &str = "2026/11/22";
 // client's hashed password is deterministic, so we can store and compare it.
 const PASSWORD_MANGLE: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
 
-/// A depot file's head revision (what `files`/`fstat` report).
+/// One revision of a depot file.
+#[derive(Clone, Serialize, Deserialize)]
+struct Revision {
+    rev: u32,
+    action: String,
+    change: u32,
+    time: i64,
+    content: Vec<u8>,
+}
+
+/// A depot file's head revision (what `files`/`fstat` report) plus its history.
 #[derive(Clone, Serialize, Deserialize)]
 struct FileRecord {
     head_rev: u32,
@@ -32,6 +42,8 @@ struct FileRecord {
     head_mod_time: i64,
     client_file: String,
     content: Vec<u8>,
+    #[serde(default)]
+    revisions: Vec<Revision>,
 }
 
 /// A submitted changelist (what `changes`/`describe` report).
@@ -266,6 +278,16 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "user-print" => {
                 let pattern = first_arg(&msg);
                 send_print(&mut stream, state, &pattern)?;
+            }
+
+            "user-filelog" => {
+                let pattern = first_arg(&msg);
+                send_filelog(&mut stream, state, &pattern)?;
+            }
+
+            "user-annotate" => {
+                let pattern = first_arg(&msg);
+                send_annotate(&mut stream, state, &pattern)?;
             }
 
             "user-opened" => send_opened(&mut stream, state)?,
@@ -648,19 +670,50 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         let mut st = state.lock().unwrap();
                         for (depot, local) in &files {
                             let data = content.get(depot).cloned().unwrap_or_default();
-                            st.files.insert(
-                                depot.clone(),
-                                FileRecord {
-                                    head_rev: 1,
-                                    head_action: "add".to_string(),
-                                    head_type: "text".to_string(),
-                                    head_time: now,
-                                    head_change: change,
-                                    head_mod_time: now,
-                                    client_file: local.clone(),
+                            let action = st
+                                .opened
+                                .get(local)
+                                .map(|o| o.action.clone())
+                                .unwrap_or_else(|| "add".to_string());
+                            if let Some(rec) = st.files.get_mut(depot) {
+                                // A later edit/delete: append a new revision.
+                                let rev = rec.head_rev + 1;
+                                rec.head_rev = rev;
+                                rec.head_action = action.clone();
+                                rec.head_time = now;
+                                rec.head_change = change;
+                                rec.head_mod_time = now;
+                                rec.content = data.clone();
+                                rec.revisions.push(Revision {
+                                    rev,
+                                    action,
+                                    change,
+                                    time: now,
                                     content: data.clone(),
-                                },
-                            );
+                                });
+                            } else {
+                                // A new file: revision 1.
+                                st.files.insert(
+                                    depot.clone(),
+                                    FileRecord {
+                                        head_rev: 1,
+                                        head_action: action.clone(),
+                                        head_type: "text".to_string(),
+                                        head_time: now,
+                                        head_change: change,
+                                        head_mod_time: now,
+                                        client_file: local.clone(),
+                                        content: data.clone(),
+                                        revisions: vec![Revision {
+                                            rev: 1,
+                                            action,
+                                            change,
+                                            time: now,
+                                            content: data.clone(),
+                                        }],
+                                    },
+                                );
+                            }
                             st.opened.remove(local);
                             write_archive(root, depot, &data)?;
                         }
@@ -1246,6 +1299,70 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str) 
     )?;
     send_output_text(stream, &String::from_utf8_lossy(&rec.content))?;
     send_output_text(stream, "")?;
+    send_release(stream)
+}
+
+fn send_filelog(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str) -> std::io::Result<()> {
+    let files = { state.lock().unwrap().files.clone() };
+    let Some(rec) = files.get(pattern).cloned() else {
+        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
+        return send_release(stream);
+    };
+    send_message_line(stream, "285219047", "%depotFile%", &[("depotFile", pattern)])?;
+    let changes = { state.lock().unwrap().changes.clone() };
+    for rev in rec.revisions.iter().rev() {
+        let depot_rev = format!("#{}", rev.rev);
+        let change = format!("change {}", rev.change);
+        let date = fmt_date(rev.time);
+        let (cu, cc, cdesc) = match changes.get(&rev.change) {
+            Some(c) => (c.user.clone(), c.client.clone(), format!(" '{}'", c.description)),
+            None => (String::new(), String::new(), String::new()),
+        };
+        send_message_line(
+            stream,
+            "402725097",
+            "%depotRev% %change% %action% on %date% by %user%@%client% (%type%)%description%",
+            &[
+                ("depotRev", &depot_rev),
+                ("change", &change),
+                ("action", &rev.action),
+                ("date", &date),
+                ("user", &cu),
+                ("client", &cc),
+                ("type", "text"),
+                ("description", &cdesc),
+            ],
+        )?;
+    }
+    send_release(stream)
+}
+
+fn send_annotate(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str) -> std::io::Result<()> {
+    let files = { state.lock().unwrap().files.clone() };
+    let Some(rec) = files.get(pattern).cloned() else {
+        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
+        return send_release(stream);
+    };
+    let rev = format!("#{}", rec.head_rev);
+    let change = format!("change {}", rec.head_change);
+    send_message_line(
+        stream,
+        "352327915",
+        "%depotFile%%depotRev% - %action% %change% (%type%)",
+        &[
+            ("depotFile", pattern),
+            ("depotRev", &rev),
+            ("action", &rec.head_action),
+            ("change", &change),
+            ("type", &rec.head_type),
+        ],
+    )?;
+    let content = String::from_utf8_lossy(&rec.content).into_owned();
+    let mut annotated = String::new();
+    for (i, line) in content.lines().enumerate() {
+        annotated.push_str(&format!("{}: {}\n", i + 1, line));
+    }
+    send_output_text(stream, &annotated)?;
     send_release(stream)
 }
 
