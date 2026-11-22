@@ -38,11 +38,20 @@ struct ChangeRecord {
     description: String,
 }
 
+/// A file opened in a client workspace (pending, not yet submitted).
+#[derive(Clone)]
+struct OpenedFile {
+    depot_file: String,
+    action: String,
+    local_file: String,
+}
+
 /// Shared server state (in-memory; the on-disk store lands in Phase 6).
 struct State {
     clients: HashMap<String, String>,
     files: HashMap<String, FileRecord>,
     changes: HashMap<u32, ChangeRecord>,
+    opened: HashMap<String, OpenedFile>,
 }
 
 fn main() -> std::io::Result<()> {
@@ -57,6 +66,7 @@ fn main() -> std::io::Result<()> {
         clients: HashMap::new(),
         files: HashMap::new(),
         changes: HashMap::new(),
+        opened: HashMap::new(),
     }));
 
     for conn in listener.incoming() {
@@ -137,6 +147,52 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "user-changes" => send_changes(&mut stream, state)?,
 
             "user-change" => send_change_spec(&mut stream, &client, &user)?,
+
+            "user-add" => {
+                let arg = first_arg(&msg);
+                let depot = format!("//depot/{}", basename(&arg));
+                let local = format!("{}/{}", cwd, arg);
+                {
+                    let mut st = state.lock().unwrap();
+                    st.opened.insert(
+                        local.clone(),
+                        OpenedFile {
+                            depot_file: depot.clone(),
+                            action: "add".to_string(),
+                            local_file: local.clone(),
+                        },
+                    );
+                }
+                send_message_line(
+                    &mut stream,
+                    "318773544",
+                    "%depotFile%%workRev% - opened for %action%",
+                    &[("depotFile", &depot), ("workRev", "#1"), ("action", "add")],
+                )?;
+                fseq += 1;
+                let token = new_token();
+                let workrec = make_work_rec(&client, &user, &local, &depot);
+                let mut ck = Message::new();
+                ck.put("func2", token.as_str())
+                    .put("workRec", workrec)
+                    .put("confirm", "dm-OpenFile")
+                    .put("sendFileSize", "")
+                    .put("ignore", "")
+                    .put("fileSize", "10485760")
+                    .put("path", local.as_str())
+                    .put("func", "client-CheckFile");
+                send(&mut stream, &ck)?;
+                let mut fl = Message::new();
+                fl.put("himark", "0")
+                    .put("fseq", fseq.to_string())
+                    .put("func", "flush1");
+                send(&mut stream, &fl)?;
+            }
+
+            "dm-OpenFile" => {
+                // Client acknowledged the file open; nothing more to send.
+                send_release(&mut stream)?;
+            }
 
             "user-client" => {
                 let args = msg.args();
@@ -354,6 +410,30 @@ fn default_client_spec(host: &str, user: &str, client: &str, cwd: &str) -> Strin
         host = host,
         root = root,
     )
+}
+
+/// A minimal binary "working record" (the client echoes it back verbatim).
+fn make_work_rec(client: &str, user: &str, local: &str, depot: &str) -> Vec<u8> {
+    let client_file = format!("//{}/{}", client, basename(local));
+    let mut v = Vec::new();
+    v.extend_from_slice(client_file.as_bytes());
+    v.push(0);
+    v.extend_from_slice(depot.as_bytes());
+    v.push(0);
+    v.extend_from_slice(client.as_bytes());
+    v.push(0);
+    v.extend_from_slice(user.as_bytes());
+    v.push(0);
+    v.extend_from_slice(&[0u8; 32]);
+    v
+}
+
+/// The last path component of `p`.
+fn basename(p: &str) -> &str {
+    match p.rfind('/') {
+        Some(i) => &p[i + 1..],
+        None => p,
+    }
 }
 
 /// A 64-hex-char correlation token for `dm-*` round-trips.
