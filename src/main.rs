@@ -599,8 +599,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-files" => {
-                let pattern = first_arg(&msg);
-                send_files(&mut stream, state, &client, &pattern)?;
+                send_files(&mut stream, state, &client, &msg)?;
             }
 
             "user-fstat" => {
@@ -4347,19 +4346,37 @@ fn send_files(
     stream: &mut TcpStream,
     state: &Arc<Mutex<State>>,
     client: &str,
-    pattern: &str,
+    msg: &Message,
 ) -> std::io::Result<()> {
-    if !valid_depot_pattern(pattern) {
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    let exclude_deleted = args.iter().any(|a| a == "-e");
+    let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    let files = { state.lock().unwrap().files.clone() };
+    let mut selected: Vec<(String, FileRecord)> = files
+        .into_iter()
+        .filter(|(depot, _)| {
+            patterns.is_empty()
+                || patterns.iter().any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+        })
+        .collect();
+    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    if selected.is_empty() && !patterns.is_empty() {
         send_message_line(
             stream,
             "838998116",
             "%path% - must refer to client '%client%' or a depot.",
-            &[("path", pattern), ("client", client)],
+            &[("path", &patterns[0]), ("client", client)],
         )?;
         return send_release(stream);
     }
-    let files = { state.lock().unwrap().files.clone() };
-    for (depot_path, rec) in &files {
+    for (depot_path, rec) in &selected {
+        if exclude_deleted && rec.head_action == "delete" {
+            continue;
+        }
         let rev = format!("#{}", rec.head_rev);
         let change = format!("change {}", rec.head_change);
         send_message_line(
@@ -4780,6 +4797,7 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect();
     let quiet = args.iter().any(|a| a == "-q");
+    let all_revs = args.iter().any(|a| a == "-a");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     let files = { state.lock().unwrap().files.clone() };
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
@@ -4803,14 +4821,22 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
         return send_release(stream);
     }
     for (depot, rec, want_rev) in selected {
-        let revision = match want_rev {
-            Some(r) => rec.revisions.iter().find(|rv| rv.rev == r).cloned(),
-            None => rec.revisions.iter().find(|rv| rv.rev == rec.head_rev).cloned(),
+        let revisions: Vec<Revision> = if all_revs {
+            rec.revisions.clone()
+        } else {
+            let revision = match want_rev {
+                Some(r) => rec.revisions.iter().find(|rv| rv.rev == r).cloned(),
+                None => rec.revisions.iter().find(|rv| rv.rev == rec.head_rev).cloned(),
+            };
+            match revision {
+                Some(r) => vec![r],
+                None => {
+                    send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
+                    continue;
+                }
+            }
         };
-        let Some(revision) = revision else {
-            send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
-            continue;
-        };
+        for revision in revisions {
         if !quiet {
             let rev = format!("#{}", revision.rev);
             let change = format!("change {}", revision.change);
@@ -4829,6 +4855,7 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, msg: &Message) 
         }
         send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
         send_output_text(stream, "")?;
+        }
     }
     send_release(stream)
 }
