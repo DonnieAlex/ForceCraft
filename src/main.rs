@@ -589,6 +589,8 @@ struct State {
     #[serde(default)]
     repos: HashMap<String, RepoRecord>,
     #[serde(default)]
+    keys: HashMap<String, String>,
+    #[serde(default)]
     label_revs: HashMap<String, HashMap<String, u32>>,
     #[serde(default)]
     properties: Vec<PropRecord>,
@@ -684,6 +686,7 @@ fn default_state() -> State {
         typemap: String::new(),
         triggers: String::new(),
         repos: HashMap::new(),
+        keys: HashMap::new(),
         label_revs: HashMap::new(),
         properties: Vec::new(),
         attributes: HashMap::new(),
@@ -749,6 +752,8 @@ fn handle_client(
     let mut reconcile_mode = false;
     let mut reconcile_seen: Vec<(String, String)> = Vec::new(); // local path -> status
     let mut reconcile_expected = 0usize;
+    let mut clean_mode = false;
+    let mut clean_preview = false;
     let mut passwd_first: Option<String> = None;
 
     // Client identity, gathered from the protocol handshake and command frames.
@@ -1110,7 +1115,7 @@ fn handle_client(
                 send_release(&mut stream)?;
             }
 
-            "user-changes" => send_changes(&mut stream, state, &msg)?,
+            "user-changes" | "user-changelists" => send_changes(&mut stream, state, &msg)?,
 
             "user-users" => send_users(&mut stream, state, &msg)?,
 
@@ -1933,7 +1938,7 @@ fn handle_client(
                 send_where(&mut stream, state, &client, &cwd, &pattern)?;
             }
 
-            "user-change" => {
+            "user-change" | "user-changelist" => {
                 let args = msg.args();
                 let is_input = args.iter().any(|a| *a == b"-i".as_slice());
                 let is_delete = args.iter().any(|a| *a == b"-d".as_slice());
@@ -1997,7 +2002,7 @@ fn handle_client(
                 }
             }
 
-            "user-sync" => {
+            "user-sync" | "user-update" => {
                 let args = msg.args();
                 let force = args.iter().any(|a| *a == b"-f".as_slice());
                 let keep = args.iter().any(|a| *a == b"-k".as_slice());
@@ -2460,7 +2465,7 @@ fn handle_client(
                 }
             }
 
-            "user-move" => {
+            "user-move" | "user-rename" => {
                 let args = msg.args();
                 let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
@@ -2714,7 +2719,7 @@ fn handle_client(
                 }
             }
 
-            "user-status" | "user-reconcile" => {
+            "user-status" | "user-reconcile" | "user-rec" => {
                 let preview = msg.args().iter().any(|a| *a == b"-n".as_slice());
                 reconcile_mode = msg.func() == Some("user-reconcile") && !preview;
                 reconcile_seen.clear();
@@ -2777,6 +2782,30 @@ fn handle_client(
                     let Some(path) = msg.get_str(&key) else { break };
                     adds.push(path.to_string());
                     i += 1;
+                }
+                if clean_mode {
+                    clean_mode = false;
+                    for path in &adds {
+                        let depot = depot_for(&cwd, path);
+                        let hk = have_key(&client, &depot);
+                        let tracked = { state.lock().unwrap().have.contains_key(&hk) };
+                        if tracked {
+                            continue;
+                        }
+                        send_message_line(
+                            &mut stream,
+                            "318773589",
+                            "%depotFile%%haveRev% - deleted as %localPath%",
+                            &[("depotFile", &depot), ("haveRev", "#none"), ("localPath", path)],
+                        )?;
+                        if !clean_preview {
+                            let mut df = Message::new();
+                            df.put("path", path.as_str()).put("func", "client-DeleteFile");
+                            send(&mut stream, &df)?;
+                        }
+                    }
+                    send_release(&mut stream)?;
+                    continue;
                 }
                 let mut flush = Message::new();
                 flush.put("func", "client-ReconcileFlush");
@@ -4164,6 +4193,81 @@ fn handle_client(
                             &[("depotFile", &client_file), ("depotRev", &format!("#{}", rev)), ("name", &name)],
                         )?;
                     }
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-clean" => {
+                clean_mode = true;
+                clean_preview = msg.args().iter().any(|a| *a == b"-n".as_slice());
+                send_reconcile_adds(&mut stream, &mut fseq, &cwd, &client)?;
+            }
+
+            "user-streamspec" => {
+                if msg.args().iter().any(|a| *a == b"-o".as_slice()) {
+                    let fields = spec_fields("spec");
+                    send_spec(&mut stream, &format!("# A ForceCraft Spec Specification.\n#\n\nFields:\n{}", fields))?;
+                } else {
+                    send_release(&mut stream)?;
+                }
+            }
+
+            "user-logger" => {
+                send_release(&mut stream)?;
+            }
+
+            "user-login2" => {
+                send_message_line(&mut stream, "285220734", "User %user% does not use multi factor authentication.", &[("user", &user)])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-resolved" => {
+                let arg = last_nonflag_arg(&msg).unwrap_or_default();
+                send_message_line(&mut stream, "554768769", "[%argc% - no|No] file(s) resolved.", &[("argc", &arg)])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-integrated" => {
+                let arg = last_nonflag_arg(&msg).unwrap_or_default();
+                send_message_line(&mut stream, "554768761", "[%argc% - no|No] file(s) integrated.", &[("argc", &arg)])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-key" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let delete = args.iter().any(|a| a == "-d");
+                let positional: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
+                let Some(name) = positional.first() else {
+                    send_message_line(&mut stream, "805379708", "Usage: %'key [ -d ] name [ value ]'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                if delete {
+                    state.lock().unwrap().keys.remove(name);
+                    send_message_line(&mut stream, "285220466", "Key %counterName% deleted.", &[("counterName", name)])?;
+                } else if positional.len() >= 2 {
+                    let value = positional[1].clone();
+                    state.lock().unwrap().keys.insert(name.clone(), value);
+                    send_message_line(&mut stream, "285220467", "Key %counterName% set.", &[("counterName", name)])?;
+                } else {
+                    let value = { state.lock().unwrap().keys.get(name).cloned().unwrap_or_default() };
+                    send_message_line(&mut stream, "285219942", "%counterValue%", &[("counterValue", &value)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-keys" => {
+                let mut keys: Vec<(String, String)> = {
+                    let st = state.lock().unwrap();
+                    st.keys.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                };
+                keys.sort();
+                for (k, v) in keys {
+                    send_message_line(&mut stream, "301996240", "%counterName% = %counterValue%", &[("counterName", &k), ("counterValue", &v)])?;
                 }
                 send_release(&mut stream)?;
             }
@@ -5760,7 +5864,7 @@ fn handle_client(
                 }
             }
 
-            "user-clients" => {
+            "user-clients" | "user-workspaces" => {
                 let args = msg.args();
                 let user_filter = flag_value(&args, "-u");
                 let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
@@ -5800,7 +5904,7 @@ fn handle_client(
                 send_release(&mut stream)?;
             }
 
-            "user-client" => {
+            "user-client" | "user-workspace" => {
                 let args = msg.args();
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     // Request the spec data; the client replies via dm-UpdateClientSpec.
