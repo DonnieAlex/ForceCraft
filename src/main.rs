@@ -89,6 +89,8 @@ struct Submit {
     current: Option<String>,       // depot path currently receiving content
     content: HashMap<String, Vec<u8>>,
     final_fseq: Option<u32>,
+    submitted: usize, // number of files the client has finished sending
+    committed: bool,  // whether dm-CommitSubmit has already been applied
 }
 
 fn main() -> std::io::Result<()> {
@@ -405,39 +407,42 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-add" => {
-                let arg = first_arg(&msg);
-                let depot = format!("//depot/{}", basename(&arg));
-                let local = format!("{}/{}", cwd, arg);
-                {
-                    let mut st = state.lock().unwrap();
-                    st.opened.insert(
-                        local.clone(),
-                        OpenedFile {
-                            depot_file: depot.clone(),
-                            action: "add".to_string(),
-                            local_file: local.clone(),
-                        },
-                    );
+                let args = msg.args();
+                for a in &args {
+                    let arg = String::from_utf8_lossy(a).into_owned();
+                    let depot = format!("//depot/{}", basename(&arg));
+                    let local = format!("{}/{}", cwd, arg);
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.opened.insert(
+                            local.clone(),
+                            OpenedFile {
+                                depot_file: depot.clone(),
+                                action: "add".to_string(),
+                                local_file: local.clone(),
+                            },
+                        );
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "318773544",
+                        "%depotFile%%workRev% - opened for %action%",
+                        &[("depotFile", &depot), ("workRev", "#1"), ("action", "add")],
+                    )?;
+                    let token = new_token();
+                    let workrec = make_work_rec(&client, &user, &local, &depot);
+                    let mut ck = Message::new();
+                    ck.put("func2", token.as_str())
+                        .put("workRec", workrec)
+                        .put("confirm", "dm-OpenFile")
+                        .put("sendFileSize", "")
+                        .put("ignore", "")
+                        .put("fileSize", "10485760")
+                        .put("path", local.as_str())
+                        .put("func", "client-CheckFile");
+                    send(&mut stream, &ck)?;
                 }
-                send_message_line(
-                    &mut stream,
-                    "318773544",
-                    "%depotFile%%workRev% - opened for %action%",
-                    &[("depotFile", &depot), ("workRev", "#1"), ("action", "add")],
-                )?;
                 fseq += 1;
-                let token = new_token();
-                let workrec = make_work_rec(&client, &user, &local, &depot);
-                let mut ck = Message::new();
-                ck.put("func2", token.as_str())
-                    .put("workRec", workrec)
-                    .put("confirm", "dm-OpenFile")
-                    .put("sendFileSize", "")
-                    .put("ignore", "")
-                    .put("fileSize", "10485760")
-                    .put("path", local.as_str())
-                    .put("func", "client-CheckFile");
-                send(&mut stream, &ck)?;
                 let mut fl = Message::new();
                 fl.put("himark", "0")
                     .put("fseq", fseq.to_string())
@@ -662,6 +667,33 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     "==== %depotFile%%depotRev% - %localPath% ====[ (%type%)]",
                     &[("depotFile", &depot), ("depotRev", "#1"), ("localPath", path), ("type", "")],
                 )?;
+                send_release(&mut stream)?;
+            }
+
+            "user-diff2" => {
+                let args = msg.args();
+                let f1 = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let f2 = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let files = { state.lock().unwrap().files.clone() };
+                let (c1, r1) = files.get(&f1).map(|r| (String::from_utf8_lossy(&r.content).into_owned(), r.head_rev)).unwrap_or_default();
+                let (c2, r2) = files.get(&f2).map(|r| (String::from_utf8_lossy(&r.content).into_owned(), r.head_rev)).unwrap_or_default();
+                let rev1 = format!("#{}", r1);
+                let rev2 = format!("#{}", r2);
+                send_message_line(
+                    &mut stream,
+                    "369105118",
+                    "==== %depotFile%%depotRev% (%type%) - %depotFile2%%depotRev2% (%type2%) ==== content",
+                    &[
+                        ("depotFile", &f1),
+                        ("depotRev", &rev1),
+                        ("type", "text"),
+                        ("depotFile2", &f2),
+                        ("depotRev2", &rev2),
+                        ("type2", "text"),
+                    ],
+                )?;
+                send_output_text(&mut stream, &simple_diff(&c1, &c2))?;
+                send_output_text(&mut stream, "")?;
                 send_release(&mut stream)?;
             }
 
@@ -975,12 +1007,23 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     &[("unlockedCount", &opened.len().to_string())],
                 )?;
                 let mut files = Vec::new();
+                let next_revs: HashMap<String, u32> = {
+                    let st = state.lock().unwrap();
+                    opened
+                        .iter()
+                        .map(|of| {
+                            let rev = st.files.get(&of.depot_file).map(|r| r.head_rev + 1).unwrap_or(1);
+                            (of.depot_file.clone(), rev)
+                        })
+                        .collect()
+                };
                 for of in &opened {
+                    let depot_rev = format!("#{}", next_revs.get(&of.depot_file).copied().unwrap_or(1));
                     send_message_line(
                         &mut stream,
                         "318773583",
                         "%action% %depotFile%%depotRev%",
-                        &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", "#1")],
+                        &[("action", &of.action), ("depotFile", &of.depot_file), ("depotRev", &depot_rev)],
                     )?;
                     let token = new_token();
                     let depotrec = make_depot_rec(&of.depot_file);
@@ -1012,6 +1055,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     current: None,
                     content: HashMap::new(),
                     final_fseq: None,
+                    submitted: 0,
+                    committed: false,
                 });
             }
 
@@ -1032,13 +1077,22 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "dm-SubmitFile" => {
+                let mut commit = None;
                 if let Some(s) = submit.as_mut() {
-                    let checksum = s
-                        .current
-                        .as_ref()
-                        .and_then(|d| s.content.get(d))
-                        .map(|c| md5_hex(c))
-                        .unwrap_or_default();
+                    s.submitted += 1;
+                    let all_done = s.submitted >= s.files.len();
+                    if all_done {
+                        let checksum = s
+                            .current
+                            .as_ref()
+                            .and_then(|d| s.content.get(d))
+                            .map(|c| md5_hex(c))
+                            .unwrap_or_default();
+                        commit = Some((s.change, checksum));
+                    }
+                }
+                // Acknowledge only once, after every file has been received.
+                if let Some((change, checksum)) = commit {
                     let token = new_token();
                     let mut ack = Message::new();
                     ack.put("client", client.as_str())
@@ -1048,7 +1102,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         .put("func2", token.as_str())
                         .put("checkSum", checksum.as_str())
                         .put("handle", "submit")
-                        .put("changeNo", s.change.to_string())
+                        .put("changeNo", change.to_string())
                         .put("lbrChange", "unset")
                         .put("confirm", "dm-CommitSubmit")
                         .put("decline", "dm-AbortCommand")
@@ -1063,7 +1117,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "dm-CommitSubmit" => {
-                if let Some(s) = submit.as_mut() {
+                if let Some(s) = submit.as_mut().filter(|s| !s.committed) {
+                    s.committed = true;
                     let now = unix_now();
                     let change = s.change;
                     let desc = s.desc.clone();
@@ -1464,6 +1519,34 @@ fn make_message(fmt: &str) -> Vec<u8> {
 /// Uppercase hex MD5 of `data`.
 fn md5_hex(data: &[u8]) -> String {
     format!("{:X}", md5::compute(data))
+}
+
+/// A naive line-by-line diff in the "normal diff" format.
+fn simple_diff(a: &str, b: &str) -> String {
+    let la: Vec<&str> = a.lines().collect();
+    let lb: Vec<&str> = b.lines().collect();
+    let mut out = String::new();
+    let n = la.len().max(lb.len());
+    for i in 0..n {
+        let x = la.get(i).copied();
+        let y = lb.get(i).copied();
+        if x == y {
+            continue;
+        }
+        match (x, y) {
+            (Some(x), Some(y)) => {
+                out.push_str(&format!("{}c{}\n< {}\n---\n> {}\n", i + 1, i + 1, x, y));
+            }
+            (Some(x), None) => {
+                out.push_str(&format!("{}d{}\n< {}\n", i + 1, i, x));
+            }
+            (None, Some(y)) => {
+                out.push_str(&format!("{}a{}\n> {}\n", i, i + 1, y));
+            }
+            (None, None) => {}
+        }
+    }
+    out
 }
 
 /// Current unix timestamp in seconds.
