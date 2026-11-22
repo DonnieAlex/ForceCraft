@@ -35,8 +35,9 @@ struct ChangeRecord {
     number: u32,
     user: String,
     client: String,
-    date: String,
+    time: i64,
     description: String,
+    files: Vec<String>,
 }
 
 /// A file opened in a client workspace (pending, not yet submitted).
@@ -159,6 +160,22 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-changes" => send_changes(&mut stream, state)?,
+
+            "user-describe" => {
+                let num = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a))
+                    .filter(|a| !a.starts_with('-'))
+                    .last()
+                    .and_then(|a| a.parse::<u32>().ok());
+                send_describe(&mut stream, state, num)?;
+            }
+
+            "user-print" => {
+                let pattern = first_arg(&msg);
+                send_print(&mut stream, state, &pattern)?;
+            }
 
             "user-change" => send_change_spec(&mut stream, &client, &user)?,
 
@@ -378,7 +395,6 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "dm-CommitSubmit" => {
                 if let Some(s) = submit.as_mut() {
                     let now = unix_now();
-                    let (_, date) = utc_now();
                     let change = s.change;
                     let desc = s.desc.clone();
                     let files = s.files.clone();
@@ -409,8 +425,9 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 number: change,
                                 user: user.clone(),
                                 client: client.clone(),
-                                date,
+                                time: now,
                                 description: desc,
+                                files: files.iter().map(|(d, _)| d.clone()).collect(),
                             },
                         );
                     }
@@ -868,7 +885,7 @@ fn send_changes(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::R
             "%change% on %date% by %user%@%client%%description%",
             &[
                 ("change", &change),
-                ("date", &c.date),
+                ("date", &fmt_date(c.time)),
                 ("user", &c.user),
                 ("client", &c.client),
                 ("description", &desc),
@@ -906,6 +923,96 @@ fn send_change_spec(stream: &mut TcpStream, client: &str, user: &str) -> std::io
     m.put("data", data).put("func", "client-OutputData");
     send(stream, &m)?;
     send_release(stream)
+}
+
+fn send_output_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("data", text).put("func", "client-OutputText");
+    send(stream, &m)
+}
+
+fn send_describe(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    num: Option<u32>,
+) -> std::io::Result<()> {
+    let Some(num) = num else {
+        return send_release(stream);
+    };
+    let rec = { state.lock().unwrap().changes.get(&num).cloned() };
+    let Some(rec) = rec else {
+        send_message_line(
+            stream,
+            "554768749",
+            "[%argc% - no|No] such changelist.",
+            &[("argc", &num.to_string())],
+        )?;
+        return send_release(stream);
+    };
+    let header = format!(
+        "Change {} by {}@{} on {}\n\n\t{}\n\n",
+        rec.number,
+        rec.user,
+        rec.client,
+        fmt_date_time(rec.time),
+        rec.description
+    );
+    send_output_text(stream, &header)?;
+    send_output_text(stream, "Affected files ...\n\n")?;
+    let files = { state.lock().unwrap().files.clone() };
+    for depot in &rec.files {
+        if let Some(f) = files.get(depot) {
+            let rev = format!("#{}", f.head_rev);
+            send_message_line(
+                stream,
+                "318839001",
+                "%depotFile%%depotRev% %action%",
+                &[("depotFile", depot), ("depotRev", &rev), ("action", &f.head_action)],
+            )?;
+        }
+    }
+    send_output_text(stream, "\n")?;
+    send_release(stream)
+}
+
+fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str) -> std::io::Result<()> {
+    let files = { state.lock().unwrap().files.clone() };
+    let Some(rec) = files.get(pattern).cloned() else {
+        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
+        return send_release(stream);
+    };
+    let rev = format!("#{}", rec.head_rev);
+    let change = format!("change {}", rec.head_change);
+    send_message_line(
+        stream,
+        "352327915",
+        "%depotFile%%depotRev% - %action% %change% (%type%)",
+        &[
+            ("depotFile", pattern),
+            ("depotRev", &rev),
+            ("action", &rec.head_action),
+            ("change", &change),
+            ("type", &rec.head_type),
+        ],
+    )?;
+    send_output_text(stream, &String::from_utf8_lossy(&rec.content))?;
+    send_output_text(stream, "")?;
+    send_release(stream)
+}
+
+/// Date-only form of a unix timestamp: `YYYY/MM/DD`.
+fn fmt_date(secs: i64) -> String {
+    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    format!("{y:04}/{mo:02}/{d:02}")
+}
+
+/// Full form of a unix timestamp: `YYYY/MM/DD HH:MM:SS`.
+fn fmt_date_time(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, mo, d) = civil_from_days(days);
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}")
 }
 
 /// Current UTC wall-clock time as `(full, date-only)`.
