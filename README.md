@@ -28,10 +28,10 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 users`, `p4 user -o` / `-i` / `-d`, `p4 groups`, `p4 group -o` / `-i` / `-d`
 - [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes` (`-s`), `p4 cstat`
 - [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync`, `p4 tag`
-- [x] `p4 jobs`, `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`, `p4 protects`, `p4 protect`
+- [x] `p4 jobs`, `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
-- [x] `p4 protect -o` / `-i`, `p4 protects`, `p4 configure show` / `set` / `unset`
+- [x] `p4 protect -o` / `-i`, `p4 protects`, `p4 configure show` / `set` / `unset` (incl. `security`)
 - [x] `p4 typemap`, `p4 triggers`, `p4 spec`
 - [x] `p4 verify` (archive digests), `p4 admin checkpoint` / `journal` / `stop`
 

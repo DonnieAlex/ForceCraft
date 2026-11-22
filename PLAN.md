@@ -35,9 +35,9 @@ used only to confirm understanding — never to copy code.
 
 ## Phase 2 — Workspace lifecycle (DONE)
 
-- [x] `p4 add`, `p4 edit`, `p4 delete`, `p4 revert`, `p4 reopen`
-- [x] `p4 submit` (multi-revision, depot archive)
-- [x] `p4 sync`, `p4 flush`
+- [x] `p4 add`, `p4 edit`, `p4 delete`, `p4 move`, `p4 revert`, `p4 reopen`
+- [x] `p4 submit` (multi-revision, depot archive, `-c`, file subsets)
+- [x] `p4 sync` (patterns/`-f`/`-n`/`-q`, per-client have), `p4 flush`
 - [x] `p4 status`, `p4 reconcile`
 - [x] `p4 lock`, `p4 unlock`
 - [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve`
@@ -67,7 +67,8 @@ used only to confirm understanding — never to copy code.
 
 - [x] On-disk persistence (JSON + archive files), reload on startup
 - [x] `p4 verify` (archive digests)
-- [ ] `p4 dbstat`, `p4 admin`, `p4 configure`, `p4 monitor` (currently stubs)
+- [x] `p4 admin checkpoint` / `journal` / `stop`, `p4 configure show` / `set` / `unset`
+- [ ] `p4 dbstat -a`, `p4 monitor` (currently stubs)
 - [ ] `p4 pull` / `push` / `journalcopy` (replication), edge servers
 
 ## Packaging & CI (DONE)
