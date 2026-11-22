@@ -536,6 +536,48 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
+            "user-diff" => {
+                let files = { state.lock().unwrap().files.clone() };
+                let mut list: Vec<(&String, &FileRecord)> = files.iter().collect();
+                list.sort_by_key(|(k, _)| k.as_str());
+                for (depot, rec) in list {
+                    let token = new_token();
+                    let depotrec = make_depot_rec(depot);
+                    let digest = md5_hex(&rec.content);
+                    let msg_blob = make_message(&format!(
+                        "==== {}#{} - {} ====[ (%type%)]",
+                        depot, rec.head_rev, rec.client_file
+                    ));
+                    let mut ck = Message::new();
+                    ck.put("message", msg_blob)
+                        .put("func2", token.as_str())
+                        .put("path", rec.client_file.as_str())
+                        .put("type", "200")
+                        .put("depotRec", depotrec)
+                        .put("digest", digest.as_str())
+                        .put("confirm", "server-DiffFile")
+                        .put("diffFlags", "")
+                        .put("func", "client-CheckFile");
+                    send(&mut stream, &ck)?;
+                }
+                fseq += 1;
+                let mut fl = Message::new();
+                fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                send(&mut stream, &fl)?;
+            }
+
+            "server-DiffFile" => {
+                let path = msg.get_str("path").unwrap_or_default();
+                let depot = format!("//depot/{}", basename(path));
+                send_message_line(
+                    &mut stream,
+                    "335550683",
+                    "==== %depotFile%%depotRev% - %localPath% ====[ (%type%)]",
+                    &[("depotFile", &depot), ("depotRev", "#1"), ("localPath", path), ("type", "")],
+                )?;
+                send_release(&mut stream)?;
+            }
+
             "user-lock" | "user-unlock" => {
                 let arg = first_arg(&msg);
                 let local = format!("{}/{}", cwd, arg);
@@ -1106,6 +1148,17 @@ fn make_depot_rec(depot: &str) -> Vec<u8> {
     v.extend_from_slice(depot.as_bytes());
     v.push(0);
     v.extend_from_slice(&[0u8; 64]);
+    v
+}
+
+/// A minimal marshalled message blob (the client echoes it back verbatim).
+fn make_message(fmt: &str) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&1i32.to_le_bytes());
+    v.extend_from_slice(&0i32.to_le_bytes());
+    v.extend_from_slice(&0i32.to_le_bytes());
+    v.extend_from_slice(fmt.as_bytes());
+    v.push(0);
     v
 }
 
