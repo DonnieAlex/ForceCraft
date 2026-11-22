@@ -56,6 +56,7 @@ struct State {
     opened: HashMap<String, OpenedFile>,
     have: HashMap<String, String>, // depot path -> local path
     users: HashMap<String, String>, // user name -> email
+    counters: HashMap<String, String>,
     next_change: u32,
 }
 
@@ -84,6 +85,12 @@ fn main() -> std::io::Result<()> {
         opened: HashMap::new(),
         have: HashMap::new(),
         users: HashMap::new(),
+        counters: {
+            let mut c = HashMap::new();
+            c.insert("change".to_string(), "0".to_string());
+            c.insert("maxCommitChange".to_string(), "0".to_string());
+            c
+        },
         next_change: 1,
     }));
 
@@ -179,6 +186,30 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-groups" => send_release(&mut stream)?,
+
+            "user-counters" => send_counters(&mut stream, state)?,
+
+            "user-counter" => {
+                let args = msg.args();
+                let name = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+                let value = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned());
+                send_counter(&mut stream, state, &name, value.as_deref())?;
+            }
+
+            "user-dirs" => {
+                let pattern = first_arg(&msg);
+                if pattern.contains("...") {
+                    send_message_line(
+                        &mut stream,
+                        "805379124",
+                        "Wildcard ... not allowed by 'p4 dirs'. Use * instead.",
+                        &[],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-sizes" => send_sizes(&mut stream, state)?,
 
             "user-group" => {
                 let name = last_nonflag_arg(&msg).unwrap_or_default();
@@ -527,6 +558,8 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 files: files.iter().map(|(d, _)| d.clone()).collect(),
                             },
                         );
+                        st.counters.insert("change".to_string(), change.to_string());
+                        st.counters.insert("maxCommitChange".to_string(), change.to_string());
                     }
                     let change_str = format!("Change {}", change);
                     send_message_line(&mut stream, "285219966", "%change% submitted.", &[("change", &change_str)])?;
@@ -1263,6 +1296,67 @@ fn send_group_spec(stream: &mut TcpStream, name: &str) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("data", data).put("func", "client-OutputData");
     send(stream, &m)?;
+    send_release(stream)
+}
+
+fn send_counters(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+    let mut counters: Vec<(String, String)> = {
+        state
+            .lock()
+            .unwrap()
+            .counters
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    counters.sort();
+    for (name, value) in counters {
+        send_message_line(
+            stream,
+            "301996240",
+            "%counterName% = %counterValue%",
+            &[("counterName", &name), ("counterValue", &value)],
+        )?;
+    }
+    send_release(stream)
+}
+
+fn send_counter(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    name: &str,
+    value: Option<&str>,
+) -> std::io::Result<()> {
+    let val = {
+        let mut st = state.lock().unwrap();
+        if let Some(v) = value {
+            st.counters.insert(name.to_string(), v.to_string());
+        }
+        st.counters.get(name).cloned().unwrap_or_else(|| "0".to_string())
+    };
+    send_message_line(stream, "285219942", "%counterValue%", &[("counterValue", &val)])?;
+    send_release(stream)
+}
+
+fn send_sizes(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+    let files = { state.lock().unwrap().files.clone() };
+    let mut list: Vec<(&String, &FileRecord)> = files.iter().collect();
+    list.sort_by_key(|(k, _)| k.as_str());
+    for (depot, rec) in list {
+        let rev = format!("#{}", rec.head_rev);
+        let size = rec.content.len().to_string();
+        send_message_line(
+            stream,
+            "335550918",
+            "%depotFile%%depotRev% %fileSize% bytes [%blockCount% blocks]",
+            &[
+                ("depotFile", depot),
+                ("depotRev", &rev),
+                ("fileSize", &size),
+                ("blockCount", ""),
+            ],
+        )?;
+    }
     send_release(stream)
 }
 
