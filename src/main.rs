@@ -169,6 +169,30 @@ struct DepotRecord {
     kind: String,
     #[serde(default)]
     map: String,
+    #[serde(default)]
+    stream_depth: String,
+}
+
+/// A stream spec.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct StreamRecord {
+    name: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    time: i64,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    parent: String,
+    #[serde(default)]
+    parent_view: String,
+    #[serde(default)]
+    options: String,
+    #[serde(default)]
+    paths: String,
 }
 
 /// Shared server state, persisted to `root/state.json`.
@@ -206,6 +230,8 @@ struct State {
     tickets: HashMap<String, String>,
     #[serde(default)]
     depots: HashMap<String, DepotRecord>,
+    #[serde(default)]
+    streams: HashMap<String, StreamRecord>,
     next_change: u32,
 }
 
@@ -283,6 +309,7 @@ fn default_state() -> State {
         config: HashMap::new(),
         tickets: HashMap::new(),
         depots: HashMap::new(),
+        streams: HashMap::new(),
         next_change: 1,
     }
 }
@@ -490,6 +517,21 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let has_streams = {
+                        let st = state.lock().unwrap();
+                        let prefix = format!("//{}/", name);
+                        st.streams.keys().any(|s| s.starts_with(&prefix))
+                    };
+                    if has_streams {
+                        send_message_line(
+                            &mut stream,
+                            "822418159",
+                            "Depot '%depot%' is the location of existing streams; cannot delete until they are removed.",
+                            &[("depot", &name)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     let existed = state.lock().unwrap().depots.remove(&name).is_some();
                     let fmt = if existed {
                         "%domainType% %domainName% deleted."
@@ -507,12 +549,17 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     let existing = { state.lock().unwrap().depots.get(&name).cloned() };
                     let data = match existing {
                         Some(d) => format!(
-                            "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n\nType:\t{}\n\nMap:\t{}\n",
+                            "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n\nType:\t{}\n\nMap:\t{}\n{}",
                             d.name,
                             fmt_date_time(d.time),
                             d.description,
                             if d.kind.is_empty() { "local" } else { &d.kind },
-                            d.map
+                            d.map,
+                            if d.kind == "stream" {
+                                format!("\nStreamDepth:\t{}\n", if d.stream_depth.is_empty() { "1" } else { &d.stream_depth })
+                            } else {
+                                String::new()
+                            }
                         ),
                         None if name == "depot" => format!(
                             "# A ForceCraft Depot Specification.\n#\n\nDepot:\tdepot\n\nDate:\t{}\n\nDescription:\n\tDefault depot\n\nType:\tlocal\n\nMap:\tdepot/...\n",
@@ -536,9 +583,10 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     let desc = spec_field(&spec, "Description").unwrap_or_default();
                     let kind = spec_field(&spec, "Type").unwrap_or_else(|| "local".to_string());
                     let map = spec_field(&spec, "Map").unwrap_or_else(|| format!("{}/...", name));
+                    let stream_depth = spec_field(&spec, "StreamDepth").unwrap_or_default();
                     state.lock().unwrap().depots.insert(
                         name.clone(),
-                        DepotRecord { name: name.clone(), time: unix_now(), description: desc, kind, map },
+                        DepotRecord { name: name.clone(), time: unix_now(), description: desc, kind, map, stream_depth },
                     );
                     send_message_line(
                         &mut stream,
@@ -2863,12 +2911,155 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-streams" => {
-                send_message_line(&mut stream, "554768892", "[%argc% - no|No] such stream.", &[("argc", "")])?;
+                let pattern = last_nonflag_arg(&msg);
+                let streams = { state.lock().unwrap().streams.clone() };
+                let mut list: Vec<StreamRecord> = streams
+                    .into_values()
+                    .filter(|s| match &pattern {
+                        Some(p) => depot_matches(p, &s.name),
+                        None => true,
+                    })
+                    .collect();
+                list.sort_by(|a, b| a.name.cmp(&b.name));
+                if list.is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "554768892",
+                        "[%argc% - no|No] such stream.",
+                        &[("argc", pattern.as_deref().unwrap_or(""))],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                for s in list {
+                    let title = if s.name.contains('/') {
+                        s.name.rsplit('/').next().unwrap_or("").to_string()
+                    } else {
+                        s.description.clone()
+                    };
+                    let parent = if s.parent.is_empty() { "none".to_string() } else { s.parent.clone() };
+                    send_message_line(
+                        &mut stream,
+                        "352328178",
+                        "Stream %stream% %type% %parent% '%title%'[ %status%]",
+                        &[
+                            ("stream", &s.name),
+                            ("type", if s.kind.is_empty() { "mainline" } else { &s.kind }),
+                            ("parent", &parent),
+                            ("title", &title),
+                            ("status", ""),
+                        ],
+                    )?;
+                }
                 send_release(&mut stream)?;
             }
 
             "user-stream" => {
-                send_message_line(&mut stream, "805313384", "Must specify a full stream path if not currently using a stream client.", &[])?;
+                let args = msg.args();
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateStreamSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let name = last_nonflag_arg(&msg).unwrap_or_default();
+                    let removed = state.lock().unwrap().streams.remove(&name).is_some();
+                    if removed {
+                        send_message_line(
+                            &mut stream,
+                            "301996260",
+                            "%domainType% %domainName% deleted.",
+                            &[("domainType", "Stream"), ("domainName", &name)],
+                        )?;
+                    } else {
+                        send_message_line(
+                            &mut stream,
+                            "838998050",
+                            "%type% '%name%' doesn't exist.",
+                            &[("type", "Stream"), ("name", &name)],
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                } else {
+                    let name = last_nonflag_arg(&msg);
+                    let existing = name
+                        .as_ref()
+                        .and_then(|n| state.lock().unwrap().streams.get(n).cloned());
+                    let data = match existing {
+                        Some(s) => format!(
+                            "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nParentView:\t{}\n\nPaths:\n{}\n",
+                            s.name,
+                            fmt_date_time(s.time),
+                            fmt_date_time(s.time),
+                            s.owner,
+                            s.name.rsplit('/').next().unwrap_or(""),
+                            if s.parent.is_empty() { "none" } else { &s.parent },
+                            if s.kind.is_empty() { "mainline" } else { &s.kind },
+                            s.description,
+                            s.options,
+                            if s.parent_view.is_empty() { "inherit" } else { &s.parent_view },
+                            s.paths
+                        ),
+                        None => {
+                            let full = name.unwrap_or_else(|| "//depot/main".to_string());
+                            let short = full.rsplit('/').next().unwrap_or("main").to_string();
+                            format!(
+                                "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\tdevelopment\n\nDescription:\n\tCreated by {}.\n\nOptions:\tallsubmit unlocked toparent fromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n",
+                                full,
+                                user,
+                                short,
+                                "none",
+                                user
+                            )
+                        }
+                    };
+                    send_spec(&mut stream, &data)?;
+                }
+            }
+
+            "dm-UpdateStreamSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let name = spec_field(&spec, "Stream").unwrap_or_default();
+                    let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
+                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let kind = spec_field(&spec, "Type").unwrap_or_else(|| "development".to_string());
+                    let parent = spec_field(&spec, "Parent").unwrap_or_else(|| "none".to_string());
+                    let parent_view = spec_field(&spec, "ParentView").unwrap_or_else(|| "inherit".to_string());
+                    let options = spec_field(&spec, "Options").unwrap_or_default();
+                    let paths = spec_field(&spec, "Paths").unwrap_or_default();
+                    state.lock().unwrap().streams.insert(
+                        name.clone(),
+                        StreamRecord {
+                            name: name.clone(),
+                            owner,
+                            time: unix_now(),
+                            description: desc,
+                            kind,
+                            parent,
+                            parent_view,
+                            options,
+                            paths,
+                        },
+                    );
+                    send_message_line(
+                        &mut stream,
+                        "301996258",
+                        "%domainType% %domainName% saved.",
+                        &[("domainType", "Stream"), ("domainName", &name)],
+                    )?;
+                }
                 send_release(&mut stream)?;
             }
 
@@ -3997,6 +4188,7 @@ fn send_depots(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Re
             description: "Default depot".to_string(),
             kind: "local".to_string(),
             map: "depot/...".to_string(),
+            stream_depth: String::new(),
         });
     }
     records.sort_by(|a, b| a.name.cmp(&b.name));
