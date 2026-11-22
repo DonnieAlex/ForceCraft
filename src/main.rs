@@ -28,10 +28,21 @@ struct FileRecord {
     client_file: String,
 }
 
+/// A submitted changelist (what `changes`/`describe` report).
+#[derive(Clone)]
+struct ChangeRecord {
+    number: u32,
+    user: String,
+    client: String,
+    date: String,
+    description: String,
+}
+
 /// Shared server state (in-memory; the on-disk store lands in Phase 6).
 struct State {
     clients: HashMap<String, String>,
     files: HashMap<String, FileRecord>,
+    changes: HashMap<u32, ChangeRecord>,
 }
 
 fn main() -> std::io::Result<()> {
@@ -45,6 +56,7 @@ fn main() -> std::io::Result<()> {
     let state: Arc<Mutex<State>> = Arc::new(Mutex::new(State {
         clients: HashMap::new(),
         files: HashMap::new(),
+        changes: HashMap::new(),
     }));
 
     for conn in listener.incoming() {
@@ -121,6 +133,10 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let pattern = first_arg(&msg);
                 send_fstat(&mut stream, state, &client, &pattern)?;
             }
+
+            "user-changes" => send_changes(&mut stream, state)?,
+
+            "user-change" => send_change_spec(&mut stream, &client, &user)?,
 
             "user-client" => {
                 let args = msg.args();
@@ -453,6 +469,58 @@ fn send_fstat(
             .put("func", "client-FstatInfo");
         send(stream, &m)?;
     }
+    send_release(stream)
+}
+
+fn send_changes(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+    let mut list: Vec<ChangeRecord> = { state.lock().unwrap().changes.values().cloned().collect() };
+    list.sort_by_key(|c| c.number);
+    for c in list {
+        let change = format!("Change {}", c.number);
+        let desc = format!(" '{}'", c.description);
+        send_message_line(
+            stream,
+            "352327886",
+            "%change% on %date% by %user%@%client%%description%",
+            &[
+                ("change", &change),
+                ("date", &c.date),
+                ("user", &c.user),
+                ("client", &c.client),
+                ("description", &desc),
+            ],
+        )?;
+    }
+    send_release(stream)
+}
+
+fn send_change_spec(stream: &mut TcpStream, client: &str, user: &str) -> std::io::Result<()> {
+    let data = format!(
+        "# A ForceCraft Change Specification.\n\
+         #\n\
+         #  Change:      The change number. 'new' on a new changelist.\n\
+         #  Client:      The client on which the changelist was created.\n\
+         #  User:        The user who created the changelist.\n\
+         #  Status:      Either 'pending' or 'submitted'.\n\
+         #  Description: Comments about the changelist. Required.\n\
+         #\n\
+         Change:\tnew\n\
+         \n\
+         Client:\t{client}\n\
+         \n\
+         User:\t{user}\n\
+         \n\
+         Status:\tnew\n\
+         \n\
+         Description:\n\
+         \t<enter description here>\n",
+        client = client,
+        user = user,
+    );
+
+    let mut m = Message::new();
+    m.put("data", data).put("func", "client-OutputData");
+    send(stream, &m)?;
     send_release(stream)
 }
 
