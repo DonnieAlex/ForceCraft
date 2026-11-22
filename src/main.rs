@@ -2657,48 +2657,117 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-labelsync" => {
-                let (label, file) = label_and_file(&msg);
-                let depot = depot_path(&file);
-                let added = {
-                    let mut st = state.lock().unwrap();
-                    st.label_specs.entry(label.clone()).or_insert_with(|| LabelRecord {
-                        name: label.clone(),
-                        owner: user.clone(),
-                        time: unix_now(),
-                        description: format!("Created by {}.", user),
-                        options: "unlocked noautoreload".to_string(),
-                        view: "//depot/...".to_string(),
-                    });
-                    let files = st.labels.entry(label.clone()).or_insert_with(Vec::new);
-                    if files.contains(&depot) {
-                        false
-                    } else {
-                        files.push(depot.clone());
-                        true
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let delete = args.iter().any(|a| a == "-d");
+                let mut label = String::new();
+                let mut files = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    if args[i] == "-l" {
+                        if let Some(v) = args.get(i + 1) {
+                            label = v.clone();
+                        }
+                        i += 2;
+                        continue;
                     }
-                };
-                if added {
-                    send_message_line(&mut stream, "301996304", "%depotFile%%haveRev% - added", &[("depotFile", &depot), ("haveRev", "#1")])?;
-                } else {
-                    send_message_line(&mut stream, "554768763", "[%argc% - label|Label] in sync.", &[("argc", &depot)])?;
+                    if !args[i].starts_with('-') {
+                        files.push(args[i].clone());
+                    }
+                    i += 1;
+                }
+                if label.is_empty() || files.is_empty() {
+                    send_message_line(&mut stream, "805379471", "Usage: labelsync -l label [ -d ] files ...", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                for file in files {
+                    let depot = depot_for(&cwd, &file);
+                    if delete {
+                        let mut st = state.lock().unwrap();
+                        let removed = st
+                            .labels
+                            .get_mut(&label)
+                            .map(|v| {
+                                let before = v.len();
+                                v.retain(|f| f != &depot);
+                                v.len() != before
+                            })
+                            .unwrap_or(false);
+                        drop(st);
+                        if removed {
+                            send_message_line(&mut stream, "301996305", "%depotFile%%haveRev% - deleted", &[("depotFile", &depot), ("haveRev", "#1")])?;
+                        } else {
+                            send_message_line(&mut stream, "554768763", "[%argc% - label|Label] in sync.", &[("argc", &depot)])?;
+                        }
+                    } else {
+                        let added = {
+                            let mut st = state.lock().unwrap();
+                            st.label_specs.entry(label.clone()).or_insert_with(|| LabelRecord {
+                                name: label.clone(),
+                                owner: user.clone(),
+                                time: unix_now(),
+                                description: format!("Created by {}.", user),
+                                options: "unlocked noautoreload".to_string(),
+                                view: "//depot/...".to_string(),
+                            });
+                            let list = st.labels.entry(label.clone()).or_insert_with(Vec::new);
+                            if list.contains(&depot) {
+                                false
+                            } else {
+                                list.push(depot.clone());
+                                true
+                            }
+                        };
+                        if added {
+                            send_message_line(&mut stream, "301996304", "%depotFile%%haveRev% - added", &[("depotFile", &depot), ("haveRev", "#1")])?;
+                        } else {
+                            send_message_line(&mut stream, "554768763", "[%argc% - label|Label] in sync.", &[("argc", &depot)])?;
+                        }
+                    }
                 }
                 send_release(&mut stream)?;
             }
 
             "user-tag" => {
-                let (label, file) = label_and_file(&msg);
-                let delete = msg.args().iter().any(|a| *a == b"-d".as_slice());
-                let depot = depot_path(&file);
-                let mut st = state.lock().unwrap();
-                let files = st.labels.entry(label.clone()).or_insert_with(Vec::new);
-                if delete {
-                    files.retain(|f| f != &depot);
-                    send_message_line(&mut stream, "301996305", "%depotFile%%haveRev% - deleted", &[("depotFile", &depot), ("haveRev", "#1")])?;
-                } else {
-                    if !files.contains(&depot) {
-                        files.push(depot.clone());
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let delete = args.iter().any(|a| a == "-d");
+                let mut label = String::new();
+                let mut files = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    if args[i] == "-l" {
+                        if let Some(v) = args.get(i + 1) {
+                            label = v.clone();
+                        }
+                        i += 2;
+                        continue;
                     }
-                    send_message_line(&mut stream, "301996304", "%depotFile%%haveRev% - added", &[("depotFile", &depot), ("haveRev", "#1")])?;
+                    if !args[i].starts_with('-') {
+                        files.push(args[i].clone());
+                    }
+                    i += 1;
+                }
+                for file in files {
+                    let depot = depot_for(&cwd, &file);
+                    let mut st = state.lock().unwrap();
+                    let list = st.labels.entry(label.clone()).or_insert_with(Vec::new);
+                    if delete {
+                        list.retain(|f| f != &depot);
+                        send_message_line(&mut stream, "301996305", "%depotFile%%haveRev% - deleted", &[("depotFile", &depot), ("haveRev", "#1")])?;
+                    } else {
+                        if !list.contains(&depot) {
+                            list.push(depot.clone());
+                        }
+                        send_message_line(&mut stream, "301996304", "%depotFile%%haveRev% - added", &[("depotFile", &depot), ("haveRev", "#1")])?;
+                    }
                 }
                 send_release(&mut stream)?;
             }
@@ -5048,22 +5117,6 @@ fn last_nonflag_arg(msg: &Message) -> Option<String> {
         .last()
 }
 
-/// Extract the `-l <label>` and the file argument from a label/tag command.
-fn label_and_file(msg: &Message) -> (String, String) {
-    let mut label = String::new();
-    let mut file = String::new();
-    let args = msg.args();
-    let mut iter = args.iter().map(|a| String::from_utf8_lossy(a));
-    while let Some(a) = iter.next() {
-        if a == "-l" {
-            label = iter.next().map(|t| t.into_owned()).unwrap_or_default();
-        } else if !a.starts_with('-') {
-            file = a.into_owned();
-        }
-    }
-    (label, file)
-}
-
 /// Convert a command file argument (client or depot path) to a depot path.
 fn depot_for(cwd: &str, arg: &str) -> String {
     if let Some(rest) = arg.strip_prefix("//depot/") {
@@ -5086,7 +5139,6 @@ fn local_for(cwd: &str, arg: &str) -> String {
         return format!("{}/{}", cwd, rest);
     }
     if arg.starts_with("//") {
-        // Another depot: map under the workspace by its last components.
         return format!("{}/{}", cwd, basename(arg));
     }
     if arg.starts_with('/') {
