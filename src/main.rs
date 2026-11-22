@@ -7,6 +7,7 @@
 mod protocol;
 
 use protocol::{decode, encode, Message};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -21,7 +22,7 @@ const SERVER_VERSION_DATE: &str = "2026/11/22";
 const PASSWORD_MANGLE: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
 
 /// A depot file's head revision (what `files`/`fstat` report).
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct FileRecord {
     head_rev: u32,
     head_action: String,
@@ -34,7 +35,7 @@ struct FileRecord {
 }
 
 /// A submitted changelist (what `changes`/`describe` report).
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ChangeRecord {
     number: u32,
     user: String,
@@ -45,14 +46,15 @@ struct ChangeRecord {
 }
 
 /// A file opened in a client workspace (pending, not yet submitted).
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct OpenedFile {
     depot_file: String,
     action: String,
     local_file: String,
 }
 
-/// Shared server state (in-memory; the on-disk store lands in Phase 6).
+/// Shared server state, persisted to `root/state.json`.
+#[derive(Serialize, Deserialize)]
 struct State {
     clients: HashMap<String, String>,
     files: HashMap<String, FileRecord>,
