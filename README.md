@@ -38,8 +38,8 @@ below are implemented and verified against the official `p4` client.
 **Workspace & write commands**
 
 - [x] `p4 clients`, `p4 client -o` / `-i` / `-d` (client spec store, auto-registration)
-- [x] `p4 add` (multiple files, `-t`), `p4 edit`, `p4 open`, `p4 delete`, `p4 move`, `p4 revert`, `p4 reopen` (`-t`)
-- [x] `p4 submit` (file subsets, `-c`, depot archive + change/rev records)
+- [x] `p4 add` (multiple files, `-t`), `p4 edit`, `p4 open`, `p4 delete`, `p4 move`, `p4 revert` (`-k`/`-n`), `p4 reopen` (`-t`)
+- [x] `p4 submit` (file subsets, `-c`, `-r`, depot archive + change/rev records)
 - [x] `p4 sync` (patterns, `-f`/`-n`/`-q`, per-client have state), `p4 flush`
 - [x] `p4 status`, `p4 reconcile` (`-n`)
 - [x] `p4 lock`, `p4 unlock` (lock state shown in `opened`)

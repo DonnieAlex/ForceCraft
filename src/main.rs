@@ -251,6 +251,7 @@ struct Submit {
     final_fseq: Option<u32>,
     submitted: usize, // number of files the client has finished sending
     committed: bool,  // whether dm-CommitSubmit has already been applied
+    reopen: bool,     // `submit -r`: reopen the files after committing
 }
 
 /// An in-progress `p4 shelve` transfer.
@@ -1848,10 +1849,12 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-revert" => {
                 let args = msg.args();
+                let preview = args.iter().any(|a| *a == b"-n".as_slice());
+                let keep = args.iter().any(|a| *a == b"-k".as_slice());
                 let revert_all = args.iter().any(|a| {
                     let s = String::from_utf8_lossy(a);
                     s == "-a" || s.contains("...")
-                }) || args.is_empty();
+                }) || args.iter().all(|a| String::from_utf8_lossy(a).starts_with('-'));
                 let mut targets: Vec<String> = if revert_all {
                     state
                         .lock()
@@ -1891,20 +1894,41 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         let st = state.lock().unwrap();
                         st.opened.get(&local).map(|o| o.action.clone()).unwrap_or_else(|| "edit".to_string())
                     };
-                    state.lock().unwrap().opened.remove(&local);
                     let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                    let rev = rec.as_ref().map(|r| format!("#{}", r.head_rev)).unwrap_or_else(|| "#none".to_string());
+                    if !preview {
+                        state.lock().unwrap().opened.remove(&local);
+                    }
+                    if keep {
+                        send_message_line(
+                            &mut stream,
+                            "318773563",
+                            "%depotFile%%haveRev% - was %action%, cleared",
+                            &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
+                        )?;
+                        touched = true;
+                        continue;
+                    }
                     if action == "add" || action == "branch" || action == "move/add" {
-                        // No prior revision: revert deletes the local file.
                         send_message_line(
                             &mut stream,
                             "318773564",
                             "%depotFile%%haveRev% - was %action%, deleted",
                             &[("depotFile", &depot), ("haveRev", "#none"), ("action", &action)],
                         )?;
-                        let mut df = Message::new();
-                        df.put("path", local.as_str()).put("func", "client-DeleteFile");
-                        send(&mut stream, &df)?;
-                    } else {
+                        if !preview {
+                            let mut df = Message::new();
+                            df.put("path", local.as_str()).put("func", "client-DeleteFile");
+                            send(&mut stream, &df)?;
+                        }
+                    } else if preview {
+                        send_message_line(
+                            &mut stream,
+                            "318773565",
+                            "%depotFile%%haveRev% - was %action%, reverted",
+                            &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
+                        )?;
+                    } else if rec.is_some() {
                         // Preflight: ask the client to release the file to us.
                         if let Some(rec) = &rec {
                             let token = new_token();
@@ -1920,6 +1944,13 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             send(&mut stream, &ck)?;
                             revert_targets.insert(local.clone(), (depot.clone(), action.clone()));
                         }
+                    } else {
+                        send_message_line(
+                            &mut stream,
+                            "318773565",
+                            "%depotFile%%haveRev% - was %action%, reverted",
+                            &[("depotFile", &depot), ("haveRev", &rev), ("action", &action)],
+                        )?;
                     }
                     touched = true;
                 }
@@ -3588,6 +3619,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let args = msg.args();
                 let desc = submit_description(&args);
                 let requested_change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
+                let reopen = args.iter().any(|a| *a == b"-r".as_slice());
                 let file_args = submit_file_args(&args);
                 let opened: Vec<OpenedFile> = {
                     let st = state.lock().unwrap();
@@ -3691,6 +3723,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     final_fseq: None,
                     submitted: 0,
                     committed: false,
+                    reopen,
                 });
             }
 
@@ -3824,6 +3857,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     let content = s.content.clone();
                     {
                         let mut st = state.lock().unwrap();
+                        let reopen = s.reopen;
                         for (depot, local) in &files {
                             let data = content.get(depot).cloned().unwrap_or_default();
                             let opened = st.opened.get(local).cloned();
@@ -3882,6 +3916,25 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             let hk = have_key(&client, depot);
                             st.have.insert(hk.clone(), local.clone());
                             st.have_rev.insert(hk, head_rev);
+                            if reopen {
+                                let ftype = st
+                                    .files
+                                    .get(depot)
+                                    .map(|r| r.head_type.clone())
+                                    .unwrap_or_else(|| "text".to_string());
+                                st.opened.insert(
+                                    local.clone(),
+                                    OpenedFile {
+                                        depot_file: depot.clone(),
+                                        action: "edit".to_string(),
+                                        local_file: local.clone(),
+                                        change: 0,
+                                        locked: false,
+                                        client: client.clone(),
+                                        file_type: ftype,
+                                    },
+                                );
+                            }
                             write_archive(root, depot, &data)?;
                         }
                         let desc = if desc.is_empty() {
