@@ -164,6 +164,8 @@ struct GroupRecord {
     owners: Vec<String>,
     #[serde(default)]
     users: Vec<String>,
+    #[serde(default)]
+    subgroups: Vec<String>,
 }
 
 /// A depot spec.
@@ -1770,6 +1772,9 @@ fn handle_client(
                     let members = spec_field(&spec, "Users")
                         .map(|v| v.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
                         .unwrap_or_default();
+                    let subgroups = spec_field(&spec, "Subgroups")
+                        .map(|v| v.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                        .unwrap_or_default();
                     let mut st = state.lock().unwrap();
                     let created = !st.groups.contains_key(&name);
                     st.groups.insert(
@@ -1780,6 +1785,7 @@ fn handle_client(
                             max_results,
                             owners,
                             users: members,
+                            subgroups,
                         },
                     );
                     drop(st);
@@ -1979,6 +1985,7 @@ fn handle_client(
             "user-sync" => {
                 let args = msg.args();
                 let force = args.iter().any(|a| *a == b"-f".as_slice());
+                let keep = args.iter().any(|a| *a == b"-k".as_slice());
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let quiet = args.iter().any(|a| *a == b"-q".as_slice());
                 let patterns: Vec<String> = args
@@ -2140,6 +2147,32 @@ fn handle_client(
                         "%path% - no such file(s).",
                         &[("path", &patterns[0])],
                     )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if keep {
+                    let mut st = state.lock().unwrap();
+                    for (depot, rec) in &list {
+                        let hk = have_key(&client, depot);
+                        if let Some(local) = VIEW_CTX.with(|v| v.borrow().depot_to_local(depot)) {
+                            st.have.insert(hk.clone(), local);
+                            st.have_rev.insert(hk, rec.head_rev);
+                        }
+                    }
+                    drop(st);
+                    if !quiet {
+                        let argc = patterns.first().cloned().unwrap_or_default();
+                        send_message_line(
+                            &mut stream,
+                            "554768772",
+                            "[%argc% - file(s)|File(s)] up-to-date.",
+                            &[("argc", &argc)],
+                        )?;
+                    }
+                    fseq += 1;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
                     send_release(&mut stream)?;
                     continue;
                 }
@@ -7502,7 +7535,13 @@ fn who_matches(st: &State, isgroup: &str, who: &str, user: &str) -> bool {
     }
     if isgroup.starts_with("group") {
         if let Some(g) = st.groups.get(who) {
-            return g.users.iter().any(|u| u == user) || g.owners.iter().any(|u| u == user);
+            if g.users.iter().any(|u| u == user) || g.owners.iter().any(|u| u == user) {
+                return true;
+            }
+            return g
+                .subgroups
+                .iter()
+                .any(|sg| who_matches(st, "group", sg, user));
         }
     }
     false
@@ -7727,9 +7766,9 @@ fn send_group_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str
         return send_release(stream);
     }
     let existing = { state.lock().unwrap().groups.get(name).cloned() };
-    let (desc, max_results, owners, users) = match existing {
-        Some(g) => (g.description, g.max_results, g.owners, g.users),
-        None => (String::new(), "unset".to_string(), Vec::new(), Vec::new()),
+    let (desc, max_results, owners, users, subgroups) = match existing {
+        Some(g) => (g.description, g.max_results, g.owners, g.users, g.subgroups),
+        None => (String::new(), "unset".to_string(), Vec::new(), Vec::new(), Vec::new()),
     };
     let list = |v: &[String]| {
         if v.is_empty() {
@@ -7764,12 +7803,13 @@ fn send_group_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str
          \n\
          PasswordTimeout:\tunset\n\
          \n\
-         Subgroups:\n\n\
+         Subgroups:\n{subgroups}\n\
          Owners:\n{owners}\n\n\
          Users:\n{users}\n",
         name = name,
         desc = desc,
         max_results = max_results,
+        subgroups = list(&subgroups),
         owners = list(&owners),
         users = list(&users),
     );
