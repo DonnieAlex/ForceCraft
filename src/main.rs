@@ -344,17 +344,51 @@ fn refresh_view_ctx(state: &Arc<Mutex<State>>, client: &str, cwd: &str) {
                 let mut parts = line.split_whitespace();
                 let kind = parts.next().unwrap_or("");
                 let path = parts.next().unwrap_or("");
-                if kind == "share" || kind == "import" {
-                    let sub = path.trim_matches('.').trim_matches('/');
-                    let (depot, client_pat) = if sub.is_empty() {
-                        (format!("{}/...", stream), format!("//{}/...", client))
-                    } else {
-                        (
-                            format!("{}/{}/...", stream, sub),
-                            format!("//{}/{}/...", client, sub),
-                        )
-                    };
-                    rules.push(ViewRule { depot, client: client_pat });
+                let target = parts.next().unwrap_or("");
+                match kind {
+                    "share" => {
+                        let sub = path.trim_matches('.').trim_matches('/');
+                        let (depot, client_pat) = if sub.is_empty() {
+                            (format!("{}/...", stream), format!("//{}/...", client))
+                        } else {
+                            (
+                                format!("{}/{}/...", stream, sub),
+                                format!("//{}/{}/...", client, sub),
+                            )
+                        };
+                        rules.push(ViewRule { depot, client: client_pat });
+                    }
+                    "import" => {
+                        let source = if path == "..." || path.is_empty() {
+                            let parent = if sr.parent.is_empty() || sr.parent == "none" {
+                                stream.clone()
+                            } else {
+                                sr.parent.clone()
+                            };
+                            format!("{}/...", parent)
+                        } else {
+                            path.to_string()
+                        };
+                        let sub = if !target.is_empty() {
+                            target.trim_matches('.').trim_matches('/').to_string()
+                        } else if source.starts_with("//") {
+                            // Use the components after the depot name as the client target.
+                            let after = source.trim_start_matches("//");
+                            after
+                                .split_once('/')
+                                .map(|(_, rest)| rest.trim_end_matches("...").trim_matches('/').to_string())
+                                .unwrap_or_default()
+                        } else {
+                            source.trim_matches('.').trim_matches('/').to_string()
+                        };
+                        let client_pat = if sub.is_empty() {
+                            format!("//{}/...", client)
+                        } else {
+                            format!("//{}/{}/...", client, sub)
+                        };
+                        rules.push(ViewRule { depot: source, client: client_pat });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4098,13 +4132,107 @@ fn handle_client(
             }
 
             "user-unsubmit" => {
-                // Match a default (unconfigured) server: this service is opt-in.
-                send_message_line(
-                    &mut stream,
-                    "805379871",
-                    "Server has not been configured to provide this service.",
-                    &[],
-                )?;
+                let enabled = {
+                    let st = state.lock().unwrap();
+                    st.config
+                        .get("server.allowrewrite")
+                        .map(|v| v == "1" || v == "true")
+                        .unwrap_or(false)
+                };
+                if !enabled {
+                    send_message_line(
+                        &mut stream,
+                        "805379871",
+                        "Server has not been configured to provide this service.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let preview = msg.args().iter().any(|a| *a == b"-n".as_slice());
+                let mut changes: Vec<u32> = Vec::new();
+                for a in msg.args() {
+                    let t = String::from_utf8_lossy(a).into_owned();
+                    if let Some(n) = t.strip_prefix('@').and_then(|v| v.parse::<u32>().ok()) {
+                        changes.push(n);
+                    }
+                }
+                if changes.is_empty() {
+                    send_message_line(&mut stream, "805379708", "Usage: %'unsubmit [-n] @change ...'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                for change in changes {
+                    let rec = { state.lock().unwrap().changes.get(&change).cloned() };
+                    let Some(rec) = rec else {
+                        send_message_line(&mut stream, "554768749", "[%argc% - no|No] such changelist.", &[("argc", &change.to_string())])?;
+                        continue;
+                    };
+                    if rec.status != "submitted" && !rec.status.is_empty() {
+                        send_message_line(&mut stream, "822286363", "%change% is already committed.", &[("change", &format!("Change {}", change))])?;
+                        continue;
+                    }
+                    if rec.user != user || rec.client != client {
+                        send_message_line(
+                            &mut stream,
+                            "839195695",
+                            "'%trigger%' validation failed: %result%",
+                            &[("trigger", "unsubmit"), ("result", "change was submitted by a different user or client")],
+                        )?;
+                        continue;
+                    }
+                    if preview {
+                        continue;
+                    }
+                    let mut shelved: Vec<ShelvedFile> = Vec::new();
+                    {
+                        let mut st = state.lock().unwrap();
+                        for depot in &rec.files {
+                            let Some(file) = st.files.get(depot).cloned() else { continue };
+                            let Some(rv) = file.revisions.iter().find(|r| r.change == change).cloned() else { continue };
+                            // Only head revisions can be unsubmitted.
+                            if rv.rev != file.head_rev {
+                                continue;
+                            }
+                            shelved.push(ShelvedFile {
+                                depot_file: depot.clone(),
+                                action: rv.action.clone(),
+                                content: rv.content.clone(),
+                            });
+                            let prev = file.revisions.iter().filter(|r| r.rev < rv.rev).max_by_key(|r| r.rev).cloned();
+                            match prev {
+                                Some(p) => {
+                                    if let Some(f) = st.files.get_mut(depot) {
+                                        f.head_rev = p.rev;
+                                        f.head_action = p.action.clone();
+                                        f.head_change = p.change;
+                                        f.head_time = p.time;
+                                        f.head_mod_time = p.time;
+                                        f.content = p.content.clone();
+                                        f.revisions.retain(|r| r.rev != rv.rev);
+                                    }
+                                }
+                                None => {
+                                    st.files.remove(depot);
+                                    st.attributes.remove(depot);
+                                    let hk = have_key(&client, depot);
+                                    st.have.remove(&hk);
+                                    st.have_rev.remove(&hk);
+                                }
+                            }
+                        }
+                        if let Some(c) = st.changes.get_mut(&change) {
+                            c.status = "shelved".to_string();
+                            c.shelved = shelved;
+                        }
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "285219671",
+                        "Change %change% unsubmitted and shelved.",
+                        &[("change", &change.to_string())],
+                    )?;
+                }
                 send_release(&mut stream)?;
             }
 
@@ -4610,6 +4738,29 @@ fn handle_client(
             }
 
             "user-switch" => {
+                if msg.args().iter().any(|a| *a == b"-l".as_slice() || *a == b"-L".as_slice()) {
+                    let mut streams: Vec<StreamRecord> =
+                        { state.lock().unwrap().streams.values().cloned().collect() };
+                    streams.sort_by(|a, b| a.name.cmp(&b.name));
+                    for s in streams {
+                        let title = s.name.rsplit('/').next().unwrap_or("").to_string();
+                        let parent = if s.parent.is_empty() { "none".to_string() } else { s.parent.clone() };
+                        send_message_line(
+                            &mut stream,
+                            "352328178",
+                            "Stream %stream% %type% %parent% '%title%'[ %status%]",
+                            &[
+                                ("stream", &s.name),
+                                ("type", if s.kind.is_empty() { "mainline" } else { &s.kind }),
+                                ("parent", &parent),
+                                ("title", &title),
+                                ("status", ""),
+                            ],
+                        )?;
+                    }
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let stream_name = last_nonflag_arg(&msg).unwrap_or_default();
                 let spec = { state.lock().unwrap().clients.get(&client).cloned() };
                 let Some(spec) = spec else {

@@ -66,7 +66,8 @@ used only to confirm understanding — never to copy code.
 
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
 - [x] `p4 switch`, stream `share` views, client `View:` mapping
-- [ ] Stream `import`/merge semantics and graph views
+- [x] Stream `share`/`import` views
+- [ ] Stream `exclude`, merge/copy-from semantics, graph views
 - [ ] Graph depot (git-compatible)
 
 ## Phase 6 — Durability, admin, scale
@@ -76,6 +77,7 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 admin checkpoint` / `journal` / `stop`, `p4 configure show` / `set` / `unset`
 - [x] `p4 dbstat -a`
 - [x] `p4 monitor show` / `clear`
+- [x] `p4 unsubmit` behind `server.allowrewrite=1`
 - [x] Default non-replica responses for `pull` / `push` / `journalcopy` / `broker`
 - [ ] Actual replication and edge servers
 

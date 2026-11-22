@@ -30,7 +30,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync` (revisioned), `p4 tag`
 - [x] `p4 jobs` (`-e`/`-l`/`-m`), `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
-- [x] `p4 stream -o` / `-i` / `-d`, `p4 streams`, `p4 switch` (stream views)
+- [x] `p4 stream -o` / `-i` / `-d`, `p4 streams`, `p4 switch` (share/import views)
 - [x] `p4 servers`, `p4 server -o` / `-i` / `-d`
 - [x] `p4 protect -o` / `-i`, `p4 protects` (write/read enforcement), `p4 configure show` / `set` / `unset` (incl. `security`)
 - [x] `p4 typemap -o` / `-i` (applied on add), `p4 triggers -o` / `-i`, `p4 spec -o <type>` (field definitions)
@@ -49,6 +49,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 lock`, `p4 unlock` (lock state shown in `opened`)
 - [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve` (branching)
 - [x] `p4 shelve`, `p4 unshelve` (pending changelists)
+- [x] `p4 unsubmit` (`server.allowrewrite=1`; becomes a shelf)
 
 **Authentication**
 
