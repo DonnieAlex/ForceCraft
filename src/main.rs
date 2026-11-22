@@ -2242,6 +2242,9 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-unshelve" => {
                 let args = msg.args();
+                let target_change = flag_value(&args, "-c")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
                 let num = flag_value(&args, "-s")
                     .and_then(|v| v.parse::<u32>().ok())
                     .or_else(|| change_number_arg(&args));
@@ -2263,7 +2266,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     depot_file: f.depot_file.clone(),
                                     action: f.action.clone(),
                                     local_file: local.clone(),
-                                    change: 0,
+                                    change: target_change,
                                     locked: false,
                                     client: client.clone(),
                                 },
@@ -5107,12 +5110,19 @@ fn send_opened(
     msg: &Message,
 ) -> std::io::Result<()> {
     let all = msg.args().iter().any(|a| *a == b"-a".as_slice());
+    let change_filter = msg
+        .args()
+        .iter()
+        .position(|a| *a == b"-c".as_slice())
+        .and_then(|i| msg.args().get(i + 1).copied())
+        .and_then(|v| String::from_utf8_lossy(v).parse::<u32>().ok());
     let (mut opened, files): (Vec<OpenedFile>, HashMap<String, FileRecord>) = {
         let st = state.lock().unwrap();
         (
             st.opened
                 .values()
                 .filter(|o| all || o.client.is_empty() || o.client == client)
+                .filter(|o| change_filter.map(|c| o.change == c).unwrap_or(true))
                 .cloned()
                 .collect(),
             st.files.clone(),
