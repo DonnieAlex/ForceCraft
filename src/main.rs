@@ -8,6 +8,7 @@ mod protocol;
 
 use protocol::{decode, encode, Message};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -189,6 +190,202 @@ struct ServerRecord {
     services: String,
     #[serde(default)]
     description: String,
+}
+
+/// One client-view mapping rule.
+#[derive(Clone, Default)]
+struct ViewRule {
+    depot: String,
+    client: String,
+}
+
+/// Per-connection client view state.
+#[derive(Clone, Default)]
+struct ViewCtx {
+    client: String,
+    root: String,
+    rules: Vec<ViewRule>,
+}
+
+thread_local! {
+    static VIEW_CTX: RefCell<ViewCtx> = RefCell::new(ViewCtx::default());
+}
+
+/// Map `path` from `src` pattern to `dst` pattern (supports `...` and `*`).
+fn map_pattern(src: &str, dst: &str, path: &str) -> Option<String> {
+    if let Some(src_pre) = src.strip_suffix("...") {
+        if let Some(suffix) = path.strip_prefix(src_pre) {
+            if let Some(dst_pre) = dst.strip_suffix("...") {
+                return Some(format!("{}{}", dst_pre, suffix));
+            }
+        }
+        return None;
+    }
+    if src.contains('*') {
+        let ss: Vec<&str> = src.split('/').collect();
+        let ps: Vec<&str> = path.split('/').collect();
+        if ss.len() != ps.len() {
+            return None;
+        }
+        let mut caps = Vec::new();
+        for (a, b) in ss.iter().zip(ps.iter()) {
+            if *a == "*" {
+                caps.push(*b);
+            } else if a != b {
+                return None;
+            }
+        }
+        let mut out = String::new();
+        let mut cap = caps.into_iter();
+        for part in dst.split('/') {
+            if part == "*" {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(cap.next().unwrap_or(""));
+            } else {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(part);
+            }
+        }
+        return Some(out);
+    }
+    if src == path {
+        return Some(dst.to_string());
+    }
+    None
+}
+
+impl ViewCtx {
+    fn client_path(&self, local: &str, cwd: &str) -> Option<String> {
+        let abs = if local.starts_with('/') {
+            local.to_string()
+        } else {
+            format!("{}/{}", cwd, local)
+        };
+        let prefix = format!("{}/", self.root);
+        let rel = abs.strip_prefix(&prefix).or_else(|| {
+            if abs == self.root {
+                Some("")
+            } else {
+                None
+            }
+        })?;
+        Some(format!("//{}/{}", self.client, rel))
+    }
+
+    fn local_to_depot(&self, arg: &str, cwd: &str) -> Option<String> {
+        if arg.starts_with("//") {
+            for r in &self.rules {
+                if let Some(d) = map_pattern(&r.client, &r.depot, arg) {
+                    return Some(d);
+                }
+            }
+            return None;
+        }
+        let client_path = self.client_path(arg, cwd)?;
+        for r in &self.rules {
+            if let Some(d) = map_pattern(&r.client, &r.depot, &client_path) {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    fn depot_to_client(&self, depot: &str) -> Option<String> {
+        for r in &self.rules {
+            if let Some(cp) = map_pattern(&r.depot, &r.client, depot) {
+                return Some(cp);
+            }
+        }
+        None
+    }
+
+    fn depot_to_local(&self, depot: &str) -> Option<String> {
+        for r in &self.rules {
+            if let Some(cp) = map_pattern(&r.depot, &r.client, depot) {
+                let prefix = format!("//{}/", self.client);
+                if let Some(rest) = cp.strip_prefix(&prefix) {
+                    return Some(format!("{}/{}", self.root, rest));
+                }
+                if cp == format!("//{}", self.client) {
+                    return Some(self.root.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Rebuild the per-connection view context from the client and stream specs.
+fn refresh_view_ctx(state: &Arc<Mutex<State>>, client: &str, cwd: &str) {
+    if client.is_empty() {
+        VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
+        return;
+    }
+    let (spec, streams) = {
+        let st = state.lock().unwrap();
+        (st.clients.get(client).cloned(), st.streams.clone())
+    };
+    let root = spec
+        .as_ref()
+        .and_then(|s| spec_field(s, "Root"))
+        .unwrap_or_else(|| cwd.to_string());
+    let mut rules: Vec<ViewRule> = Vec::new();
+    let stream = spec
+        .as_ref()
+        .and_then(|s| spec_field(s, "Stream"))
+        .unwrap_or_default();
+    if !stream.is_empty() {
+        if let Some(sr) = streams.get(&stream) {
+            for line in sr.paths.lines() {
+                let mut parts = line.split_whitespace();
+                let kind = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                if kind == "share" || kind == "import" {
+                    let sub = path.trim_matches('.').trim_matches('/');
+                    let (depot, client_pat) = if sub.is_empty() {
+                        (format!("{}/...", stream), format!("//{}/...", client))
+                    } else {
+                        (
+                            format!("{}/{}/...", stream, sub),
+                            format!("//{}/{}/...", client, sub),
+                        )
+                    };
+                    rules.push(ViewRule { depot, client: client_pat });
+                }
+            }
+        }
+    }
+    if rules.is_empty() {
+        if let Some(spec) = &spec {
+            if let Some(view) = spec_field(spec, "View") {
+                for line in view.lines() {
+                    let mut parts = line.split_whitespace();
+                    let a = parts.next().unwrap_or("").trim_matches('"');
+                    let b = parts.next().unwrap_or("").trim_matches('"');
+                    if a.starts_with("//") && b.starts_with("//") && !a.starts_with('-') {
+                        rules.push(ViewRule { depot: a.to_string(), client: b.to_string() });
+                    }
+                }
+            }
+        }
+    }
+    if rules.is_empty() {
+        rules.push(ViewRule {
+            depot: "//depot/...".to_string(),
+            client: format!("//{}/...", client),
+        });
+    }
+    VIEW_CTX.with(|v| {
+        *v.borrow_mut() = ViewCtx {
+            client: client.to_string(),
+            root,
+            rules,
+        }
+    });
 }
 
 /// A revision moved to an archive depot.
@@ -514,11 +711,13 @@ fn handle_client(
                 st.clients.entry(client.clone()).or_insert_with(|| {
                     let now = fmt_date_time(unix_now());
                     format!(
-                        "# A ForceCraft Client Specification.\n#\n\nClient:\t{client}\n\nUpdate:\t{now}\n\nAccess:\t{now}\n\nOwner:\t{user}\n\nHost:\t{host}\n\nDescription:\n\t\n\nRoot:\t{cwd}\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n"
+                        "# A ForceCraft Client Specification.\n#\n\nClient:\t{client}\n\nUpdate:\t{now}\n\nAccess:\t{now}\n\nOwner:\t{user}\n\nHost:\t{host}\n\nDescription:\n\t\n\nRoot:\t{cwd}\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //{client}/...\n"
                     )
                 });
             }
         }
+
+        refresh_view_ctx(state, &client, &cwd);
 
         // Security levels 2+ require a successful ticket challenge.
         let security: u32 = {
@@ -1735,7 +1934,9 @@ fn handle_client(
                         let Some(rv) = rec.revisions.iter().find(|r| r.rev == target_rev).cloned() else {
                             continue;
                         };
-                        let local = format!("{}/{}", cwd, depot.trim_start_matches("//depot/"));
+                        let Some(local) = VIEW_CTX.with(|v| v.borrow().depot_to_local(&depot)) else {
+                            continue;
+                        };
                         let hk = have_key(&client, &depot);
                         let current = !force && have.contains_key(&hk) && have_rev.get(&hk) == Some(&rv.rev);
                         if current {
@@ -1844,7 +2045,9 @@ fn handle_client(
                 }
                 let mut up_to_date = true;
                 for (depot, rec) in list {
-                    let local = format!("{}/{}", cwd, depot.trim_start_matches("//depot/"));
+                    let Some(local) = VIEW_CTX.with(|v| v.borrow().depot_to_local(&depot)) else {
+                        continue;
+                    };
                     let hk = have_key(&client, &depot);
                     let current = !force
                         && have.contains_key(&hk)
@@ -4407,7 +4610,48 @@ fn handle_client(
             }
 
             "user-switch" => {
-                send_message_line(&mut stream, "805379831", "Switch requires a stream client or a client of type graph.", &[])?;
+                let stream_name = last_nonflag_arg(&msg).unwrap_or_default();
+                let spec = { state.lock().unwrap().clients.get(&client).cloned() };
+                let Some(spec) = spec else {
+                    send_message_line(&mut stream, "805379831", "Switch requires a stream client or a client of type graph.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                let root = spec_field(&spec, "Root").unwrap_or_else(|| cwd.clone());
+                if !(cwd == root || cwd.starts_with(&format!("{}/", root))) {
+                    send_message_line(
+                        &mut stream,
+                        "839061543",
+                        "Path '%path%' is not under client's root '%root%'.",
+                        &[("path", &format!("{}/...", cwd.trim_end_matches('/'))), ("root", &root)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let has_stream = spec_field(&spec, "Stream").map(|s| !s.is_empty()).unwrap_or(false);
+                if !has_stream {
+                    send_message_line(&mut stream, "805379831", "Switch requires a stream client or a client of type graph.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if stream_name.is_empty() {
+                    send_message_line(&mut stream, "805379416", "Usage: switch [ -l -L -r ] stream", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let known = { state.lock().unwrap().streams.contains_key(&stream_name) };
+                if !known {
+                    send_message_line(
+                        &mut stream,
+                        "838998050",
+                        "%type% '%name%' doesn't exist.",
+                        &[("type", "Stream"), ("name", &stream_name)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let updated = set_spec_field(&spec, "Stream", &stream_name);
+                state.lock().unwrap().clients.insert(client.clone(), updated);
                 send_release(&mut stream)?;
             }
 
@@ -5860,7 +6104,9 @@ fn send_fstat(
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     for (depot_path, rec) in &selected {
         let rel = depot_path.trim_start_matches("//depot/");
-        let local = format!("{}/{}", cwd, rel);
+        let local = VIEW_CTX
+            .with(|v| v.borrow().depot_to_local(depot_path))
+            .unwrap_or_else(|| format!("{}/{}", cwd, rel));
         let opened_entry = opened
             .values()
             .find(|o| o.depot_file == *depot_path && (o.client.is_empty() || o.client == client));
@@ -6100,6 +6346,35 @@ fn change_number_arg(args: &[&[u8]]) -> Option<u32> {
     args.iter()
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .find_map(|a| a.parse::<u32>().ok())
+}
+
+/// Replace (or insert) a single-line field in a spec.
+fn set_spec_field(spec: &str, key: &str, value: &str) -> String {
+    let prefix = format!("{}:", key);
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = false;
+    let mut insert_at = None;
+    for line in spec.lines() {
+        if line.trim_start().starts_with(&prefix) {
+            lines.push(format!("{}:\t{}", key, value));
+            found = true;
+        } else {
+            if insert_at.is_none() && line.trim_start().starts_with("View:") {
+                insert_at = Some(lines.len());
+            }
+            lines.push(line.to_string());
+        }
+    }
+    if !found {
+        let new_line = format!("{}:\t{}", key, value);
+        match insert_at {
+            Some(i) => lines.insert(i, new_line),
+            None => lines.push(new_line),
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 /// Read a single-line spec field, e.g. `Description: hello`.
@@ -6393,8 +6668,13 @@ fn send_print(
     }
     selected.sort_by(|a, b| (a.0.as_str(), a.2).cmp(&(b.0.as_str(), b.2)));
     selected.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
+    let had_match = !selected.is_empty();
+    selected.retain(|(depot, _, _)| {
+        let st = state.lock().unwrap();
+        has_read_access(&st, user, depot)
+    });
     if selected.is_empty() {
-        if label_error {
+        if label_error || had_match {
             return send_release(stream);
         }
         let path = patterns.first().cloned().unwrap_or_default();
@@ -6670,8 +6950,12 @@ fn send_where(
     }
     for depot in selected {
         let rel = depot.trim_start_matches("//depot/");
-        let client_file = format!("//{}/{}", client, rel);
-        let local = format!("{}/{}", cwd, rel);
+        let client_file = VIEW_CTX
+            .with(|v| v.borrow().depot_to_client(&depot))
+            .unwrap_or_else(|| format!("//{}/{}", client, rel));
+        let local = VIEW_CTX
+            .with(|v| v.borrow().depot_to_local(&depot))
+            .unwrap_or_else(|| format!("{}/{}", cwd, rel));
         send_message_line(
             stream,
             "335550828",
@@ -6698,6 +6982,9 @@ fn last_nonflag_arg(msg: &Message) -> Option<String> {
 
 /// Convert a command file argument (client or depot path) to a depot path.
 fn depot_for(cwd: &str, arg: &str) -> String {
+    if let Some(mapped) = VIEW_CTX.with(|v| v.borrow().local_to_depot(arg, cwd)) {
+        return mapped;
+    }
     if let Some(rest) = arg.strip_prefix("//depot/") {
         return format!("//depot/{}", rest);
     }
@@ -6714,10 +7001,13 @@ fn depot_for(cwd: &str, arg: &str) -> String {
 
 /// Convert a command file argument (client or depot path) to a local path.
 fn local_for(cwd: &str, arg: &str) -> String {
-    if let Some(rest) = arg.strip_prefix("//depot/") {
-        return format!("{}/{}", cwd, rest);
-    }
     if arg.starts_with("//") {
+        if let Some(mapped) = VIEW_CTX.with(|v| v.borrow().depot_to_local(arg)) {
+            return mapped;
+        }
+        if let Some(rest) = arg.strip_prefix("//depot/") {
+            return format!("{}/{}", cwd, rest);
+        }
         return format!("{}/{}", cwd, basename(arg));
     }
     if arg.starts_with('/') {

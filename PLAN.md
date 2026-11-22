@@ -65,7 +65,8 @@ used only to confirm understanding — never to copy code.
 ## Phase 5 — Streams & graph
 
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
-- [ ] `p4 switch`, stream views/import/merge (requires stream client views)
+- [x] `p4 switch`, stream `share` views, client `View:` mapping
+- [ ] Stream `import`/merge semantics and graph views
 - [ ] Graph depot (git-compatible)
 
 ## Phase 6 — Durability, admin, scale

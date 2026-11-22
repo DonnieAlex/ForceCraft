@@ -30,7 +30,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync` (revisioned), `p4 tag`
 - [x] `p4 jobs` (`-e`/`-l`/`-m`), `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
-- [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
+- [x] `p4 stream -o` / `-i` / `-d`, `p4 streams`, `p4 switch` (stream views)
 - [x] `p4 servers`, `p4 server -o` / `-i` / `-d`
 - [x] `p4 protect -o` / `-i`, `p4 protects` (write/read enforcement), `p4 configure show` / `set` / `unset` (incl. `security`)
 - [x] `p4 typemap -o` / `-i` (applied on add), `p4 triggers -o` / `-i`, `p4 spec -o <type>` (field definitions)
@@ -41,6 +41,7 @@ below are implemented and verified against the official `p4` client.
 **Workspace & write commands**
 
 - [x] `p4 clients`, `p4 client -o` / `-i` / `-d` (client spec store, auto-registration)
+- [x] Client `View:` mapping and stream-generated views
 - [x] `p4 add` (multiple files, `-t`), `p4 edit`, `p4 open`, `p4 delete`, `p4 move`, `p4 revert` (`-k`/`-n`), `p4 reopen` (`-t`)
 - [x] `p4 submit` (file subsets, `-c`, `-r`, depot archive + change/rev records)
 - [x] `p4 sync` (patterns, `@label`, `-f`/`-n`/`-q`, per-client have state), `p4 flush`
