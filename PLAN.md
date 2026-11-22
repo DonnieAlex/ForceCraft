@@ -51,6 +51,8 @@ used only to confirm understanding — never to copy code.
 - [x] Ticket challenge enforcement (`security >= 2`); levels 0–2
 - [x] Security levels 2–4 ticket challenge
 - [ ] Security levels 3–4 password-policy details (client sends only a hash)
+- [ ] Review-daemon notifications (listing is implemented)
+- [ ] Full `p4 undo` resolve/submit integration semantics
 - [x] Protections write/read enforcement
 - [x] Trigger execution (`change-submit`)
 - [x] Server properties and per-file attributes
@@ -67,9 +69,9 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
 - [x] `p4 switch`, stream `share` views, client `View:` mapping
 - [x] Stream `share`/`import`/`exclude` views, `p4 istat`, `p4 streamlog`
-- [ ] Stream merge/copy-from semantics and graph views
+- [ ] Stream populate/prune/merge/copy-from semantics and graph views
 - [x] Graph depot specs and repo specs/listings
-- [ ] Git-compatible graph storage and `p4 graph` operations
+- [ ] Git-compatible graph storage/mirroring and `p4 graph` operations
 
 ## Phase 6 — Durability, admin, scale
 
