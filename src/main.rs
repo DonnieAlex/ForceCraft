@@ -16,6 +16,24 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const SERVER_VERSION: &str = "ForceCraft/LINUX26X86_64/0.1.0";
 const SERVER_VERSION_DATE: &str = "2026/11/22";
 
+/// A depot file's head revision (what `files`/`fstat` report).
+#[derive(Clone)]
+struct FileRecord {
+    head_rev: u32,
+    head_action: String,
+    head_type: String,
+    head_time: i64,
+    head_change: u32,
+    head_mod_time: i64,
+    client_file: String,
+}
+
+/// Shared server state (in-memory; the on-disk store lands in Phase 6).
+struct State {
+    clients: HashMap<String, String>,
+    files: HashMap<String, FileRecord>,
+}
+
 fn main() -> std::io::Result<()> {
     let port = std::env::var("FORCECRAFT_PORT").unwrap_or_else(|_| "1666".to_string());
     let root = std::env::var("FORCECRAFT_ROOT").unwrap_or_else(|_| "/tmp/forcecraft-root".to_string());
@@ -23,16 +41,19 @@ fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port.parse::<u16>().unwrap_or(1666)))?;
     eprintln!("forcecraft: listening on port {} (root {})", port, root);
 
-    // Shared in-memory state (client specs today; the depot database later).
-    let clients: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    // Shared in-memory state (the on-disk store lands in Phase 6).
+    let state: Arc<Mutex<State>> = Arc::new(Mutex::new(State {
+        clients: HashMap::new(),
+        files: HashMap::new(),
+    }));
 
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
                 let root = root.clone();
-                let clients = Arc::clone(&clients);
+                let state = Arc::clone(&state);
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_client(stream, &root, &clients) {
+                    if let Err(e) = handle_client(stream, &root, &state) {
                         eprintln!("forcecraft: connection error: {e}");
                     }
                 });
@@ -43,11 +64,7 @@ fn main() -> std::io::Result<()> {
     Ok(())
 }
 
-fn handle_client(
-    mut stream: TcpStream,
-    root: &str,
-    clients: &Arc<Mutex<HashMap<String, String>>>,
-) -> std::io::Result<()> {
+fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
     let started = Instant::now();
     let peer = stream.peer_addr().ok();
     let local = stream.local_addr().ok();
@@ -95,6 +112,16 @@ fn handle_client(
 
             "user-depots" => send_depots(&mut stream)?,
 
+            "user-files" => {
+                let pattern = first_arg(&msg);
+                send_files(&mut stream, state, &client, &pattern)?;
+            }
+
+            "user-fstat" => {
+                let pattern = first_arg(&msg);
+                send_fstat(&mut stream, state, &client, &pattern)?;
+            }
+
             "user-client" => {
                 let args = msg.args();
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
@@ -119,8 +146,8 @@ fn handle_client(
                 } else {
                     // `-o` (or plain `client`): emit the spec.
                     let existing = {
-                        let store = clients.lock().unwrap();
-                        store.get(&client).cloned()
+                        let store = state.lock().unwrap();
+                        store.clients.get(&client).cloned()
                     };
                     send_client_spec(&mut stream, &host, &user, &client, &cwd, existing.as_deref())?;
                 }
@@ -129,7 +156,7 @@ fn handle_client(
             "dm-UpdateClientSpec" => {
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
-                    clients.lock().unwrap().insert(client.clone(), spec);
+                    state.lock().unwrap().clients.insert(client.clone(), spec);
                 }
                 send_message_line(
                     &mut stream,
@@ -345,6 +372,87 @@ fn send_depots(stream: &mut TcpStream) -> std::io::Result<()> {
             ("description", "Default depot"),
         ],
     )?;
+    send_release(stream)
+}
+
+/// The first positional argument of a command, as text.
+fn first_arg(msg: &Message) -> String {
+    msg.args()
+        .first()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .unwrap_or_default()
+}
+
+/// Whether a filespec maps to the (single, default) depot.
+fn valid_depot_pattern(p: &str) -> bool {
+    p == "//..." || p == "//depot" || p.starts_with("//depot/")
+}
+
+fn send_files(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    client: &str,
+    pattern: &str,
+) -> std::io::Result<()> {
+    if !valid_depot_pattern(pattern) {
+        send_message_line(
+            stream,
+            "838998116",
+            "%path% - must refer to client '%client%' or a depot.",
+            &[("path", pattern), ("client", client)],
+        )?;
+        return send_release(stream);
+    }
+    let files = { state.lock().unwrap().files.clone() };
+    for (depot_path, rec) in &files {
+        let rev = format!("#{}", rec.head_rev);
+        let change = format!("change {}", rec.head_change);
+        send_message_line(
+            stream,
+            "352327915",
+            "%depotFile%%depotRev% - %action% %change% (%type%)",
+            &[
+                ("depotFile", depot_path.as_str()),
+                ("depotRev", rev.as_str()),
+                ("action", rec.head_action.as_str()),
+                ("change", change.as_str()),
+                ("type", rec.head_type.as_str()),
+            ],
+        )?;
+    }
+    send_release(stream)
+}
+
+fn send_fstat(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    client: &str,
+    pattern: &str,
+) -> std::io::Result<()> {
+    if !valid_depot_pattern(pattern) {
+        send_message_line(
+            stream,
+            "838998116",
+            "%path% - must refer to client '%client%' or a depot.",
+            &[("path", pattern), ("client", client)],
+        )?;
+        return send_release(stream);
+    }
+    let files = { state.lock().unwrap().files.clone() };
+    for (depot_path, rec) in &files {
+        let mut m = Message::new();
+        m.put("depotFile", depot_path.as_str())
+            .put("clientFile", rec.client_file.as_str())
+            .put("isMapped", "")
+            .put("headAction", rec.head_action.as_str())
+            .put("headType", rec.head_type.as_str())
+            .put("headTime", rec.head_time.to_string())
+            .put("headRev", rec.head_rev.to_string())
+            .put("headChange", rec.head_change.to_string())
+            .put("headModTime", rec.head_mod_time.to_string())
+            .put("func", "client-FstatInfo");
+        send(stream, &m)?;
+    }
     send_release(stream)
 }
 
