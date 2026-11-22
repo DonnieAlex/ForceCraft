@@ -97,6 +97,8 @@ struct OpenedFile {
     local_file: String,
     #[serde(default)]
     change: u32, // 0 = the "default" changelist
+    #[serde(default)]
+    locked: bool,
 }
 
 /// A branch mapping spec.
@@ -1606,6 +1608,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 action: "add".to_string(),
                                 local_file: local.clone(),
                                 change: 0,
+                                locked: false,
                             },
                         );
                     }
@@ -1650,6 +1653,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             action: action.to_string(),
                             local_file: local.clone(),
                             change: 0,
+                            locked: false,
                         },
                     );
                 }
@@ -1702,6 +1706,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             action: "move/add".to_string(),
                             local_file: to_local.clone(),
                             change: 0,
+                            locked: false,
                         },
                     );
                 }
@@ -2021,6 +2026,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     action: action.to_string(),
                                     local_file: local.clone(),
                                     change: 0,
+                                    locked: false,
                                 },
                             );
                         }
@@ -2034,6 +2040,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 action: "add".to_string(),
                                 local_file: path.clone(),
                                 change: 0,
+                                locked: false,
                             },
                         );
                     }
@@ -2051,16 +2058,19 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let args = msg.args();
                 let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let local = format!("{}/{}", cwd, basename(&to));
+                let from_depot = depot_for(&cwd, &from);
+                let to_depot = depot_for(&cwd, &to);
+                let local = local_for(&cwd, &to);
                 {
                     let mut st = state.lock().unwrap();
                     st.opened.insert(
                         local.clone(),
                         OpenedFile {
-                            depot_file: to.clone(),
+                            depot_file: to_depot.clone(),
                             action: "branch".to_string(),
                             local_file: local,
                             change: 0,
+                            locked: false,
                         },
                     );
                 }
@@ -2069,10 +2079,10 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     "402659755",
                     "%depotFile%%workRev% - %'sync'%/%action% from %fromFile%%fromRev%[ using base %baseFile%][%baseRev%][ (remapped from %remappedFrom%)]",
                     &[
-                        ("depotFile", &to),
+                        ("depotFile", &to_depot),
                         ("workRev", "#1"),
                         ("action", "delete"),
-                        ("fromFile", &from),
+                        ("fromFile", &from_depot),
                         ("fromRev", "#1"),
                         ("baseFile", ""),
                         ("baseRev", ""),
@@ -2085,7 +2095,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     "must resolve %resolveType% from %fromFile%%fromRev%[ using base %baseFile%][%baseRev%]",
                     &[
                         ("resolveType", "branch"),
-                        ("fromFile", &from),
+                        ("fromFile", &from_depot),
                         ("fromRev", "#1"),
                         ("baseFile", ""),
                         ("baseRev", ""),
@@ -2220,6 +2230,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     action: f.action.clone(),
                                     local_file: local.clone(),
                                     change: 0,
+                                    locked: false,
                                 },
                             );
                             send_message_line(
@@ -2536,24 +2547,38 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-lock" | "user-unlock" => {
-                let arg = first_arg(&msg);
-                let local = local_for(&cwd, &arg);
-                let depot = depot_for(&cwd, &arg);
-                let opened = { state.lock().unwrap().opened.contains_key(&local) };
-                if !opened {
-                    send_message_line(
-                        &mut stream,
-                        "554768766",
-                        "[%argc% - file(s)|File(s)] not opened on this client.",
-                        &[("argc", &arg)],
-                    )?;
-                } else {
-                    let fmt = if msg.func() == Some("user-lock") {
-                        "%depotFile% - locking"
-                    } else {
-                        "%depotFile% - unlocking"
+                let lock = msg.func() == Some("user-lock");
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .filter(|a| !a.starts_with('-'))
+                    .collect();
+                for arg in args {
+                    let local = local_for(&cwd, &arg);
+                    let depot = depot_for(&cwd, &arg);
+                    let opened = {
+                        let mut st = state.lock().unwrap();
+                        match st.opened.get_mut(&local) {
+                            Some(o) => {
+                                o.locked = lock;
+                                true
+                            }
+                            None => false,
+                        }
                     };
-                    send_message_line(&mut stream, "285219096", fmt, &[("depotFile", &depot)])?;
+                    if !opened {
+                        send_message_line(
+                            &mut stream,
+                            "554768766",
+                            "[%argc% - file(s)|File(s)] not opened on this client.",
+                            &[("argc", &arg)],
+                        )?;
+                    } else if lock {
+                        send_message_line(&mut stream, "285219092", "%depotFile% - locking", &[("depotFile", &depot)])?;
+                    } else {
+                        send_message_line(&mut stream, "285219096", "%depotFile% - unlocking", &[("depotFile", &depot)])?;
+                    }
                 }
                 send_release(&mut stream)?;
             }
@@ -2562,10 +2587,12 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 let args = msg.args();
                 let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let source = { state.lock().unwrap().files.get(&from).cloned() };
+                let from_depot = depot_for(&cwd, &from);
+                let to_depot = depot_for(&cwd, &to);
+                let source = { state.lock().unwrap().files.get(&from_depot).cloned() };
                 match source {
                     Some(source) => {
-                        let local = format!("{}/{}", cwd, basename(&to));
+                        let local = local_for(&cwd, &to);
                         let digest = md5_hex(&source.content);
                         let size = source.content.len().to_string();
                         let mut of = Message::new();
@@ -2589,7 +2616,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             .put("func", "client-CloseFile");
                         send(&mut stream, &cf)?;
                         let token = new_token();
-                        let integrec = make_integ_rec(&to, &from);
+                        let integrec = make_integ_rec(&to_depot, &from_depot);
                         let mut ack = Message::new();
                         ack.put("func2", token.as_str())
                             .put("handle", "integ")
@@ -2603,10 +2630,10 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             "352327942",
                             "%depotFile%%workRev% - %action%/%'sync'% from %fromFile%%fromRev%",
                             &[
-                                ("depotFile", &to),
+                                ("depotFile", &to_depot),
                                 ("workRev", "#1"),
                                 ("action", "branch"),
-                                ("fromFile", &from),
+                                ("fromFile", &from_depot),
                                 ("fromRev", "#1"),
                             ],
                         )?;
@@ -2615,10 +2642,11 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                             st.opened.insert(
                                 local.clone(),
                                 OpenedFile {
-                                    depot_file: to.clone(),
+                                    depot_file: to_depot.clone(),
                                     action: "branch".to_string(),
                                     local_file: local.clone(),
                                     change: 0,
+                                    locked: false,
                                 },
                             );
                         }
@@ -2628,7 +2656,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         send(&mut stream, &fl)?;
                     }
                     None => {
-                        send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &from)])?;
+                        send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &from_depot)])?;
                         send_release(&mut stream)?;
                     }
                 }
@@ -5024,10 +5052,15 @@ fn send_opened(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Re
         } else {
             format!("change {}", of.change)
         };
+        let (code, fmt) = if of.locked {
+            ("352327984", "%depotFile%%workRev% - %action% %change% (%type%) *locked*")
+        } else {
+            ("352327982", "%depotFile%%workRev% - %action% %change% (%type%)")
+        };
         send_message_line(
             stream,
-            "352327982",
-            "%depotFile%%workRev% - %action% %change% (%type%)",
+            code,
+            fmt,
             &[
                 ("depotFile", &of.depot_file),
                 ("workRev", &rev),

@@ -42,7 +42,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 submit` (file subsets, `-c`, depot archive + change/rev records)
 - [x] `p4 sync` (patterns, `-f`/`-n`/`-q`, per-client have state), `p4 flush`
 - [x] `p4 status`, `p4 reconcile` (`-n`)
-- [x] `p4 lock`, `p4 unlock`
+- [x] `p4 lock`, `p4 unlock` (lock state shown in `opened`)
 - [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve` (branching)
 - [x] `p4 shelve`, `p4 unshelve` (pending changelists)
 
