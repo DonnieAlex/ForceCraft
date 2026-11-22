@@ -66,7 +66,7 @@ used only to confirm understanding — never to copy code.
 
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
 - [x] `p4 switch`, stream `share` views, client `View:` mapping
-- [x] Stream `share`/`import`/`exclude` views, `p4 istat`
+- [x] Stream `share`/`import`/`exclude` views, `p4 istat`, `p4 streamlog`
 - [ ] Stream merge/copy-from semantics and graph views
 - [x] Graph depot specs and repo specs/listings
 - [ ] Git-compatible graph storage and `p4 graph` operations

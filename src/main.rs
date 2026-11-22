@@ -541,6 +541,10 @@ struct StreamRecord {
     options: String,
     #[serde(default)]
     paths: String,
+    #[serde(default)]
+    change: u32,
+    #[serde(default)]
+    client: String,
 }
 
 /// Shared server state, persisted to `root/state.json`.
@@ -4221,6 +4225,62 @@ fn handle_client(
                 send_release(&mut stream)?;
             }
 
+            "user-undo" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .filter(|a| !a.starts_with('-'))
+                    .collect();
+                if args.is_empty() {
+                    send_message_line(&mut stream, "805379416", "Usage: undo file[revRange] ...", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                for spec in args {
+                    let (path, want) = split_rev(&spec);
+                    let depot = depot_for(&cwd, path);
+                    let local = local_for(&cwd, path);
+                    let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                    let Some(rec) = rec else {
+                        send_message_line(&mut stream, "554768782", "[%argc% - no|No] file(s) at that revision.", &[("argc", &spec)])?;
+                        continue;
+                    };
+                    let Some(rev) = want.filter(|r| rec.revisions.iter().any(|x| x.rev == *r)) else {
+                        send_message_line(&mut stream, "554768782", "[%argc% - no|No] file(s) at that revision.", &[("argc", &spec)])?;
+                        continue;
+                    };
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.opened.insert(
+                            local.clone(),
+                            OpenedFile {
+                                depot_file: depot.clone(),
+                                action: "integrate".to_string(),
+                                local_file: local.clone(),
+                                change: 0,
+                                locked: false,
+                                client: client.clone(),
+                                file_type: rec.head_type.clone(),
+                            },
+                        );
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "318773544",
+                        "%depotFile%%workRev% - opened for %action%",
+                        &[("depotFile", &depot), ("workRev", &format!("#{}", rev)), ("action", "integrate")],
+                    )?;
+                    send_message_line(
+                        &mut stream,
+                        "318839552",
+                        "%how% %fromFile%%fromRev%",
+                        &[("how", "undid"), ("fromFile", &depot), ("fromRev", &format!("#{}", rev))],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
             "user-reshelve" => {
                 let args: Vec<String> = msg
                     .args()
@@ -4306,6 +4366,50 @@ fn handle_client(
 
             "user-list" => {
                 send_message_line(&mut stream, "805379659", "Usage: %'list [-l label [-d]] [-C] [-M] files...'%", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-streamlog" => {
+                let name = last_nonflag_arg(&msg).unwrap_or_default();
+                let stream_rec = { state.lock().unwrap().streams.get(&name).cloned() };
+                let Some(stream_rec) = stream_rec else {
+                    send_message_line(&mut stream, "838998050", "%type% '%name%' doesn't exist.", &[("type", "Stream"), ("name", &name)])?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
+                send_message_line(&mut stream, "285219047", "%depotFile%", &[("depotFile", &stream_rec.name)])?;
+                if stream_rec.change > 0 {
+                    send_message_line(
+                        &mut stream,
+                        "369171432",
+                        "%change% %action%[ on %date%][ by %user%][@%client%][ %description%]",
+                        &[
+                            ("change", &format!("change {}", stream_rec.change)),
+                            ("action", "branch"),
+                            ("date", &fmt_date(stream_rec.time)),
+                            ("user", &stream_rec.owner),
+                            ("client", &stream_rec.client),
+                            ("description", &format!(" 'Stream {} saved.'", stream_rec.name)),
+                        ],
+                    )?;
+                }
+                let (parent, parent_change) = {
+                    let st = state.lock().unwrap();
+                    let parent = if stream_rec.parent.is_empty() { "none".to_string() } else { stream_rec.parent.clone() };
+                    let pc = st.streams.get(&parent).map(|p| p.change).unwrap_or(0);
+                    (parent, pc)
+                };
+                send_message_line(
+                    &mut stream,
+                    "335694874",
+                    "%how% %fromFile%%fromRev% '%field%' ",
+                    &[
+                        ("how", "branch"),
+                        ("fromFile", &parent),
+                        ("fromRev", &if parent == "none" { String::new() } else { format!("@{}", parent_change) }),
+                        ("field", "Paths"),
+                    ],
+                )?;
                 send_release(&mut stream)?;
             }
 
@@ -5268,7 +5372,30 @@ fn handle_client(
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
-                    let removed = state.lock().unwrap().streams.remove(&name).is_some();
+                    let removed = {
+                        let mut st = state.lock().unwrap();
+                        let existed = st.streams.contains_key(&name);
+                        if existed {
+                            st.streams.remove(&name);
+                            let n = st.next_change;
+                            st.next_change += 1;
+                            st.changes.insert(
+                                n,
+                                ChangeRecord {
+                                    number: n,
+                                    user: user.clone(),
+                                    client: client.clone(),
+                                    time: unix_now(),
+                                    description: format!("Stream {} deleted.", name),
+                                    files: Vec::new(),
+                                    status: "submitted".to_string(),
+                                    shelved: Vec::new(),
+                                    unsubmitted: false,
+                                },
+                            );
+                        }
+                        existed
+                    };
                     if removed {
                         send_message_line(
                             &mut stream,
@@ -5333,20 +5460,41 @@ fn handle_client(
                     let parent_view = spec_field(&spec, "ParentView").unwrap_or_else(|| "inherit".to_string());
                     let options = spec_field(&spec, "Options").unwrap_or_default();
                     let paths = spec_field(&spec, "Paths").unwrap_or_default();
-                    state.lock().unwrap().streams.insert(
-                        name.clone(),
-                        StreamRecord {
-                            name: name.clone(),
-                            owner,
-                            time: unix_now(),
-                            description: desc,
-                            kind,
-                            parent,
-                            parent_view,
-                            options,
-                            paths,
-                        },
-                    );
+                    {
+                        let mut st = state.lock().unwrap();
+                        let n = st.next_change;
+                        st.next_change += 1;
+                        st.changes.insert(
+                            n,
+                            ChangeRecord {
+                                number: n,
+                                user: user.clone(),
+                                client: client.clone(),
+                                time: unix_now(),
+                                description: format!("Stream {} saved.", name),
+                                files: Vec::new(),
+                                status: "submitted".to_string(),
+                                shelved: Vec::new(),
+                                unsubmitted: false,
+                            },
+                        );
+                        st.streams.insert(
+                            name.clone(),
+                            StreamRecord {
+                                name: name.clone(),
+                                owner,
+                                time: unix_now(),
+                                description: desc,
+                                kind,
+                                parent,
+                                parent_view,
+                                options,
+                                paths,
+                                change: n,
+                                client: client.clone(),
+                            },
+                        );
+                    }
                     send_message_line(
                         &mut stream,
                         "301996258",
