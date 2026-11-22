@@ -267,6 +267,8 @@ struct State {
     typemap: String,
     #[serde(default)]
     triggers: String,
+    #[serde(default)]
+    label_revs: HashMap<String, HashMap<String, u32>>,
     next_change: u32,
 }
 
@@ -354,6 +356,7 @@ fn default_state() -> State {
         servers: HashMap::new(),
         typemap: String::new(),
         triggers: String::new(),
+        label_revs: HashMap::new(),
         next_change: 1,
     }
 }
@@ -900,6 +903,7 @@ fn handle_client(
                             .map(|n| {
                                 let mut st = state.lock().unwrap();
                                 st.labels.remove(n);
+                                st.label_revs.remove(n);
                                 st.label_specs.remove(n).is_some()
                             })
                             .unwrap_or(false);
@@ -1635,6 +1639,135 @@ fn handle_client(
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .filter(|a| !a.starts_with('-'))
                     .collect();
+                // `sync @label` checks out the revisions recorded in a label.
+                if let Some(lbl) = patterns.iter().find(|p| p.starts_with('@')).cloned() {
+                    let name = lbl[1..].to_string();
+                    let (label_revs, labels, files, have, have_rev): (
+                        HashMap<String, HashMap<String, u32>>,
+                        HashMap<String, Vec<String>>,
+                        HashMap<String, FileRecord>,
+                        HashMap<String, String>,
+                        HashMap<String, u32>,
+                    ) = {
+                        let st = state.lock().unwrap();
+                        (
+                            st.label_revs.clone(),
+                            st.labels.clone(),
+                            st.files.clone(),
+                            st.have.clone(),
+                            st.have_rev.clone(),
+                        )
+                    };
+                    let known = label_revs.contains_key(&name) || labels.contains_key(&name);
+                    if !known {
+                        send_message_line(
+                            &mut stream,
+                            "822351973",
+                            "Invalid changelist/client/label/date '@%arg%'.",
+                            &[("arg", &name)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    let mut revs: Vec<(String, u32)> = match label_revs.get(&name) {
+                        Some(m) => m.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                        None => labels
+                            .get(&name)
+                            .map(|list| {
+                                list.iter()
+                                    .map(|d| (d.clone(), files.get(d).map(|r| r.head_rev).unwrap_or(1)))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    };
+                    revs.sort();
+                    let mut up_to_date = true;
+                    for (depot, target_rev) in revs {
+                        let Some(rec) = files.get(&depot) else { continue };
+                        let Some(rv) = rec.revisions.iter().find(|r| r.rev == target_rev).cloned() else {
+                            continue;
+                        };
+                        let local = format!("{}/{}", cwd, depot.trim_start_matches("//depot/"));
+                        let hk = have_key(&client, &depot);
+                        let current = !force && have.contains_key(&hk) && have_rev.get(&hk) == Some(&rv.rev);
+                        if current {
+                            continue;
+                        }
+                        up_to_date = false;
+                        let rev_str = format!("#{}", rv.rev);
+                        if !quiet {
+                            send_message_line(
+                                &mut stream,
+                                "318773594",
+                                "%depotFile%%depotRev% - refreshing %localPath%",
+                                &[("depotFile", &depot), ("depotRev", &rev_str), ("localPath", &local)],
+                            )?;
+                        }
+                        if preview {
+                            continue;
+                        }
+                        let digest = md5_hex(&rv.content);
+                        let size = rv.content.len().to_string();
+                        let mut of = Message::new();
+                        of.put("path", local.as_str())
+                            .put("perms", "ro")
+                            .put("type", "000")
+                            .put("serverSize", size.as_str())
+                            .put("digest", digest.as_str())
+                            .put("handle", "sync")
+                            .put("func", "client-OpenFile");
+                        send(&mut stream, &of)?;
+                        let mut wf = Message::new();
+                        wf.put("data", rv.content.clone())
+                            .put("handle", "sync")
+                            .put("func", "client-WriteFile");
+                        send(&mut stream, &wf)?;
+                        let mut cf = Message::new();
+                        cf.put("data", "")
+                            .put("commit", "")
+                            .put("handle", "sync")
+                            .put("func", "client-CloseFile");
+                        send(&mut stream, &cf)?;
+                        let token = new_token();
+                        let mut have_rec = Vec::new();
+                        have_rec.extend_from_slice(format!("//{}/{}", client, basename(&local)).as_bytes());
+                        have_rec.push(0);
+                        have_rec.extend_from_slice(depot.as_bytes());
+                        have_rec.push(0);
+                        have_rec.extend_from_slice(&rv.rev.to_le_bytes());
+                        have_rec.extend_from_slice(&[0u8; 8]);
+                        let mut ack = Message::new();
+                        ack.put("haveRec", have_rec)
+                            .put("action", rv.action.as_str())
+                            .put("func2ext", "haveRec,action")
+                            .put("func2", token.as_str())
+                            .put("confirm", "dm-TookFile")
+                            .put("handle", "sync")
+                            .put("func", "client-Ack");
+                        send(&mut stream, &ack)?;
+                        let mut st = state.lock().unwrap();
+                        st.have.insert(hk.clone(), local.clone());
+                        st.have_rev.insert(hk, rv.rev);
+                        drop(st);
+                        sync_pending += 1;
+                    }
+                    if up_to_date && !quiet && !preview {
+                        send_message_line(
+                            &mut stream,
+                            "554768772",
+                            "[%argc% - file(s)|File(s)] up-to-date.",
+                            &[("argc", &lbl)],
+                        )?;
+                    }
+                    fseq += 1;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                    if up_to_date || preview {
+                        send_release(&mut stream)?;
+                    }
+                    continue;
+                }
                 let (files, have, have_rev) = {
                     let st = state.lock().unwrap();
                     (st.files.clone(), st.have.clone(), st.have_rev.clone())
@@ -2970,10 +3103,27 @@ fn handle_client(
                     send_release(&mut stream)?;
                     continue;
                 }
+                let label_exists = {
+                    let st = state.lock().unwrap();
+                    st.label_specs.contains_key(&label) || st.labels.contains_key(&label)
+                };
+                if !label_exists {
+                    send_message_line(
+                        &mut stream,
+                        "855775267",
+                        "%type% '%name%' unknown - use '%command%' command to create it.",
+                        &[("type", "Label"), ("name", &label), ("command", "label")],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 for file in files {
                     let depot = depot_for(&cwd, &file);
                     if delete {
                         let mut st = state.lock().unwrap();
+                        if let Some(revs) = st.label_revs.get_mut(&label) {
+                            revs.remove(&depot);
+                        }
                         let removed = st
                             .labels
                             .get_mut(&label)
@@ -3000,6 +3150,11 @@ fn handle_client(
                                 options: "unlocked noautoreload".to_string(),
                                 view: "//depot/...".to_string(),
                             });
+                            let head = st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1);
+                            st.label_revs
+                                .entry(label.clone())
+                                .or_default()
+                                .insert(depot.clone(), head);
                             let list = st.labels.entry(label.clone()).or_insert_with(Vec::new);
                             if list.contains(&depot) {
                                 false
@@ -3041,9 +3196,34 @@ fn handle_client(
                     }
                     i += 1;
                 }
+                let label_exists = {
+                    let st = state.lock().unwrap();
+                    st.label_specs.contains_key(&label) || st.labels.contains_key(&label)
+                };
+                if !label_exists {
+                    send_message_line(
+                        &mut stream,
+                        "855775267",
+                        "%type% '%name%' unknown - use '%command%' command to create it.",
+                        &[("type", "Label"), ("name", &label), ("command", "label")],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 for file in files {
                     let depot = depot_for(&cwd, &file);
                     let mut st = state.lock().unwrap();
+                    if delete {
+                        if let Some(revs) = st.label_revs.get_mut(&label) {
+                            revs.remove(&depot);
+                        }
+                    } else {
+                        let head = st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1);
+                        st.label_revs
+                            .entry(label.clone())
+                            .or_default()
+                            .insert(depot.clone(), head);
+                    }
                     let list = st.labels.entry(label.clone()).or_insert_with(Vec::new);
                     if delete {
                         list.retain(|f| f != &depot);
@@ -5080,6 +5260,58 @@ fn send_files(
         .collect();
     let exclude_deleted = args.iter().any(|a| a == "-e");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    // `@label` selects the revisions recorded in a label.
+    if !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@')) {
+        let (label_revs, labels, files): (
+            HashMap<String, HashMap<String, u32>>,
+            HashMap<String, Vec<String>>,
+            HashMap<String, FileRecord>,
+        ) = {
+            let st = state.lock().unwrap();
+            (st.label_revs.clone(), st.labels.clone(), st.files.clone())
+        };
+        for pat in &patterns {
+            let name = &pat[1..];
+            let known = label_revs.contains_key(name) || labels.contains_key(name);
+            if !known {
+                send_message_line(
+                    stream,
+                    "822351973",
+                    "Invalid changelist/client/label/date '@%arg%'.",
+                    &[("arg", name)],
+                )?;
+                continue;
+            }
+            let revs: Vec<(String, u32)> = match label_revs.get(name) {
+                Some(m) => m.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                None => labels
+                    .get(name)
+                    .map(|list| list.iter().map(|d| (d.clone(), files.get(d).map(|r| r.head_rev).unwrap_or(1))).collect())
+                    .unwrap_or_default(),
+            };
+            let mut revs = revs;
+            revs.sort();
+            for (depot,rev) in revs {
+                let Some(rec) = files.get(&depot) else { continue };
+                let Some(rv) = rec.revisions.iter().find(|r| r.rev == rev) else { continue };
+                let depot_rev = format!("#{}", rv.rev);
+                let change = format!("change {}", rv.change);
+                send_message_line(
+                    stream,
+                    "352327915",
+                    "%depotFile%%depotRev% - %action% %change% (%type%)",
+                    &[
+                        ("depotFile", &depot),
+                        ("depotRev", &depot_rev),
+                        ("action", &rv.action),
+                        ("change", &change),
+                        ("type", &rec.head_type),
+                    ],
+                )?;
+            }
+        }
+        return send_release(stream);
+    }
     let files = { state.lock().unwrap().files.clone() };
     let mut selected: Vec<(String, FileRecord)> = files
         .into_iter()

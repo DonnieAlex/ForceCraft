@@ -22,12 +22,12 @@ below are implemented and verified against the official `p4` client.
 **Read commands**
 
 - [x] `p4 info`, `p4 depots`, `p4 depot -o` / `-i` / `-d` (local & stream depots)
-- [x] `p4 files` (`-e`), `p4 fstat`, `p4 filelog` (`-m`), `p4 annotate`, `p4 print` (patterns, `-q`, `-a`), `p4 diff` (`-du`), `p4 diff2`
+- [x] `p4 files` (`-e`, `@label`), `p4 fstat`, `p4 filelog` (`-m`), `p4 annotate`, `p4 print` (patterns, `-q`, `-a`), `p4 diff` (`-du`), `p4 diff2`
 - [x] `p4 changes` (submitted/pending/shelved, file filters, `-l`/`-m`/`-c`/`-u`), `p4 change -o` / `-i` / `-d`, `p4 describe` (`-du`/`-ds`)
 - [x] `p4 opened`, `p4 have`, `p4 where`
 - [x] `p4 users`, `p4 user -o` / `-i` / `-d`, `p4 groups`, `p4 group -o` / `-i` / `-d`
 - [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes` (`-s`), `p4 cstat`
-- [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync`, `p4 tag`
+- [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync` (revisioned), `p4 tag`
 - [x] `p4 jobs` (`-e`/`-l`/`-m`), `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`
 - [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
@@ -41,7 +41,7 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 clients`, `p4 client -o` / `-i` / `-d` (client spec store, auto-registration)
 - [x] `p4 add` (multiple files, `-t`), `p4 edit`, `p4 open`, `p4 delete`, `p4 move`, `p4 revert` (`-k`/`-n`), `p4 reopen` (`-t`)
 - [x] `p4 submit` (file subsets, `-c`, `-r`, depot archive + change/rev records)
-- [x] `p4 sync` (patterns, `-f`/`-n`/`-q`, per-client have state), `p4 flush`
+- [x] `p4 sync` (patterns, `@label`, `-f`/`-n`/`-q`, per-client have state), `p4 flush`
 - [x] `p4 status`, `p4 reconcile` (`-n`)
 - [x] `p4 lock`, `p4 unlock` (lock state shown in `opened`)
 - [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve` (branching)
