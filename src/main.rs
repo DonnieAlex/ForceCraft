@@ -191,6 +191,19 @@ struct ServerRecord {
     description: String,
 }
 
+/// A server-side property (name/value/sequence, optionally user/group scoped).
+#[derive(Clone, Serialize, Deserialize)]
+struct PropRecord {
+    name: String,
+    value: String,
+    #[serde(default)]
+    sequence: u32,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    group: String,
+}
+
 /// An active server operation, shown by `p4 monitor`.
 struct MonProc {
     id: u32,
@@ -269,6 +282,10 @@ struct State {
     triggers: String,
     #[serde(default)]
     label_revs: HashMap<String, HashMap<String, u32>>,
+    #[serde(default)]
+    properties: Vec<PropRecord>,
+    #[serde(default)]
+    attributes: HashMap<String, HashMap<String, String>>, // depot -> name -> value
     next_change: u32,
 }
 
@@ -357,6 +374,8 @@ fn default_state() -> State {
         typemap: String::new(),
         triggers: String::new(),
         label_revs: HashMap::new(),
+        properties: Vec::new(),
+        attributes: HashMap::new(),
         next_change: 1,
     }
 }
@@ -722,8 +741,8 @@ fn handle_client(
             }
 
             "user-fstat" => {
-                let pattern = first_arg(&msg);
-                send_fstat(&mut stream, state, &client, &pattern)?;
+                let pattern = last_nonflag_arg(&msg).unwrap_or_default();
+                send_fstat(&mut stream, state, &client, &cwd, &user, &pattern, &msg)?;
             }
 
             "user-cstat" => {
@@ -3472,8 +3491,177 @@ fn handle_client(
                 send_release(&mut stream)?;
             }
 
+            "user-attribute" => {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let name = flag_value(&msg.args(), "-n").unwrap_or_default();
+                let value = flag_value(&msg.args(), "-v");
+                let force = args.iter().any(|a| a == "-f");
+                let mut files = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    if args[i] == "-n" || args[i] == "-v" || args[i] == "-s" || args[i] == "-I" {
+                        i += 2;
+                        continue;
+                    }
+                    if !args[i].starts_with('-') {
+                        files.push(args[i].clone());
+                    }
+                    i += 1;
+                }
+                if name.is_empty() || files.is_empty() {
+                    send_message_line(&mut stream, "805379708", "Usage: %'attribute [-e -f -p] -n name [-v value [-T0|-T1]] files ...'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                for file in files {
+                    let depot = depot_for(&cwd, &file);
+                    let local = local_for(&cwd, &file);
+                    let (opened, rev) = {
+                        let st = state.lock().unwrap();
+                        let opened = st.opened.get(&local).cloned().or_else(|| {
+                            if force { None } else { None }
+                        });
+                        let rev = st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1);
+                        (opened, rev)
+                    };
+                    if opened.is_none() && !force {
+                        send_message_line(
+                            &mut stream,
+                            "554768766",
+                            "[%argc% - file(s)|File(s)] not opened on this client.",
+                            &[("argc", &file)],
+                        )?;
+                        continue;
+                    }
+                    let client_file = format!("//{}/{}", client, depot.trim_start_matches("//depot/"));
+                    if let Some(v) = &value {
+                        let stored = if args.iter().any(|a| a == "-e") {
+                            let bytes: Vec<u8> = (0..v.len())
+                                .step_by(2)
+                                .filter_map(|i| {
+                                    v.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())
+                                })
+                                .collect();
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        } else {
+                            v.clone()
+                        };
+                        state
+                            .lock()
+                            .unwrap()
+                            .attributes
+                            .entry(depot.clone())
+                            .or_default()
+                            .insert(name.clone(), stored);
+                        send_message_line(
+                            &mut stream,
+                            "318773679",
+                            "%depotFile%%depotRev% - %name% set",
+                            &[("depotFile", &client_file), ("depotRev", &format!("#{}", rev)), ("name", &name)],
+                        )?;
+                    } else {
+                        state
+                            .lock()
+                            .unwrap()
+                            .attributes
+                            .get_mut(&depot)
+                            .map(|m| m.remove(&name));
+                        send_message_line(
+                            &mut stream,
+                            "318773677",
+                            "%depotFile%%depotRev% - %name% cleared",
+                            &[("depotFile", &client_file), ("depotRev", &format!("#{}", rev)), ("name", &name)],
+                        )?;
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
             "user-property" => {
-                send_message_line(&mut stream, "805379708", "Usage: %'property [ -a -n name -v value | -d -n name | -l [ -n name ] ] [ -s sequence ] [ -u user | -g group ] [ -A ] [ -F filter -T taglist -m max ]'%", &[])?;
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let add = args.iter().any(|a| a == "-a");
+                let delete = args.iter().any(|a| a == "-d");
+                let list = args.iter().any(|a| a == "-l");
+                if !(add || delete || list) {
+                    send_message_line(&mut stream, "805379708", "Usage: %'property [ -a -n name -v value | -d -n name | -l [ -n name ] ] [ -s sequence ] [ -u user | -g group ] [ -A ] [ -F filter -T taglist -m max ]'%", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let name = flag_value(&msg.args(), "-n").unwrap_or_default();
+                let value = flag_value(&msg.args(), "-v").unwrap_or_default();
+                let sequence = flag_value(&msg.args(), "-s")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let user_scope = flag_value(&msg.args(), "-u").unwrap_or_default();
+                let group_scope = flag_value(&msg.args(), "-g").unwrap_or_default();
+                let max = flag_value(&msg.args(), "-m")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(usize::MAX);
+                if add {
+                    let mut st = state.lock().unwrap();
+                    let before = st.properties.len();
+                    if let Some(p) = st.properties.iter_mut().find(|p| {
+                        p.name == name && p.sequence == sequence && p.user == user_scope && p.group == group_scope
+                    }) {
+                        p.value = value;
+                    } else {
+                        st.properties.push(PropRecord {
+                            name: name.clone(),
+                            value: value.clone(),
+                            sequence,
+                            user: user_scope,
+                            group: group_scope,
+                        });
+                    }
+                    let action = if st.properties.len() > before { "added" } else { "set" };
+                    drop(st);
+                    send_message_line(&mut stream, "301997690", "Property %settingName% %action%.", &[("settingName", &name), ("action", action)])?;
+                } else if delete {
+                    let mut st = state.lock().unwrap();
+                    st.properties.retain(|p| {
+                        !(p.name == name && p.sequence == sequence && p.user == user_scope && p.group == group_scope)
+                    });
+                    drop(st);
+                    send_message_line(&mut stream, "285220475", "Property %settingName% deleted.", &[("settingName", &name)])?;
+                } else {
+                    let mut props: Vec<PropRecord> = {
+                        let st = state.lock().unwrap();
+                        st.properties
+                            .iter()
+                            .filter(|p| name.is_empty() || p.name == name)
+                            .filter(|p| user_scope.is_empty() || p.user == user_scope)
+                            .filter(|p| group_scope.is_empty() || p.group == group_scope)
+                            .cloned()
+                            .collect()
+                    };
+                    // Show only the highest sequence for each name.
+                    props.sort_by(|a, b| b.sequence.cmp(&a.sequence));
+                    let mut seen = std::collections::HashSet::new();
+                    let mut shown = 0;
+                    for p in props {
+                        if !seen.insert(p.name.clone()) {
+                            continue;
+                        }
+                        if shown >= max {
+                            break;
+                        }
+                        send_message_line(
+                            &mut stream,
+                            "301996763",
+                            "%settingName% = %settingNalue%",
+                            &[("settingName", &p.name), ("settingNalue", &p.value)],
+                        )?;
+                        shown += 1;
+                    }
+                }
                 send_release(&mut stream)?;
             }
 
@@ -5356,7 +5544,10 @@ fn send_fstat(
     stream: &mut TcpStream,
     state: &Arc<Mutex<State>>,
     client: &str,
+    cwd: &str,
+    user: &str,
     pattern: &str,
+    msg: &Message,
 ) -> std::io::Result<()> {
     if !valid_depot_pattern(pattern) {
         send_message_line(
@@ -5367,24 +5558,62 @@ fn send_fstat(
         )?;
         return send_release(stream);
     }
-    let files = { state.lock().unwrap().files.clone() };
+    let show_attrs = msg
+        .args()
+        .iter()
+        .any(|a| a.starts_with(b"-O") && a.contains(&b'a'));
+    let (files, opened, attributes, have) = {
+        let st = state.lock().unwrap();
+        (st.files.clone(), st.opened.clone(), st.attributes.clone(), st.have.clone())
+    };
     let mut selected: Vec<(String, FileRecord)> = files
         .into_iter()
         .filter(|(depot, _)| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
         .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     for (depot_path, rec) in &selected {
+        let rel = depot_path.trim_start_matches("//depot/");
+        let local = format!("{}/{}", cwd, rel);
+        let opened_entry = opened
+            .values()
+            .find(|o| o.depot_file == *depot_path && (o.client.is_empty() || o.client == client));
+        let client_file = opened_entry
+            .map(|o| o.local_file.clone())
+            .unwrap_or_else(|| local.clone());
         let mut m = Message::new();
         m.put("depotFile", depot_path.as_str())
-            .put("clientFile", rec.client_file.as_str())
+            .put("clientFile", client_file.as_str())
             .put("isMapped", "")
             .put("headAction", rec.head_action.as_str())
             .put("headType", rec.head_type.as_str())
             .put("headTime", rec.head_time.to_string())
             .put("headRev", rec.head_rev.to_string())
             .put("headChange", rec.head_change.to_string())
-            .put("headModTime", rec.head_mod_time.to_string())
-            .put("func", "client-FstatInfo");
+            .put("headModTime", rec.head_mod_time.to_string());
+        let hk = have_key(client, depot_path);
+        if have.contains_key(&hk) {
+            m.put("haveRev", rec.head_rev.to_string());
+        }
+        if let Some(o) = opened_entry {
+            m.put("action", o.action.as_str())
+                .put("change", if o.change == 0 { "default".to_string() } else { format!("change {}", o.change) })
+                .put("type", if o.file_type.is_empty() { rec.head_type.as_str() } else { o.file_type.as_str() })
+                .put("actionOwner", user)
+                .put("workRev", rec.head_rev.to_string());
+        }
+        if show_attrs {
+            if let Some(attrs) = attributes.get(depot_path) {
+                for (name, value) in attrs {
+                    let key = if opened_entry.is_some() {
+                        format!("openattr-{}", name)
+                    } else {
+                        format!("attr-{}", name)
+                    };
+                    m.put(key.as_str(), value.as_str());
+                }
+            }
+        }
+        m.put("func", "client-FstatInfo");
         send(stream, &m)?;
     }
     send_release(stream)
