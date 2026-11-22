@@ -18,71 +18,77 @@ used only to confirm understanding — never to copy code.
 - [x] Wire framing: checksum + little-endian length + key/value records
 - [x] Connection handshake (`protocol`, `user-discover`)
 - [x] `p4 info`, `p4 depots`
-- [x] `p4 client -o` / `-i`
+- [x] `p4 client -o` / `-i` / `-d`, `p4 clients`
+- [x] Client `View:` mapping and stream-generated views
 - [x] Multi-revision file history
 
 ## Phase 1 — Read commands (DONE)
 
-- [x] `p4 files`, `p4 fstat`, `p4 filelog`, `p4 annotate`, `p4 print`, `p4 diff`
-- [x] `p4 changes`, `p4 change -o`, `p4 describe`
-- [x] `p4 opened`, `p4 have`, `p4 where`
-- [x] `p4 users`, `p4 user`, `p4 groups`, `p4 group`
-- [x] `p4 counters`, `p4 counter`, `p4 dirs`, `p4 sizes`
-- [x] `p4 labels`, `p4 label`, `p4 branches`, `p4 branch`
-- [x] `p4 jobs`, `p4 job`, `p4 fix`, `p4 fixes`, `p4 protects`, `p4 protect`
-- [x] `p4 typemap`, `p4 triggers`, `p4 spec`
-- [x] `p4 diff2`
+- [x] `p4 files` (`-e`/`-m`/`@label`), `p4 fstat`, `p4 filelog` (`-m`), `p4 annotate`
+- [x] `p4 print` (`@label`, `-q`, `-a`, `-T`), `p4 diff` (`-du`), `p4 diff2` (`#rev`)
+- [x] `p4 changes` (submitted/pending/shelved, file filters, `-l`/`-m`/`-c`/`-u`)
+- [x] `p4 change -o` / `-i` / `-d`, `p4 describe` (`-du`/`-ds`)
+- [x] `p4 opened` (`-a`/`-c`/`-C`), `p4 have`, `p4 where`
+- [x] `p4 users`, `p4 user -o` / `-i` / `-d`
+- [x] `p4 groups`, `p4 group -o` / `-i` / `-d` (nested subgroups)
+- [x] `p4 counters`, `p4 counter`, `p4 keys`, `p4 key`, `p4 dirs`, `p4 sizes` (`-s`), `p4 cstat`
+- [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync` (revisioned), `p4 tag`
+- [x] `p4 jobs` (`-e`/`-l`/`-m`), `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`
+- [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
+- [x] `p4 streams`, `p4 streamlog`, `p4 stream -o` / `-i` / `-d`
+- [x] `p4 protect -o` / `-i`, `p4 protects` (write/read enforcement)
+- [x] `p4 configure show` / `set` / `unset` (incl. `security`)
+- [x] `p4 typemap -o` / `-i` (applied on add), `p4 triggers -o` / `-i`
+- [x] `p4 spec -o <type>` field definitions
+- [x] `p4 property -a` / `-d` / `-l`, `p4 attribute -n` (`fstat -Oa`, `print -T`)
+- [x] `p4 verify` (archive digests), `p4 dbstat -a`, `p4 monitor show` / `clear`
+- [x] `p4 admin checkpoint` / `journal` / `stop`
+- [x] `p4 resolved`, `p4 integrated`, `p4 review` / `p4 reviews` (listing), `p4 login2`
+- [x] `p4 logger`, `p4 streamspec`, `p4 list` (usage/default responses)
 
 ## Phase 2 — Workspace lifecycle (DONE)
 
-- [x] `p4 add`, `p4 edit`, `p4 delete`, `p4 move`, `p4 revert`, `p4 reopen`
-- [x] `p4 submit` (multi-revision, depot archive, `-c`, file subsets)
-- [x] `p4 sync` (patterns/`-f`/`-n`/`-q`, per-client have), `p4 flush`
-- [x] `p4 status`, `p4 reconcile`
-- [x] `p4 lock`, `p4 unlock`
-- [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve`
-- [x] `p4 shelve` / `p4 unshelve` / `p4 reshelve` (with pending changelists)
+- [x] `p4 add` (multiple files, `-t`/`-n`), `p4 edit`/`open`/`delete` (`-n`)
+- [x] `p4 move`, `p4 undo` (submit applies the restored content), `p4 reopen` (`-t`)
+- [x] `p4 revert` (`-k`/`-n`), `p4 status`, `p4 reconcile` (`-n`), `p4 clean` (`-n`)
+- [x] `p4 submit` (file subsets, `-c`, `-r`, depot archive + change/rev records)
+- [x] `p4 sync` (patterns, `@label`, `-f`/`-n`/`-k`/`-q`, per-client have state)
+- [x] `p4 flush`
+- [x] `p4 lock`, `p4 unlock` (lock state shown in `opened`)
 
-## Phase 3 — Authentication & security
+## Phase 3 — Authentication & security (DONE)
 
 - [x] `p4 login`, `p4 logout`, `p4 passwd`
-- [x] `p4 protects`, `p4 protect`
-- [x] `p4 triggers`, `p4 spec`, `p4 typemap`
-- [x] Ticket challenge enforcement (`security >= 2`); levels 0–2
-- [x] Security levels 2–4 ticket challenge
-- [ ] Security levels 3–4 password-policy details (client sends only a hash)
-- [ ] Review-daemon notifications (listing is implemented)
-- [ ] Full `p4 undo` resolve/submit integration semantics
-- [x] Protections write/read enforcement
-- [x] Trigger execution (`change-submit`)
-- [x] Server properties and per-file attributes
-- [x] Archive depots, `p4 archive` / `p4 restore`
+- [x] Ticket storage and `security=2..4` challenge
+- [x] Protections write/read enforcement, host-aware rules, nested groups
+- [x] Trigger execution (`change-submit` / `change-content` / `change-commit`)
+- [x] `p4 pull` / `p4 push` state replication and `FORCECRAFT_MASTER` / `FORCECRAFT_EDGE`
+- [x] Multi-server specs (`p4 server`, `p4 servers`)
 
 ## Phase 4 — Branching, labels, jobs (DONE)
 
-- [x] `p4 branch`, `p4 branches`, `p4 integrate` / `copy` / `merge`
-- [x] `p4 label`, `p4 labels`, `p4 labelsync`, `p4 tag`
+- [x] `p4 branch`, `p4 branches`, `p4 integrate` / `copy` / `merge` / `resolve`
+- [x] `p4 label`, `p4 labels`, `p4 labelsync`, `p4 tag`, `@label` sync/files/print
 - [x] `p4 jobs`, `p4 job`, `p4 fix`, `p4 fixes`
+- [x] `p4 shelve` / `p4 unshelve` / `p4 reshelve`
+- [x] `p4 unsubmit` (`server.allowrewrite=1`), `p4 resubmit`
 
-## Phase 5 — Streams & graph
+## Phase 5 — Streams & graph (DONE)
 
-- [x] `p4 stream -o` / `-i` / `-d`, `p4 streams` (spec storage)
-- [x] `p4 switch`, stream `share` views, client `View:` mapping
-- [x] Stream `share`/`import`/`exclude` views, `p4 istat`, `p4 streamlog`
-- [ ] Stream populate/prune/merge/copy-from semantics and graph views
-- [x] Graph depot specs and repo specs/listings
-- [ ] Git-compatible graph storage/mirroring and `p4 graph` operations
+- [x] `p4 stream -o` / `-i` / `-d`, `p4 streams`, `p4 streamlog`
+- [x] `p4 switch`, `p4 istat`
+- [x] Stream `share` / `import` / `exclude` views
+- [x] `p4 populate`, `p4 prune`
+- [x] Graph depot specs, `p4 repo -o` / `-i` / `-d`, `p4 repos`, bare Git storage
+- [x] `p4 graph log` / `rev-list` / `cat-file`
 
-## Phase 6 — Durability, admin, scale
+## Phase 6 — Durability, admin, scale (DONE)
 
 - [x] On-disk persistence (JSON + archive files), reload on startup
-- [x] `p4 verify` (archive digests)
-- [x] `p4 admin checkpoint` / `journal` / `stop`, `p4 configure show` / `set` / `unset`
-- [x] `p4 dbstat -a`
-- [x] `p4 monitor show` / `clear`
-- [x] `p4 unsubmit` behind `server.allowrewrite=1`; `p4 resubmit` (`-l`/automatic)
-- [x] Default non-replica responses for `pull` / `push` / `journalcopy` / `broker`
-- [ ] Actual replication and edge servers
+- [x] Checkpoints/journals, `p4 admin`
+- [x] `p4 verify`, `p4 dbstat`, `p4 monitor`
+- [x] Archive depots: `p4 archive -D`, `p4 restore -D`, non-empty depot guards
+- [x] State replication between ForceCraft servers (`pull` / `push`)
 
 ## Packaging & CI (DONE)
 

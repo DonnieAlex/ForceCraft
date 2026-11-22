@@ -33,7 +33,8 @@ below are implemented and verified against the official `p4` client.
 - [x] `p4 resolved`, `p4 integrated` (empty result), `p4 login2`, `p4 logger`, `p4 streamspec`, `p4 list`, `p4 review` / `p4 reviews` (listing)
 - [x] `p4 stream -o` / `-i` / `-d`, `p4 streams`, `p4 switch` (share/import/exclude views)
 - [x] `p4 servers`, `p4 server -o` / `-i` / `-d`
-- [x] `p4 repos`, `p4 repo -o` / `-i` / `-d` (graph-depot repo specs)
+- [x] `p4 repos`, `p4 repo -o` / `-i` / `-d` (graph-depot repo specs + bare Git storage)
+- [x] `p4 graph log` / `rev-list` / `cat-file` (read-only Git repos)
 - [x] `p4 protect -o` / `-i`, `p4 protects` (write/read enforcement), `p4 configure show` / `set` / `unset` (incl. `security`)
 - [x] `p4 typemap -o` / `-i` (applied on add), `p4 triggers -o` / `-i`, `p4 spec -o <type>` (field definitions)
 - [x] `p4 property -a` / `-d` / `-l`, `p4 attribute -n` (shown via `fstat -Oa` / `print -T`)
@@ -56,6 +57,7 @@ below are implemented and verified against the official `p4` client.
 **Authentication**
 
 - [x] `p4 passwd`, `p4 login`, `p4 logout` (tickets, `security=2..4` challenge)
+- [x] `p4 pull` / `p4 push` state replication between ForceCraft peers
 
 **Persistence & build**
 
@@ -90,6 +92,15 @@ See [`src/protocol.rs`](src/protocol.rs) for the implementation and tests.
 ```sh
 cargo build --release
 FORCECRAFT_PORT=1666 FORCECRAFT_ROOT=/tmp/forcecraft-root ./target/release/forcecraft
+```
+
+Replication peers can be configured with environment variables:
+
+```sh
+# replica that pulls from a master
+FORCECRAFT_MASTER=host:port ./target/release/forcecraft
+# server that pushes to an edge
+FORCECRAFT_EDGE=host:port ./target/release/forcecraft
 ```
 
 Then, using any official `p4` client:

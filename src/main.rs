@@ -595,6 +595,10 @@ struct State {
     #[serde(default)]
     keys: HashMap<String, String>,
     #[serde(default)]
+    undo_content: HashMap<String, Vec<u8>>,
+    #[serde(default)]
+    undo_delete: Vec<String>,
+    #[serde(default)]
     label_revs: HashMap<String, HashMap<String, u32>>,
     #[serde(default)]
     properties: Vec<PropRecord>,
@@ -691,6 +695,8 @@ fn default_state() -> State {
         triggers: String::new(),
         repos: HashMap::new(),
         keys: HashMap::new(),
+        undo_content: HashMap::new(),
+        undo_delete: Vec::new(),
         label_revs: HashMap::new(),
         properties: Vec::new(),
         attributes: HashMap::new(),
@@ -728,6 +734,57 @@ fn save_state_to(root: &str, name: &str, state: &Arc<Mutex<State>>) -> std::io::
     let digest = md5_hex(json.as_bytes());
     let _ = std::fs::write(format!("{}.md5", dst), format!("{} {}\n", digest, name));
     Ok(())
+}
+
+/// Pull a state snapshot from a master ForceCraft server.
+fn pull_remote_state(addr: &str) -> Result<State, String> {
+    use std::time::Duration;
+    let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let mut hello = Message::new();
+    hello.put("func", "protocol");
+    stream.write_all(&encode(&hello)).map_err(|e| e.to_string())?;
+    let mut req = Message::new();
+    req.put("secret", std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default())
+        .put("func", "fc-dumpstate");
+    stream.write_all(&encode(&req)).map_err(|e| e.to_string())?;
+    loop {
+        let Some(m) = decode(&mut stream).map_err(|e| e.to_string())? else {
+            return Err("master closed the connection".to_string());
+        };
+        match m.func().unwrap_or("") {
+            "fc-state" => {
+                let data = m.get_str("data").ok_or("missing state data")?;
+                return serde_json::from_str::<State>(data).map_err(|e| e.to_string());
+            }
+            "release" => return Err("master did not return state".to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// Send this server's state snapshot to a peer.
+fn push_remote_state(addr: &str, state: &Arc<Mutex<State>>) -> Result<(), String> {
+    use std::time::Duration;
+    let json = serde_json::to_string(&*state.lock().unwrap()).map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let mut hello = Message::new();
+    hello.put("func", "protocol");
+    stream.write_all(&encode(&hello)).map_err(|e| e.to_string())?;
+    let mut req = Message::new();
+    req.put("secret", std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default())
+        .put("data", json.as_str())
+        .put("func", "fc-loadstate");
+    stream.write_all(&encode(&req)).map_err(|e| e.to_string())?;
+    loop {
+        let Some(m) = decode(&mut stream).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        if m.func() == Some("release") {
+            return Ok(());
+        }
+    }
 }
 
 fn handle_client(
@@ -926,6 +983,45 @@ fn handle_client(
         }
 
         match msg.func().unwrap_or("") {
+            "fc-dumpstate" => {
+                let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+                let got = msg.get_str("secret").unwrap_or_default().to_string();
+                if !expected.is_empty() && got != expected {
+                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let json = {
+                    let st = state.lock().unwrap();
+                    serde_json::to_string(&*st).unwrap_or_default()
+                };
+                let mut m = Message::new();
+                m.put("data", json.as_str()).put("func", "fc-state");
+                send(&mut stream, &m)?;
+                send_release(&mut stream)?;
+            }
+
+            "fc-loadstate" => {
+                let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+                let got = msg.get_str("secret").unwrap_or_default().to_string();
+                if !expected.is_empty() && got != expected {
+                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if let Some(data) = msg.get_str("data") {
+                    if let Ok(new_state) = serde_json::from_str::<State>(data) {
+                        *state.lock().unwrap() = new_state;
+                        let snapshot = state.lock().unwrap().files.clone();
+                        for (depot, rec) in snapshot {
+                            let _ = write_archive(root, &depot, &rec.content);
+                        }
+                        save_state(root, state);
+                    }
+                }
+                send_release(&mut stream)?;
+            }
+
             "protocol" => {
                 let sec: u32 = {
                     let st = state.lock().unwrap();
@@ -4252,6 +4348,17 @@ fn handle_client(
                     };
                     {
                         let mut st = state.lock().unwrap();
+                        if rev > 1 {
+                            if let Some(prev) = rec.revisions.iter().find(|r| r.rev + 1 == rev) {
+                                st.undo_content.insert(depot.clone(), prev.content.clone());
+                            }
+                            st.undo_delete.retain(|d| d != &depot);
+                        } else {
+                            st.undo_content.remove(&depot);
+                            if !st.undo_delete.contains(&depot) {
+                                st.undo_delete.push(depot.clone());
+                            }
+                        }
                         st.opened.insert(
                             local.clone(),
                             OpenedFile {
@@ -4285,6 +4392,13 @@ fn handle_client(
                 let start = flag_value(&msg.args(), "-c")
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(1);
+                if let Some(counter) = flag_value(&msg.args(), "-t") {
+                    if msg.args().iter().any(|a| *a == b"-c".as_slice()) {
+                        state.lock().unwrap().counters.insert(counter, start.to_string());
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 let (changes, specs, users) = {
                     let st = state.lock().unwrap();
                     (st.changes.clone(), st.user_specs.clone(), st.users.clone())
@@ -4321,12 +4435,234 @@ fn handle_client(
             }
 
             "user-populate" => {
-                send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let target_stream = flag_value(&msg.args(), "-S").unwrap_or_default();
+                let parent_arg = flag_value(&msg.args(), "-P").unwrap_or_default();
+                let branch_name = flag_value(&msg.args(), "-b").unwrap_or_default();
+                let reverse = args.iter().any(|a| a == "-r");
+                let preview = args.iter().any(|a| a == "-n");
+                let force = args.iter().any(|a| a == "-f");
+                let desc = flag_value(&msg.args(), "-d").unwrap_or_else(|| "Populated files.".to_string());
+                let max = flag_value(&msg.args(), "-m")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(usize::MAX);
+                let positional: Vec<String> = {
+                    let mut out = Vec::new();
+                    let mut i = 0;
+                    while i < args.len() {
+                        if ["-S", "-P", "-b", "-d", "-m", "-s", "-t"].contains(&args[i].as_str()) {
+                            i += 2;
+                            continue;
+                        }
+                        if !args[i].starts_with('-') {
+                            out.push(args[i].clone());
+                        }
+                        i += 1;
+                    }
+                    out
+                };
+                let (mut src_root, mut dst_root) = (String::new(), String::new());
+                if !target_stream.is_empty() {
+                    let parent = {
+                        let st = state.lock().unwrap();
+                        match st.streams.get(&target_stream) {
+                            Some(s) if s.parent.is_empty() || s.parent == "none" => None,
+                            Some(s) => Some(s.parent.clone()),
+                            None => None,
+                        }
+                    };
+                    let parent = if parent_arg.is_empty() { parent } else { Some(parent_arg) };
+                    let Some(parent) = parent else {
+                        send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    };
+                    if reverse {
+                        src_root = parent;
+                        dst_root = target_stream.clone();
+                    } else {
+                        src_root = target_stream.clone();
+                        dst_root = parent;
+                    }
+                } else if !branch_name.is_empty() {
+                    let spec = { state.lock().unwrap().branches.get(&branch_name).cloned() };
+                    let Some(spec) = spec else {
+                        send_message_line(&mut stream, "855775267", "%type% '%name%' unknown - use '%command%' command to create it.", &[("type", "Branch"), ("name", &branch_name), ("command", "branch")])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    };
+                    if let Some(line) = spec.view.lines().next() {
+                        let mut parts = line.split_whitespace();
+                        let a = parts.next().unwrap_or("");
+                        let b = parts.next().unwrap_or("");
+                        src_root = a.trim_end_matches("...").trim_end_matches('/').to_string();
+                        dst_root = b.trim_end_matches("...").trim_end_matches('/').to_string();
+                    }
+                } else if positional.len() >= 2 {
+                    let (from, _) = split_rev(&positional[0]);
+                    let (to, _) = split_rev(&positional[1]);
+                    src_root = from.trim_end_matches("...").trim_end_matches('/').to_string();
+                    dst_root = to.trim_end_matches("...").trim_end_matches('/').to_string();
+                }
+                if src_root.is_empty() || dst_root.is_empty() {
+                    send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let src_prefix = format!("{}/", src_root);
+                let dst_prefix = format!("{}/", dst_root);
+                let files = { state.lock().unwrap().files.clone() };
+                let mut plan: Vec<(String, String, Vec<u8>, String)> = Vec::new();
+                for (depot, rec) in &files {
+                    let Some(rel) = depot.strip_prefix(&src_prefix) else { continue };
+                    if rec.head_action == "delete" && !force {
+                        continue;
+                    }
+                    plan.push((depot.clone(), format!("{}{}", dst_prefix, rel), rec.content.clone(), rec.head_type.clone()));
+                    if plan.len() >= max {
+                        break;
+                    }
+                }
+                if plan.is_empty() {
+                    send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let conflict = {
+                    let st = state.lock().unwrap();
+                    plan.iter().any(|(_, to, _, _)| st.files.contains_key(to))
+                };
+                if conflict {
+                    send_message_line(&mut stream, "805575334", "Can't populate target path when files already exist.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                if preview {
+                    send_message_line(&mut stream, "301997647", "%fileCount% files branched[ (change %change%)].", &[("fileCount", &plan.len().to_string()), ("change", "")])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let now = unix_now();
+                let change = {
+                    let mut st = state.lock().unwrap();
+                    let n = st.next_change;
+                    st.next_change += 1;
+                    let mut names = Vec::new();
+                    for (_, to, data, ftype) in &plan {
+                        names.push(to.clone());
+                        st.files.insert(
+                            to.clone(),
+                            FileRecord {
+                                head_rev: 1,
+                                head_action: "branch".to_string(),
+                                head_type: ftype.clone(),
+                                head_time: now,
+                                head_change: n,
+                                head_mod_time: now,
+                                client_file: String::new(),
+                                content: data.clone(),
+                                revisions: vec![Revision {
+                                    rev: 1,
+                                    action: "branch".to_string(),
+                                    change: n,
+                                    time: now,
+                                    content: data.clone(),
+                                }],
+                            },
+                        );
+                        let _ = write_archive(root, to, data);
+                    }
+                    st.changes.insert(
+                        n,
+                        ChangeRecord {
+                            number: n,
+                            user: user.clone(),
+                            client: client.clone(),
+                            time: now,
+                            description: desc.clone(),
+                            files: names,
+                            status: "submitted".to_string(),
+                            shelved: Vec::new(),
+                            unsubmitted: false,
+                        },
+                    );
+                    n
+                };
+                send_message_line(
+                    &mut stream,
+                    "301997647",
+                    "%fileCount% files branched[ (change %change%)].",
+                    &[("fileCount", &plan.len().to_string()), ("change", &change.to_string())],
+                )?;
                 send_release(&mut stream)?;
             }
 
             "user-prune" => {
-                send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let stream_name = flag_value(&msg.args(), "-S").unwrap_or_default();
+                let yes = args.iter().any(|a| a == "-y");
+                if stream_name.is_empty() {
+                    send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let prefix = format!("{}/", stream_name.trim_end_matches('/'));
+                let mut victims: Vec<(String, u32)> = {
+                    let st = state.lock().unwrap();
+                    st.files
+                        .iter()
+                        .filter(|(d, r)| d.starts_with(&prefix) && r.head_action == "branch" && r.head_rev == 1)
+                        .filter(|(d, _)| !st.opened.values().any(|o| &o.depot_file == *d))
+                        .map(|(d, r)| (d.clone(), r.head_rev))
+                        .collect()
+                };
+                victims.sort();
+                let count = victims.len();
+                for (depot, rev) in &victims {
+                    send_message_line(
+                        &mut stream,
+                        "301996344",
+                        "%depotFile%%depotRev% - purged",
+                        &[("depotFile", depot), ("depotRev", &format!("#{}", rev))],
+                    )?;
+                }
+                if count > 0 {
+                    let (code, fmt) = if yes {
+                        ("385882421", "Deleted [%onHave% client ][%onLabel% label ][%onInteg% integration ][%onWorking% opened ][%onRev% revision ][%onRevArchive% archived ][%onRevUnload% unloaded ]record(s).")
+                    } else {
+                        ("385895461", "Would delete [%onHave% client ][%onLabel% label ][%onInteg% integration ][%onWorking% opened ][%onRev% revision ][%onRevArchive% archived ][%onRevUnload% unloaded ]record(s).")
+                    };
+                    send_message_line(
+                        &mut stream,
+                        code,
+                        fmt,
+                        &[
+                            ("onHave", ""),
+                            ("onLabel", ""),
+                            ("onInteg", &(count * 2).to_string()),
+                            ("onWorking", ""),
+                            ("onRev", &count.to_string()),
+                            ("onRevArchive", ""),
+                            ("onRevUnload", ""),
+                        ],
+                    )?;
+                }
+                if yes {
+                    let mut st = state.lock().unwrap();
+                    for (depot, _) in &victims {
+                        st.files.remove(depot);
+                    }
+                } else if count > 0 {
+                    send_message_line(&mut stream, "536878134", "This was report mode.  Use %'-y'% to remove files.", &[])?;
+                }
                 send_release(&mut stream)?;
             }
 
@@ -4650,6 +4986,27 @@ fn handle_client(
             }
 
             "user-pull" => {
+                if let Ok(master) = std::env::var("FORCECRAFT_MASTER") {
+                    if !master.is_empty() && !msg.args().iter().any(|a| *a == b"-l".as_slice()) {
+                        match pull_remote_state(&master) {
+                            Ok(new_state) => {
+                                let change = new_state
+                                    .counters
+                                    .get("change")
+                                    .cloned()
+                                    .unwrap_or_else(|| "0".to_string());
+                                *state.lock().unwrap() = new_state;
+                                save_state(root, state);
+                                send_message_line(&mut stream, "285219968", "Pulled change %change%.", &[("change", &change)])?;
+                            }
+                            Err(e) => {
+                                send_message_line(&mut stream, "822220069", "%path% - replication failed: %error%", &[("path", &master), ("error", &e)])?;
+                            }
+                        }
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 if !msg.args().iter().any(|a| *a == b"-l".as_slice()) {
                     send_message_line(&mut stream, "807607738", "Pull only allowed on replica servers.", &[])?;
                 }
@@ -4657,6 +5014,24 @@ fn handle_client(
             }
 
             "user-push" => {
+                if let Ok(edge) = std::env::var("FORCECRAFT_EDGE") {
+                    if !edge.is_empty() {
+                        match push_remote_state(&edge, state) {
+                            Ok(()) => {
+                                let change = {
+                                    let st = state.lock().unwrap();
+                                    st.counters.get("change").cloned().unwrap_or_else(|| "0".to_string())
+                                };
+                                send_message_line(&mut stream, "285219968", "Pushed change %change%.", &[("change", &change)])?;
+                            }
+                            Err(e) => {
+                                send_message_line(&mut stream, "822220069", "%path% - replication failed: %error%", &[("path", &edge), ("error", &e)])?;
+                            }
+                        }
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
                 send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
                 send_release(&mut stream)?;
             }
@@ -5128,11 +5503,110 @@ fn handle_client(
             }
 
             "user-graph" => {
-                if let Some(flag) = msg.args().iter().find(|a| a.starts_with(b"-")) {
-                    let opt = String::from_utf8_lossy(flag).trim_start_matches('-').to_string();
-                    send_message_line(&mut stream, "822150148", "Invalid option: -%option%.", &[("option", &opt)])?;
-                } else {
+                let args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                if args.is_empty() {
                     send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let sub = args[0].clone();
+                let known_flags = ["-n", "-m", "-u", "-A", "-B", "-p", "-P", "-N", "-X", "-o", "-a", "-t", "--oneline", "--no-abbrev"];
+                if let Some(bad) = args.iter().find(|a| {
+                    a.starts_with('-') && !known_flags.iter().any(|k| a == k || a.starts_with(&format!("{}=", k)))
+                }) {
+                    let opt = bad.trim_start_matches('-').to_string();
+                    send_message_line(&mut stream, "822150148", "Invalid option: -%option%.", &[("option", &opt)])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let repo = flag_value(&msg.args(), "-n").unwrap_or_default();
+                if repo.is_empty() {
+                    let (code, fmt) = match sub.as_str() {
+                        "log" => ("805388294", "Usage: %'log -n repo [ -u user ] [ -A date ] [ -B date ] [ -p ] [ -P path ] [ -N N ] [ -X N ] [ --oneline[=tree] [--no-abbrev] ] [ -a | -m N ] [ commit... ]'%"),
+                        "rev-list" => ("805388304", "Usage: %'rev-list -n repo [ -m N ] [ commit... ]'%"),
+                        "cat-file" => ("805388290", "Usage: %'cat-file [ commit | [ -o localFile ] -n repo blob | -t ] object-sha'%"),
+                        _ => ("805306368", "Unknown graph command"),
+                    };
+                    send_message_line(&mut stream, code, fmt, &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let repo_exists = { state.lock().unwrap().repos.contains_key(&repo) };
+                if !repo_exists {
+                    send_message_line(&mut stream, "822231145", "Repo '%repo%' doesn't exist.", &[("repo", &repo)])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let rel = repo.trim_start_matches("//").replace('/', "/");
+                let gitdir = format!("{}/graph/{}.git", root, rel);
+                match sub.as_str() {
+                    "log" | "rev-list" => {
+                        let refname = args
+                            .iter()
+                            .filter(|a| !a.starts_with('-') && *a != &sub && *a != &repo)
+                            .next()
+                            .cloned()
+                            .unwrap_or_else(|| "refs/heads/master".to_string());
+                        let verify = std::process::Command::new("git")
+                            .arg(format!("--git-dir={}", gitdir))
+                            .args(["rev-parse", "--verify", &format!("{}^{{commit}}", refname)])
+                            .output();
+                        let has_commit = verify.map(|o| o.status.success()).unwrap_or(false);
+                        if !has_commit {
+                            send_message_line(
+                                &mut stream,
+                                "838942802",
+                                "Reference %ref% could not be interpreted in repository %repository%",
+                                &[("ref", &refname), ("repository", &format!("{}.git", repo))],
+                            )?;
+                        } else {
+                            let mut cmd = std::process::Command::new("git");
+                            cmd.arg(format!("--git-dir={}", gitdir));
+                            if sub == "rev-list" {
+                                cmd.args(["rev-list", &refname]);
+                            } else {
+                                cmd.args(["log", "--pretty=format:%H %an %ae %at %s", &refname]);
+                            }
+                            if let Ok(out) = cmd.output() {
+                                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                                send_output_text(&mut stream, &text)?;
+                                if !text.ends_with('\n') {
+                                    send_output_text(&mut stream, "")?;
+                                }
+                            }
+                        }
+                    }
+                    "cat-file" => {
+                        let positional: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
+                        let sha = positional.last().cloned().unwrap_or_default();
+                        let is_type = args.iter().any(|a| a == "-t");
+                        let out = std::process::Command::new("git")
+                            .arg(format!("--git-dir={}", gitdir))
+                            .args(["cat-file", if is_type { "-t" } else { "blob" }, &sha])
+                            .output();
+                        match out {
+                            Ok(o) if o.status.success() => {
+                                let mut m = Message::new();
+                                m.put("data", o.stdout).put("func", "client-OutputData");
+                                send(&mut stream, &m)?;
+                            }
+                            _ => {
+                                send_message_line(
+                                    &mut stream,
+                                    "824262808",
+                                    "Blob data not found in archives for sha %sha%.",
+                                    &[("sha", &sha)],
+                                )?;
+                            }
+                        }
+                    }
+                    _ => {
+                        send_message_line(&mut stream, "805306368", "Unknown graph command", &[])?;
+                    }
                 }
                 send_release(&mut stream)?;
             }
@@ -5227,6 +5701,14 @@ fn handle_client(
                                     options,
                                 },
                             );
+                            let rel = name.trim_start_matches("//").replace('/', "/");
+                            let gitdir = format!("{}/graph/{}.git", root, rel);
+                            if let Some(parent) = std::path::Path::new(&gitdir).parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::process::Command::new("git")
+                                .args(["init", "--bare", &gitdir])
+                                .output();
                             send_message_line(&mut stream, "285229158", "Repo %repoName% saved.", &[("repoName", &name)])?;
                         }
                     }
@@ -6032,12 +6514,20 @@ fn handle_client(
                         let mut st = state.lock().unwrap();
                         let reopen = s.reopen;
                         for (depot, local) in &files {
-                            let data = content.get(depot).cloned().unwrap_or_default();
+                            let mut data = content.get(depot).cloned().unwrap_or_default();
                             let opened = st.opened.get(local).cloned();
-                            let action = opened
+                            let mut action = opened
                                 .as_ref()
                                 .map(|o| o.action.clone())
                                 .unwrap_or_else(|| "add".to_string());
+                            if st.undo_delete.contains(depot) {
+                                data = Vec::new();
+                                action = "delete".to_string();
+                                st.undo_delete.retain(|d| d != depot);
+                            } else if let Some(restored) = st.undo_content.remove(depot) {
+                                data = restored;
+                                action = "edit".to_string();
+                            }
                             let ftype = opened
                                 .as_ref()
                                 .map(|o| o.file_type.clone())
@@ -6936,8 +7426,11 @@ fn send_files(
         if let Some(rest) = p.strip_prefix("//") {
             if let Some(name) = rest.split('/').next() {
                 if name != "depot" {
-                    let known = { state.lock().unwrap().depots.contains_key(name) };
-                    if known {
+                    let is_archive = {
+                        let st = state.lock().unwrap();
+                        st.depots.get(name).map(|d| d.kind == "archive").unwrap_or(false)
+                    };
+                    if is_archive {
                         send_message_line(stream, "554768759", "[%argc% - no|No] such file(s).", &[("argc", p)])?;
                         return send_release(stream);
                     }
