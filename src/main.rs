@@ -324,6 +324,9 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
     let mut auth_failed = false;
     let mut challenge_sent = false;
     let mut deferred: Vec<Message> = Vec::new();
+    let mut reconcile_mode = false;
+    let mut reconcile_seen: Vec<(String, String)> = Vec::new(); // local path -> status
+    let mut reconcile_expected = 0usize;
     let mut passwd_first: Option<String> = None;
 
     // Client identity, gathered from the protocol handshake and command frames.
@@ -1607,6 +1610,167 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 }
+            }
+
+            "user-status" | "user-reconcile" => {
+                let preview = msg.args().iter().any(|a| *a == b"-n".as_slice());
+                reconcile_mode = msg.func() == Some("user-reconcile") && !preview;
+                reconcile_seen.clear();
+                let have: Vec<(String, String)> = {
+                    let st = state.lock().unwrap();
+                    st.have.iter().map(|(d, l)| (d.clone(), l.clone())).collect()
+                };
+                reconcile_expected = have.len();
+                if have.is_empty() {
+                    send_reconcile_adds(&mut stream, &mut fseq, &cwd, &client)?;
+                } else {
+                    let token = new_token();
+                    let mut have_sorted = have;
+                    have_sorted.sort_by(|a, b| a.1.cmp(&b.1));
+                    let count = have_sorted.len();
+                    for (i, (depot, local)) in have_sorted.iter().enumerate() {
+                        let digest = {
+                            let st = state.lock().unwrap();
+                            st.files.get(depot).map(|r| md5_hex(&r.content)).unwrap_or_default()
+                        };
+                        let mut m = Message::new();
+                        m.put("digest", digest)
+                            .put("do", "all")
+                            .put("func2", token.as_str())
+                            .put("path", local.as_str())
+                            .put("type", "000")
+                            .put("index", i.to_string())
+                            .put("handle", "reconcile")
+                            .put("confirm", "server-ReconcileFile")
+                            .put("count", count.to_string())
+                            .put("func", "client-ReconcileEdit");
+                        send(&mut stream, &m)?;
+                    }
+                    fseq += 1;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                }
+            }
+
+            "server-ReconcileFile" => {
+                let path = msg.get_str("path").unwrap_or_default().to_string();
+                let status = msg.get_str("status").unwrap_or_default().to_string();
+                reconcile_seen.push((path, status));
+                if !reconcile_seen.is_empty() && reconcile_seen.len() >= reconcile_expected {
+                    send_reconcile_adds(&mut stream, &mut fseq, &cwd, &client)?;
+                }
+            }
+
+            "server-ReconcileAdds" => {
+                let mut adds: Vec<String> = Vec::new();
+                let mut i = 0;
+                loop {
+                    let key = format!("file{}", i);
+                    let Some(path) = msg.get_str(&key) else { break };
+                    adds.push(path.to_string());
+                    i += 1;
+                }
+                let mut flush = Message::new();
+                flush.put("func", "client-ReconcileFlush");
+                send(&mut stream, &flush)?;
+                let st = state.lock().unwrap();
+                for (local, status) in &reconcile_seen {
+                    let Some((depot, rec)) = st
+                        .have
+                        .iter()
+                        .find(|(_, l)| *l == local)
+                        .map(|(d, _)| (d.clone(), st.files.get(d).cloned()))
+                    else {
+                        continue;
+                    };
+                    let rev = rec.as_ref().map(|r| r.head_rev).unwrap_or(1);
+                    let work_rev = format!("#{}", rev);
+                    let action = if status == "same" {
+                        continue;
+                    } else if status == "missing" || status == "deleted" {
+                        "delete"
+                    } else {
+                        "edit"
+                    };
+                    if reconcile_mode {
+                        send_message_line(
+                            &mut stream,
+                            "318773544",
+                            "%depotFile%%workRev% - opened for %action%",
+                            &[("depotFile", &depot), ("workRev", &work_rev), ("action", action)],
+                        )?;
+                    } else {
+                        send_message_line(
+                            &mut stream,
+                            "335551148",
+                            "%localfile% - reconcile to %action% %depotFile%%workRev%",
+                            &[
+                                ("localfile", &relative_to(&cwd, local)),
+                                ("action", action),
+                                ("depotFile", &depot),
+                                ("workRev", &work_rev),
+                            ],
+                        )?;
+                    }
+                }
+                for path in &adds {
+                    let depot = format!("//depot/{}", basename(path));
+                    if reconcile_mode {
+                        send_message_line(
+                            &mut stream,
+                            "318773544",
+                            "%depotFile%%workRev% - opened for %action%",
+                            &[("depotFile", &depot), ("workRev", "#1"), ("action", "add")],
+                        )?;
+                    } else {
+                        send_message_line(
+                            &mut stream,
+                            "335551148",
+                            "%localfile% - reconcile to %action% %depotFile%%workRev%",
+                            &[
+                                ("localfile", &relative_to(&cwd, path)),
+                                ("action", "add"),
+                                ("depotFile", &depot),
+                                ("workRev", "#1"),
+                            ],
+                        )?;
+                    }
+                }
+                drop(st);
+                if reconcile_mode {
+                    let mut st = state.lock().unwrap();
+                    for (local, status) in &reconcile_seen {
+                        if status == "same" {
+                            continue;
+                        }
+                        if let Some((depot, _)) = st.have.iter().find(|(_, l)| *l == local).map(|(d, _)| (d.clone(), ())) {
+                            let action = if status == "missing" || status == "deleted" { "delete" } else { "edit" };
+                            st.opened.insert(
+                                local.clone(),
+                                OpenedFile {
+                                    depot_file: depot,
+                                    action: action.to_string(),
+                                    local_file: local.clone(),
+                                    change: 0,
+                                },
+                            );
+                        }
+                    }
+                    for path in &adds {
+                        let depot = format!("//depot/{}", basename(path));
+                        st.opened.insert(
+                            path.clone(),
+                            OpenedFile {
+                                depot_file: depot,
+                                action: "add".to_string(),
+                                local_file: path.clone(),
+                                change: 0,
+                            },
+                        );
+                    }
+                }
+                send_release(&mut stream)?;
             }
 
             "user-resolve" => {
@@ -3012,6 +3176,34 @@ fn send_release(stream: &mut TcpStream) -> std::io::Result<()> {
     send(stream, &m)
 }
 
+/// Ask the client to enumerate untracked files under the workspace.
+fn send_reconcile_adds(
+    stream: &mut TcpStream,
+    fseq: &mut u32,
+    cwd: &str,
+    _client: &str,
+) -> std::io::Result<()> {
+    let token = new_token();
+    let mut m = Message::new();
+    let map = format!("{}/...", cwd);
+    m.put("func2", token.as_str())
+        .put("traverse", "1")
+        .put("nodm", "")
+        .put("dir", cwd)
+        .put("sendDigest", "")
+        .put("sendFileSize", "")
+        .put("sendType", "")
+        .put("handle", "reconcile")
+        .put("confirm", "server-ReconcileAdds")
+        .put("mapTable0", map.as_str())
+        .put("func", "client-ReconcileAdd");
+    send(stream, &m)?;
+    *fseq += 1;
+    let mut fl = Message::new();
+    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+    send(stream, &fl)
+}
+
 /// Emit one `client-Message` record (a single server→client info line).
 fn send_message_line(
     stream: &mut TcpStream,
@@ -3171,6 +3363,12 @@ fn make_work_rec(client: &str, user: &str, local: &str, depot: &str) -> Vec<u8> 
     v.push(0);
     v.extend_from_slice(&[0u8; 32]);
     v
+}
+
+/// Render a local path relative to the workspace root.
+fn relative_to(cwd: &str, path: &str) -> String {
+    let prefix = format!("{}/", cwd);
+    path.strip_prefix(&prefix).unwrap_or(path).to_string()
 }
 
 /// The last path component of `p`.

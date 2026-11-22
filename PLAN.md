@@ -38,6 +38,7 @@ used only to confirm understanding — never to copy code.
 - [x] `p4 add`, `p4 edit`, `p4 delete`, `p4 revert`, `p4 reopen`
 - [x] `p4 submit` (multi-revision, depot archive)
 - [x] `p4 sync`, `p4 flush`
+- [x] `p4 status`, `p4 reconcile`
 - [x] `p4 lock`, `p4 unlock`
 - [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve`
 - [x] `p4 shelve` / `p4 unshelve` (with pending changelists)
