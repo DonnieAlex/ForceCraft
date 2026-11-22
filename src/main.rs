@@ -54,6 +54,7 @@ struct State {
     files: HashMap<String, FileRecord>,
     changes: HashMap<u32, ChangeRecord>,
     opened: HashMap<String, OpenedFile>,
+    have: HashMap<String, String>, // depot path -> local path
     next_change: u32,
 }
 
@@ -80,6 +81,7 @@ fn main() -> std::io::Result<()> {
         files: HashMap::new(),
         changes: HashMap::new(),
         opened: HashMap::new(),
+        have: HashMap::new(),
         next_change: 1,
     }));
 
@@ -177,6 +179,15 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_print(&mut stream, state, &pattern)?;
             }
 
+            "user-opened" => send_opened(&mut stream, state)?,
+
+            "user-have" => send_have(&mut stream, state)?,
+
+            "user-where" => {
+                let pattern = first_arg(&msg);
+                send_where(&mut stream, state, &client, &pattern)?;
+            }
+
             "user-change" => send_change_spec(&mut stream, &client, &user)?,
 
             "user-sync" => {
@@ -229,6 +240,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                         .put("handle", "sync")
                         .put("func", "client-Ack");
                     send(&mut stream, &ack)?;
+                    state.lock().unwrap().have.insert(depot.clone(), rec.client_file.clone());
                 }
                 fseq += 1;
                 let mut fl = Message::new();
@@ -997,6 +1009,73 @@ fn send_print(stream: &mut TcpStream, state: &Arc<Mutex<State>>, pattern: &str) 
     )?;
     send_output_text(stream, &String::from_utf8_lossy(&rec.content))?;
     send_output_text(stream, "")?;
+    send_release(stream)
+}
+
+fn send_opened(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+    let opened: Vec<OpenedFile> = { state.lock().unwrap().opened.values().cloned().collect() };
+    for of in opened {
+        send_message_line(
+            stream,
+            "352327982",
+            "%depotFile%%workRev% - %action% %change% (%type%)",
+            &[
+                ("depotFile", &of.depot_file),
+                ("workRev", "#1"),
+                ("action", &of.action),
+                ("change", "default change"),
+                ("type", "text"),
+            ],
+        )?;
+    }
+    send_release(stream)
+}
+
+fn send_have(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+    let mut have: Vec<(String, String)> = {
+        state
+            .lock()
+            .unwrap()
+            .have
+            .iter()
+            .map(|(d, l)| (d.clone(), l.clone()))
+            .collect()
+    };
+    have.sort();
+    for (depot, local) in have {
+        send_message_line(
+            stream,
+            "318773495",
+            "%depotFile%%haveRev% - %lp%",
+            &[("depotFile", &depot), ("haveRev", "#1"), ("lp", &local)],
+        )?;
+    }
+    send_release(stream)
+}
+
+fn send_where(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<State>>,
+    client: &str,
+    pattern: &str,
+) -> std::io::Result<()> {
+    let files = { state.lock().unwrap().files.clone() };
+    let Some(rec) = files.get(pattern).cloned() else {
+        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
+        return send_release(stream);
+    };
+    let client_file = format!("//{}/{}", client, basename(pattern));
+    send_message_line(
+        stream,
+        "335550828",
+        "%mapFlag%%depotFile% %clientFile% %localPath%",
+        &[
+            ("mapFlag", ""),
+            ("depotFile", pattern),
+            ("clientFile", &client_file),
+            ("localPath", &rec.client_file),
+        ],
+    )?;
     send_release(stream)
 }
 
