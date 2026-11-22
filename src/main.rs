@@ -766,6 +766,64 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_spec(&mut stream, &format!("# A ForceCraft {name} Specification.\n#\n\nFields:\n"))?;
             }
 
+            "user-verify" => {
+                let arg = first_arg(&msg);
+                let depot = depot_path(&arg);
+                let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                if let Some(rec) = rec {
+                    let rev = format!("#{}", rec.head_rev);
+                    let change = format!("change {}", rec.head_change);
+                    let digest = md5_hex(&rec.content);
+                    send_message_line(
+                        &mut stream,
+                        "385882474",
+                        "%depotFile%%depotRev% - %action% %change% (%type%) %digest%[ %status%]",
+                        &[
+                            ("depotFile", &depot),
+                            ("depotRev", &rev),
+                            ("action", &rec.head_action),
+                            ("change", &change),
+                            ("type", &rec.head_type),
+                            ("digest", &digest),
+                            ("status", ""),
+                        ],
+                    )?;
+                } else {
+                    send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-dbstat" => {
+                send_message_line(&mut stream, "805379416", "Usage: %'dbstat [ -h -f | -p [ -w worklevel ] [ -n numfiles ] ] { -a | dbtable ... }\n       dbstat -s'%", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-configure" => {
+                send_message_line(&mut stream, "805372935", "Missing/wrong number of arguments.", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-monitor" => {
+                send_message_line(&mut stream, "807607433", "Monitor not currently enabled.", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-streams" => {
+                send_message_line(&mut stream, "554768892", "[%argc% - no|No] such stream.", &[("argc", "")])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-stream" => {
+                send_message_line(&mut stream, "805313384", "Must specify a full stream path if not currently using a stream client.", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-switch" => {
+                send_message_line(&mut stream, "805379831", "Switch requires a stream client or a client of type graph.", &[])?;
+                send_release(&mut stream)?;
+            }
+
             "user-passwd" => {
                 send_prompt(&mut stream, &mut fseq, "268443531", "Enter new password: ", "56", None, &user, "dm-Passwd")?;
             }
