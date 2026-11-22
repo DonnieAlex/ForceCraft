@@ -16,6 +16,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const SERVER_VERSION: &str = "ForceCraft/LINUX26X86_64/0.1.0";
 const SERVER_VERSION_DATE: &str = "2026/11/22";
 
+// A fixed challenge salt for password hashing. Keeping it constant means the
+// client's hashed password is deterministic, so we can store and compare it.
+const PASSWORD_MANGLE: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
+
 /// A depot file's head revision (what `files`/`fstat` report).
 #[derive(Clone)]
 struct FileRecord {
@@ -57,6 +61,7 @@ struct State {
     have: HashMap<String, String>, // depot path -> local path
     users: HashMap<String, String>, // user name -> email
     counters: HashMap<String, String>,
+    passwords: HashMap<String, String>, // user name -> hashed password
     next_change: u32,
 }
 
@@ -91,6 +96,7 @@ fn main() -> std::io::Result<()> {
             c.insert("maxCommitChange".to_string(), "0".to_string());
             c
         },
+        passwords: HashMap::new(),
         next_change: 1,
     }));
 
@@ -117,6 +123,7 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
     let local = stream.local_addr().ok();
     let mut fseq: u32 = 0;
     let mut submit: Option<Submit> = None;
+    let mut passwd_first: Option<String> = None;
 
     // Client identity, gathered from the protocol handshake and command frames.
     let mut host = String::new();
@@ -425,6 +432,64 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                     };
                     send_message_line(&mut stream, "285219096", fmt, &[("depotFile", &depot)])?;
                 }
+                send_release(&mut stream)?;
+            }
+
+            "user-passwd" => {
+                send_prompt(&mut stream, &mut fseq, "268443531", "Enter new password: ", "56", None, &user, "dm-Passwd")?;
+            }
+
+            "dm-Passwd" => {
+                let data = msg.get_str("data").unwrap_or_default().to_string();
+                if passwd_first.is_none() {
+                    passwd_first = Some(data.clone());
+                    send_prompt(&mut stream, &mut fseq, "268443532", "Re-enter new password: ", "48", Some(&data), &user, "dm-Passwd")?;
+                } else {
+                    let first = passwd_first.take().unwrap();
+                    if data == first {
+                        state.lock().unwrap().passwords.insert(user.clone(), data);
+                        send_message_line(&mut stream, "268442745", "Password updated.", &[])?;
+                    } else {
+                        send_message_line(&mut stream, "822220069", "Passwords don't match.", &[])?;
+                    }
+                    send_release(&mut stream)?;
+                }
+            }
+
+            "user-login" => {
+                send_prompt(&mut stream, &mut fseq, "268443529", "Enter password: ", "24", None, &user, "dm-Login")?;
+            }
+
+            "dm-Login" => {
+                let data = msg.get_str("data").unwrap_or_default().to_string();
+                let stored = { state.lock().unwrap().passwords.get(&user).cloned() };
+                if stored.as_deref() == Some(data.as_str()) {
+                    let server_addr = local.map(|l| l.to_string()).unwrap_or_else(|| "127.0.0.1:1666".to_string());
+                    let token = format!("127.0.0.1.{}", unix_now());
+                    let mut ck = Message::new();
+                    ck.put("serverAddress", server_addr.as_str())
+                        .put("token", token.as_str())
+                        .put("confirm", "crypto")
+                        .put("user", user.as_str())
+                        .put("func", "client-Crypto");
+                    send(&mut stream, &ck)?;
+                    fseq += 1;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else {
+                    send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
+                    send_release(&mut stream)?;
+                }
+            }
+
+            "crypto" => {
+                send_message_line(&mut stream, "285219941", "%user% logged in.", &[("user", &user)])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-logout" => {
+                send_message_line(&mut stream, "285219941", "%user% logged out.", &[("user", &user)])?;
                 send_release(&mut stream)?;
             }
 
@@ -1381,6 +1446,36 @@ fn send_sizes(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Res
         )?;
     }
     send_release(stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_prompt(
+    stream: &mut TcpStream,
+    fseq: &mut u32,
+    code: &str,
+    fmt: &str,
+    state: &str,
+    data2: Option<&str>,
+    user: &str,
+    confirm: &str,
+) -> std::io::Result<()> {
+    let mut pr = Message::new();
+    pr.put("code0", code)
+        .put("fmt0", fmt)
+        .put("state", state)
+        .put("noecho", "")
+        .put("mangle", PASSWORD_MANGLE)
+        .put("user", user)
+        .put("confirm", confirm);
+    if let Some(d2) = data2 {
+        pr.put("data2", d2);
+    }
+    pr.put("func", "client-Prompt");
+    send(stream, &pr)?;
+    *fseq += 1;
+    let mut fl = Message::new();
+    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+    send(stream, &fl)
 }
 
 /// Date-only form of a unix timestamp: `YYYY/MM/DD`.
