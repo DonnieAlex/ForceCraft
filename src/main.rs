@@ -1,0 +1,249 @@
+//! A minimal clean-room Perforce server.
+//!
+//! Implements just enough of the wire protocol for the official `p4` client to
+//! complete a handshake and run a few read-only commands (`info`, `depots`).
+//! Each command arrives on its own connection.
+
+mod protocol;
+
+use protocol::{decode, encode, Message};
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const SERVER_VERSION: &str = "P4D-RS/LINUX26X86_64/0.1.0";
+const SERVER_VERSION_DATE: &str = "2026/11/22";
+
+fn main() -> std::io::Result<()> {
+    let port = std::env::var("P4PORT").unwrap_or_else(|_| "1666".to_string());
+    let root = std::env::var("P4ROOT").unwrap_or_else(|_| "/tmp/p4d-rs-root".to_string());
+
+    let listener = TcpListener::bind(("0.0.0.0", port.parse::<u16>().unwrap_or(1666)))?;
+    eprintln!("p4d-rs: listening on port {} (root {})", port, root);
+
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_client(stream, &root) {
+                        eprintln!("p4d-rs: connection error: {e}");
+                    }
+                });
+            }
+            Err(e) => eprintln!("p4d-rs: accept error: {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn handle_client(mut stream: TcpStream, root: &str) -> std::io::Result<()> {
+    let started = Instant::now();
+    let peer = stream.peer_addr().ok();
+    let local = stream.local_addr().ok();
+
+    // Client identity, gathered from the protocol handshake and command frames.
+    let mut host = String::new();
+    let mut user = String::new();
+    let mut client = String::new();
+    let mut cwd = String::new();
+
+    loop {
+        let msg = match decode(&mut stream)? {
+            Some(m) => m,
+            None => break, // clean close
+        };
+
+        // Remember client facts whenever they are offered.
+        for (key, slot) in [
+            ("host", &mut host),
+            ("user", &mut user),
+            ("client", &mut client),
+            ("cwd", &mut cwd),
+        ] {
+            if let Some(v) = msg.get_str(key) {
+                *slot = v.to_string();
+            }
+        }
+
+        match msg.func().unwrap_or("") {
+            "protocol" => {
+                send_protocol_reply(&mut stream, &msg)?;
+            }
+
+            // The client asks who it is (first contact for an unknown user).
+            // Reply with a capabilities/format notice, then the terminator.
+            "user-discover" => {
+                let mut fi = Message::new();
+                fi.put("unicode", "disabled").put("func", "client-FstatInfo");
+                send(&mut stream, &fi)?;
+                send_release(&mut stream)?;
+            }
+
+            "user-info" => send_info(&mut stream, root, &peer, &local, &started, &host, &user, &client, &cwd)?,
+
+            "user-depots" => send_depots(&mut stream)?,
+
+            // Client is done with this connection.
+            "release2" => break,
+
+            other => {
+                send_message_line(
+                    &mut stream,
+                    "822220069",
+                    "Command '%command%' is not implemented by this server.",
+                    &[("command", other)],
+                )?;
+                send_release(&mut stream)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn send(stream: &mut TcpStream, msg: &Message) -> std::io::Result<()> {
+    stream.write_all(&encode(msg))
+}
+
+fn send_release(stream: &mut TcpStream) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("func", "release");
+    send(stream, &m)
+}
+
+/// Emit one `client-Message` record (a single server→client info line).
+fn send_message_line(
+    stream: &mut TcpStream,
+    code: &str,
+    fmt: &str,
+    subs: &[(&str, &str)],
+) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("code0", code).put("fmt0", fmt);
+    for (k, v) in subs {
+        m.put(*k, *v);
+    }
+    m.put("func", "client-Message");
+    send(stream, &m)
+}
+
+fn send_protocol_reply(stream: &mut TcpStream, req: &Message) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("xfiles", "7")
+        .put("server", "3")
+        .put("server2", "61")
+        .put("serverID", "")
+        .put("revver", "10")
+        .put("tzoffset", "0")
+        .put("extensionsEnabled", "1")
+        .put("clientStatsFunc", "client-Stats");
+    // Echo the client's socket-buffer preferences so it can size its buffers.
+    for key in ["sndbuf", "rcvbuf", "autoTune"] {
+        if let Some(v) = req.get_str(key) {
+            m.put(key, v);
+        }
+    }
+    m.put("func", "protocol");
+    send(stream, &m)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_info(
+    stream: &mut TcpStream,
+    root: &str,
+    peer: &Option<std::net::SocketAddr>,
+    local: &Option<std::net::SocketAddr>,
+    started: &Instant,
+    host: &str,
+    user: &str,
+    client: &str,
+    cwd: &str,
+) -> std::io::Result<()> {
+    let peer_str = peer.map(|p| p.to_string()).unwrap_or_default();
+    let client_ip = peer
+        .map(|p| p.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let server_str = local.map(|l| l.to_string()).unwrap_or_else(|| "127.0.0.1:1666".to_string());
+
+    let (date, _) = utc_now();
+    let uptime = format_uptime(started.elapsed().as_secs());
+
+    send_message_line(stream, "285219949", "User name: %user%", &[("user", user)])?;
+    send_message_line(stream, "285219951", "Client name: %client%", &[("client", client)])?;
+    send_message_line(stream, "285219953", "Client host: %host%", &[("host", host)])?;
+    send_message_line(stream, "268442761", "Client unknown.", &[])?;
+    send_message_line(stream, "285219954", "Current directory: %dirName%", &[("dirName", cwd)])?;
+    send_message_line(stream, "285220424", "Peer address: %peerAddr%", &[("peerAddr", &peer_str)])?;
+    send_message_line(stream, "285219955", "Client address: %clientAddr%", &[("clientAddr", &client_ip)])?;
+    send_message_line(stream, "285219956", "Server address: %serverAddr%", &[("serverAddr", &server_str)])?;
+    send_message_line(stream, "285219957", "Server root: %serverRoot%", &[("serverRoot", root)])?;
+    send_message_line(
+        stream,
+        "301997174",
+        "Server date: %serverDate% %serverTimeZone%",
+        &[("serverDate", &date), ("serverTimeZone", "+0000 GMT")],
+    )?;
+    send_message_line(stream, "285220207", "Server uptime: %uptime%", &[("uptime", &uptime)])?;
+    send_message_line(
+        stream,
+        "301997175",
+        "Server version: %id% (%idDate%)",
+        &[("id", SERVER_VERSION), ("idDate", SERVER_VERSION_DATE)],
+    )?;
+    send_message_line(stream, "285219960", "Server license: %license%", &[("license", "none")])?;
+    send_message_line(stream, "285220266", "Case Handling: %caseHandling%", &[("caseHandling", "sensitive")])?;
+    send_release(stream)
+}
+
+fn send_depots(stream: &mut TcpStream) -> std::io::Result<()> {
+    let (_, date) = utc_now();
+    send_message_line(
+        stream,
+        "369105109",
+        "%type% %depotName% %updateDate% %location% %map% '%description%'",
+        &[
+            ("type", "Depot"),
+            ("depotName", "depot"),
+            ("updateDate", &date),
+            ("location", "local"),
+            ("map", "depot/..."),
+            ("description", "Default depot"),
+        ],
+    )?;
+    send_release(stream)
+}
+
+/// Current UTC wall-clock time as `(full, date-only)`.
+fn utc_now() -> (String, String) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days);
+    (
+        format!("{y:04}/{mo:02}/{d:02} {h:02}:{mi:02}:{s:02}"),
+        format!("{y:04}/{mo:02}/{d:02}"),
+    )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian (year, month, day).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097); // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn format_uptime(secs: u64) -> String {
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
