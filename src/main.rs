@@ -55,6 +55,7 @@ struct State {
     changes: HashMap<u32, ChangeRecord>,
     opened: HashMap<String, OpenedFile>,
     have: HashMap<String, String>, // depot path -> local path
+    users: HashMap<String, String>, // user name -> email
     next_change: u32,
 }
 
@@ -82,6 +83,7 @@ fn main() -> std::io::Result<()> {
         changes: HashMap::new(),
         opened: HashMap::new(),
         have: HashMap::new(),
+        users: HashMap::new(),
         next_change: 1,
     }));
 
@@ -133,6 +135,12 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
         }
 
+        // Register the user the first time they speak.
+        if !user.is_empty() {
+            let mut st = state.lock().unwrap();
+            st.users.entry(user.clone()).or_insert_with(|| format!("{}@{}", user, client));
+        }
+
         match msg.func().unwrap_or("") {
             "protocol" => {
                 send_protocol_reply(&mut stream, &msg)?;
@@ -162,6 +170,20 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             }
 
             "user-changes" => send_changes(&mut stream, state)?,
+
+            "user-users" => send_users(&mut stream, state)?,
+
+            "user-user" => {
+                let name = last_nonflag_arg(&msg).unwrap_or_else(|| user.clone());
+                send_user_spec(&mut stream, state, &name)?;
+            }
+
+            "user-groups" => send_release(&mut stream)?,
+
+            "user-group" => {
+                let name = last_nonflag_arg(&msg).unwrap_or_default();
+                send_group_spec(&mut stream, &name)?;
+            }
 
             "user-describe" => {
                 let num = msg
@@ -1139,6 +1161,108 @@ fn send_where(
             ("localPath", &rec.client_file),
         ],
     )?;
+    send_release(stream)
+}
+
+/// The last positional (non-flag) argument, as text.
+fn last_nonflag_arg(msg: &Message) -> Option<String> {
+    msg.args()
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .filter(|a| !a.starts_with('-'))
+        .last()
+}
+
+fn send_users(stream: &mut TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+    let mut users: Vec<(String, String)> = {
+        state
+            .lock()
+            .unwrap()
+            .users
+            .iter()
+            .map(|(n, e)| (n.clone(), e.clone()))
+            .collect()
+    };
+    users.sort();
+    let (_, date) = utc_now();
+    for (name, email) in users {
+        send_message_line(
+            stream,
+            "335550825",
+            "%user% <%email%> (%fullName%) accessed %accessDate%",
+            &[("user", &name), ("email", &email), ("fullName", &name), ("accessDate", &date)],
+        )?;
+    }
+    send_release(stream)
+}
+
+fn send_user_spec(stream: &mut TcpStream, state: &Arc<Mutex<State>>, name: &str) -> std::io::Result<()> {
+    let email = {
+        state
+            .lock()
+            .unwrap()
+            .users
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("{}@unknown", name))
+    };
+    let (full, _) = utc_now();
+    let data = format!(
+        "# A ForceCraft User Specification.\n\
+         #\n\
+         #  User:        The user's user name.\n\
+         #  Email:       The user's email address.\n\
+         #  FullName:    The user's real name.\n\
+         #\n\
+         User:\t{name}\n\
+         \n\
+         Email:\t{email}\n\
+         \n\
+         Update:\t{full}\n\
+         \n\
+         Access:\t{full}\n\
+         \n\
+         FullName:\t{name}\n",
+        name = name,
+        email = email,
+        full = full,
+    );
+    let mut m = Message::new();
+    m.put("data", data).put("func", "client-OutputData");
+    send(stream, &m)?;
+    send_release(stream)
+}
+
+fn send_group_spec(stream: &mut TcpStream, name: &str) -> std::io::Result<()> {
+    if name.is_empty() {
+        let mut m = Message::new();
+        m.put("code0", "805372935")
+            .put("fmt0", "Missing/wrong number of arguments.")
+            .put("fmt1", "Usage: %'group -o groupname'%")
+            .put("func", "client-Message");
+        send(stream, &m)?;
+        return send_release(stream);
+    }
+    let data = format!(
+        "# A ForceCraft Group Specification.\n\
+         #\n\
+         #  Group:       The group name.\n\
+         #  Users:       The users in the group.\n\
+         #\n\
+         Group:\t{name}\n\
+         \n\
+         MaxResults:\tunset\n\
+         \n\
+         Subgroups:\n\
+         \n\
+         Owners:\n\
+         \n\
+         Users:\n",
+        name = name,
+    );
+    let mut m = Message::new();
+    m.put("data", data).put("func", "client-OutputData");
+    send(stream, &m)?;
     send_release(stream)
 }
 
