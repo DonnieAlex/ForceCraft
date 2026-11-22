@@ -69,6 +69,26 @@ struct ShelvedFile {
     content: Vec<u8>,
 }
 
+/// A job (issue) tracked by the server.
+#[derive(Clone, Serialize, Deserialize)]
+struct JobRecord {
+    name: String,
+    status: String,
+    user: String,
+    time: i64,
+    description: String,
+}
+
+/// A job-to-changelist association created by `p4 fix`.
+#[derive(Clone, Serialize, Deserialize)]
+struct FixRecord {
+    change: u32,
+    status: String,
+    user: String,
+    client: String,
+    time: i64,
+}
+
 /// A file opened in a client workspace (pending, not yet submitted).
 #[derive(Clone, Serialize, Deserialize)]
 struct OpenedFile {
@@ -92,6 +112,10 @@ struct State {
     passwords: HashMap<String, String>, // user name -> hashed password
     #[serde(default)]
     labels: HashMap<String, Vec<String>>, // label name -> depot files
+    #[serde(default)]
+    jobs: HashMap<String, JobRecord>,
+    #[serde(default)]
+    fixes: HashMap<String, Vec<FixRecord>>, // job name -> fixes
     next_change: u32,
 }
 
@@ -158,6 +182,8 @@ fn default_state() -> State {
         counters,
         passwords: HashMap::new(),
         labels: HashMap::new(),
+        jobs: HashMap::new(),
+        fixes: HashMap::new(),
         next_change: 1,
     }
 }
@@ -314,14 +340,107 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
             "user-branches" => send_release(&mut stream)?,
 
             "user-job" => {
-                let name = last_nonflag_arg(&msg).unwrap_or_else(|| "newjob".to_string());
-                send_spec(&mut stream, &format!(
-                    "# A ForceCraft Job Specification.\n#\n\
-                     Job:\t{name}\n\nStatus:\topen\n\nUser:\t{user}\n\nDescription:\n\t<enter description here>\n\n",
-                    name = name, user = user
-                ))?;
+                let args = msg.args();
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateJobSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else {
+                    let name = last_nonflag_arg(&msg);
+                    let existing = name.as_ref().and_then(|n| state.lock().unwrap().jobs.get(n).cloned());
+                    let data = match existing {
+                        Some(j) => format!(
+                            "# A ForceCraft Job Specification.\n#\n\nJob:\t{}\n\nStatus:\t{}\n\nUser:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n",
+                            j.name, j.status, j.user, fmt_date_time(j.time), j.description
+                        ),
+                        None => format!(
+                            "# A ForceCraft Job Specification.\n#\n\nJob:\t{}\n\nStatus:\topen\n\nUser:\t{}\n\nDescription:\n\t<enter description here>\n\n",
+                            name.unwrap_or_else(|| "new".to_string()),
+                            user
+                        ),
+                    };
+                    send_spec(&mut stream, &data)?;
+                }
             }
-            "user-jobs" => send_release(&mut stream)?,
+
+            "dm-UpdateJobSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let name = spec_field(&spec, "Job").unwrap_or_else(|| "new".to_string());
+                    let status = spec_field(&spec, "Status").unwrap_or_else(|| "open".to_string());
+                    let job_user = spec_field(&spec, "User").unwrap_or_else(|| user.clone());
+                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    let mut st = state.lock().unwrap();
+                    let actual = if name == "new" || name.is_empty() {
+                        let mut n = st.jobs.len() + 1;
+                        loop {
+                            let candidate = format!("job{:06}", n);
+                            if !st.jobs.contains_key(&candidate) {
+                                break candidate;
+                            }
+                            n += 1;
+                        }
+                    } else {
+                        name
+                    };
+                    let time = st
+                        .jobs
+                        .get(&actual)
+                        .map(|j| j.time)
+                        .unwrap_or_else(unix_now);
+                    st.jobs.insert(
+                        actual.clone(),
+                        JobRecord {
+                            name: actual.clone(),
+                            status,
+                            user: job_user,
+                            time,
+                            description: desc,
+                        },
+                    );
+                    drop(st);
+                    send_message_line(&mut stream, "285219082", "Job %job% saved.", &[("job", &actual)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-jobs" => {
+                let jobs: Vec<JobRecord> = { state.lock().unwrap().jobs.values().cloned().collect() };
+                let mut jobs = jobs;
+                jobs.sort_by(|a, b| a.name.cmp(&b.name));
+                for j in jobs {
+                    let desc = if j.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" '{} '", j.description)
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "352327949",
+                        "%job%[ on %date%][ by %user%][ *%status%*][%description%]",
+                        &[
+                            ("job", &j.name),
+                            ("date", &fmt_date(j.time)),
+                            ("user", &j.user),
+                            ("status", &j.status),
+                            ("description", &desc),
+                        ],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
 
             "user-protect" => {
                 send_spec(&mut stream, &format!(
@@ -1295,12 +1414,108 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                 send_release(&mut stream)?;
             }
 
-            "user-fixes" => send_release(&mut stream)?,
+            "user-fixes" => {
+                let args = msg.args();
+                let change_filter = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
+                let job_filter = flag_value(&args, "-j");
+                let (jobs, fixes, changes): (
+                    HashMap<String, JobRecord>,
+                    HashMap<String, Vec<FixRecord>>,
+                    HashMap<u32, ChangeRecord>,
+                ) = {
+                    let st = state.lock().unwrap();
+                    (st.jobs.clone(), st.fixes.clone(), st.changes.clone())
+                };
+                let mut rows: Vec<(String, FixRecord, JobRecord)> = Vec::new();
+                for (job, list) in &fixes {
+                    if let Some(jf) = &job_filter {
+                        if job != jf {
+                            continue;
+                        }
+                    }
+                    let Some(jrec) = jobs.get(job) else { continue };
+                    for f in list {
+                        if let Some(cf) = change_filter {
+                            if f.change != cf {
+                                continue;
+                            }
+                        }
+                        rows.push((job.clone(), f.clone(), jrec.clone()));
+                    }
+                }
+                rows.sort_by_key(|(_, f, _)| f.change);
+                for (job, f, _) in rows {
+                    let change = format!("change {}", f.change);
+                    let date = fmt_date(f.time);
+                    let _ = changes.get(&f.change);
+                    send_message_line(
+                        &mut stream,
+                        "369105135",
+                        "%job% fixed by %change% on %date% by %user%@%client% (%status%)",
+                        &[
+                            ("job", &job),
+                            ("change", &change),
+                            ("date", &date),
+                            ("user", &f.user),
+                            ("client", &f.client),
+                            ("status", &f.status),
+                        ],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
 
             "user-fix" => {
+                let args = msg.args();
                 let job = last_nonflag_arg(&msg).unwrap_or_default();
-                send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &job)])?;
-                send_release(&mut stream)?;
+                let change_num = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
+                let job_exists = { state.lock().unwrap().jobs.contains_key(&job) };
+                if !job_exists {
+                    send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &job)])?;
+                    send_release(&mut stream)?;
+                } else {
+                    let change_num = change_num.or_else(|| {
+                        let st = state.lock().unwrap();
+                        st.changes.iter().find(|(_, c)| c.status == "pending").map(|(n, _)| *n)
+                    });
+                    let Some(change) = change_num else {
+                        send_message_line(&mut stream, "822220069", "No changelist specified.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    };
+                    let status = {
+                        let st = state.lock().unwrap();
+                        match st.changes.get(&change) {
+                            Some(c) if c.status == "submitted" || c.status.is_empty() => "closed".to_string(),
+                            _ => "open".to_string(),
+                        }
+                    };
+                    {
+                        let mut st = state.lock().unwrap();
+                        let entry = st.fixes.entry(job.clone()).or_insert_with(Vec::new);
+                        if !entry.iter().any(|f| f.change == change) {
+                            entry.push(FixRecord {
+                                change,
+                                status: status.clone(),
+                                user: user.clone(),
+                                client: client.clone(),
+                                time: unix_now(),
+                            });
+                        }
+                        if status == "closed" {
+                            if let Some(j) = st.jobs.get_mut(&job) {
+                                j.status = "closed".to_string();
+                            }
+                        }
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "318773484",
+                        "%job% fixed by %change% (%status%).",
+                        &[("job", &job), ("change", &format!("change {}", change)), ("status", &status)],
+                    )?;
+                    send_release(&mut stream)?;
+                }
             }
 
             "user-typemap" => {
@@ -1734,6 +1949,20 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                 shelved: Vec::new(),
                             },
                         );
+                        let mut closed_jobs = Vec::new();
+                        for (job, list) in st.fixes.iter_mut() {
+                            for f in list.iter_mut() {
+                                if f.change == change {
+                                    f.status = "closed".to_string();
+                                    closed_jobs.push(job.clone());
+                                }
+                            }
+                        }
+                        for job in closed_jobs {
+                            if let Some(j) = st.jobs.get_mut(&job) {
+                                j.status = "closed".to_string();
+                            }
+                        }
                         st.counters.insert("change".to_string(), change.to_string());
                         st.counters.insert("maxCommitChange".to_string(), change.to_string());
                     }
@@ -2556,6 +2785,37 @@ fn send_describe(
         rec.description
     );
     send_output_text(stream, &header)?;
+    let (jobs, fixes) = {
+        let st = state.lock().unwrap();
+        (st.jobs.clone(), st.fixes.clone())
+    };
+    let mut fixed_jobs: Vec<(String, String)> = Vec::new();
+    for (job, list) in &fixes {
+        if list.iter().any(|f| f.change == num) {
+            if let Some(j) = jobs.get(job) {
+                fixed_jobs.push((job.clone(), j.status.clone()));
+            }
+        }
+    }
+    if !fixed_jobs.is_empty() {
+        fixed_jobs.sort();
+        send_output_text(stream, "Jobs fixed ...\n\n")?;
+        for (job, status) in &fixed_jobs {
+            if let Some(j) = jobs.get(job) {
+                send_output_text(
+                    stream,
+                    &format!(
+                        "{} on {} by {} *{}*\n\n\t{}\n\n",
+                        j.name,
+                        fmt_date(j.time),
+                        j.user,
+                        status,
+                        j.description
+                    ),
+                )?;
+            }
+        }
+    }
     send_output_text(stream, "Affected files ...\n\n")?;
     let files = { state.lock().unwrap().files.clone() };
     for depot in &rec.files {
