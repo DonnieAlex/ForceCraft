@@ -2338,13 +2338,17 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
                                     client: client.clone(),
                                 },
                             );
+                            let rev = {
+                                let st = state.lock().unwrap();
+                                st.files.get(&f.depot_file).map(|r| r.head_rev).unwrap_or(1)
+                            };
                             send_message_line(
                                 &mut stream,
                                 "318773759",
                                 "%depotFile%%depotRev% - unshelved, opened for %action%",
                                 &[
                                     ("depotFile", &f.depot_file),
-                                    ("depotRev", "#1"),
+                                    ("depotRev", &format!("#{}", rev)),
                                     ("action", &f.action),
                                 ],
                             )?;
