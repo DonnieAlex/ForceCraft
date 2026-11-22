@@ -179,6 +179,18 @@ struct DepotRecord {
     stream_depth: String,
 }
 
+/// A server spec (for distributed/multi-server setups).
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct ServerRecord {
+    id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    services: String,
+    #[serde(default)]
+    description: String,
+}
+
 /// A stream spec.
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct StreamRecord {
@@ -238,6 +250,8 @@ struct State {
     depots: HashMap<String, DepotRecord>,
     #[serde(default)]
     streams: HashMap<String, StreamRecord>,
+    #[serde(default)]
+    servers: HashMap<String, ServerRecord>,
     next_change: u32,
 }
 
@@ -317,6 +331,7 @@ fn default_state() -> State {
         tickets: HashMap::new(),
         depots: HashMap::new(),
         streams: HashMap::new(),
+        servers: HashMap::new(),
         next_change: 1,
     }
 }
@@ -3341,6 +3356,99 @@ fn handle_client(mut stream: TcpStream, root: &str, state: &Arc<Mutex<State>>) -
 
             "user-monitor" => {
                 send_message_line(&mut stream, "807607433", "Monitor not currently enabled.", &[])?;
+                send_release(&mut stream)?;
+            }
+
+            "user-server" => {
+                let args = msg.args();
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    fseq += 1;
+                    let token = new_token();
+                    let mut id = Message::new();
+                    id.put("client", client.as_str())
+                        .put("cwd", cwd.as_str())
+                        .put("os", "UNIX")
+                        .put("user", user.as_str())
+                        .put("noretry", "")
+                        .put("confirm", "dm-UpdateServerSpec")
+                        .put("func2", token.as_str())
+                        .put("func", "client-InputData");
+                    send(&mut stream, &id)?;
+                    let mut fl = Message::new();
+                    fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
+                    send(&mut stream, &fl)?;
+                } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let name = last_nonflag_arg(&msg).unwrap_or_default();
+                    let existed = state.lock().unwrap().servers.remove(&name).is_some();
+                    if existed {
+                        send_message_line(&mut stream, "285219479", "Server %serverName% deleted.", &[("serverName", &name)])?;
+                    } else {
+                        send_message_line(&mut stream, "822220069", "Server '%name%' doesn't exist.", &[("name", &name)])?;
+                    }
+                    send_release(&mut stream)?;
+                } else {
+                    let name = last_nonflag_arg(&msg);
+                    let existing = name
+                        .as_ref()
+                        .and_then(|n| state.lock().unwrap().servers.get(n).cloned());
+                    let data = match existing {
+                        Some(srv) => format!(
+                            "# A ForceCraft Server Specification.\n#\n\nServerID:\t{}\n\nType:\t{}\n\nServices:\t{}\n\nDescription:\n\t{}\n",
+                            srv.id,
+                            if srv.kind.is_empty() { "server" } else { &srv.kind },
+                            if srv.services.is_empty() { "standard" } else { &srv.services },
+                            srv.description
+                        ),
+                        None => format!(
+                            "# A ForceCraft Server Specification.\n#\n\nServerID:\t{}\n\nType:\tserver\n\nServices:\tstandard\n\nOptions:\tnomandatory\n\nDescription:\n\tCreated by {}.\n",
+                            name.unwrap_or_else(|| "newserver".to_string()),
+                            user
+                        ),
+                    };
+                    send_spec(&mut stream, &data)?;
+                }
+            }
+
+            "dm-UpdateServerSpec" => {
+                if let Some(data) = msg.get(b"data") {
+                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let id = spec_field(&spec, "ServerID").unwrap_or_else(|| "newserver".to_string());
+                    let kind = spec_field(&spec, "Type").unwrap_or_else(|| "server".to_string());
+                    let services = spec_field(&spec, "Services").unwrap_or_else(|| "standard".to_string());
+                    let desc = spec_field(&spec, "Description").unwrap_or_default();
+                    state.lock().unwrap().servers.insert(
+                        id.clone(),
+                        ServerRecord { id: id.clone(), kind, services, description: desc },
+                    );
+                    send_message_line(&mut stream, "285219477", "Server %serverName% saved.", &[("serverName", &id)])?;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-servers" => {
+                let servers = { state.lock().unwrap().servers.clone() };
+                let mut list: Vec<ServerRecord> = servers.into_values().collect();
+                list.sort_by(|a, b| a.id.cmp(&b.id));
+                for srv in list {
+                    let desc = if srv.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", srv.description)
+                    };
+                    send_message_line(
+                        &mut stream,
+                        "369105561",
+                        "%serverID% %type% %name% %address% %services% '%description%'",
+                        &[
+                            ("serverID", &srv.id),
+                            ("type", if srv.kind.is_empty() { "server" } else { &srv.kind }),
+                            ("name", ""),
+                            ("address", ""),
+                            ("services", &srv.services),
+                            ("description", &desc),
+                        ],
+                    )?;
+                }
                 send_release(&mut stream)?;
             }
 
