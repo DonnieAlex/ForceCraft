@@ -66,6 +66,45 @@ each of these through both clients and compares the results:
 condition: it captures `p4 revert`, re-opens the file, then captures
 `fcc revert`.
 
+## Authorization parity harness
+
+`scripts/parity-authz.sh` is a companion suite for protection and ownership
+behavior. It starts its own fresh server and sandbox (and can run while
+`parity.sh` is running), creates a super user and an unprivileged user, and
+installs a protection table that covers:
+
+- list versus read (`files`, `fstat`, `dirs` versus `print`/`sizes`)
+- open versus write (`edit` versus `lock`/`submit`)
+- `=read`, `=open`, `=write`, and `=branch` right denials
+- path exclusions, host rules (`127.0.0.1`, `127.0.0.0/8`, and a non-matching
+  `10.0.0.0/8`), and group membership versus group ownership
+- label, branch, client-spec, changelist, and shelf ownership
+- counter and key access
+- admin-only `verify`, `dbstat`, `configure`, `protects`, and `monitor`
+  argument restrictions
+
+It has the same options and environment as `parity.sh`:
+
+```sh
+scripts/parity-authz.sh                 # compare p4 and fcc
+scripts/parity-authz.sh --fcc-only      # CI smoke without the official client
+scripts/parity-authz.sh --keep          # keep the sandbox and captures
+```
+
+Read and denial cases are compared with the same normalization policy and the
+same stdout/stderr/exit-status rules as `parity.sh`. Action cases (edit, lock,
+submit, integrate, spec deletion, monitor, and so on) assert that p4 and fcc
+agree on allow versus deny and, for denials, that a permission denial is
+actually reported. Only one additional normalization is applied: the two
+harness-created client names per side are rewritten to `<CLIENT>` (and the
+duplicate clients to `<DUPCLIENT>`), because mutating actions need independent
+client workspaces and therefore cannot share one client name.
+
+The unprivileged user's two workspaces keep stateful actions independent: p4
+always runs in `ws-p4` with the `...-p4` client, fcc in `ws-fcc` with the
+`...-fcc` client. Errors that merely differ because of that (client names in
+messages) are the only text normalized for this reason.
+
 ## Safety and isolation
 
 - A fresh server is started on a dynamically chosen free loopback port. Ports

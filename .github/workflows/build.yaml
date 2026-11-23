@@ -41,6 +41,8 @@ jobs:
         run: cargo test --workspace
       - name: Parity smoke (fcc only)
         run: scripts/parity.sh --fcc-only
+      - name: Authorization parity smoke (fcc only)
+        run: scripts/parity-authz.sh --fcc-only
 
   # Rocky 9 -> Rocky 8 -> Ubuntu 26.04 -> Ubuntu 24.04.
   linux:
