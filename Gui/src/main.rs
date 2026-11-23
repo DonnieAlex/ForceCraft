@@ -112,6 +112,49 @@ fn file_tree_ui(
     }
 }
 
+fn settings_path() -> std::path::PathBuf {
+    if let Ok(path) = std::env::var("FORCECRAFT_GUI_SETTINGS") {
+        return std::path::PathBuf::from(path);
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home).join(".forcecraft_gui.conf")
+}
+
+fn load_settings() -> std::collections::HashMap<String, String> {
+    let mut values = std::collections::HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(settings_path()) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=') {
+                values.insert(key.trim().to_string(), value.trim().to_string());
+            }
+        }
+    }
+    values
+}
+
+fn save_settings(values: &[(&str, &str)]) -> Result<(), String> {
+    let path = settings_path();
+    let mut text = String::from("# ForceCraft GUI settings\n");
+    for (key, value) in values {
+        if !value.contains(['\n', '\r']) {
+            text.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 fn trust_server(cfg: &Config) -> Result<String, String> {
     if !cfg.addr.tls {
         return Err("the server is not using TLS".to_string());
@@ -150,19 +193,38 @@ struct App {
 
 impl App {
     fn new(ctx: egui::Context) -> Self {
+        let settings = load_settings();
+        let setting = |key: &str, default: String| {
+            settings.get(key).cloned().unwrap_or(default)
+        };
         Self {
-            server: std::env::var("P4PORT").unwrap_or_else(|_| "localhost:1666".to_string()),
-            user: std::env::var("P4USER").unwrap_or_else(|_| {
-                std::env::var("USER")
-                    .or_else(|_| std::env::var("USERNAME"))
-                    .unwrap_or_else(|_| "user".to_string())
-            }),
-            client: std::env::var("P4CLIENT").unwrap_or_else(|_| "workspace".to_string()),
-            cwd: std::env::current_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| ".".to_string()),
+            server: setting(
+                "server",
+                std::env::var("P4PORT").unwrap_or_else(|_| "localhost:1666".to_string()),
+            ),
+            user: setting(
+                "user",
+                std::env::var("P4USER").unwrap_or_else(|_| {
+                    std::env::var("USER")
+                        .or_else(|_| std::env::var("USERNAME"))
+                        .unwrap_or_else(|_| "user".to_string())
+                }),
+            ),
+            client: setting(
+                "client",
+                std::env::var("P4CLIENT").unwrap_or_else(|_| "workspace".to_string()),
+            ),
+            cwd: setting(
+                "cwd",
+                std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| ".".to_string()),
+            ),
             password: std::env::var("P4PASSWD").unwrap_or_default(),
-            insecure: false,
+            insecure: settings
+                .get("insecure")
+                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
             files: Vec::new(),
             selected: None,
             log: Vec::new(),
@@ -361,6 +423,18 @@ impl eframe::App for App {
                         .desired_width(110.0),
                 );
                 ui.checkbox(&mut self.insecure, "insecure TLS");
+                if ui.button("Save settings").clicked() {
+                    match save_settings(&[
+                        ("server", &self.server),
+                        ("user", &self.user),
+                        ("client", &self.client),
+                        ("cwd", &self.cwd),
+                        ("insecure", if self.insecure { "1" } else { "0" }),
+                    ]) {
+                        Ok(()) => self.status = "Settings saved".to_string(),
+                        Err(error) => self.push(format!("fcc: {error}"), true),
+                    }
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Workspace");
@@ -517,6 +591,15 @@ impl eframe::App for App {
                 ui.heading("Output");
                 if ui.button("Clear").clicked() {
                     self.log.clear();
+                }
+                if ui.button("Copy").clicked() {
+                    let text = self
+                        .log
+                        .iter()
+                        .map(|line| line.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(text);
                 }
             });
             egui::ScrollArea::vertical()
