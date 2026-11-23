@@ -655,3 +655,17 @@ derivation used `objdump`/`gdb` directly on the same binary.
 - Counter/key changes and `-f` require admin; `protect -o` and `dbstat` require
   super; invalid `security` values are reported once and treated as 0.
 - Authorization parity harness now has 70 cases (including sync denials).
+
+### Rotation findings fixed (broker/proxy)
+
+- Broker: client challenges are never answered with the service-user ticket
+  (the previous behavior allowed impersonation); duplicate/conflicting
+  identity fields and pipelined client commands are rejected so policy and
+  target see the same request; checkauth fails closed on an early probe close
+  or unexpected frame; trigger inputs are percent-encoded and audit fields are
+  sanitized; triggers run in their own process group, a valid response is
+  honored despite a non-zero exit, and trigger messages keep escapes literal.
+- Proxy: cache-on-submit is opt-in and off by default; oversized hits are
+  discarded before reading; downloads are cached only with matching size and
+  (for raw representations) digest; debug output and log permissions are
+  sanitized.

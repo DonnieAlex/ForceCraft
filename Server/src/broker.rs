@@ -2721,7 +2721,7 @@ fn duplicate_identity(frame: &Message) -> Option<String> {
 
 /// Client frames that may arrive while a command is in flight.
 fn is_control_frame(func: &str) -> bool {
-    matches!(func, "" | "crypto" | "flush2" | "release2" | "client-Stats")
+    matches!(func, "crypto" | "flush2" | "release2" | "client-Stats")
 }
 
 fn reject_command(client: &mut FrameStream, message: &str) -> Result<(), String> {
@@ -3393,7 +3393,32 @@ redirection = selective;
     }
 
     #[test]
+    fn rejects_conflicting_identity_fields() {
+        let mut frame = Message::new();
+        frame.put("func", "user-counter").put("func", "user-changes");
+        assert!(duplicate_identity(&frame).is_some());
+
+        let mut frame = Message::new();
+        frame.put("func", "user-info").put("user", "alice").put("user", "bob");
+        assert!(duplicate_identity(&frame).is_some());
+
+        let mut frame = Message::new();
+        frame.put("func", "user-discover").put("prog", "p4").put("prog", "p4");
+        assert!(duplicate_identity(&frame).is_none());
+    }
+
+    #[test]
+    fn control_frames_exclude_client_commands() {
+        assert!(is_control_frame("crypto"));
+        assert!(is_control_frame("release2"));
+        assert!(!is_control_frame("user-counter"));
+        assert!(!is_control_frame("dm-UpdateChangeSpec"));
+        assert!(!is_control_frame(""));
+    }
+
+    #[test]
     fn parses_debug_levels() {
+        assert_eq!(parse_debug_level(&["1".to_string()]), 1);
         assert_eq!(parse_debug_level(&["server=1".to_string()]), 1);
         assert_eq!(
             parse_debug_level(&["server=1, time=2".to_string(), "broker=0".to_string()]),
