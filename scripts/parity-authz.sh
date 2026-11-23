@@ -863,6 +863,14 @@ require_ok_as "$PLAIN" "$CLIENT_FCC" "$WS_FCC" "fcc edit no-write for submit" ed
 run_action "submit on =write-denied path" denied plain submit -d "authz denied submit"
 run_action "revert denied submit" allowed plain revert //...
 
+# Positive write control: the same operation succeeds where write is granted.
+chmod u+w "$WS_P4/writable/writable-item.txt" "$WS_FCC/writable/writable-item.txt"
+printf 'writable modified\n' >"$WS_P4/writable/writable-item.txt"
+printf 'writable modified\n' >"$WS_FCC/writable/writable-item.txt"
+require_ok_as "$PLAIN" "$CLIENT_P4" "$WS_P4" "p4 edit writable for submit" edit //depot/writable/writable-item.txt
+require_ok_as "$PLAIN" "$CLIENT_FCC" "$WS_FCC" "fcc edit writable for submit" edit //depot/writable/writable-item.txt
+run_action "submit on write-granted path allowed" allowed plain submit -d "authz allowed submit"
+
 run_action "integrate =branch denied" denied plain \
     integrate -b "$BRANCH_DENY" integdest/public.txt
 run_action "integrate allowed control" allowed plain \
