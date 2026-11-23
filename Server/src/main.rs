@@ -778,6 +778,10 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, ()> {
 
 const TICKET_LIFETIME_SECS: i64 = 12 * 60 * 60;
 
+fn sha256_hex(data: &[u8]) -> String {
+    hex_bytes(&Sha256::digest(data))
+}
+
 /// Validate a client's challenge response against the ticket established at
 /// login. Fail closed: a ticket with no recorded challenge response never
 /// authenticates, so a forged first response cannot claim an existing session.
@@ -804,9 +808,15 @@ fn validate_ticket_response(
         st.ticket_expiry.remove(user);
         return false;
     }
-    match st.ticket_checks.get(user) {
-        Some(expected) => constant_time_eq(expected.as_bytes(), token.as_bytes()),
-        None => false,
+    let incoming = sha256_hex(token.as_bytes());
+    match st.ticket_checks.get(user).cloned() {
+        Some(expected) if constant_time_eq(expected.as_bytes(), incoming.as_bytes()) => true,
+        // Upgrade a response recorded before hashing was introduced.
+        Some(expected) if constant_time_eq(expected.as_bytes(), token.as_bytes()) => {
+            st.ticket_checks.insert(user.to_string(), incoming);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -6922,7 +6932,11 @@ fn handle_client<S: ClientIo + Send>(
                         send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
                         send_release(&mut stream)?;
                     } else {
-                        state.lock().unwrap().ticket_checks.insert(user.clone(), token);
+                        state
+                            .lock()
+                            .unwrap()
+                            .ticket_checks
+                            .insert(user.clone(), sha256_hex(token.as_bytes()));
                         auth_ok = true;
                         send_message_line(&mut stream, "285220165", "User %user% logged in.", &[("user", &user)])?;
                         send_release(&mut stream)?;
