@@ -72,8 +72,8 @@ jobs:
       - name: Package server and client
         run: |
           mkdir -p dist
-          cp target/release/forcecraft target/release/fcc dist/
-          tar -czf forcecraft-${{ matrix.name }}.tar.gz -C dist forcecraft fcc
+          cp target/release/forcecraft target/release/forcecraft-p4p target/release/forcecraft-broker target/release/fcc dist/
+          tar -czf forcecraft-${{ matrix.name }}.tar.gz -C dist forcecraft forcecraft-p4p forcecraft-broker fcc
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-${{ matrix.name }}
@@ -99,8 +99,8 @@ jobs:
       - name: Package tarball
         run: |
           mkdir -p dist
-          cp target/release/forcecraft target/release/fcc dist/
-          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft fcc
+          cp target/release/forcecraft target/release/forcecraft-p4p target/release/forcecraft-broker target/release/fcc dist/
+          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft forcecraft-p4p forcecraft-broker fcc
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-linux-x86_64
@@ -119,7 +119,7 @@ jobs:
         run: cargo build --release
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\fcc.exe -DestinationPath forcecraft-windows-x86_64.zip
+        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\forcecraft-p4p.exe, target\release\forcecraft-broker.exe, target\release\fcc.exe -DestinationPath forcecraft-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-windows-x86_64

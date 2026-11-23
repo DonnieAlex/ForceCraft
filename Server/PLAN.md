@@ -101,7 +101,7 @@ used only to confirm understanding — never to copy code.
 
 ---
 
-## Companion daemons — `p4p` and `p4broker` (PLANNED)
+## Companion daemons — `p4p` and `p4broker` (IN PROGRESS)
 
 The reference release also ships two proxy executables. They are **not servers**:
 each listens for `p4` protocol connections and opens one upstream connection to a
@@ -141,7 +141,30 @@ Do **not** start `p4broker` redirection/filter work before the relay and
 authentication paths are stable: a broker that mishandles tickets or replays a
 request to the wrong server is worse than no broker.
 
-### Phase 7 — `p4p` (P4 Proxy) parity (PLANNED)
+### Implementation status — 2026-11-23
+
+- [x] Shared `lib.rs` + `relay.rs`; server, proxy, and broker use one framing implementation
+- [x] `forcecraft-p4p` binary: listener, upstream relay, `-p`/`-t`, `P4PORT`/`P4TARGET`, `P4POPTIONS`
+- [x] Digest-addressed file cache (`-r`/`P4PCACHE`, `-R`/`P4PROOT`, `-e`, `P4PFSIZE`)
+- [x] Cache hits served locally as `client-WriteFile` bodies with the server's original `client-CloseFile`; atomic writes, size policy, purge
+- [x] Cache fault coordination (single-flight per digest), `-S`
+- [x] `-d`, `-f`, `-i`, `-q`, `-V`, `-v`, `-L`, `-l`, `-mN`, `-xD`
+- [x] Inbound and outbound TLS, `-Gc`/`-Gf`, CA and insecure modes
+- [x] Tested in front of ForceCraft and official `p4d` 2025.2 (`info`, submit, sync, cache hit)
+- [x] `forcecraft-broker` binary: config parser, target/listen/altservers, command rules
+- [x] Actions `pass`/`reject`/`redirect`/`filter`, conditions, first-match precedence
+- [x] Selective/pedantic redirection, random destination, per-command upstream handshake
+- [x] Filter JSON protocol with argument rewrite, timeout, concurrent stdout/stderr drain
+- [x] Broker TLS, logging/audit, config validation, sample `-C`
+- [x] Tested against ForceCraft and official `p4d` (pass, reject, redirect, filter, maintenance mode)
+- [x] Documentation: `SERVER_PROXY.md`, `SERVER_BROKER.md`
+- [x] CI packaging includes `forcecraft-p4p` and `forcecraft-broker`
+- [ ] Broker triggers (`trapProg`), DCS/`p4zk`, hot reload
+- [ ] Broker-side `service-user`/`checkauth`/`ticket-file` enforcement
+- [ ] Transport compression, full `-l`/`-m` admin protocol, cache size eviction
+- [ ] Automated end-to-end tests in CI; integrated topology tests
+
+### Phase 7 — `p4p` (P4 Proxy) parity (IN PROGRESS)
 
 Deliverable: `forcecraft-p4p` (installable/aliasable as `p4p`). It must work in
 front of any Perforce-compatible server, including the official `p4d`, so it can
@@ -210,7 +233,7 @@ be validated independently of ForceCraft.
 - [ ] Cache purge, size threshold, case-folding, and monitoring modes
 - [ ] Proxy restart reuses cache and preserves correctness
 
-### Phase 8 — `p4broker` (P4 Broker) parity (PLANNED)
+### Phase 8 — `p4broker` (P4 Broker) parity (IN PROGRESS)
 
 Deliverable: `forcecraft-broker` (installable/aliasable as `p4broker`). It listens
 on its own port and forwards to `target`, applying per-command policy. Default

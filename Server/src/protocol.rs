@@ -139,7 +139,7 @@ pub fn decode(reader: &mut impl Read) -> io::Result<Option<Message>> {
     Ok(Some(parse_body(&body)))
 }
 
-fn parse_body(body: &[u8]) -> Message {
+pub(crate) fn parse_body(body: &[u8]) -> Message {
     let mut msg = Message::new();
     let mut i = 0usize;
     while i < body.len() {

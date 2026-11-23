@@ -15,3 +15,5 @@ serde_json = "1"
 # TLS for `ssl:` client connections (pure-Rust crypto via ring).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
+regex = "1.13.2"
+sha2 = "0.11.1"

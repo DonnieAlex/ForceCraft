@@ -3,9 +3,7 @@
 //! Implements the p4 wire protocol for the official `p4` client over plain TCP
 //! or TLS (`ssl:host:port`). Each command arrives on its own connection.
 
-mod protocol;
-
-use protocol::{decode, encode, Message};
+use forcecraft::protocol::{decode, encode, Message};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;

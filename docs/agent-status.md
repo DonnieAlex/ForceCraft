@@ -213,3 +213,204 @@ Changes are uncommitted until the final commit for this pass. Files touched:
 
 If picking this up again, start with the SEED-CFB key/IV dump; everything else
 in the client limitation list is already implemented and tested.
+
+## Server-work
+
+### 2026-11-23 — P4 proxy (`forcecraft-p4p`) and broker (`forcecraft-broker`)
+
+Status: **core implementation complete and manually verified**; advanced parity
+items remain (see "Next work").
+
+Repository: `/path/to/ForceCraft`
+
+The server workspace was split from the client before this work. Everything
+below belongs to the `Server` crate; the `Client` crate was not changed.
+
+### What was added
+
+| Path | Purpose |
+|---|---|
+| `Server/src/lib.rs` | Exposes the shared framing/relay modules and the fail-safe logging macro. |
+| `Server/src/relay.rs` | Endpoint parsing, plain/TLS connections, buffered `FrameStream`, socket shutdown, daemonization, option splitting, certificate fingerprints. |
+| `Server/src/cache.rs` | Digest-addressed file cache, atomic writes, size policy, purge, single-flight gate, statistics. |
+| `Server/src/proxy.rs` | `forcecraft-p4p` CLI, listener, relay, cache hit/miss logic, monitoring, TLS, `-Gc`/`-Gf`, serverID. |
+| `Server/src/broker.rs` | `forcecraft-broker` CLI, config parser, policy engine, actions, filter protocol, redirection, audit logging, TLS. |
+| `Server/src/bin/forcecraft-p4p.rs` | Proxy binary entry point. |
+| `Server/src/bin/forcecraft-broker.rs` | Broker binary entry point. |
+| `Server/SERVER_PROXY.md` | Full proxy usage/operations documentation. |
+| `Server/SERVER_BROKER.md` | Full broker config/policy/filter documentation. |
+
+`Server/src/main.rs` now imports framing from the library (`forcecraft::protocol`)
+instead of declaring a private `mod protocol`. `Server/src/protocol.rs` exposes
+`parse_body` to the relay module. The server's wire format and on-disk state did
+not change.
+
+Dependencies added to `Server/Cargo.toml`: `regex` (broker policy regexes) and
+`sha2` (certificate fingerprints). `Cargo.lock` was updated.
+
+### Build and test
+
+Cargo is not on the default PATH in this environment:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cd /path/to/ForceCraft
+cargo build -p forcecraft
+cargo test -p forcecraft
+```
+
+Artifacts:
+
+```text
+target/debug/forcecraft
+target/debug/forcecraft-p4p
+target/debug/forcecraft-broker
+```
+
+Current unit test result: `22 passed` for the server library. `cargo check
+--workspace` and `cargo build --release -p forcecraft` are clean and produce
+all three server binaries. `cargo fmt` / `clippy` components are not installed
+in this environment, so formatting was done manually.
+
+### Proxy implementation summary
+
+Implemented in `Server/src/proxy.rs` + `Server/src/cache.rs`:
+
+- Transparent p4 frame relay from first frame onward. No separate handshake
+  wait: the reference server batches its protocol reply until the next client
+  frame, so waiting for a handshake reply alone deadlocks against official
+  `p4d`. This was found and fixed during testing.
+- Listen/upstream flags and environment: `-p`/`P4PORT`, `-t`/`P4TARGET`,
+  `-r`/`P4PCACHE`, `-R`/`P4PROOT`, `-e`, `P4PFSIZE`, `P4POPTIONS`, `P4LOG`,
+  `P4DEBUG`.
+- Runtime modes: `-d` (re-exec detached), `-f` (sequential), `-i` (stdio/
+  inetd), `-q`, `-V`, `-h`.
+- Cache: content-addressed by p4 digest, sharded `objects/aa/bb/<digest>`,
+  private permissions, temp file + fsync + atomic rename, size thresholds,
+  purge by age, statistics.
+- Cache hit: forward `client-OpenFile`, send cached body in 1 MiB
+  `client-WriteFile` chunks, suppress upstream body frames, then forward the
+  server's original `client-CloseFile` so close metadata is preserved.
+- Cache miss: forward body frames while assembling, store on `client-CloseFile`.
+- Fault coordination: per-digest single-flight gate; `-S` disables it.
+- Monitoring: `-l`, `-mN`, `proxy.monitor.interval`, `-xD` serverID display/set.
+- TLS: inbound and outbound, `--ssl-cert`, `--ssl-key`, `--ssl-ca`,
+  `--ssl-insecure`, `-Gc` (openssl self-signed, localhost/127.0.0.1 SANs),
+  `-Gf` SHA-256 fingerprint. `--ssl-ca` verifies a normal chain and also pins
+  an exact self-signed certificate, matching p4 trust-by-fingerprint semantics.
+- Safe diagnostics: `crate::safe_eprintln!` ignores broken stderr pipes. This
+  matters because a daemon started from a closed terminal pipe previously
+  panicked and reset client connections.
+
+### Broker implementation summary
+
+Implemented in `Server/src/broker.rs`:
+
+- Config parser supporting comments, quotes, semicolons, `command:` and
+  `altserver:` blocks, and braces on the header line or next line.
+- Top-level settings: `target`, `listen`, `directory`, `logfile`,
+  `debug-level`, `admin-*`, `server.id`, `compress`, `service-user`,
+  `ticket-file`, `redirection`, `checkauth`.
+- Validation: required target/listen, distinct endpoints, altserver targets,
+  reserved `random`, action-specific required fields, regex compilation.
+- Policy conditions: command regex, flags, args, user, workspace, prog,
+  version. First matching rule wins (matches the reference sample pattern).
+- Actions: `pass`, `reject`, `redirect` (named/random), `filter`.
+- Redirection: selective (pin after a master-executed command) and pedantic.
+- Filter protocol: JSON request on stdin; JSON decision on stdout; optional
+  argument rewrite; 10-second limit; concurrent stdout/stderr drain to avoid
+  pipe deadlocks; environment variables for command/user/client/prog/target.
+- Protocol handling: forwards the client handshake plus the first command on the
+  first upstream connection; subsequent commands use fresh upstream connections
+  and the broker suppresses the repeated protocol reply. Reject-before-handshake
+  sends a synthetic protocol reply so the p4 client can render the reject.
+- `user-discover` is treated as `discover` and does not pin selective mode to
+  the master.
+- TLS, logging/audit, `-C` sample config, `-d`, `-f`, `-q`, `-v`, `-Gc`, `-Gf`.
+
+### Verified scenarios
+
+ForceCraft server:
+
+- `p4 info`, client creation, `p4 add`, `p4 submit`, forced `sync`, cache miss,
+  cache hit.
+- Binary file transfer (server currently truncates the test large file to
+  64 KiB; proxy cached and replayed exactly what the server sent).
+- Cache files and proxy hit/miss counters observed.
+- TLS client -> proxy (`p4 trust -y`), outbound TLS proxy -> ForceCraft with
+  `--ssl-ca` pinning, and broker TLS listen.
+- Broker pass-through, reject (`opened -a`), redirect to a second ForceCraft
+  server, filter reject, filter argument rewrite, TLS listen.
+- Maintenance-mode `command: .*` reject on the first command.
+
+Official `p4d` 2025.2 (`perforce/p4d`):
+
+- `p4 info`, client creation, `p4 add`, `p4 submit`, forced `sync`, cache miss,
+  cache hit through the proxy.
+- Broker pass-through, reject, redirect to a ForceCraft altserver, and
+  maintenance-mode reject.
+- This exposed the batched-handshake behavior described above.
+
+Test artifacts from the manual runs live under `/tmp/fc-e2e` and can be deleted.
+Several test daemons were launched with `setsid`; they are not part of the repo.
+
+### Important design notes / gotchas
+
+1. **Do not wait for the protocol reply in isolation.** Official `p4d` may not
+   send it until it receives the next frame (`user-discover` or the command).
+   The proxy relays immediately; the broker sends handshake + first command
+   together.
+2. **The p4 client reuses/rolls connections.** The proxy log showed `release2`
+   followed by a new command on the same connection; the relay loop handles
+   both directions and does not assume one connection per command.
+3. **Cache hits still use server metadata.** The cache removes the file-body
+   transfer, not the metadata exchange. This preserves authorization and
+   have-state correctness.
+4. **Preserve server CloseFile metadata.** Cache hits supply only
+   `client-WriteFile` frames; the server's original `client-CloseFile` is
+   forwarded.
+5. **Per-command broker connections.** This is deliberate for redirection and
+   failure isolation, at the cost of a handshake per command.
+6. **Safe logging.** Long-running daemons must not panic when stderr is a closed
+   pipe; use `crate::safe_eprintln!` in new daemon code.
+7. **`user-discover` is not a policy command.** Do not let it set
+   `master_executed`, or selective redirection stops working.
+
+### Next work (remaining parity items)
+
+- Broker triggers (`trapProg`) and trigger-response validation.
+- DCS router mode / `p4zk`, cluster discovery, automatic failover.
+- Broker-side enforcement for `service-user`, `checkauth`, and `ticket-file`
+  (currently parsed/recorded only).
+- Transport compression handling; the relay currently assumes frame-level
+  access and the `-c` flag is compatibility-only.
+- Full `p4p` monitor/admin query behavior, cache size eviction, and `lbr.*`
+  tunables beyond the implemented monitor interval.
+- Automated end-to-end tests in CI. The current tests are unit tests plus the
+  manual matrix above; CI packages the new binaries but does not run `p4`.
+- README/PLAN checkboxes could be expanded item-by-item; the high-level status
+  is recorded in `Server/PLAN.md`.
+
+### Files touched
+
+```text
+.github/workflows/build.yaml   # package the new binaries
+Cargo.lock                     # regex, sha2
+Server/Cargo.toml              # regex, sha2
+Server/PLAN.md                 # status + remaining work
+Server/README.md               # companion daemon links
+Server/SERVER_PROXY.md         # new
+Server/SERVER_BROKER.md        # new
+Server/src/main.rs             # use library framing
+Server/src/protocol.rs         # expose parse_body
+Server/src/lib.rs              # new
+Server/src/relay.rs            # new
+Server/src/cache.rs            # new
+Server/src/proxy.rs            # new
+Server/src/broker.rs           # new
+Server/src/bin/forcecraft-p4p.rs     # new
+Server/src/bin/forcecraft-broker.rs  # new
+docs/agent-status.md           # this file
+```
+
+No commit was made.
