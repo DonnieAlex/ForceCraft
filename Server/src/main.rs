@@ -3636,6 +3636,18 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 };
                 if delete {
+                    let owner_ok = {
+                        let st = state.lock().unwrap();
+                        match st.changes.get(&n) {
+                            Some(rec) => rec.user == user || is_super_user(&st, &user),
+                            None => true,
+                        }
+                    };
+                    if !owner_ok {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     let mut st = state.lock().unwrap();
                     let removed = if let Some(rec) = st.changes.get_mut(&n) {
                         let had = !rec.shelved.is_empty();
@@ -5791,6 +5803,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-unsubmit" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 let enabled = {
                     let st = state.lock().unwrap();
                     st.config
