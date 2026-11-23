@@ -10,6 +10,7 @@ Clean-room version-control tooling for the p4 wire protocol, in Rust.
 |---|---|
 | [`Server/`](Server/) | The ForceCraft server: p4-compatible protocol, depots, history, streams, graph repos, authentication, TLS, replication. |
 | [`Client/`](Client/) | `fcc`, a clean-room command-line client that speaks the wire protocol directly. |
+| [`Gui/`](Gui/) | `forcecraft-gui`, an egui desktop client built on the same client core. |
 
 Both are members of one Cargo workspace:
 
@@ -19,6 +20,7 @@ cargo build --release
 # target/release/forcecraft-p4p      caching proxy
 # target/release/forcecraft-broker   command broker
 # target/release/fcc                 client
+# target/release/forcecraft-gui      desktop client
 ```
 
 Run the server:
