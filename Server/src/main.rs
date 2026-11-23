@@ -4242,10 +4242,84 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-integrate" | "user-copy" => {
                 let args = msg.args();
-                let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let from_depot = depot_for(&cwd, &from);
-                let to_depot = depot_for(&cwd, &to);
+                let raw: Vec<String> = args
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let branch_name = flag_value(&msg.args(), "-b").unwrap_or_default();
+                let mut positional: Vec<String> = Vec::new();
+                let mut skip_next = false;
+                for arg in &raw {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if arg == "-b" {
+                        skip_next = true;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        continue;
+                    }
+                    positional.push(arg.clone());
+                }
+                let (from_depot, to_depot, to) = if branch_name.is_empty() {
+                    let from = positional.first().cloned().unwrap_or_default();
+                    let to = positional.get(1).cloned().unwrap_or_default();
+                    (
+                        depot_for(&cwd, &from),
+                        depot_for(&cwd, &to),
+                        to,
+                    )
+                } else {
+                    let Some(target) = positional.first().cloned() else {
+                        send_message_line(
+                            &mut stream,
+                            "805379416",
+                            "Usage: integrate -b branch [file ...]",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    };
+                    let view = {
+                        let st = state.lock().unwrap();
+                        st.branches.get(&branch_name).map(|b| b.view.clone())
+                    };
+                    let Some(view) = view else {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "Branch '%branch%' unknown - use 'branch' command to create it.",
+                            &[("branch", &branch_name)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    };
+                    let to_depot = depot_for(&cwd, &target);
+                    let mut source = None;
+                    for line in view.lines() {
+                        let mut parts = line.split_whitespace();
+                        let (Some(src), Some(dst)) = (parts.next(), parts.next()) else {
+                            continue;
+                        };
+                        if let Some(mapped) = map_branch_path(src, dst, &to_depot) {
+                            source = Some(mapped);
+                            break;
+                        }
+                    }
+                    let Some(source) = source else {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "%path% - no such file(s).",
+                            &[("path", &to_depot)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    };
+                    (source, to_depot, target)
+                };
                 let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&to, &cwd)) };
                 if !in_view {
                     let root = VIEW_CTX.with(|v| v.borrow().root.clone());
@@ -9539,6 +9613,25 @@ fn last_nonflag_arg(msg: &Message) -> Option<String> {
 }
 
 /// Convert a command file argument (client or depot path) to a depot path.
+/// Map a target path through one branch view line (`source target`).
+fn map_branch_path(source: &str, target: &str, path: &str) -> Option<String> {
+    let (src, dst) = (source.trim(), target.trim());
+    if let Some(dst_prefix) = dst.strip_suffix("...") {
+        let dst_prefix = dst_prefix.trim_end_matches('/');
+        if let Some(rest) = path.strip_prefix(dst_prefix) {
+            if rest.is_empty() || rest.starts_with('/') {
+                let src_prefix = src.trim_end_matches("...").trim_end_matches('/');
+                return Some(format!("{src_prefix}{rest}"));
+            }
+        }
+        return None;
+    }
+    if dst == path {
+        return Some(src.to_string());
+    }
+    None
+}
+
 fn depot_for(cwd: &str, arg: &str) -> String {
     if let Some(mapped) = VIEW_CTX.with(|v| v.borrow().local_to_depot(arg, cwd)) {
         return mapped;
@@ -10432,4 +10525,30 @@ mod security_tests {
         assert!(has_list_access(&st, "bob", "//depot/a.txt"));
         assert!(!has_read_access(&st, "bob", "//depot/a.txt"));
     }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    #[test]
+    fn branch_view_maps_exact_and_wildcard_paths() {
+        assert_eq!(
+            map_branch_path("//depot/a.txt", "//depot/b.txt", "//depot/b.txt"),
+            Some("//depot/a.txt".to_string())
+        );
+        assert_eq!(
+            map_branch_path("//depot/main/...", "//depot/dev/...", "//depot/dev/src/x.c"),
+            Some("//depot/main/src/x.c".to_string())
+        );
+        assert_eq!(
+            map_branch_path("//depot/main/...", "//depot/dev/...", "//depot/dev"),
+            Some("//depot/main".to_string())
+        );
+        assert_eq!(
+            map_branch_path("//depot/main/...", "//depot/dev/...", "//depot/development/x"),
+            None
+        );
+    }
+
 }
