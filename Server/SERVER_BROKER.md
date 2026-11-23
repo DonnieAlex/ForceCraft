@@ -178,12 +178,13 @@ trigger programs as `maxPerm`.
   pinned to the master.
 - `pedantic`: matching rules always redirect.
 
-The broker sends the client's protocol handshake to the target immediately and
-relays the greeting, so clients that wait for the greeting before issuing
-their first command work correctly. The first command reuses that greeting
-connection; later commands use fresh upstream connections with a replayed
-handshake. This keeps redirection and failure isolation simple at the cost of
-one handshake per command.
+The broker sends the client's protocol handshake to the target immediately. If
+the target withholds its protocol reply (official `p4d` batches it until the
+first command), the broker sends a synthetic greeting so clients that wait for
+it can proceed and suppresses the real reply. The first command reuses that
+greeting connection; later commands use fresh upstream connections with a
+replayed handshake. This keeps redirection and failure isolation simple at the
+cost of one handshake per command.
 
 ## Trigger programs (`action = filter`)
 
@@ -243,8 +244,10 @@ Invalid response from broker trigger '/path/to/program':
 is not a valid response.
 ```
 
-An unknown action produces `Invalid action '<value>'.`. A non-zero exit status
-or timeout produces `Broker error executing '/path/to/program'`.
+An unknown action produces `Invalid action '<value>'.`. A syntactically valid
+response is honoured even when the program exits non-zero (matching the
+reference); a timeout or unexecutable program produces
+`Broker error executing '/path/to/program'`.
 
 Programs run without a shell, with the broker directory as their working
 directory, a bounded environment (`PATH`, `HOME`, `LC_ALL`, `P4BROKER_*` and
