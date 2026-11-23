@@ -889,12 +889,15 @@ run_action "delete own pending change allowed" allowed plain change -d @CHANGELI
 run_action "delete super shelf denied" denied plain shelve -d -c "$CHANGE_SUPER"
 
 echo "parity-authz: counters, keys, and admin restrictions"
-run_compare "counter read as plain" 0 plain counter -f "$COUNTER"
-run_action "counter set as plain" allowed plain counter "$COUNTER" 41
-run_compare "counter read after set" 0 plain counter -f "$COUNTER"
-run_action "key set as plain" allowed plain key "$KEY" keyvalue
-run_compare "key read as plain" 0 plain key "$KEY"
-run_action "key delete as plain" allowed plain key -d "$KEY"
+run_compare "counter read as plain" 0 plain counter "$COUNTER"
+run_action "counter set as plain denied" denied plain counter "$COUNTER" 41
+run_action "counter set as super" allowed super counter "$COUNTER" 41
+run_compare "counter read as super" 0 super counter -f "$COUNTER"
+run_action "key set as plain denied" denied plain key "$KEY" keyvalue
+run_action "key set as super" allowed super key "$KEY" keyvalue
+run_compare "key read as super" 0 super key "$KEY"
+run_action "key delete as plain denied" denied plain key -d "$KEY"
+run_action "key delete as super" allowed super key -d "$KEY"
 run_compare "verify as super" 0 super verify '//depot/public/public.txt'
 run_action "verify as plain denied" denied plain verify '//depot/public/public.txt'
 run_action "dbstat as plain denied" denied plain dbstat -a

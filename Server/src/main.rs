@@ -7,7 +7,7 @@ use forcecraft::protocol::{decode, encode, Message};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -584,6 +584,8 @@ struct State {
     #[serde(default)]
     have_rev: HashMap<String, u32>, // depot path -> synced revision
     users: HashMap<String, String>, // user name -> email
+    #[serde(default)]
+    provisioned_users: HashSet<String>, // created via `p4 user -i` or env super
     counters: HashMap<String, String>,
     passwords: HashMap<String, String>, // user name -> hashed password
     #[serde(default)]
@@ -965,7 +967,7 @@ fn main() -> std::io::Result<()> {
         }
         let security = {
             let st = state.lock().unwrap();
-            st.config.get("security").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
+            configured_security(&st)
         };
         if security >= 1 {
             let st = state.lock().unwrap();
@@ -1072,6 +1074,7 @@ fn default_state() -> State {
         have: HashMap::new(),
         have_rev: HashMap::new(),
         users: HashMap::new(),
+        provisioned_users: HashSet::new(),
         counters,
         passwords: HashMap::new(),
         labels: HashMap::new(),
@@ -1452,7 +1455,7 @@ fn handle_client<S: ClientIo + Send>(
         // Security levels 2+ require a successful ticket challenge.
         let security: u32 = {
             let st = state.lock().unwrap();
-            st.config.get("security").and_then(|v| v.parse().ok()).unwrap_or(0)
+            configured_security(&st)
         };
         let fname = msg.func().unwrap_or("").to_string();
         if !fname.is_empty()
@@ -1504,11 +1507,20 @@ fn handle_client<S: ClientIo + Send>(
             "user-passwd" | "dm-Passwd"
         ) && {
             let st = state.lock().unwrap();
+            let setting = st
+                .config
+                .get("dm.user.setinitialpasswd")
+                .map(|value| value.trim().to_ascii_lowercase());
             let enabled = !matches!(
-                st.config.get("dm.user.setinitialpasswd").map(|v| v.as_str()),
-                Some("0") | Some("false")
+                setting.as_deref(),
+                Some("0") | Some("false") | Some("no") | Some("off")
             );
-            enabled && st.passwords.get(&user).is_none()
+            let env_super = std::env::var("FORCECRAFT_SUPERUSER")
+                .map(|value| value == user)
+                .unwrap_or(false);
+            enabled
+                && st.passwords.get(&user).is_none()
+                && (st.provisioned_users.contains(&user) || env_super)
         };
         if security >= 1 && !auth_ok && !exempt && !initial_password {
             if auth_failed || challenge_sent {
@@ -1617,7 +1629,7 @@ fn handle_client<S: ClientIo + Send>(
             "protocol" => {
                 let sec: u32 = {
                     let st = state.lock().unwrap();
-                    st.config.get("security").and_then(|v| v.parse().ok()).unwrap_or(0)
+                    configured_security(&st)
                 };
                 send_protocol_reply(&mut stream, &msg, sec)?;
             }
@@ -1886,6 +1898,7 @@ fn handle_client<S: ClientIo + Send>(
                     } else {
                         let mut st = state.lock().unwrap();
                         let time = unix_now();
+                        st.provisioned_users.insert(name.clone());
                         st.user_specs.insert(
                             name.clone(),
                             UserRecord {
@@ -1926,8 +1939,25 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-counter" => {
                 let args = msg.args();
-                let name = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let value = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned());
+                let force = args.iter().any(|a| *a == b"-f".as_slice());
+                if force {
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        is_admin_user(&st, &user)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
+                let positional: Vec<String> = args
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .filter(|a| !a.starts_with('-'))
+                    .collect();
+                let name = positional.first().cloned().unwrap_or_default();
+                let value = positional.get(1).cloned();
                 send_counter(&mut stream, state, &user, &name, value.as_deref())?;
             }
 
@@ -1945,15 +1975,19 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let prefix = pattern.trim_end_matches('*');
-                let files = { state.lock().unwrap().files.clone() };
+                let st = state.lock().unwrap();
                 let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-                for depot in files.keys() {
+                for depot in st.files.keys() {
+                    if !has_list_access(&st, &user, depot) {
+                        continue;
+                    }
                     if let Some(rest) = depot.strip_prefix(prefix) {
                         if let Some(pos) = rest.find('/') {
                             dirs.insert(format!("{}{}", prefix, &rest[..pos]));
                         }
                     }
                 }
+                drop(st);
                 for d in dirs {
                     send_message_line(&mut stream, "285219025", "%dirName%", &[("dirName", &d)])?;
                 }
@@ -2059,6 +2093,15 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateLabelSpec" => {
+                let allowed = {
+                    let st = state.lock().unwrap();
+                    has_level_somewhere(&st, &user, 3)
+                };
+                if !allowed {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Label").unwrap_or_else(|| "newlabel".to_string());
@@ -2233,6 +2276,15 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateBranchSpec" => {
+                let allowed = {
+                    let st = state.lock().unwrap();
+                    has_level_somewhere(&st, &user, 3)
+                };
+                if !allowed {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Branch").unwrap_or_else(|| "newbranch".to_string());
@@ -2327,6 +2379,15 @@ fn handle_client<S: ClientIo + Send>(
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        has_level_somewhere(&st, &user, 3)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
                     let mut st = state.lock().unwrap();
                     let existed = st.jobs.remove(&name).is_some();
@@ -2357,6 +2418,15 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateJobSpec" => {
+                let allowed = {
+                    let st = state.lock().unwrap();
+                    has_level_somewhere(&st, &user, 3)
+                };
+                if !allowed {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Job").unwrap_or_else(|| "new".to_string());
@@ -2465,6 +2535,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-protect" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if msg.args().iter().any(|a| *a == b"-i".as_slice()) {
                     if !require_super(&mut stream, state, &user)? {
                         continue;
@@ -3000,6 +3073,9 @@ fn handle_client<S: ClientIo + Send>(
                 if keep {
                     let mut st = state.lock().unwrap();
                     for (depot, rec) in &list {
+                        if !has_read_access(&st, &user, depot) {
+                            continue;
+                        }
                         let hk = have_key(&client, depot);
                         if let Some(local) = VIEW_CTX.with(|v| v.borrow().depot_to_local(depot)) {
                             st.have.insert(hk.clone(), local);
@@ -3024,12 +3100,20 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let mut up_to_date = true;
+                let mut denied_any = false;
                 for (depot, rec) in list {
                     let readable = {
                         let st = state.lock().unwrap();
-                        has_list_access(&st, &user, &depot)
+                        has_read_access(&st, &user, &depot)
                     };
                     if !readable {
+                        denied_any = true;
+                        send_message_line(
+                            &mut stream,
+                            "554768753",
+                            "[%argc% - no|No] permission for operation on file(s).",
+                            &[("argc", &depot)],
+                        )?;
                         continue;
                     }
                     let Some(local) = VIEW_CTX.with(|v| v.borrow().depot_to_local(&depot)) else {
@@ -3101,7 +3185,7 @@ fn handle_client<S: ClientIo + Send>(
                     drop(st);
                     sync_pending += 1;
                 }
-                if up_to_date && !quiet && !preview {
+                if up_to_date && !denied_any && !quiet && !preview {
                     let argc = patterns.first().cloned().unwrap_or_default();
                     send_message_line(
                         &mut stream,
@@ -4576,10 +4660,22 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let label_exists = {
+                let (label_exists, label_owned) = {
                     let st = state.lock().unwrap();
-                    st.label_specs.contains_key(&label) || st.labels.contains_key(&label)
+                    (
+                        st.label_specs.contains_key(&label) || st.labels.contains_key(&label),
+                        st.label_specs
+                            .get(&label)
+                            .map(|l| l.owner == user)
+                            .unwrap_or(false)
+                            || is_super_user(&st, &user),
+                    )
                 };
+                if label_exists && !label_owned {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 if !label_exists {
                     send_message_line(
                         &mut stream,
@@ -4669,10 +4765,22 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     i += 1;
                 }
-                let label_exists = {
+                let (label_exists, label_owned) = {
                     let st = state.lock().unwrap();
-                    st.label_specs.contains_key(&label) || st.labels.contains_key(&label)
+                    (
+                        st.label_specs.contains_key(&label) || st.labels.contains_key(&label),
+                        st.label_specs
+                            .get(&label)
+                            .map(|l| l.owner == user)
+                            .unwrap_or(false)
+                            || is_super_user(&st, &user),
+                    )
                 };
+                if label_exists && !label_owned {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 if !label_exists {
                     send_message_line(
                         &mut stream,
@@ -5766,7 +5874,7 @@ fn handle_client<S: ClientIo + Send>(
                 if delete || positional.len() >= 2 {
                     let allowed = {
                         let st = state.lock().unwrap();
-                        has_level_somewhere(&st, &user, 2)
+                        is_admin_user(&st, &user)
                     };
                     if !allowed {
                         deny_permission(&mut stream)?;
@@ -6246,7 +6354,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-dbstat" => {
-                if !require_admin(&mut stream, state, &user)? {
+                if !require_super(&mut stream, state, &user)? {
                     continue;
                 }
                 let args: Vec<String> = msg
@@ -8714,6 +8822,13 @@ fn send_files(
             let mut revs = revs;
             revs.sort();
             for (depot,rev) in revs {
+                let visible = {
+                    let st = state.lock().unwrap();
+                    has_list_access(&st, user, &depot)
+                };
+                if !visible {
+                    continue;
+                }
                 let Some(rec) = files.get(&depot) else { continue };
                 let Some(rv) = rec.revisions.iter().find(|r| r.rev == rev) else { continue };
                 let depot_rev = format!("#{}", rv.rev);
@@ -9835,6 +9950,27 @@ fn who_matches(st: &State, isgroup: &str, who: &str, user: &str) -> bool {
     false
 }
 
+/// Parse the `security` configurable conservatively: a malformed value is
+/// reported and treated as level 0 instead of silently disabling auth.
+fn configured_security(st: &State) -> u32 {
+    let Some(raw) = st.config.get("security") else {
+        return 0;
+    };
+    match raw.trim().parse::<u32>() {
+        Ok(level) => level.min(6),
+        Err(_) => {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "forcecraft: warning: invalid security value '{raw}'; treating it as 0"
+                );
+            }
+            0
+        }
+    }
+}
+
 /// Ordering of protect permission levels. `review` implies read; rights
 /// (`=read`, `=write`, ...) are not levels and are ignored here.
 fn permission_rank(mode: &str) -> Option<u8> {
@@ -10413,8 +10549,8 @@ fn send_counter(
                 )?;
                 return send_release(stream);
             }
-            // The reference requires review access to change a counter.
-            if !has_level_somewhere(&st, user, 2) {
+            // The reference requires admin access to change a counter.
+            if !is_admin_user(&st, user) {
                 drop(st);
                 deny_permission(stream)?;
                 return send_release(stream);

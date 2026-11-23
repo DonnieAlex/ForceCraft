@@ -188,10 +188,12 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   not consulted for authentication. Use TLS anyway: the ticket and challenge
   still travel on the wire.
 - Authentication is enforced at `security` level 1 and above (level 0 trusts
-  client-supplied user names). A user with no password may set an initial one
-  without a ticket so a fresh server can bootstrap; set
-  `dm.user.setinitialpasswd=0` to disable that, and set passwords **before**
-  raising `security`. The server warns about passwordless accounts on a
+  client-supplied user names). Only users created with `p4 user -i` (or the
+  configured `FORCECRAFT_SUPERUSER`) may set an initial password without a
+  ticket; unknown names cannot self-provision. Set
+  `dm.user.setinitialpasswd=0` to disable the bootstrap entirely, and set
+  passwords **before** raising `security`. An invalid `security` value is
+  reported and treated as level 0. The server warns about passwordless accounts on a
   non-loopback start. A server with no passwords is unreachable except through
   `FORCECRAFT_SUPERUSER` once initial password setting is disabled.
 - `admin` access covers metadata administration but is not `super`: changing
@@ -205,7 +207,10 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   read access is required for file content. Host fields accept IP addresses,
   comma-separated lists, CIDR notation (IPv4 and IPv6), and `proxy-` prefixes.
   Group owners are not group members, `=branch` denials are honoured, and an
-  empty protections table grants nothing.
+  empty protections table grants nothing. Content transfer (`sync`, `update`,
+  `print`) always requires read access; list access only reveals metadata.
+  Changing counters or keys requires admin access, and the protections table
+  itself is super-only.
 - Administrative commands (`protect`, `triggers`, `configure`, depot/stream/
   server/repo specs, groups, `admin`, keys/properties, archive/restore) require
   super access.
