@@ -28,6 +28,20 @@ jobs:
       - id: check
         run: echo "version=0.1.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
 
+  # End-to-end parity smoke test. CI images do not ship the official p4 client,
+  # so this runs every case through the server and fcc with --fcc-only. The
+  # comparison against p4 runs locally or anywhere P4BIN is available.
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Parity smoke (fcc only)
+        run: scripts/parity.sh --fcc-only
+
   # Rocky 9 -> Rocky 8 -> Ubuntu 26.04 -> Ubuntu 24.04.
   linux:
     needs: gate

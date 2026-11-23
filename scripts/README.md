@@ -1,0 +1,131 @@
+# Parity harness
+
+`scripts/parity.sh` checks that the ForceCraft server behaves the same for the
+official `p4` client and for `fcc`. It starts one disposable server, registers
+one user/client/workspace, runs the same commands through both clients, and
+fails on any difference in stdout, stderr, or exit status.
+
+This is a verification tool: it does not build fixtures into the server and it
+does not change Rust sources.
+
+## Quick start
+
+```sh
+scripts/parity.sh                 # compare p4 and fcc
+scripts/parity.sh --fcc-only      # smoke-test server + fcc without p4
+scripts/parity.sh --keep          # keep the sandbox and logs for inspection
+scripts/parity.sh --timeout 30    # per-command timeout in seconds
+```
+
+The defaults assume the release binaries are in `target/release`. If either is
+missing, the script runs `cargo build --release` from the repository root. It
+also adds `$HOME/.cargo/bin` to `PATH`. Existing binaries are used as-is, so
+rebuild (`cargo build --release`) after changing Rust sources before trusting a
+local parity run.
+
+The official client defaults to
+`p4`. Point it
+elsewhere with `P4BIN`:
+
+```sh
+P4BIN=/opt/perforce/bin/p4 scripts/parity.sh
+```
+
+## Options and environment
+
+| Option / variable | Meaning |
+|---|---|
+| `--fcc-only` | Smoke test: run every case through `fcc`, check exit status and key output, and never invoke `p4`. |
+| `--keep` | Leave the temporary sandbox (server log, captures) on disk. |
+| `--timeout SECONDS` | Per-command timeout; default `20` (also `PARITY_TIMEOUT`). |
+| `P4BIN` | Path to the official `p4` client. |
+| `FCC` | Path to the `fcc` binary. |
+| `SERVER_BIN` | Path to the `forcecraft` server binary. |
+| `PARITY_TMPDIR` | Parent directory for the sandbox; default `/tmp`. |
+
+If `p4` is missing and `--fcc-only` was not passed, the script explains how to
+fix it and exits with status 2 rather than silently skipping the comparison.
+
+## What it runs
+
+After registering a user spec and a client spec rooted at the sandbox
+workspace, the script creates two files and submits them with `fcc`, then runs
+each of these through both clients and compares the results:
+
+- `info`, `depots`, `clients`, `users`, `groups`, `dirs`, `files`, `fstat`
+- `changes`, `opened`, `have`, `where`, `sizes`, `counters`
+- `labels`, `branches`, `streams`, `servers`, `repos`
+- `protects`, `typemap -o`, `configure show`
+- spec prints: `client`, `label`, `branch`, `stream`, `job`, `depot`, `user`,
+  `group`
+- negative cases: a missing changelist, a missing stream, and a missing file
+- `print`, `filelog`, `describe`, `annotate`, `sync`
+- an edit, `opened`, a modified-file `diff`, `diff -u`, and `revert`
+
+`revert` is stateful, so the harness gives each client the same starting
+condition: it captures `p4 revert`, re-opens the file, then captures
+`fcc revert`.
+
+## Safety and isolation
+
+- A fresh server is started on a dynamically chosen free loopback port. Ports
+  1666, 1667, 1910, 1950, and 1961 are avoided, and startup is retried if a
+  race loses the port.
+- The server root, workspace, home, ticket file, and logs live in a unique
+  `mktemp` sandbox under `/tmp`.
+- A `trap` always stops the server the script started. It never uses
+  `pkill`/`killall` and never touches processes it did not start, so it is safe
+  to run beside other test daemons.
+- The server and both clients run in an empty environment (`env -i`) with
+  explicit `P4PORT`, `P4USER`, `P4CLIENT`, `P4TICKETS`, `P4ENVIRO`, and
+  `P4CONFIG`, so inherited user or daemon configuration cannot change the
+  result.
+- Every client invocation has a timeout; a hung command is a failure, not a
+  silent wait.
+
+## Normalization rules
+
+Only genuinely environment-dependent text is rewritten. Each capture is
+normalized before comparison:
+
+| Pattern | Replacement |
+|---|---|
+| Word `p4` or `fcc` in messages | `CLIENT` |
+| Hostname (short, FQDN, `uname -n`) | `<HOST>` |
+| Sandbox, workspace, server root, home, temp, ticket, enviro paths | `<SANDBOX>`, `<WORKSPACE>`, `<SERVERROOT>`, `<HOME>`, `<TMPDIR>`, `<TICKETS>`, `<ENVIRO>` |
+| `Peer address`, `Client address`, `Server address` values | `<ADDRESS>` |
+| Server/client port in addresses and `P4PORT=` | `<PORT>` |
+| `YYYY/MM/DD` and `YYYY-MM-DD` | `<DATE>` |
+| Clock times, including fractional seconds and server uptime | `<TIME>` |
+| Time-zone suffix on the server date | `<TZ>` |
+
+Nothing else is normalized. In particular, the harness keeps and compares:
+
+- stdout and stderr **separately** (stream placement is behavior)
+- exit status
+- wording, punctuation, and capitalization
+- counts and numeric fields
+- spacing and trailing blank lines
+- fields such as `sizes` units or `filelog`/`describe` prefixes
+
+## Known-divergence policy
+
+There is no allowlist. A divergence fails the run even if it is understood.
+
+- Fix divergences in the client or server sources; do not relax the harness.
+- Add a normalization rule only when the text is genuinely environment
+  dependent (like a port or a timestamp), keep it as narrow as possible, and
+  document it in the table above.
+- Never normalize a whole message, drop a field, merge stdout and stderr, or
+  discard an exit status to make a case pass.
+- If a known divergence is temporarily acceptable, keep it visible: track it in
+  an issue and either leave the parity run red or restrict CI to `--fcc-only`,
+  which runs the server and `fcc` without comparing against `p4`. Do not hide
+  it inside normalization.
+
+## CI
+
+`.github/workflows/build.yaml` has a `parity` job on `ubuntu-24.04` with an
+explicit timeout. It runs `cargo test --workspace`, then
+`scripts/parity.sh --fcc-only`, because the packaging images do not include the
+official `p4` client. The existing packaging and release jobs are unchanged.
