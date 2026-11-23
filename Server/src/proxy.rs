@@ -920,7 +920,7 @@ impl ProxyState {
                 let _ = file.flush();
             }
         }
-        if !self.config.quiet && self.config.debug_enabled() {
+        if self.config.debug_enabled() {
             crate::safe_eprintln!("forcecraft-p4p: {message}");
         }
     }
@@ -1202,9 +1202,7 @@ fn prepare_case_mode(state: &ProxyState, database_root: &Path) -> io::Result<()>
                 state.config.case_mode,
                 state.cache.root().display()
             );
-            if !state.config.quiet {
-                crate::safe_eprintln!("forcecraft-p4p: warning: {warning}");
-            }
+            crate::safe_eprintln!("forcecraft-p4p: warning: {warning}");
             state.log(&warning);
         }
     }
