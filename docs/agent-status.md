@@ -53,6 +53,11 @@ the server. The only known functional limitation left from the original
 
 ### Remaining limitation: official `p4` password mangling
 
+> **Update (2026-11-23):** this limitation is resolved. The SEED-CFB lead below was
+> disproved by gdb watchpoints; the real algorithm is a 16-round Feistel keyed by
+> `MD5(seed + user)`, implemented in `Client/src/mangle.rs` with evidence in
+> `Client/MANGLE.md`. The original investigation log is kept for history.
+
 **Symptom.** `fcc` sends the password string as typed. The official `p4` client
 sends a mangled value. The server stores exactly what it receives, so:
 
@@ -458,7 +463,13 @@ the latest commit; the sections above describe the earlier baseline.
 - Broker parity work (triggers, service-user/checkauth/ticket-file).
 - Client stdout/stderr routing and spec trailing blank line (known divergences
   reported by the parity harness).
-- Independent review of the mangling implementation.
+- Independent review of the mangling implementation (completed; see the review
+  fixes in the client prompt handling).
+- Additional completed items in this pass: command aliases (`changelist`,
+  `rec`), `verify`/`update` mappings, client-spec and change-spec ownership,
+  label/branch ownership, counter/key access levels, `integrate -b`, replication
+  endpoints exempted from the ticket gate while still secret-gated, first-use
+  access checks before any depot content exists, and streamlog indentation.
 
 ### Rotation protocol
 
