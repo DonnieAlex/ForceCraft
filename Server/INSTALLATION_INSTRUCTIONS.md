@@ -1,12 +1,41 @@
 # ForceCraft Installation & First-Run Guide
 
-This guide takes a clean Linux host to a ForceCraft server that is:
+This guide takes a clean server host to a ForceCraft server that is:
 
-- running under systemd with a dedicated service account,
+- running under systemd (Linux) or as a native Windows service,
 - protected by TLS,
 - administered by an explicit super user,
 - populated with real users/groups and an access-control table,
 - ready to sit behind a TCP/SNI reverse proxy for Internet access.
+
+## Automated installation
+
+The repository ships installers for both service managers. They create the
+service account (Linux), directories, environment file, and autostart service.
+Both support a dry-run mode that changes nothing.
+
+Linux (from a checkout; a release tarball puts the script at the archive root):
+
+```sh
+sudo scripts/install-server-linux.sh --bind 0.0.0.0 --superuser admin
+# or:
+scripts/install-server-linux.sh --dry-run --bind 0.0.0.0
+```
+
+Windows (extract the release zip, then use an elevated PowerShell):
+
+```powershell
+.\install-server-windows.ps1 -WhatIf
+.\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
+```
+
+The Linux installer writes `/etc/systemd/system/forcecraft.service`; the
+Windows installer creates a native service named `ForceCraft`. Both default to
+binding `127.0.0.1` so a TCP/SNI reverse proxy can be the only public listener.
+Use `0.0.0.0` only when the server is intentionally exposed.
+
+The manual steps below remain the reference for every option and for hosts
+where you prefer to install the unit/service by hand.
 
 > **Important:** the `p4` protocol is a custom binary TCP protocol, **not HTTP**.
 > A normal HTTP virtual-host reverse proxy will not work. Use a **Layer-4 TCP**
@@ -20,6 +49,7 @@ This guide takes a clean Linux host to a ForceCraft server that is:
 | Component | Notes |
 |---|---|
 | Linux | x86_64. CI covers Rocky 8/9 and Ubuntu 24.04/26.04. |
+| Windows | Windows 10/Server 2016 or newer, PowerShell 5.1, x86_64. |
 | Rust toolchain | Only when building from source (`cargo`, `rustc`). |
 | Official `p4` client | Needed on the admin workstation for every administrative command. |
 | OpenSSL | To create certificates or inspect them. |
@@ -234,6 +264,50 @@ forcecraft: listening on 127.0.0.1:1666 (root /var/lib/forcecraft, TLS)
 or, in proxy-terminates-TLS mode, without `, TLS`.
 
 ---
+
+### 5a. Windows native service
+
+On Windows, extract the release zip to a directory such as
+`C:\ForceCraft`, open an elevated PowerShell, and run the installer from the
+repository or the extracted package:
+
+```powershell
+.\install-server-windows.ps1 -WhatIf                 # inspect actions only
+.\install-server-windows.ps1 -Bind 0.0.0.0 `
+    -SuperUser admin -OpenFirewall
+```
+
+Defaults:
+
+- binary: `C:\Program Files\ForceCraft\forcecraft.exe`
+- state: `C:\ProgramData\ForceCraft\data`
+- config/environment: `C:\ProgramData\ForceCraft\config`
+- service: `ForceCraft`, automatic start, restart on failure
+- account: `NT AUTHORITY\LocalSystem`
+
+The service runs the binary with `--service`, which uses the Windows service
+dispatcher. The installer stores `FORCECRAFT_*` values in the service's
+environment registry and also writes `forcecraft.env` for reference. Use
+`-Force` to rebuild the environment file after changing options.
+
+For a dedicated account, pass `-Account 'DOMAIN\svc-forcecraft'`; the account
+needs the *Log on as a service* right and you will be prompted for its password.
+The installer restricts the state and config directories to the service
+account and Administrators.
+
+Operate it with `Get-Service ForceCraft`, `Restart-Service ForceCraft`, and
+`Stop-Service ForceCraft`. Remove it with:
+
+```powershell
+.\install-server-windows.ps1 -Uninstall
+# also delete state and config:
+.\install-server-windows.ps1 -Uninstall -Purge
+```
+
+A native Windows service has no console attached to it. For startup
+diagnostics, run `forcecraft.exe` with the same environment from an elevated
+console; use your normal Windows log collector or a wrapper if you need durable
+service logs.
 
 ## 6. First super user
 

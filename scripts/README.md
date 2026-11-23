@@ -1,3 +1,17 @@
+# Scripts
+
+## Server installers
+
+- `install-server-linux.sh` installs the server, service account, directories,
+  environment file, and systemd unit. Run `--help` for options and `--dry-run`
+  to preview without changing the host.
+- `install-server-windows.ps1` performs the equivalent Windows installation and
+  creates a native `ForceCraft` service. Run it from an elevated PowerShell;
+  use `-WhatIf` to preview. `install-server-windows.cmd` is a double-click /
+  elevated-prompt wrapper.
+
+Only one server process should own a given state directory.
+
 # Parity harness
 
 `scripts/parity.sh` checks that the ForceCraft server behaves the same for the

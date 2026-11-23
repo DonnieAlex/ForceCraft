@@ -939,6 +939,95 @@ fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfi
 }
 
 fn main() -> std::io::Result<()> {
+    #[cfg(windows)]
+    if std::env::args().any(|argument| argument == "--service") {
+        return windows_service_mode::run().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+        });
+    }
+    run_server()
+}
+
+#[cfg(windows)]
+mod windows_service_mode {
+    use super::run_server;
+    use std::ffi::OsString;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_service::define_windows_service;
+    use windows_service::service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+        ServiceType,
+    };
+    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+
+    define_windows_service!(ffi_service_main, service_main);
+
+    fn service_name() -> String {
+        std::env::var("FORCECRAFT_SERVICE_NAME").unwrap_or_else(|_| "ForceCraft".to_string())
+    }
+
+    pub fn run() -> windows_service::Result<()> {
+        let name = service_name();
+        windows_service::service_dispatcher::start(name.as_str(), ffi_service_main)
+    }
+
+    fn status(state: ServiceState, exit_code: u32) -> ServiceStatus {
+        ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: state,
+            controls_accepted: ServiceControlAccept::STOP,
+            exit_code: ServiceExitCode::Win32(exit_code),
+            checkpoint: 0,
+            wait_hint: Duration::default(),
+            process_id: None,
+        }
+    }
+
+    fn service_main(_arguments: Vec<OsString>) {
+        let _ = run_service();
+    }
+
+    fn run_service() -> windows_service::Result<()> {
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let handler = move |event| -> ServiceControlHandlerResult {
+            match event {
+                ServiceControl::Stop => {
+                    let _ = stop_tx.send(());
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                _ => ServiceControlHandlerResult::NotImplemented,
+            }
+        };
+        let name = service_name();
+        let status_handle = service_control_handler::register(name.as_str(), handler)?;
+        status_handle.set_service_status(status(ServiceState::Running, 0))?;
+
+        let server = std::thread::spawn(|| {
+            if let Err(error) = run_server() {
+                eprintln!("forcecraft: server stopped: {error}");
+            }
+        });
+
+        loop {
+            match stop_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if server.is_finished() {
+                        status_handle.set_service_status(status(ServiceState::Stopped, 1))?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        status_handle.set_service_status(status(ServiceState::StopPending, 0))?;
+        status_handle.set_service_status(status(ServiceState::Stopped, 0))?;
+        Ok(())
+    }
+}
+
+fn run_server() -> std::io::Result<()> {
     let port = std::env::var("FORCECRAFT_PORT").unwrap_or_else(|_| "1666".to_string());
     let root = std::env::var("FORCECRAFT_ROOT").unwrap_or_else(|_| "/tmp/forcecraft-root".to_string());
 

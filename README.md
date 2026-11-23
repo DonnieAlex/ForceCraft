@@ -42,8 +42,9 @@ Documentation:
 - [Server README](Server/README.md) — protocol, features, TLS, replication.
 - [Server proxy](Server/SERVER_PROXY.md) — `forcecraft-p4p` cache, TLS, monitoring.
 - [Server broker](Server/SERVER_BROKER.md) — `forcecraft-broker` policies, filters, redirection.
-- [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — production setup,
-  first super user, users, protections, reverse proxy.
+- [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — automated
+  Linux/Windows service installers, production setup, first super user, users,
+  protections, reverse proxy.
 - [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
 - [PARITY.md](PARITY.md) — measured server/client parity against official Helix Core.
 - [PLAN.md](Server/PLAN.md) — parity roadmap.

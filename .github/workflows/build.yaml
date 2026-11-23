@@ -37,6 +37,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Validate Linux installer syntax
+        run: bash -n scripts/install-server-linux.sh
       - name: Test workspace
         run: cargo test --workspace --exclude forcecraft-gui
       - name: Parity smoke (fcc only)
@@ -106,7 +108,8 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/forcecraft target/release/forcecraft-p4p target/release/forcecraft-broker target/release/fcc dist/
-          tar -czf forcecraft-${{ matrix.name }}.tar.gz -C dist forcecraft forcecraft-p4p forcecraft-broker fcc
+          cp scripts/install-server-linux.sh dist/
+          tar -czf forcecraft-${{ matrix.name }}.tar.gz -C dist forcecraft forcecraft-p4p forcecraft-broker fcc install-server-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-${{ matrix.name }}
@@ -133,7 +136,8 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/forcecraft target/release/forcecraft-p4p target/release/forcecraft-broker target/release/fcc dist/
-          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft forcecraft-p4p forcecraft-broker fcc
+          cp scripts/install-server-linux.sh dist/
+          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft forcecraft-p4p forcecraft-broker fcc install-server-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-linux-x86_64
@@ -146,13 +150,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Validate installer syntax
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'scripts/install-server-windows.ps1'), [ref]$null, [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) { throw ($errors -join "`n") }
       - name: Test
         run: cargo test
       - name: Build
         run: cargo build --release
+      - name: Installer dry run
+        shell: pwsh
+        run: |
+          .\scripts\install-server-windows.ps1 -WhatIf `
+            -Source target\release\forcecraft.exe `
+            -InstallDir "$env:TEMP\forcecraft-install" `
+            -DataDir "$env:TEMP\forcecraft-data" `
+            -ConfigDir "$env:TEMP\forcecraft-config"
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\forcecraft-p4p.exe, target\release\forcecraft-broker.exe, target\release\fcc.exe -DestinationPath forcecraft-windows-x86_64.zip
+        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\forcecraft-p4p.exe, target\release\forcecraft-broker.exe, target\release\fcc.exe, scripts\install-server-windows.ps1, scripts\install-server-windows.cmd -DestinationPath forcecraft-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-windows-x86_64
