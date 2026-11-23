@@ -9384,7 +9384,6 @@ fn who_matches(st: &State, isgroup: &str, who: &str, user: &str) -> bool {
     false
 }
 
-/// The effective protection permission for `user` on `path` (last matching rule).
 /// Ordering of protect permission levels. `review` implies read; rights
 /// (`=read`, `=write`, ...) are not levels and are ignored here.
 fn permission_rank(mode: &str) -> Option<u8> {
@@ -9976,5 +9975,58 @@ mod security_tests {
     fn random_bytes_are_not_trivially_repeated() {
         assert_ne!(random_bytes(32), random_bytes(32));
         assert_eq!(random_hex(16).len(), 32);
+    }
+
+    fn protected(table: &str) -> State {
+        let mut st = default_state();
+        st.protects = table.to_string();
+        st
+    }
+
+    #[test]
+    fn exclusion_lowers_the_level_for_earlier_lines() {
+        let st = protected(
+            "read user * * //...\nread user * * -//depot/secret.txt\n",
+        );
+        assert_eq!(protection_for(&st, "bob", "//depot/public.txt"), Some("read"));
+        assert_eq!(protection_for(&st, "bob", "//depot/secret.txt"), Some("none"));
+    }
+
+    #[test]
+    fn a_later_grant_can_restore_access_below_an_exclusion() {
+        let st = protected(
+            "read user * * //...\nread user * * -//depot/secret.txt\nread user bob * //depot/secret.txt\n",
+        );
+        assert_eq!(protection_for(&st, "bob", "//depot/secret.txt"), Some("read"));
+        assert_eq!(protection_for(&st, "carol", "//depot/secret.txt"), Some("none"));
+    }
+
+    #[test]
+    fn open_only_cannot_write_or_lock() {
+        let st = protected(
+            "list user * * -//...\nopen user bob * //depot/...\n",
+        );
+        assert!(has_open_access(&st, "bob", "//depot/a.txt"));
+        assert!(has_read_access(&st, "bob", "//depot/a.txt"));
+        assert!(!has_write_access(&st, "bob", "//depot/a.txt"));
+        assert!(!has_list_access(&st, "bob", "//other/a.txt"));
+    }
+
+    #[test]
+    fn write_right_denial_keeps_open_access() {
+        let st = protected(
+            "write user bob * //...\n=write user bob * -//depot/public.txt\n",
+        );
+        assert_eq!(protection_for(&st, "bob", "//depot/public.txt"), Some("open"));
+        assert!(has_open_access(&st, "bob", "//depot/public.txt"));
+        assert!(!has_write_access(&st, "bob", "//depot/public.txt"));
+        assert!(has_write_access(&st, "bob", "//depot/other.txt"));
+    }
+
+    #[test]
+    fn list_users_see_names_but_not_contents() {
+        let st = protected("list user bob * //...\n");
+        assert!(has_list_access(&st, "bob", "//depot/a.txt"));
+        assert!(!has_read_access(&st, "bob", "//depot/a.txt"));
     }
 }
