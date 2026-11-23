@@ -6448,7 +6448,12 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let action = last_nonflag_arg(&msg).unwrap_or_else(|| "show".to_string());
+                let action = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .find(|a| !a.starts_with('-'))
+                    .unwrap_or_else(|| "show".to_string());
                 if action == "clear" {
                     if !require_super(&mut stream, state, &user)? {
                         continue;
