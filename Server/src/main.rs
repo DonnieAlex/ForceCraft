@@ -7067,6 +7067,29 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-stream" => {
                 let args = msg.args();
+                if let Some(name) = last_nonflag_arg(&msg) {
+                    if let Some(rest) = name.strip_prefix("//") {
+                        let depot = rest.split('/').next().unwrap_or("");
+                        let (exists, kind) = {
+                            let st = state.lock().unwrap();
+                            match st.depots.get(depot) {
+                                Some(record) => (true, record.kind.clone()),
+                                None if depot == "depot" => (true, "local".to_string()),
+                                None => (false, String::new()),
+                            }
+                        };
+                        if exists && kind != "stream" {
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "Depot type for '%depot%' must be 'stream'.",
+                                &[("depot", depot)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                    }
+                }
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     let allowed = {
                         let st = state.lock().unwrap();
@@ -9189,9 +9212,9 @@ fn send_change_form(
                 None => {
                     send_message_line(
                         stream,
-                        "554768749",
-                        "[%argc% - no|No] such changelist.",
-                        &[("argc", &n.to_string())],
+                        "822220069",
+                        "Change %change% unknown.",
+                        &[("change", &n.to_string())],
                     )?;
                     return send_release(stream);
                 }
@@ -9421,7 +9444,9 @@ fn send_describe(
     }
     send_output_text(stream, "Affected files ...\n\n")?;
     let files = { state.lock().unwrap().files.clone() };
-    for depot in &rec.files {
+    let mut affected = rec.files.clone();
+    affected.sort();
+    for depot in &affected {
         let listed = {
             let st = state.lock().unwrap();
             has_list_access(&st, &user, depot)
@@ -9430,12 +9455,18 @@ fn send_describe(
             continue;
         }
         if let Some(f) = files.get(depot) {
-            let rev = format!("#{}", f.head_rev);
+            let (rev_number, action) = f
+                .revisions
+                .iter()
+                .find(|revision| revision.change == num)
+                .map(|revision| (revision.rev, revision.action.as_str()))
+                .unwrap_or((f.head_rev, f.head_action.as_str()));
+            let rev = format!("#{}", rev_number);
             send_message_line(
                 stream,
                 "318839001",
                 "%depotFile%%depotRev% %action%",
-                &[("depotFile", depot), ("depotRev", &rev), ("action", &f.head_action)],
+                &[("depotFile", depot), ("depotRev", &rev), ("action", action)],
             )?;
         }
     }
@@ -9445,10 +9476,15 @@ fn send_describe(
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect();
     let show_diff = args.iter().any(|a| a.starts_with("-d") && a != "-ds");
-    let show_summary = args.iter().any(|a| a == "-ds");
-    send_output_text(stream, "\nDifferences ...\n")?;
+    let show_summary = args.iter().any(|a| a == "-ds" || a == "-s");
+    if !show_summary {
+        send_output_text(stream, "\nDifferences ...\n")?;
+    }
     let files = { state.lock().unwrap().files.clone() };
-    for depot in &rec.files {
+    for depot in &affected {
+        if show_summary {
+            break;
+        }
         let readable = {
             let st = state.lock().unwrap();
             has_read_access(&st, &user, depot)
@@ -9480,6 +9516,9 @@ fn send_describe(
         } else if show_diff {
             send_output_text(stream, &unified_diff(&old, &new))?;
         }
+    }
+    if show_summary {
+        send_output_text(stream, "\n")?;
     }
     send_output_text(stream, "")?;
     send_release(stream)
@@ -9579,7 +9618,7 @@ fn send_print(
             return send_release(stream);
         }
         let path = patterns.first().cloned().unwrap_or_default();
-        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", &path)])?;
+        send_message_line(stream, "554768759", "%path% - no such file(s).", &[("path", &path)])?;
         return send_release(stream);
     }
     for (depot, rec, want_rev) in selected {
@@ -9593,7 +9632,7 @@ fn send_print(
             match revision {
                 Some(r) => vec![r],
                 None => {
-                    send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
+                    send_message_line(stream, "554768759", "%path% - no such file(s).", &[("path", &depot)])?;
                     continue;
                 }
             }
@@ -9740,13 +9779,73 @@ fn send_annotate(
             ("type", &rec.head_type),
         ],
     )?;
+    let mut revisions = rec.revisions.clone();
+    revisions.sort_by_key(|revision| revision.rev);
+    let mut attribution: Vec<u32> = Vec::new();
+    let mut previous: Vec<String> = Vec::new();
+    for revision in &revisions {
+        let text = String::from_utf8_lossy(&revision.content).into_owned();
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        if attribution.is_empty() {
+            attribution = vec![revision.rev; lines.len()];
+        } else {
+            let matched = lcs_line_matches(&previous, &lines);
+            let mut next = vec![revision.rev; lines.len()];
+            for (old_index, new_index) in matched {
+                next[new_index] = attribution[old_index];
+            }
+            attribution = next;
+        }
+        previous = lines;
+    }
     let content = String::from_utf8_lossy(&rec.content).into_owned();
     let mut annotated = String::new();
-    for (i, line) in content.lines().enumerate() {
-        annotated.push_str(&format!("{}: {}\n", i + 1, line));
+    for (index, line) in content.lines().enumerate() {
+        let rev = attribution.get(index).copied().unwrap_or(rec.head_rev);
+        annotated.push_str(&format!("{rev}: {line}\n"));
     }
     send_output_text(stream, &annotated)?;
     send_release(stream)
+}
+
+/// Longest-common-subsequence alignment used by `annotate` to keep the
+/// last-change revision for unchanged lines.
+fn lcs_line_matches(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
+    let n = old.len();
+    let m = new.len();
+    if n == 0 || m == 0 {
+        return Vec::new();
+    }
+    if n.saturating_mul(m) > 4_000_000 {
+        return (0..n.min(m))
+            .filter(|index| old[*index] == new[*index])
+            .map(|index| (index, index))
+            .collect();
+    }
+    let mut table = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i][j] = if old[i] == new[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
 }
 
 fn send_opened(
@@ -9781,6 +9880,7 @@ fn send_opened(
         )
     };
     opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+    let empty = opened.is_empty();
     for of in opened {
         let rev = files
             .get(&of.depot_file)
@@ -9812,6 +9912,14 @@ fn send_opened(
                 ("change", &change),
                 ("type", &ftype),
             ],
+        )?;
+    }
+    if empty {
+        send_message_line(
+            stream,
+            "554768759",
+            "File(s) not opened on this client.",
+            &[],
         )?;
     }
     send_release(stream)
@@ -10887,6 +10995,18 @@ mod security_tests {
             ),
             "8CDF2A25F59DA5045946D5581F498306"
         );
+    }
+
+    #[test]
+    fn annotate_alignment_keeps_unchanged_lines() {
+        let old = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let new = [
+            "a".to_string(),
+            "B".to_string(),
+            "c".to_string(),
+            "d".to_string(),
+        ];
+        assert_eq!(lcs_line_matches(&old, &new), vec![(0, 0), (2, 2)]);
     }
 
     #[test]

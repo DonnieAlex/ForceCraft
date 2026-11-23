@@ -675,6 +675,26 @@ fn set_perms(path: &Path, perms: &str) {
     }
 }
 
+/// Find an opening `%'` that begins a quoted literal block. A `%'` that is
+/// actually the trailing quote of a `'%key%'` substitution (preceded by the
+/// key name) is not a literal opener, and an opener must have a `'%` closer.
+fn literal_block_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(index) = text[from..].find("%'") {
+        let position = from + index;
+        let unquoted = position == 0 || {
+            let previous = bytes[position - 1];
+            !(previous.is_ascii_alphanumeric() || previous == b'_')
+        };
+        if unquoted && text[position + 2..].contains("'%") {
+            return Some(position);
+        }
+        from = position + 1;
+    }
+    None
+}
+
 /// Render a server format string: `%key%` substitutions and `[one|many]`
 /// plural groups. A group uses its single-value form when the first
 /// substitution inside it is present and non-empty, and the alternative form
@@ -684,7 +704,30 @@ fn set_perms(path: &Path, perms: &str) {
 pub fn render(fmt: &str, msg: &Message) -> String {
     let mut out = String::new();
     let mut rest = fmt;
-    while let Some(start) = rest.find('[') {
+    loop {
+        // Quoted literal blocks (`%'...'%`) may contain brackets, pipes, and
+        // percent signs that are not format syntax (for example the dbstat and
+        // grep usage text). Detect them before bracket groups so their content
+        // is emitted verbatim.
+        let literal = literal_block_start(rest);
+        let bracket = rest.find('[');
+        if let (Some(start), bracket) = (literal, bracket) {
+            if bracket.map(|b| start < b).unwrap_or(true) {
+                out.push_str(&substitute(&rest[..start], msg));
+                let after = &rest[start + 2..];
+                let Some(end) = after.find("'%") else {
+                    out.push_str(&substitute(&rest[start..], msg));
+                    return out;
+                };
+                out.push_str(&after[..end]);
+                rest = &after[end + 2..];
+                continue;
+            }
+        }
+        let Some(start) = bracket else {
+            out.push_str(&substitute(rest, msg));
+            return out;
+        };
         out.push_str(&substitute(&rest[..start], msg));
         let after = &rest[start + 1..];
         let Some(end) = after.find(']') else {
@@ -701,8 +744,6 @@ pub fn render(fmt: &str, msg: &Message) -> String {
         out.push_str(&substitute(chosen, msg));
         rest = &after[end + 1..];
     }
-    out.push_str(&substitute(rest, msg));
-    out
 }
 
 /// True when the first `%key%` in `template` is absent or empty. Templates
@@ -1057,6 +1098,23 @@ mod tests {
             render("[%fileSize% - no|No] such file(s).", &m),
             "12 - no such file(s)."
         );
+    }
+
+    #[test]
+    fn renders_quoted_literals_without_treating_them_as_format_syntax() {
+        let m = msg(&[("depot", "depot")]);
+        assert_eq!(
+            render(
+                "Usage: %'dbstat [ -h -f | -p [ -w worklevel ] ] { -a | dbtable ... }\n       dbstat -s'%",
+                &m
+            ),
+            "Usage: dbstat [ -h -f | -p [ -w worklevel ] ] { -a | dbtable ... }\n       dbstat -s"
+        );
+        assert_eq!(
+            render("Depot type for '%depot%' must be 'stream'.", &m),
+            "Depot type for 'depot' must be 'stream'."
+        );
+        assert_eq!(render("%'root'%", &msg(&[("root", "ignored")])), "root");
     }
 
     #[test]

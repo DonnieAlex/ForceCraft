@@ -45,6 +45,7 @@ Documentation:
 - [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — production setup,
   first super user, users, protections, reverse proxy.
 - [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
+- [PARITY.md](PARITY.md) — measured server/client parity against official Helix Core.
 - [PLAN.md](Server/PLAN.md) — parity roadmap.
 - [docs/agent-status.md](docs/agent-status.md) — current client work, the
   remaining password-mangling investigation, and hand-off notes.
