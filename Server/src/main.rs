@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -682,24 +683,29 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Fresh cryptographic randomness from the OS, with a time/pid fallback.
 fn random_bytes(len: usize) -> Vec<u8> {
-    use std::io::Read;
-    if let Ok(mut file) = File::open("/dev/urandom") {
-        let mut buf = vec![0u8; len];
-        if file.read_exact(&mut buf).is_ok() {
-            return buf;
-        }
+    let mut buf = vec![0u8; len];
+    if getrandom::getrandom(&mut buf).is_ok() {
+        return buf;
     }
+    // Defensive fallback only; getrandom uses the OS RNG on Linux and Windows.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
     let mut seed = Vec::new();
-    seed.extend_from_slice(&unix_now().to_le_bytes());
+    seed.extend_from_slice(&nanos.to_le_bytes());
     seed.extend_from_slice(&std::process::id().to_le_bytes());
+    seed.extend_from_slice(&counter.to_le_bytes());
     let mut out = Vec::new();
-    let mut counter = 0u64;
+    let mut block = 0u64;
     while out.len() < len {
         let mut h = Sha256::new();
         h.update(&seed);
-        h.update(counter.to_le_bytes());
+        h.update(block.to_le_bytes());
         out.extend_from_slice(&h.finalize());
-        counter += 1;
+        block += 1;
     }
     out.truncate(len);
     out

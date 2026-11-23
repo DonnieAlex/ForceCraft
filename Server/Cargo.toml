@@ -18,3 +18,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 regex = "1.13.2"
 sha2 = "0.11.1"
+# OS random source for tickets, challenges, and password salts.
+getrandom = "0.2"
