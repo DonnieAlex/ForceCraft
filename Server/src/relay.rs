@@ -197,6 +197,25 @@ pub struct FrameStream {
 /// expanding without bound.
 pub const MAX_DECOMPRESSED_BUFFER: usize = 64 * 1024 * 1024;
 
+/// Feed compressed input in small slices so a single expansion bomb cannot
+/// allocate far beyond the bound before it is rejected.
+fn feed_bounded(
+    inflater: &mut RawInflate,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    for chunk in data.chunks(4096) {
+        inflater.feed(chunk, out)?;
+        if out.len() > MAX_DECOMPRESSED_BUFFER {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compressed stream expands beyond the permitted buffer",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl FrameStream {
     pub fn new(conn: Connection) -> Self {
         Self {
@@ -243,13 +262,7 @@ impl FrameStream {
         let mut inflater = RawInflate::new();
         if !self.buffer.is_empty() {
             let pending = std::mem::take(&mut self.buffer);
-            inflater.feed(&pending, &mut self.decoded)?;
-            if self.decoded.len() > MAX_DECOMPRESSED_BUFFER {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "compressed stream expands beyond the permitted buffer",
-                ));
-            }
+            feed_bounded(&mut inflater, &pending, &mut self.decoded)?;
         }
         self.inflater = Some(inflater);
         Ok(())
@@ -315,13 +328,7 @@ impl FrameStream {
                 }
                 Ok(n) => {
                     if let Some(inflater) = &mut self.inflater {
-                        inflater.feed(&chunk[..n], &mut self.decoded)?;
-                        if self.decoded.len() > MAX_DECOMPRESSED_BUFFER {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "compressed stream expands beyond the permitted buffer",
-                            ));
-                        }
+                        feed_bounded(inflater, &chunk[..n], &mut self.decoded)?;
                     } else {
                         self.buffer.extend_from_slice(&chunk[..n]);
                     }
