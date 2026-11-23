@@ -5704,6 +5704,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-pull" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Ok(master) = std::env::var("FORCECRAFT_MASTER") {
                     if !master.is_empty() && !msg.args().iter().any(|a| *a == b"-l".as_slice()) {
                         match pull_remote_state(&master) {
@@ -5732,6 +5735,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-push" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 if let Ok(edge) = std::env::var("FORCECRAFT_EDGE") {
                     if !edge.is_empty() {
                         match push_remote_state(&edge, state) {
