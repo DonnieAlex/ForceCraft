@@ -76,7 +76,7 @@ submit [-d text] [-c change], changes, describe
 where, have, dirs, status, sizes, filelog, annotate, grep
 diff, diff2, lock, unlock, integrate, copy, merge, resolve
 shelve, unshelve, resubmit, reshelve, reopen, switch
-populate, prune, undo, clean, flush
+populate, prune, undo, clean, reconcile, flush
 ```
 
 Server inventory and administration:
@@ -113,6 +113,38 @@ EOF
 When a spec command sends `-i`, the client reads all of stdin before opening
 the connection and supplies it when the server asks.
 
+## Workspace scan: status, reconcile, clean
+
+`status`, `reconcile`, and `clean` scan the client root and compare it with the
+files the server says the workspace has:
+
+```sh
+fcc status              # preview edits, deletes, and adds
+fcc reconcile           # open the necessary files for edit/delete/add
+fcc clean -n            # preview deletion of untracked files
+fcc clean               # delete untracked files
+```
+
+The scan skips hidden entries (`.git`, `.p4config`, and similar) and symbolic
+links. `fcc status` and `fcc clean -n` are read-only; `reconcile` and `clean`
+change the workspace.
+
+## Configuration files
+
+`P4CONFIG` names a per-directory settings file (default `.p4config`). `fcc`
+searches from the working directory upward and reads the first match.
+`P4ENVIRO` names one machine-wide settings file; on Unix, `~/.p4enviro` is read
+when it exists. Both use `NAME=value` lines; for example:
+
+```ini
+P4PORT=ssl:p4.example.com:1666
+P4USER=alice
+P4CLIENT=alice-ws
+```
+
+Precedence is command line, then environment, then `P4CONFIG`, then
+`P4ENVIRO`, then built-in defaults.
+
 ## TLS and trust
 
 TLS uses trust-on-first-use, like the reference client. The server certificate
@@ -140,6 +172,13 @@ not be used against a real server.
 
 TLS 1.2 and 1.3 are offered; the ForceCraft server currently negotiates TLS
 1.2 for `p4` client compatibility.
+
+IPv4, hostnames, and bracketed IPv6 literals are accepted:
+
+```sh
+fcc -p '[2001:db8::10]:1666' info
+fcc -p 'ssl:[2001:db8::10]:1666' trust -y
+```
 
 ## Tickets
 
@@ -169,21 +208,22 @@ handshake.
 Server-supplied paths are checked before writing: relative paths and paths with
 `..` components are refused.
 
-## Limitations (current)
+## Limits and caveats
 
 - **Password encoding.** `fcc` sends the password exactly as typed; the
   official `p4` client sends a mangled form. Passwords are therefore portable
   between `fcc` clients but not interchangeable with passwords set by the
   official client on the same account. Use one client to manage passwords until
-  this is implemented.
-- **Reconcile.** `status`, `reconcile`, and `clean` are not implemented; the
-  client reports this instead of pretending the workspace was scanned.
-- **Diff quality.** `diff` prints a simple line-by-line diff against the local
-  file; it is not a full Myers diff. `diff2` is computed by the server.
-- **Address parsing.** `host:port` and `ssl:host:port` are supported; bracketed
-  IPv6 literals are not yet parsed.
-- **Client environment files.** `P4CONFIG`, `P4ENVIRO`, and per-directory
-  configuration discovery are not implemented.
+  the mangling algorithm is implemented. This is the remaining known functional
+  gap; see [`docs/agent-status.md`](../docs/agent-status.md) for the current
+  reverse-engineering notes.
+- **Diff direction.** `fcc diff` compares the depot revision (old) with the
+  workspace file (new), matching the server's `--- depot` / `+++ workspace`
+  header. A large file falls back to a linear diff rather than allocating an
+  unbounded LCS table.
+- **Reconcile scan.** Hidden files and symbolic links are skipped; there is no
+  `.p4ignore` pattern support yet, so build artifacts under visible directories
+  are reported as untracked.
 - Replication commands (`pull`, `push`, `fetch`) assume the server side has
   been configured with `FORCECRAFT_REPL_SECRET` and peer addresses.
 

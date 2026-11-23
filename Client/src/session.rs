@@ -18,6 +18,8 @@ pub struct Config {
     pub password: Option<String>,
     pub input_spec: Option<String>,
     pub verbose: bool,
+    pub tickets: PathBuf,
+    pub trust: PathBuf,
 }
 
 pub struct Outcome {
@@ -30,6 +32,7 @@ struct Download {
     path: String,
     perms: String,
     data: Vec<u8>,
+    diff_flags: Option<String>,
 }
 
 pub struct Session<'a> {
@@ -40,12 +43,13 @@ pub struct Session<'a> {
     downloads: HashMap<String, Download>,
     error: bool,
     received: u64,
+    tracked: Vec<String>,
 }
 
 impl<'a> Session<'a> {
     pub fn open(cfg: &'a Config) -> Result<Self, String> {
         let pinned = if cfg.addr.tls {
-            TrustStore::load().get(&cfg.addr.key())
+            TrustStore::load_from(&cfg.trust).get(&cfg.addr.key())
         } else {
             None
         };
@@ -56,7 +60,7 @@ impl<'a> Session<'a> {
         let mut link = net::connect(&cfg.addr, policy)?;
         net::greet(&mut link.conn, &cfg.addr, &cfg.user, &cfg.client, &cfg.cwd)?;
 
-        let tickets = TicketStore::load();
+        let tickets = TicketStore::load_from(&cfg.tickets);
         let ticket = tickets.get(&cfg.addr.key(), &cfg.user);
         Ok(Self {
             cfg,
@@ -66,6 +70,7 @@ impl<'a> Session<'a> {
             downloads: HashMap::new(),
             error: false,
             received: 0,
+            tracked: Vec::new(),
         })
     }
 
@@ -145,13 +150,9 @@ impl<'a> Session<'a> {
                 "client-OpenDiff" => self.open_diff(&msg),
                 "client-WriteDiff" => self.write_diff(&msg),
                 "client-CloseDiff" => self.close_diff(&msg),
-                "client-ReconcileAdd" | "client-ReconcileEdit" | "client-ReconcileFlush" => {
-                    // Not yet implemented: tell the server there is nothing to report.
-                    self.send_simple("release2")?;
-                    self.error = true;
-                    eprintln!("fcc: reconcile/status is not implemented yet");
-                    return Ok(());
-                }
+                "client-ReconcileEdit" => self.answer_reconcile_edit(&msg)?,
+                "client-ReconcileAdd" => self.answer_reconcile_add(&msg)?,
+                "client-ReconcileFlush" => {}
                 other if other.starts_with("dm-") => {
                     // Follow-ups we do not need to answer.
                     if self.cfg.verbose {
@@ -242,14 +243,14 @@ impl<'a> Session<'a> {
         let data = msg.get_str("data").unwrap_or("").to_string();
         let action = msg.get_str("data2").unwrap_or("");
         if action == "logout" {
-            let mut store = TicketStore::load();
+            let mut store = TicketStore::load_from(&self.cfg.tickets);
             store.remove(&self.cfg.addr.key(), &self.cfg.user);
             self.ticket = None;
             return;
         }
         if !data.is_empty() {
             self.ticket = Some(data.clone());
-            let mut store = TicketStore::load();
+            let mut store = TicketStore::load_from(&self.cfg.tickets);
             store.set(&self.cfg.addr.key(), &self.cfg.user, &data);
         }
     }
@@ -307,6 +308,7 @@ impl<'a> Session<'a> {
                 path,
                 perms,
                 data: Vec::new(),
+                diff_flags: None,
             },
         );
     }
@@ -393,6 +395,7 @@ impl<'a> Session<'a> {
                 .put("workRec", msg.get_str("workRec").unwrap_or(""))
                 .put("sendFileSize", "")
                 .put("ignore", "")
+                .put("diffFlags", msg.get_str("diffFlags").unwrap_or(""))
                 .put("confirm", confirm.as_str())
                 .put("func", confirm.as_str());
         }
@@ -497,6 +500,7 @@ impl<'a> Session<'a> {
                 path,
                 perms: "ro".to_string(),
                 data: Vec::new(),
+                diff_flags: Some(msg.get_str("diffFlags").unwrap_or("").to_string()),
             },
         );
     }
@@ -514,8 +518,62 @@ impl<'a> Session<'a> {
             let local = fs::read(&dl.path).unwrap_or_default();
             let server_text = String::from_utf8_lossy(&dl.data);
             let local_text = String::from_utf8_lossy(&local);
-            print!("{}", minimal_diff(&local_text, &server_text));
+            let unified = dl.diff_flags.as_deref() == Some("u");
+            // The server's header names the depot revision first and the
+            // workspace file second, so the depot revision is the old side.
+            print!("{}", diff_text(&server_text, &local_text, unified));
         }
+    }
+
+    fn answer_reconcile_edit(&mut self, msg: &Message) -> Result<(), String> {
+        let path = msg.get_str("path").unwrap_or("").to_string();
+        let digest = msg.get_str("digest").unwrap_or("").to_string();
+        self.tracked.push(path.clone());
+        let status = match fs::read(&path) {
+            Ok(data) if md5_hex(&data) == digest => "same",
+            Ok(_) => "modified",
+            Err(_) => "missing",
+        };
+        let mut reply = Message::new();
+        reply
+            .put("path", path.as_str())
+            .put("digest", digest.as_str())
+            .put("status", status)
+            .put("type", msg.get_str("type").unwrap_or("000"))
+            .put("handle", msg.get_str("handle").unwrap_or("reconcile"))
+            .put("index", msg.get_str("index").unwrap_or("0"))
+            .put("count", msg.get_str("count").unwrap_or("0"))
+            .put("func2", msg.get_str("func2").unwrap_or(""))
+            .put("confirm", msg.get_str("confirm").unwrap_or("server-ReconcileFile"))
+            .put("func", "server-ReconcileFile");
+        self.send(&reply)
+    }
+
+    fn answer_reconcile_add(&mut self, msg: &Message) -> Result<(), String> {
+        let dir = msg
+            .get_str("dir")
+            .filter(|d| !d.is_empty())
+            .unwrap_or(&self.cfg.cwd)
+            .to_string();
+        let mut files = Vec::new();
+        collect_files(Path::new(&dir), &mut files, 10_000);
+        let tracked: std::collections::HashSet<String> = self.tracked.iter().cloned().collect();
+        let skip_tickets = self.cfg.tickets.to_string_lossy().into_owned();
+        let skip_trust = self.cfg.trust.to_string_lossy().into_owned();
+        files.retain(|f| !tracked.contains(f) && *f != skip_tickets && *f != skip_trust);
+        files.sort();
+
+        let mut reply = Message::new();
+        for (i, file) in files.iter().enumerate() {
+            reply.put(format!("file{i}"), file.as_str());
+        }
+        reply
+            .put("dir", dir.as_str())
+            .put("handle", msg.get_str("handle").unwrap_or("reconcile"))
+            .put("func2", msg.get_str("func2").unwrap_or(""))
+            .put("confirm", msg.get_str("confirm").unwrap_or("server-ReconcileAdds"))
+            .put("func", "server-ReconcileAdds");
+        self.send(&reply)
     }
 }
 
@@ -634,33 +692,258 @@ fn substitute(template: &str, msg: &Message) -> String {
     out
 }
 
-/// A small line diff good enough for `fcc diff`; not a full Myers diff.
-fn minimal_diff(local: &str, server: &str) -> String {    if local == server {
+/// Recursively collect regular files under `dir`, skipping hidden entries and
+/// symbolic links. Used by `status`, `reconcile`, and `clean`.
+fn collect_files(dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= limit {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_files(&path, out, limit);
+        } else if meta.is_file() {
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Edit<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+/// Longest-common-subsequence line diff. Files larger than the table limit fall
+/// back to a line-by-line comparison rather than allocating unbounded memory.
+fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Edit<'a>> {
+    let n = a.len();
+    let m = b.len();
+    let mut out = Vec::with_capacity(n + m);
+    if n.saturating_mul(m) > 4_000_000 {
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if a[i] == b[j] {
+                out.push(Edit::Equal(a[i]));
+                i += 1;
+                j += 1;
+            } else {
+                out.push(Edit::Delete(a[i]));
+                out.push(Edit::Insert(b[j]));
+                i += 1;
+                j += 1;
+            }
+        }
+        out.extend(a[i..].iter().map(|l| Edit::Delete(l)));
+        out.extend(b[j..].iter().map(|l| Edit::Insert(l)));
+        return out;
+    }
+
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(Edit::Equal(a[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(Edit::Delete(a[i]));
+            i += 1;
+        } else {
+            out.push(Edit::Insert(b[j]));
+            j += 1;
+        }
+    }
+    out.extend(a[i..].iter().map(|l| Edit::Delete(l)));
+    out.extend(b[j..].iter().map(|l| Edit::Insert(l)));
+    out
+}
+
+/// Render a p4-style diff. `a` is the depot revision (old), `b` the local file.
+fn diff_text(local: &str, server: &str, unified: bool) -> String {
+    if local == server {
         return String::new();
     }
     let a: Vec<&str> = local.lines().collect();
     let b: Vec<&str> = server.lines().collect();
+    let script = edit_script(&a, &b);
+    if unified {
+        unified_hunks(&script)
+    } else {
+        normal_hunks(&script)
+    }
+}
+
+fn normal_hunks(script: &[Edit<'_>]) -> String {
     let mut out = String::new();
     let mut i = 0usize;
-    let mut j = 0usize;
-    while i < a.len() && j < b.len() {
-        if a[i] == b[j] {
+    // 1-based line numbers of the next old/new line.
+    let (mut old_line, mut new_line) = (1usize, 1usize);
+    while i < script.len() {
+        match script[i] {
+            Edit::Equal(_) => {
+                old_line += 1;
+                new_line += 1;
+                i += 1;
+            }
+            _ => {
+                let hunk_start = i;
+                let mut deletes = Vec::new();
+                let mut inserts = Vec::new();
+                while i < script.len() {
+                    match script[i] {
+                        Edit::Equal(_) => break,
+                        Edit::Delete(line) => deletes.push(line),
+                        Edit::Insert(line) => inserts.push(line),
+                    }
+                    i += 1;
+                }
+                let old_start = old_line;
+                let new_start = new_line;
+                let old_count = deletes.len();
+                let new_count = inserts.len();
+                if old_count > 0 && new_count > 0 {
+                    out.push_str(&format!(
+                        "{}c{}",
+                        line_range(old_start, old_count),
+                        line_range(new_start, new_count)
+                    ));
+                } else if old_count > 0 {
+                    out.push_str(&format!(
+                        "{}d{}",
+                        line_range(old_start, old_count),
+                        new_start.saturating_sub(1)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{}a{}",
+                        old_start.saturating_sub(1),
+                        line_range(new_start, new_count)
+                    ));
+                }
+                out.push('\n');
+                for line in &deletes {
+                    out.push_str(&format!("< {line}\n"));
+                }
+                if old_count > 0 && new_count > 0 {
+                    out.push_str("---\n");
+                }
+                for line in &inserts {
+                    out.push_str(&format!("> {line}\n"));
+                }
+                old_line += old_count;
+                new_line += new_count;
+                let _ = hunk_start;
+            }
+        }
+    }
+    out
+}
+
+fn line_range(start: usize, count: usize) -> String {
+    if count == 1 {
+        start.to_string()
+    } else {
+        format!("{start},{count}")
+    }
+}
+
+fn unified_hunks(script: &[Edit<'_>]) -> String {
+    let tags: Vec<(char, &str)> = script
+        .iter()
+        .map(|e| match e {
+            Edit::Equal(l) => (' ', *l),
+            Edit::Delete(l) => ('-', *l),
+            Edit::Insert(l) => ('+', *l),
+        })
+        .collect();
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < tags.len() {
+        if tags[i].0 == ' ' {
             i += 1;
-            j += 1;
             continue;
         }
-        out.push_str(&format!("-{}\n", a[i]));
-        out.push_str(&format!("+{}\n", b[j]));
-        i += 1;
-        j += 1;
+        let start = i.saturating_sub(3);
+        let mut end = i;
+        let mut j = i;
+        while j < tags.len() {
+            if tags[j].0 != ' ' {
+                end = j + 1;
+                j += 1;
+                continue;
+            }
+            // Include up to three context lines, then stop at the next change.
+            let mut k = j;
+            while k < tags.len() && tags[k].0 == ' ' && k - j < 3 {
+                k += 1;
+            }
+            if k < tags.len() && tags[k].0 != ' ' {
+                j = k;
+                end = k;
+                continue;
+            }
+            break;
+        }
+        let end = (end + 3).min(tags.len());
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                i = end;
+                continue;
+            }
+        }
+        ranges.push((start, end));
+        i = end;
     }
-    while i < a.len() {
-        out.push_str(&format!("-{}\n", a[i]));
-        i += 1;
-    }
-    while j < b.len() {
-        out.push_str(&format!("+{}\n", b[j]));
-        j += 1;
+
+    let mut out = String::new();
+    for (start, end) in ranges {
+        let old_before = tags[..start].iter().filter(|(t, _)| *t != '+').count();
+        let new_before = tags[..start].iter().filter(|(t, _)| *t != '-').count();
+        let old_count = tags[start..end].iter().filter(|(t, _)| *t != '+').count();
+        let new_count = tags[start..end].iter().filter(|(t, _)| *t != '-').count();
+        let old_start = if old_count == 0 { old_before } else { old_before + 1 };
+        let new_start = if new_count == 0 { new_before } else { new_before + 1 };
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_start, old_count, new_start, new_count
+        ));
+        for (tag, line) in &tags[start..end] {
+            out.push(*tag);
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     out
 }
@@ -709,6 +992,30 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, ticket_response("TICKET", "other"));
         assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn normal_diff_marks_changes() {
+        let out = diff_text("a\nB\nc\n", "a\nb\nc\n", false);
+        assert!(out.contains("2c2"), "{out}");
+        assert!(out.contains("< B"), "{out}");
+        assert!(out.contains("> b"), "{out}");
+    }
+
+    #[test]
+    fn unified_diff_includes_a_hunk() {
+        let out = diff_text("a\nB\nc\n", "a\nb\nc\n", true);
+        assert!(out.starts_with("@@ -1,3 +1,3 @@"), "{out}");
+        assert!(out.contains("-B"), "{out}");
+        assert!(out.contains("+b"), "{out}");
+    }
+
+    #[test]
+    fn diff_handles_insertions_and_deletions() {
+        let insert = diff_text("a\nc\n", "a\nb\nc\n", false);
+        assert!(insert.contains("1a2"), "{insert}");
+        let delete = diff_text("a\nb\nc\n", "a\nc\n", false);
+        assert!(delete.contains("2d1"), "{delete}");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
@@ -37,9 +37,23 @@ impl ServerAddr {
             (false, s)
         };
 
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((h, p)) if !h.is_empty() && !p.is_empty() => (h, p),
-            _ => return Err(format!("invalid server address '{s}' (expected host:port)")),
+        let (host, port) = if let Some(rest) = rest.strip_prefix('[') {
+            let Some((host, tail)) = rest.split_once(']') else {
+                return Err(format!(
+                    "invalid server address '{s}' (missing ']' in IPv6 host)"
+                ));
+            };
+            let Some(port) = tail.strip_prefix(':') else {
+                return Err(format!(
+                    "invalid server address '{s}' (expected [ipv6]:port)"
+                ));
+            };
+            (host, port)
+        } else {
+            match rest.rsplit_once(':') {
+                Some((h, p)) if !h.is_empty() && !p.is_empty() && !h.contains(':') => (h, p),
+                _ => return Err(format!("invalid server address '{s}' (expected host:port)")),
+            }
         };
         let port: u16 = port
             .parse()
@@ -53,7 +67,11 @@ impl ServerAddr {
 
     /// Stable key used in trust and ticket files.
     pub fn key(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 }
 
@@ -100,8 +118,8 @@ pub struct TrustStore {
 }
 
 impl TrustStore {
-    pub fn load() -> Self {
-        let path = trust_path();
+    pub fn load_from(path: &Path) -> Self {
+        let path = path.to_path_buf();
         let mut entries = Vec::new();
         if let Ok(text) = fs::read_to_string(&path) {
             for line in text.lines() {
@@ -167,8 +185,8 @@ pub struct TicketStore {
 }
 
 impl TicketStore {
-    pub fn load() -> Self {
-        let path = tickets_path();
+    pub fn load_from(path: &Path) -> Self {
+        let path = path.to_path_buf();
         let mut entries = Vec::new();
         if let Ok(text) = fs::read_to_string(&path) {
             for line in text.lines() {
@@ -446,6 +464,30 @@ pub fn greet(conn: &mut Conn, addr: &ServerAddr, user: &str, client: &str, cwd: 
         ));
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipv4_and_ipv6() {
+        let a = ServerAddr::parse("ssl:example.com:1666").unwrap();
+        assert_eq!((a.host.as_str(), a.port, a.tls), ("example.com", 1666, true));
+        assert_eq!(a.key(), "example.com:1666");
+
+        let b = ServerAddr::parse("[::1]:1666").unwrap();
+        assert_eq!((b.host.as_str(), b.port, b.tls), ("::1", 1666, false));
+        assert_eq!(b.key(), "[::1]:1666");
+
+        let c = ServerAddr::parse("ssl:[2001:db8::1]:1666").unwrap();
+        assert!(c.tls);
+        assert_eq!(c.host, "2001:db8::1");
+        assert_eq!(c.key(), "[2001:db8::1]:1666");
+
+        assert!(ServerAddr::parse("2001:db8::1").is_err());
+        assert!(ServerAddr::parse("[::1]1666").is_err());
+    }
 }
 
 pub fn hostname() -> String {

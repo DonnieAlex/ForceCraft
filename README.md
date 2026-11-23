@@ -11,8 +11,10 @@ Both are members of one Cargo workspace:
 
 ```sh
 cargo build --release
-# target/release/forcecraft   server
-# target/release/fcc          client
+# target/release/forcecraft          server
+# target/release/forcecraft-p4p      caching proxy
+# target/release/forcecraft-broker   command broker
+# target/release/fcc                 client
 ```
 
 Run the server:
@@ -32,10 +34,14 @@ target/release/fcc -p localhost:1666 -u alice -c myws submit -d "first change"
 Documentation:
 
 - [Server README](Server/README.md) — protocol, features, TLS, replication.
+- [Server proxy](Server/SERVER_PROXY.md) — `forcecraft-p4p` cache, TLS, monitoring.
+- [Server broker](Server/SERVER_BROKER.md) — `forcecraft-broker` policies, filters, redirection.
 - [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — production setup,
   first super user, users, protections, reverse proxy.
 - [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
 - [PLAN.md](Server/PLAN.md) — parity roadmap.
+- [docs/agent-status.md](docs/agent-status.md) — current client work, the
+  remaining password-mangling investigation, and hand-off notes.
 
 ## Clean-room
 

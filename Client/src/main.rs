@@ -4,6 +4,7 @@
 //! supports plain TCP and TLS with trust-on-first-use, and covers the common
 //! workspace and administration commands implemented by the ForceCraft server.
 
+mod config;
 mod net;
 mod protocol;
 mod session;
@@ -11,6 +12,7 @@ mod session;
 use net::{ServerAddr, TrustStore};
 use session::{Config, Session};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -38,8 +40,48 @@ fn real_main() -> Result<u8, String> {
         println!("fcc {VERSION}");
         return Ok(0);
     }
+    let cwd = match &opts.cwd {
+        Some(c) => c.clone(),
+        None => std::env::current_dir()
+            .map_err(|e| format!("current directory: {e}"))?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let settings = config::load_settings(Path::new(&cwd));
+
+    // Precedence: command line, environment, P4CONFIG/P4ENVIRO, defaults.
+    let lookup = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| settings.get(name).cloned().filter(|v| !v.is_empty()))
+    };
+    let port = if opts.port_cli {
+        opts.port.clone()
+    } else {
+        lookup("P4PORT").unwrap_or_else(|| "localhost:1666".to_string())
+    };
+    let user = opts
+        .user
+        .clone()
+        .or_else(|| lookup("P4USER"))
+        .unwrap_or_else(default_user);
+    let client = opts
+        .client
+        .clone()
+        .or_else(|| lookup("P4CLIENT"))
+        .unwrap_or_else(|| net::hostname());
+    let password = opts.password.clone().or_else(|| lookup("P4PASSWD"));
+    let tickets = lookup("P4TICKETS")
+        .or_else(|| lookup("FORCECRAFT_TICKETS"))
+        .map(PathBuf::from)
+        .unwrap_or_else(net::tickets_path);
+    let trust = lookup("FORCECRAFT_TRUST")
+        .map(PathBuf::from)
+        .unwrap_or_else(net::trust_path);
+
     if command.as_deref() == Some("trust") {
-        return cmd_trust(&opts, &cmd_args);
+        return cmd_trust(&port, &trust, &cmd_args);
     }
 
     let Some(command) = command else {
@@ -52,31 +94,7 @@ fn real_main() -> Result<u8, String> {
         ));
     };
 
-    let addr = ServerAddr::parse(&opts.port)?;
-    let cwd = match &opts.cwd {
-        Some(c) => c.clone(),
-        None => std::env::current_dir()
-            .map_err(|e| format!("current directory: {e}"))?
-            .to_string_lossy()
-            .into_owned(),
-    };
-    let user = opts
-        .user
-        .clone()
-        .or_else(|| std::env::var("P4USER").ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(default_user);
-    let client = opts
-        .client
-        .clone()
-        .or_else(|| std::env::var("P4CLIENT").ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| net::hostname());
-    let password = opts
-        .password
-        .clone()
-        .or_else(|| std::env::var("P4PASSWD").ok())
-        .filter(|s| !s.is_empty());
+    let addr = ServerAddr::parse(&port)?;
 
     let needs_spec = is_spec_command(&command) && cmd_args.iter().any(|a| a == "-i");
     let input_spec = if needs_spec {
@@ -99,6 +117,8 @@ fn real_main() -> Result<u8, String> {
         password,
         input_spec,
         verbose: opts.verbose,
+        tickets,
+        trust,
     };
 
     let outcome = Session::open(&cfg)?.run(func, &cmd_args)?;
@@ -114,6 +134,7 @@ fn real_main() -> Result<u8, String> {
 #[derive(Default)]
 struct Options {
     port: String,
+    port_cli: bool,
     user: Option<String>,
     client: Option<String>,
     cwd: Option<String>,
@@ -138,6 +159,7 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
         match arg.as_str() {
             "-p" | "--port" => {
                 opts.port = take_value(argv, &mut i, arg)?;
+                opts.port_cli = true;
             }
             "-u" | "--user" => {
                 opts.user = Some(take_value(argv, &mut i, arg)?);
@@ -188,9 +210,9 @@ fn default_user() -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
-fn cmd_trust(opts: &Options, args: &[String]) -> Result<u8, String> {
-    let addr = ServerAddr::parse(&opts.port)?;
-    let store = TrustStore::load();
+fn cmd_trust(port: &str, trust: &Path, args: &[String]) -> Result<u8, String> {
+    let addr = ServerAddr::parse(port)?;
+    let store = TrustStore::load_from(trust);
 
     if args.iter().any(|a| a == "-l" || a == "--list") {
         for (key, fp) in store.entries() {
@@ -436,7 +458,11 @@ fn print_help(topic: Option<&str>) {
     println!("  admin, key, keys, property, counter, counters, dbstat, monitor");
     println!();
     println!("environment: P4PORT, P4USER, P4CLIENT, P4PASSWD, P4TICKETS,");
-    println!("             FORCECRAFT_TRUST (pin store)");
+    println!("             FORCECRAFT_TRUST (pin store), P4CONFIG, P4ENVIRO");
+    println!();
+    println!("P4CONFIG selects a per-directory settings file (default .p4config),");
+    println!("searched from the working directory upward. P4ENVIRO names a stored");
+    println!("settings file. Explicit options and environment variables override both.");
 }
 
 pub fn now_secs() -> u64 {

@@ -1,0 +1,215 @@
+# Agent status
+
+## Client-work
+
+### Scope and state
+
+Repository: `DonnieAlex/ForceCraft`, branch `master`.
+Base commit before this work: `383267a` (“Split into Server and Client workspace;
+add clean-room fcc CLI”).
+
+The `fcc` client now covers the deployment and workspace scenarios exercised by
+the server. The only known functional limitation left from the original
+`Client/README.md` list is **official `p4` password mangling**.
+
+### Completed in this pass
+
+- **IPv6 addresses.** `ServerAddr::parse` accepts bracketed literals:
+  - `[::1]:1666`
+  - `ssl:[2001:db8::10]:1666`
+  - ticket/trust keys use `[addr]:port` so they are unambiguous.
+  - Plain unbracketed IPv6 with a port is rejected with a clear error.
+- **P4CONFIG / P4ENVIRO.**
+  - `Client/src/config.rs` reads `P4ENVIRO` (or `~/.p4enviro` on Unix) and then
+    the nearest `P4CONFIG` file (default `.p4config`) walking upward from cwd.
+  - Precedence: CLI option, environment, `P4CONFIG`, `P4ENVIRO`, built-in
+    defaults.
+  - Supports `P4PORT`, `P4USER`, `P4CLIENT`, `P4PASSWD`, `P4TICKETS`, and
+    `FORCECRAFT_TRUST` (quote stripping and comments supported).
+- **`status` / `reconcile` / `clean`.**
+  - Handles `client-ReconcileEdit`: hashes each local file against the server
+    digest and replies `server-ReconcileFile` with
+    `same` / `modified` / `missing`.
+  - Handles `client-ReconcileAdd`: recursively scans the client root, skips
+    hidden names and symlinks, excludes tracked paths, and replies with
+    `file0..fileN` in `server-ReconcileAdds`.
+  - Ignores `client-ReconcileFlush`; the server then releases normally.
+  - Verified: preview and real `status`, `reconcile`, `clean -n`, and `clean`.
+- **Diff.**
+  - Replaced the naive line-by-line diff with an LCS edit script.
+  - Normal p4-style output (`2c2`, `< old`, `---`, `> new`).
+  - Unified output (`@@ -l,c +l,c @@`) when the server sets `diffFlags=u`
+    (`fcc diff -u`).
+  - Direction matches the server header: depot revision is old, workspace file
+    is new.
+  - Large inputs (>4M LCS cells) fall back to a linear comparison.
+  - The client now echoes `diffFlags` back in `server-DiffFile`, which is what
+    makes the server choose its unified path.
+- **Output robustness.** On Unix `fcc` restores the default `SIGPIPE`
+  disposition so `fcc ... | head` exits quietly instead of panicking.
+- **Tests.** 11 client unit tests: framing, checksum, frame cap, substitution
+  rendering, ticket response determinism, MD5, IPv6 parsing, config parsing,
+  normal/unified diffs, insertion/deletion diffs. Server tests remain at 4.
+
+### Remaining limitation: official `p4` password mangling
+
+**Symptom.** `fcc` sends the password string as typed. The official `p4` client
+sends a mangled value. The server stores exactly what it receives, so:
+
+- passwords set by `fcc` are not accepted by official `p4`;
+- passwords set by official `p4` are not accepted by `fcc`;
+- tickets and `security=2` challenge flows still work for `fcc`.
+
+**Clean-room rule.** This investigation used black-box wire observation and gdb
+on the official client only to identify the algorithm. Do not copy vendor code.
+Any implementation must be written from the derived behavior.
+
+**Confirmed behavior (oracle = official p4 + ForceCraft, inspecting
+`state.json`).**
+
+- The mangled value is a multiple of 16 bytes, hex-encoded.
+- The function is applied **independently per 16-byte block**, with zero padding
+  of the final block:
+  - `mangle("0123456789abcdef")` =
+    `6DADA28F0DB3EF995197FCA5534D8410`
+  - `mangle("0123456789abcdefg")` =
+    `6DADA28F0DB3EF995197FCA5534D8410` `8FC2B332D3EF5AB1335C38C9691D8F42`
+  - `mangle("g")` = `8FC2B332D3EF5AB1335C38C9691D8F42`
+- A one-byte change in a 16-byte block changes the whole 16-byte output, so the
+  block function is not a simple XOR/stream cipher on the raw password.
+- Known samples for user `testuser`:
+  - `a` → `4CC2866265AEB84A73E5ABBF5F780B51`
+  - `secret123` → `C9CB88AD27F6EFDAF2F46CC9E9A201D0`
+  - `abcdefgh` → `4A1842957AA6BEF1253469B9BEA36C55`
+  - `Passw0rd!` → `245B91C07A256431BC8E592DE25390F0`
+  - `1234567890123456` → `047C4C7C4E105FF2B2B7C2AFD4E6A46C`
+  - `0123456789abcdef` → `6DADA28F0DB3EF995197FCA5534D8410`
+  - `0123456789abcdeX` → `95D8DE36979A11B25696138C41B0AE3D`
+
+**gdb observations on `p4`.**
+
+- The binary is `ET_EXEC`, stripped, linked against system OpenSSL but with
+  static OpenSSL internals for digest/cipher lookups.
+- During `p4 passwd`, the client computes an MD5 whose 64-byte block is exactly:
+
+  ```text
+  "A1B2C3D4E5F60718293A4B5C6D7E8F90" + username + 0x80 + zeros + length 0x140
+  ```
+
+  That is `MD5(mangle_string_ascii + username)`. For `testuser` this is
+  `3b7ec748f1e1560eaaf299847c3d4b9d`.
+- A hardware read watchpoint on that digest showed it being consumed by
+  OpenSSL EVP cleanup paths (not directly by the final block output).
+- A hardware read watchpoint on the string `SEED-CFB` (VA `0xa6c89f`) showed it
+  being read by OpenSSL cipher lookup from the mangle/prompt path. This is the
+  strongest current lead: the password block is likely processed with SEED
+  (probably CFB), with a key/IV derived from the mangle string and/or the MD5
+  digest above.
+- The mangle output is later copied into the RPC packet by
+  `FUN_004862d0` (field append) and `FUN_004865a0` (field enumeration); those are
+  packet builders, not the algorithm.
+- Relevant addresses seen in backtraces:
+  - `0x98e290` — MD5 block transform (`FUN_0098e290`).
+  - `0x933350` — MD5 final/padding (`FUN_00933350`).
+  - `0x7a6110` — `EVP_EncryptUpdate`-like wrapper (not called by the passwd path).
+  - `0x7a3750` — EVP cipher parameter/key-length path (`FUN_007a3750`).
+  - `0x450e80`–`0x4516e0` — large prompt/digest/cipher handling region; Ghidra
+    does not currently mark all entries as functions.
+  - `0x4862d0`, `0x4865a0` — RPC field append/enumeration.
+
+**Candidate algorithms tested offline (all failed to match both samples).**
+
+- MD5 of password, password+key, key+password, key+user+password, and variants
+  with zero-padded blocks, hex encodings, reversed input, separators, and
+  repeated hashing.
+- HMAC-MD5 with the mangle string, the MD5 digest, or username-derived keys.
+- AES-128/192/256 ECB/CBC and Blowfish/CAST/3DES with keys derived from the
+  mangle string, username, MD5(mangle+user), and related values; IVs zero, the
+  digest, the key, username padding, and mangle halves.
+- SEED-CFB/CBC/ECB with the same key/IV candidate set and input transforms
+  (raw zero-padded block, space/NUL padding, MD5 of block, MD5 of padded block,
+  key/user prefixes, XOR with the digest, reversed, etc.).
+- Output compositions such as `MD5(ciphertext)` and `ciphertext XOR digest`.
+
+**Next steps to finish the mangle (recommended order).**
+
+1. Find the low-level SEED-CFB call, not the EVP lookup:
+   - The p4 binary statically embeds OpenSSL. Identify the SEED block/CFB code
+     (SEED S-box tables) or the `EVP_CIPHER` struct whose `do_cipher` points at
+     it.
+   - Set a breakpoint at the SEED-CFB function during `p4 passwd` and dump its
+     inputs: key, IV, input buffer, length. This directly gives the missing
+     parameters.
+2. Alternatively, seed Ghidra with a function at the prompt/mangle entry
+   around `0x450e80`/`0x4510ce` (REA supports `REA_GHIDRA_SEED_FILE`) and
+   decompile the exact block loop.
+3. Once key/IV/input layout is known, implement SEED-CFB in Rust (a small,
+   auditable implementation or a vetted crate) and add a unit test with the
+   known samples above.
+4. Verify both directions with the official client:
+   - `fcc passwd` then official `p4 login` must succeed.
+   - official `p4 passwd` then `fcc login` must succeed.
+5. Until then, document the workaround: manage passwords with one client only,
+   or use tickets for `fcc` and let the official client own the password.
+
+**Useful commands for the investigation.**
+
+```sh
+# Start a test server and set a password with the official client.
+FORCECRAFT_PORT=1910 FORCECRAFT_ROOT=/tmp/fc-mangle ./target/release/forcecraft &
+P4PORT=localhost:1910 P4USER=testuser P4CLIENT=m P4TICKETS=/tmp/fc-mangle/tickets \
+  ./perforce/p4 passwd
+python3 -c "import json;print(json.load(open('/tmp/fc-mangle/state.json'))['passwords'])"
+```
+
+gdb snippets that worked:
+
+- Read-watch the mangle string in the client and set a destination watchpoint:
+
+  ```gdb
+  rwatch *(char*)0xa6c89f          # "SEED-CFB"
+  rwatch *(char*)0xa6c89f          # or scan heap copies at runtime
+  ```
+
+- Catch the RPC data field append and inspect the source StrBuf:
+
+  ```gdb
+  break *0x4862d0
+  # p3 = $rdx is {char *data; u32 len}; print *(u64*)$rdx and the bytes
+  ```
+
+- MD5 transform block dump:
+
+  ```gdb
+  break *0x98e290
+  # $rsi points at the 64-byte block
+  ```
+
+### Verification performed for this pass
+
+- `cargo test --release`: server 4 passed, client 11 passed.
+- `cargo build --release`: clean.
+- `status`, `status -n`, `reconcile`, `opened`, `revert -a`, `clean -n`,
+  `clean` against a live server.
+- `diff` normal and `diff -u` against a modified opened file.
+- `P4CONFIG` discovery from a subdirectory; environment and CLI override.
+- `P4ENVIRO` fallback.
+- IPv6 `fcc -p '[::1]:1948' info` against `FORCECRAFT_BIND=::1`.
+- TLS trust/info/add/submit/sync remain green from the previous pass.
+
+### Current worktree
+
+Changes are uncommitted until the final commit for this pass. Files touched:
+
+- `Client/src/main.rs` — config precedence, paths, trust command signature,
+  SIGPIPE, help.
+- `Client/src/config.rs` — new.
+- `Client/src/net.rs` — IPv6 parsing, load-with-path stores, tests.
+- `Client/src/session.rs` — reconcile callbacks, diff engine, diff flags,
+  ticket/trust paths, tests.
+- `Client/Cargo.toml` — `libc`.
+- `Client/README.md` — updated commands, config, IPv6, limits.
+- `docs/agent-status.md` — this file.
+
+If picking this up again, start with the SEED-CFB key/IV dump; everything else
+in the client limitation list is already implemented and tested.
