@@ -7769,7 +7769,32 @@ fn handle_client<S: ClientIo + Send>(
 
             "dm-UpdateClientSpec" => {
                 if let Some(data) = msg.get(b"data") {
-                    let spec = String::from_utf8_lossy(data).into_owned();
+                    let mut spec = String::from_utf8_lossy(data).into_owned();
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        match st.clients.get(&client) {
+                            Some(existing) => {
+                                spec_field(existing, "Owner")
+                                    .map(|owner| owner == user)
+                                    .unwrap_or(false)
+                                    || is_super_user(&st, &user)
+                            }
+                            None => true,
+                        }
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                    // Only a super user may hand a workspace to another owner.
+                    let super_user = {
+                        let st = state.lock().unwrap();
+                        is_super_user(&st, &user)
+                    };
+                    if !super_user {
+                        spec = set_spec_field(&spec, "Owner", &user);
+                    }
                     state.lock().unwrap().clients.insert(client.clone(), spec);
                 }
                 send_message_line(
