@@ -2937,7 +2937,7 @@ fn handle_client<S: ClientIo + Send>(
                     let local = local_for(&cwd, &arg);
                     let allowed = {
                         let st = state.lock().unwrap();
-                        has_write_access(&st, &user, &depot)
+                        has_open_access(&st, &user, &depot)
                     };
                     if !allowed {
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -3026,7 +3026,7 @@ fn handle_client<S: ClientIo + Send>(
                 let local = local_for(&cwd, &arg);
                 let allowed = {
                     let st = state.lock().unwrap();
-                    has_write_access(&st, &user, &depot)
+                    has_open_access(&st, &user, &depot)
                 };
                 if !allowed {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -3105,7 +3105,8 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let allowed = {
                     let st = state.lock().unwrap();
-                    has_write_access(&st, &user, &from_depot) && has_write_access(&st, &user, &to_depot)
+                    has_open_access(&st, &user, &from_depot)
+                        && has_open_access(&st, &user, &to_depot)
                 };
                 if !allowed {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -4142,7 +4143,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let allowed = {
                     let st = state.lock().unwrap();
-                    has_write_access(&st, &user, &to_depot)
+                    has_open_access(&st, &user, &to_depot)
                 };
                 if !allowed {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -4912,7 +4913,7 @@ fn handle_client<S: ClientIo + Send>(
                     };
                     let writable = {
                         let st = state.lock().unwrap();
-                        has_write_access(&st, &user, &depot)
+                        has_open_access(&st, &user, &depot)
                     };
                     if !writable {
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -9363,27 +9364,38 @@ fn who_matches(st: &State, isgroup: &str, who: &str, user: &str) -> bool {
 }
 
 /// The effective protection permission for `user` on `path` (last matching rule).
+/// Ordering of protect permission levels. `review` implies read; rights
+/// (`=read`, `=write`, ...) are not levels and are ignored here.
+fn permission_rank(mode: &str) -> Option<u8> {
+    match mode {
+        "list" => Some(1),
+        "read" | "review" => Some(2),
+        "open" => Some(3),
+        "write" => Some(4),
+        "admin" => Some(5),
+        "super" => Some(6),
+        _ => None,
+    }
+}
+
+/// Resolve `user`'s permission for `path`.
+///
+/// The reference implementation walks the table in order: a matching grant
+/// raises the user's level to the highest matching grant, while an
+/// exclusionary mapping (`-//path`) lowers it for the lines above it. A later
+/// grant below the exclusion can restore access. `=read`/`=open`/`=write`
+/// exclusions lower only the named right and leave lesser levels intact.
 fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> {
     if st.protects.trim().is_empty() {
         return Some("write");
     }
-    let mut last: Option<&str> = None;
+    let mut level: u8 = 0;
     for line in st.protects.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 5 {
             continue;
         }
-        let mut perm = parts[0];
-        let mut pat = parts[4];
-        let mut deny = false;
-        if let Some(p) = perm.strip_prefix('-') {
-            deny = true;
-            perm = p;
-        }
-        if let Some(p) = pat.strip_prefix('-') {
-            deny = true;
-            pat = p;
-        }
+        let mode = parts[0];
         let rule_host = parts[3];
         if !rule_host.is_empty() && rule_host != "*" {
             let host = CLIENT_HOST.with(|h| h.borrow().clone());
@@ -9394,18 +9406,56 @@ fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> 
         if !who_matches(st, parts[1], parts[2], user) {
             continue;
         }
-        if depot_matches(pat, path) {
-            last = Some(if deny { "none" } else { perm });
+        let raw = parts[4];
+        let (pat, exclusion) = match raw.strip_prefix('-') {
+            Some(pat) => (pat, true),
+            None => (raw, false),
+        };
+        if !depot_matches(pat, path) {
+            continue;
+        }
+        if exclusion {
+            if mode.starts_with('=') {
+                // A denied right keeps the levels below it.
+                let cap = match mode {
+                    "=read" => 1,         // list remains
+                    "=open" => 2,         // read/list remain
+                    "=write" => 3,        // open/read/list remain
+                    _ => level,           // =branch and others do not gate levels
+                };
+                level = level.min(cap);
+            } else {
+                // Excluding a level excludes every lesser level too.
+                level = 0;
+            }
+        } else if let Some(rank) = permission_rank(mode) {
+            level = level.max(rank);
         }
     }
-    last
+    Some(match level {
+        1 => "list",
+        2 => "read",
+        3 => "open",
+        4 => "write",
+        5 => "admin",
+        6 => "super",
+        _ => "none",
+    })
 }
 
-/// Whether `user` may modify `path`.
+/// Whether `user` may open a file for add/edit/delete/integrate.
+fn has_open_access(st: &State, user: &str, path: &str) -> bool {
+    matches!(
+        protection_for(st, user, path),
+        Some("open") | Some("write") | Some("admin") | Some("super")
+    )
+}
+
+/// Whether `user` may modify `path` (submit revisions).
 fn has_write_access(st: &State, user: &str, path: &str) -> bool {
     matches!(
         protection_for(st, user, path),
-        Some("write") | Some("admin") | Some("super") | Some("open")
+        Some("write") | Some("admin") | Some("super")
     )
 }
 
@@ -9465,7 +9515,12 @@ fn require_super(
 fn has_read_access(st: &State, user: &str, path: &str) -> bool {
     matches!(
         protection_for(st, user, path),
-        Some("read") | Some("write") | Some("admin") | Some("super") | Some("open") | Some("review")
+        Some("read")
+            | Some("review")
+            | Some("open")
+            | Some("write")
+            | Some("admin")
+            | Some("super")
     )
 }
 
