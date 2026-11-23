@@ -25,6 +25,10 @@ enum Job {
     Trust,
     GetClientSpec,
     SaveClientSpec,
+    Edit,
+    Revert,
+    Submit,
+    SyncAll,
 }
 
 enum UiEvent {
@@ -140,6 +144,7 @@ struct App {
     rx: Option<Receiver<UiEvent>>,
     status: String,
     spec_text: String,
+    description: String,
     ctx: egui::Context,
 }
 
@@ -165,6 +170,7 @@ impl App {
             rx: None,
             status: "Ready".to_string(),
             spec_text: String::new(),
+            description: String::new(),
             ctx,
         }
     }
@@ -249,6 +255,10 @@ impl App {
             Job::Trust => "Pinning server certificate…",
             Job::GetClientSpec => "Loading client spec…",
             Job::SaveClientSpec => "Saving client spec…",
+            Job::Edit => "Opening file for edit…",
+            Job::Revert => "Reverting file…",
+            Job::Submit => "Submitting…",
+            Job::SyncAll => "Synchronizing workspace…",
         }
         .to_string();
         if job == Job::Files {
@@ -397,9 +407,57 @@ impl eframe::App for App {
                     )
                     .clicked()
                 {
-                    if let Some(path) = target {
+                    if let Some(path) = target.clone() {
                         self.start(Job::Diff, "user-diff", vec![path]);
                     }
+                }
+                if ui
+                    .add_enabled(
+                        self.busy.is_none() && target.is_some(),
+                        egui::Button::new("Edit selected"),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = target.clone() {
+                        self.start(Job::Edit, "user-edit", vec![path]);
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        self.busy.is_none() && target.is_some(),
+                        egui::Button::new("Revert selected"),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = target.clone() {
+                        self.start(Job::Revert, "user-revert", vec![path]);
+                    }
+                }
+                self.action_button(
+                    ui,
+                    "Sync all",
+                    Job::SyncAll,
+                    "user-sync",
+                    vec!["-f".into(), "//...".into()],
+                );
+                ui.label("Changelist description");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.description)
+                        .desired_width(240.0)
+                        .hint_text("required for submit"),
+                );
+                if ui
+                    .add_enabled(
+                        self.busy.is_none() && !self.description.trim().is_empty(),
+                        egui::Button::new("Submit opened"),
+                    )
+                    .clicked()
+                {
+                    self.start(
+                        Job::Submit,
+                        "user-submit",
+                        vec!["-d".into(), self.description.trim().to_string()],
+                    );
                 }
             });
             ui.label(format!("Status: {}", self.status));
