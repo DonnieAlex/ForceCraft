@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude forcecraft-gui
       - name: Parity smoke (fcc only)
         run: scripts/parity.sh --fcc-only
       - name: Authorization parity smoke (fcc only)
@@ -47,6 +47,19 @@ jobs:
         run: scripts/daemons.sh
       - name: Integrated topology smoke
         run: scripts/topology.sh
+
+  gui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             libwayland-dev libxkbcommon-dev libx11-dev libgl1-mesa-dev libegl1-mesa-dev
+      - name: Build desktop client
+        run: cargo build -p forcecraft-gui
 
   # Rocky 9 -> Rocky 8 -> Ubuntu 26.04 -> Ubuntu 24.04.
   linux:
