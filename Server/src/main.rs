@@ -9914,8 +9914,13 @@ fn ip_in_network(
 /// p4 grants non-file commands (spec edits, labels, branches) to users with
 /// the required level on at least one file in any depot.
 fn has_level_somewhere(st: &State, user: &str, needed: u8) -> bool {
-    if st.protects.trim().is_empty() {
+    if st.protects.trim().is_empty() || is_super_user(st, user) {
         return true;
+    }
+    for root in ["//...", "//"] {
+        if rank_of(st, user, root).map_or(false, |rank| rank >= needed) {
+            return true;
+        }
     }
     let mut checked = 0usize;
     for path in st.files.keys() {
@@ -10511,6 +10516,13 @@ mod security_tests {
         let state = Arc::new(Mutex::new(st));
         assert!(!validate_ticket_response(&state, "bob", "anything"));
         assert!(!validate_ticket_response(&state, "alice", "anything"));
+    }
+
+    #[test]
+    fn level_somewhere_works_before_any_files_exist() {
+        let st = protected("open user bob * //...\n");
+        assert!(has_level_somewhere(&st, "bob", 3));
+        assert!(!has_level_somewhere(&st, "carol", 3));
     }
 
     #[test]
