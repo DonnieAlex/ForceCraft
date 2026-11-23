@@ -19,8 +19,15 @@ usual Wayland/X11 client libraries.
 
 - Connection panel: server (`host:port` or `ssl:host:port`), user, client,
   password, workspace root, insecure-TLS toggle.
-- Commands: **Info**, **Depots**, **Files** (`//...`), **Opened**, **Changes**,
-  and **Sync selected** from the depot file list.
+- Commands: **Info**, **Login**, **Logout**, **Trust server**, **Depots**,
+  **Files** (`//...`), **Opened**, **Changes**, **Sync all/selected**,
+  **Print**, **Diff**, **Edit**, **Revert**, **Revert all**, **Submit** with a
+  change description, and **Describe change**.
+- Collapsible depot file tree; selection drives print/diff/edit/sync/revert.
+- Pending change numbers parsed from `opened`, selectable for submit/describe.
+- Editable client spec (`Load`/`Save` through `-o`/`-i`).
+- Settings persisted in `~/.forcecraft_gui.conf` (0600, password never saved);
+  output pane is monospace with copy and clear.
 - Streaming output pane with error highlighting; commands run on a worker
   thread so the UI stays responsive.
 - TLS uses the same trust-on-first-use pin store as `fcc`; run
@@ -30,10 +37,11 @@ usual Wayland/X11 client libraries.
 
 ## Not yet implemented
 
-- Spec editing forms (`client`, `label`, `branch`, `stream`, …) and `-i` input.
-- Diff viewer, changelist editing, shelve/submit workflows.
-- File tree grouped by directory (flat list for now), icons, and drag/drop.
-- Trust management UI and progress bars for large transfers.
+- Spec editing for `label`, `branch`, `stream`, `depot`, and other types
+  (only the client spec has an editor).
+- Side-by-side diff viewer and syntax coloring (diff text appears in output).
+- Shelve/unshelve, resolve, and multi-file selection.
+- Progress bars and cancel for large transfers.
 
 The core already supports these protocol paths; the GUI is a thin layer and can
 grow feature by feature. P4V is used only as a black-box visual reference for
