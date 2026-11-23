@@ -639,3 +639,19 @@ derivation used `objdump`/`gdb` directly on the same binary.
   response drain, and working `-i` inetd polling.
 - Harnesses: parity 42/42 and authorization parity 65/65; both run in CI.
 - Rotating reviewers are auditing broker/proxy and auth/protections.
+
+### Rotation findings fixed (auth/protections)
+
+- `sync`/`update` now require read access (list-only users cannot download
+  content), report the reference permission message, and `sync -k` records only
+  readable paths.
+- Unknown users can no longer self-provision at `security>=1`: the initial
+  password path requires a user created with `p4 user -i` or the configured
+  super user. A locked-down server with no `FORCECRAFT_SUPERUSER` no longer
+  makes its first caller super.
+- Label/branch/job RPC handlers enforce open access and label ownership;
+  labelsync/tag respect ownership; protected files are hidden from label
+  listings and `p4 dirs`.
+- Counter/key changes and `-f` require admin; `protect -o` and `dbstat` require
+  super; invalid `security` values are reported once and treated as 0.
+- Authorization parity harness now has 70 cases (including sync denials).

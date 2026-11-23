@@ -1887,6 +1887,7 @@ fn handle_client<S: ClientIo + Send>(
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let exists = {
                         let mut st = state.lock().unwrap();
+                        st.provisioned_users.remove(&name);
                         st.user_specs.remove(&name).is_some() | st.users.remove(&name).is_some()
                     };
                     if exists {
