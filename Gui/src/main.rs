@@ -31,6 +31,8 @@ enum Job {
     SyncAll,
     Describe,
     RevertAll,
+    Clients,
+    Streams,
 }
 
 enum UiEvent {
@@ -101,16 +103,28 @@ fn file_tree_ui(
     node: &FileTree,
     selected: Option<usize>,
     clicked: &mut Option<usize>,
+    prefix: &str,
 ) {
     for (name, child) in &node.dirs {
-        egui::CollapsingHeader::new(name)
-            .default_open(true)
-            .show(ui, |ui| file_tree_ui(ui, child, selected, clicked));
+        let path = format!("{prefix}/{name}");
+        let id = ui.make_persistent_id(("fc-tree-dir", &path));
+        let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+        state
+            .show_header(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(icon_image("folder"));
+                    ui.label(name);
+                });
+            })
+            .body(|ui| file_tree_ui(ui, child, selected, clicked, &path));
     }
     for (name, index) in &node.files {
-        if ui.selectable_label(selected == Some(*index), name).clicked() {
-            *clicked = Some(*index);
-        }
+        ui.horizontal(|ui| {
+            ui.add(icon_image("file"));
+            if ui.selectable_label(selected == Some(*index), name).clicked() {
+                *clicked = Some(*index);
+            }
+        });
     }
 }
 
@@ -157,6 +171,25 @@ fn save_settings(values: &[(&str, &str)]) -> Result<(), String> {
     Ok(())
 }
 
+fn icon_uri(name: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../assets/icons")
+        .join(format!("{name}.svg"));
+    format!("file://{}", path.display())
+}
+
+fn icon_image(name: &str) -> egui::Image<'static> {
+    egui::Image::new(icon_uri(name)).fit_to_exact_size(egui::vec2(18.0, 18.0))
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::image_and_text(icon_image(icon), label),
+    )
+    .clicked()
+}
+
 fn trust_server(cfg: &Config) -> Result<String, String> {
     if !cfg.addr.tls {
         return Err("the server is not using TLS".to_string());
@@ -197,6 +230,7 @@ struct App {
 
 impl App {
     fn new(ctx: egui::Context) -> Self {
+        egui_extras::install_image_loaders(&ctx);
         let settings = load_settings();
         let setting = |key: &str, default: String| {
             settings.get(key).cloned().unwrap_or(default)
@@ -329,6 +363,8 @@ impl App {
             Job::SyncAll => "Synchronizing workspace…",
             Job::Describe => "Describing change…",
             Job::RevertAll => "Reverting opened files…",
+            Job::Clients => "Listing workspaces…",
+            Job::Streams => "Listing streams…",
         }
         .to_string();
         if job == Job::Files {
@@ -420,11 +456,16 @@ impl App {
         }
     }
 
-    fn action_button(&mut self, ui: &mut egui::Ui, label: &str, job: Job, func: &str, args: Vec<String>) {
-        if ui
-            .add_enabled(self.busy.is_none(), egui::Button::new(label))
-            .clicked()
-        {
+    fn action_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        icon: &str,
+        label: &str,
+        job: Job,
+        func: &str,
+        args: Vec<String>,
+    ) {
+        if icon_button(ui, icon, label, self.busy.is_none()) {
             self.start(job, func, args);
         }
     }
@@ -449,7 +490,7 @@ impl eframe::App for App {
                         .desired_width(110.0),
                 );
                 ui.checkbox(&mut self.insecure, "insecure TLS");
-                if ui.button("Save settings").clicked() {
+                if icon_button(ui, "settings", "Save settings", true) {
                     match save_settings(&[
                         ("server", &self.server),
                         ("user", &self.user),
@@ -465,69 +506,44 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Workspace");
                 ui.add(egui::TextEdit::singleline(&mut self.cwd).desired_width(420.0));
-                self.action_button(ui, "Info", Job::Info, "user-info", vec![]);
-                self.action_button(ui, "Login", Job::Login, "user-login", vec![]);
-                self.action_button(ui, "Logout", Job::Logout, "user-logout", vec![]);
-                self.action_button(ui, "Trust server", Job::Trust, "", vec![]);
-                self.action_button(ui, "Depots", Job::Depots, "user-depots", vec![]);
-                self.action_button(ui, "Files", Job::Files, "user-files", vec!["//...".into()]);
-                self.action_button(ui, "Opened", Job::Opened, "user-opened", vec![]);
-                self.action_button(ui, "Changes", Job::Changes, "user-changes", vec![]);
+                self.action_button(ui, "describe", "Info", Job::Info, "user-info", vec![]);
+                self.action_button(ui, "login", "Login", Job::Login, "user-login", vec![]);
+                self.action_button(ui, "logout", "Logout", Job::Logout, "user-logout", vec![]);
+                self.action_button(ui, "trust", "Trust server", Job::Trust, "", vec![]);
+                self.action_button(ui, "depot", "Depots", Job::Depots, "user-depots", vec![]);
+                self.action_button(ui, "files", "Files", Job::Files, "user-files", vec!["//...".into()]);
+                self.action_button(ui, "file", "Opened", Job::Opened, "user-opened", vec![]);
+                self.action_button(ui, "history", "Changes", Job::Changes, "user-changes", vec![]);
                 let target = self
                     .selected
                     .and_then(|index| self.files.get(index))
                     .and_then(|line| line.split('#').next())
                     .map(str::to_string);
-                if ui
-                    .add_enabled(
-                        self.busy.is_none() && target.is_some(),
-                        egui::Button::new("Sync selected"),
-                    )
-                    .clicked()
+                if icon_button(ui, "get_latest", "Sync selected", self.busy.is_none() && target.is_some())
                 {
                     if let Some(path) = target.clone() {
                         self.start(Job::Sync, "user-sync", vec!["-f".into(), path]);
                     }
                 }
-                if ui
-                    .add_enabled(
-                        self.busy.is_none() && target.is_some(),
-                        egui::Button::new("Print selected"),
-                    )
-                    .clicked()
+                if icon_button(ui, "print", "Print selected", self.busy.is_none() && target.is_some())
                 {
                     if let Some(path) = target.clone() {
                         self.start(Job::Print, "user-print", vec![path]);
                     }
                 }
-                if ui
-                    .add_enabled(
-                        self.busy.is_none() && target.is_some(),
-                        egui::Button::new("Diff selected"),
-                    )
-                    .clicked()
+                if icon_button(ui, "diff", "Diff selected", self.busy.is_none() && target.is_some())
                 {
                     if let Some(path) = target.clone() {
                         self.start(Job::Diff, "user-diff", vec![path]);
                     }
                 }
-                if ui
-                    .add_enabled(
-                        self.busy.is_none() && target.is_some(),
-                        egui::Button::new("Edit selected"),
-                    )
-                    .clicked()
+                if icon_button(ui, "edit", "Edit selected", self.busy.is_none() && target.is_some())
                 {
                     if let Some(path) = target.clone() {
                         self.start(Job::Edit, "user-edit", vec![path]);
                     }
                 }
-                if ui
-                    .add_enabled(
-                        self.busy.is_none() && target.is_some(),
-                        egui::Button::new("Revert selected"),
-                    )
-                    .clicked()
+                if icon_button(ui, "revert", "Revert selected", self.busy.is_none() && target.is_some())
                 {
                     if let Some(path) = target.clone() {
                         self.start(Job::Revert, "user-revert", vec![path]);
@@ -535,6 +551,7 @@ impl eframe::App for App {
                 }
                 self.action_button(
                     ui,
+                    "get_latest",
                     "Sync all",
                     Job::SyncAll,
                     "user-sync",
@@ -564,12 +581,12 @@ impl eframe::App for App {
                         .desired_width(240.0)
                         .hint_text("required for submit"),
                 );
-                if ui
-                    .add_enabled(
-                        self.busy.is_none() && !self.description.trim().is_empty(),
-                        egui::Button::new("Submit opened"),
-                    )
-                    .clicked()
+                if icon_button(
+                    ui,
+                    "submit",
+                    "Submit opened",
+                    self.busy.is_none() && !self.description.trim().is_empty(),
+                )
                 {
                     let mut args = Vec::new();
                     if self.selected_change > 0 {
@@ -580,12 +597,12 @@ impl eframe::App for App {
                     args.push(self.description.trim().to_string());
                     self.start(Job::Submit, "user-submit", args);
                 }
-                if ui
-                    .add_enabled(
-                        self.busy.is_none() && self.selected_change > 0,
-                        egui::Button::new("Describe change"),
-                    )
-                    .clicked()
+                if icon_button(
+                    ui,
+                    "describe",
+                    "Describe change",
+                    self.busy.is_none() && self.selected_change > 0,
+                )
                 {
                     self.start(
                         Job::Describe,
@@ -593,11 +610,36 @@ impl eframe::App for App {
                         vec!["-s".into(), self.selected_change.to_string()],
                     );
                 }
-                if ui
-                    .add_enabled(self.busy.is_none(), egui::Button::new("Revert all"))
-                    .clicked()
+                if icon_button(ui, "revert", "Revert all", self.busy.is_none())
                 {
                     self.start(Job::RevertAll, "user-revert", vec!["-a".into()]);
+                }
+            });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if icon_button(ui, "depot", "Depot", self.busy.is_none()) {
+                    self.start(Job::Depots, "user-depots", vec![]);
+                }
+                if icon_button(ui, "workspace", "Workspace", self.busy.is_none()) {
+                    self.start(Job::GetClientSpec, "user-client", vec!["-o".into()]);
+                }
+                if icon_button(ui, "files", "Files", self.busy.is_none()) {
+                    self.start(Job::Files, "user-files", vec!["//...".into()]);
+                }
+                if icon_button(ui, "pending", "Pending", self.busy.is_none()) {
+                    self.start(Job::Opened, "user-opened", vec![]);
+                }
+                if icon_button(ui, "history", "History", self.busy.is_none()) {
+                    self.start(Job::Changes, "user-changes", vec![]);
+                }
+                if icon_button(ui, "workspaces", "Workspaces", self.busy.is_none()) {
+                    self.start(Job::Clients, "user-clients", vec![]);
+                }
+                if icon_button(ui, "submitted", "Submitted", self.busy.is_none()) {
+                    self.start(Job::Changes, "user-changes", vec![]);
+                }
+                if icon_button(ui, "streams", "Streams", self.busy.is_none()) {
+                    self.start(Job::Streams, "user-streams", vec![]);
                 }
             });
             ui.horizontal(|ui| {
@@ -612,33 +654,35 @@ impl eframe::App for App {
             .resizable(true)
             .default_width(430.0)
             .show(ctx, |ui| {
-                ui.heading("Depot files");
+                ui.horizontal(|ui| {
+                    ui.add(icon_image("folder"));
+                    ui.heading("Depot files");
+                });
                 let tree = build_file_tree(&self.files);
                 let list_height = (ui.available_height() - 190.0).max(120.0);
                 let mut clicked = None;
                 egui::ScrollArea::vertical()
                     .max_height(list_height)
                     .show(ui, |ui| {
-                        file_tree_ui(ui, &tree, self.selected, &mut clicked);
+                        file_tree_ui(ui, &tree, self.selected, &mut clicked, "");
                     });
                 if clicked.is_some() {
                     self.selected = clicked;
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
+                    ui.add(icon_image("file"));
                     ui.heading("Client spec");
-                    if ui
-                        .add_enabled(self.busy.is_none(), egui::Button::new("Load"))
-                        .clicked()
+                    if icon_button(ui, "folder_open", "Load", self.busy.is_none())
                     {
                         self.start(Job::GetClientSpec, "user-client", vec!["-o".into()]);
                     }
-                    if ui
-                        .add_enabled(
-                            self.busy.is_none() && !self.spec_text.is_empty(),
-                            egui::Button::new("Save"),
-                        )
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        "save",
+                        "Save",
+                        self.busy.is_none() && !self.spec_text.is_empty(),
+                    )
                     {
                         self.start_with(
                             Job::SaveClientSpec,
@@ -660,11 +704,12 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
+                ui.add(icon_image("log"));
                 ui.heading("Output");
-                if ui.button("Clear").clicked() {
+                if icon_button(ui, "clear", "Clear", true) {
                     self.log.clear();
                 }
-                if ui.button("Copy").clicked() {
+                if icon_button(ui, "copy", "Copy", true) {
                     let text = self
                         .log
                         .iter()

@@ -28,6 +28,9 @@ usual Wayland/X11 client libraries.
 - Editable client spec (`Load`/`Save` through `-o`/`-i`).
 - Settings persisted in `~/.forcecraft_gui.conf` (0600, password never saved);
   output pane is monospace with copy and clear.
+- Original flat SVG icons (128×128, in `assets/icons/`) on toolbar actions,
+  workspace tabs, panel headings, and the file tree; P4V is only a visual
+  reference, no vendor assets are used.
 - Streaming output pane with error highlighting; commands run on a worker
   thread so the UI stays responsive.
 - TLS uses the same trust-on-first-use pin store as `fcc`; run
