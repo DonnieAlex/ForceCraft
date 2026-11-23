@@ -12,7 +12,9 @@ This guide takes a clean server host to a ForceCraft server that is:
 
 The repository ships installers for both service managers. They create the
 service account (Linux), directories, environment file, and autostart service.
-Both support a dry-run mode that changes nothing.
+Both support a dry-run mode that changes nothing. They expect the release
+binary: build it with `cargo build --release -p forcecraft`, or use the binary
+included in the release archive.
 
 Linux (from a checkout; a release tarball puts the script at the archive root):
 
