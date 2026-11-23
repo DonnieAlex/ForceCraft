@@ -45,6 +45,8 @@ jobs:
         run: scripts/parity-authz.sh --fcc-only
       - name: Daemon pass-through smoke
         run: scripts/daemons.sh
+      - name: Integrated topology smoke
+        run: scripts/topology.sh
 
   # Rocky 9 -> Rocky 8 -> Ubuntu 26.04 -> Ubuntu 24.04.
   linux:

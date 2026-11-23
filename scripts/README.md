@@ -176,3 +176,12 @@ through the proxy and through a no-rule broker, including the greeting
 handshake and broker audit line. It needs the release binaries
 (`SERVER_BIN`, `PROXY_BIN`, `BROKER_BIN`, `FCC` override the defaults) and runs
 without the official client, so CI uses it after the parity smoke tests.
+
+## Topology smoke test
+
+`scripts/topology.sh` chains client -> broker -> proxy -> server: it registers a
+workspace through the whole chain, submits a file, cold-syncs it (populating the
+proxy cache), verifies the warm sync reports a cache hit, and checks that the
+broker audited the commands. It also runs the official `p4` client through the
+chain when `P4BIN` exists. `SERVER_BIN`, `PROXY_BIN`, `BROKER_BIN`, and `FCC`
+override the release binary defaults.
