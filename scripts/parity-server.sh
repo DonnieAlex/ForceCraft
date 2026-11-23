@@ -830,6 +830,7 @@ run_case_keep "clients -u" clients -u "$PARITY_USER"
 
 # describe: -s and -du for the first (add) and second (edit) changes.
 run_case_keep "describe -s 1" describe -s 1
+run_case_keep "describe -ds 1" describe -ds 1
 run_case_keep "describe -du 1" describe -du 1
 run_case_keep "describe -s 2" describe -s 2
 run_case_keep "describe -ds 2" describe -ds 2
@@ -893,6 +894,7 @@ run_case_keep "opened (new)" opened
 run_case_keep "submit third" submit -d "third parity change"
 run_case_keep "changes -m 1 (third)" changes -m 1
 run_case_keep "describe -s 3" describe -s 3
+run_case_keep "describe -ds 3" describe -ds 3
 run_case_keep "edit file.txt (again)" edit file.txt
 run_case_keep "lock file.txt" lock file.txt
 run_case_keep "opened (locked)" opened

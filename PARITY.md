@@ -19,14 +19,14 @@ Results on **2026-11-23**, Linux x86_64:
 
 | Suite | Reference version | Subject version | Cases | Match | Divergence |
 |---|---|---|---:|---:|---:|
-| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.1.0` | 71 | **60** | **11** |
+| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.1.0` | 73 | **62** | **11** |
 | Client | `p4` `2025.2/2882317` | `fcc` `0.1.0` | 69 | **69** | **0** |
 
 The client suite exits `0`. The server suite exits `1` while the divergences
 below remain, by design: known differences are reported, never allowlisted.
 
 These numbers are a measured status, not a claim of complete parity. The
-server suite covers a 71-case read/write-command matrix after an identical
+server suite covers a 73-case read/write-command matrix after an identical
 two-revision write flow; the client suite covers 69 client-focused cases. Other
 harnesses cover commands, authorization, daemons, and topology (see
 [Coverage](#coverage)).
@@ -61,7 +61,7 @@ individually with the exact observed text.
 
 | Harness | Cases | What it checks |
 |---|---:|---|
-| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 71 | Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
+| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 73 | Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
 | [`scripts/parity-client.sh`](scripts/parity-client.sh) | 69 | Official `p4` vs `fcc` on one ForceCraft server: specs, diffs, binary print, sync bytes/permissions, status/reconcile/clean/revert, aliases, error streams, `FCC*` aliases, ticket interop. |
 | [`scripts/parity.sh`](scripts/parity.sh) | 42 | Broad command/output parity between `p4` and `fcc`. |
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
@@ -133,7 +133,7 @@ The parity documents record the remaining gaps rather than hiding them:
 
 ## Documents
 
-- [Server parity](Server/PARITY.md) — scope, 71-case table, and all 11
+- [Server parity](Server/PARITY.md) — scope, 73-case table, and all 11
   differences with exact observed text.
 - [Client parity](Client/PARITY.md) — scope, 69-case table, normalization, and
   caveats.

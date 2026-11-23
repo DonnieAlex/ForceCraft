@@ -14,12 +14,12 @@ Run on **2026-11-23** on Linux x86_64 after the latest server fixes/rebuild:
 | Reference server | official `p4d` `P4D/LINUX26X86_64/2025.2/2882317` |
 | Reference client | official `p4` `P4/LINUX26X86_64/2025.2/2882317` (2026/01/27) |
 | Subject | ForceCraft `ForceCraft/LINUX26X86_64/0.1.0` (2026/11/22) |
-| Compared cases | **71** |
-| Matched | **60** |
+| Compared cases | **73** |
+| Matched | **62** |
 | Known divergences | **11** |
 | Script exit status | **1** (as required on divergence) |
 
-**This is not a claim of complete parity.** 60 of 71 compared cases match
+**This is not a claim of complete parity.** 62 of 73 compared cases match
 byte-for-byte after environment normalization. The remaining 11 are limited to
 server-specific spec help/template and default-field differences, plus counters,
 protections, typemap, and configure reporting:
@@ -48,7 +48,7 @@ The recorded result was confirmed with `scripts/parity-server.sh --timeout 20`,
 passing `P4D_BIN` for `p4d` because it was not on `PATH` in this environment;
 `p4` resolved from `PATH` (the same 2025.2/2882317 release). A `--keep` run was
 used to inspect the remaining diffs. The confirmation run produced the same
-60/11/71 split.
+62/11/73 split.
 
 ## Scope and methodology
 
@@ -206,7 +206,7 @@ difference and is not smoothed over.
 
 ## Actual per-command results
 
-All 71 cases ran against both servers. **No case is "not applicable"** in this
+All 73 cases ran against both servers. **No case is "not applicable"** in this
 run: every command executed with the same arguments and state on both sides.
 The status below is from the run recorded at the top of this file.
 
@@ -232,57 +232,59 @@ The status below is from the run recorded at the top of this file.
 | 18 | `changes -l` | match | — |
 | 19 | `clients -u` | match | — |
 | 20 | `describe -s 1` | match | — |
-| 21 | `describe -du 1` | match | — |
-| 22 | `describe -s 2` | match | — |
-| 23 | `describe -ds 2` | match | — |
-| 24 | `describe -du 2` | match | — |
-| 25 | `print //depot/file.txt` | match | — |
-| 26 | `print -a //depot/file.txt` | match | — |
-| 27 | `print -q //depot/file.txt` | match | — |
-| 28 | `print -q -a //depot/file.txt` | match | — |
-| 29 | `print binary` | match | — |
-| 30 | `filelog //depot/file.txt` | match | — |
-| 31 | `filelog -m 1 //depot/file.txt` | match | — |
-| 32 | `annotate //depot/file.txt` | match | — |
-| 33 | `opened` | match | — |
-| 34 | `opened -a` | match | — |
-| 35 | `have` | match | — |
-| 36 | `where file.txt` | match | — |
-| 37 | `where //depot/file.txt` | match | — |
-| 38 | `sizes //depot/...` | match | — |
-| 39 | `sizes -s //depot/...` | match | — |
-| 40 | `counters` | known divergence | D1 |
-| 41 | `labels` | match | — |
-| 42 | `branches` | match | — |
-| 43 | `streams` | match | — |
-| 44 | `servers` | match | — |
-| 45 | `repos` | match | — |
-| 46 | `protects` | known divergence | D2 |
-| 47 | `typemap -o` | known divergence | D3 |
-| 48 | `configure show` | known divergence | D4 |
-| 49 | `spec client` | known divergence | D5 |
-| 50 | `spec label` | known divergence | D6 |
-| 51 | `spec branch` | known divergence | D6 |
-| 52 | `spec stream` | match | — |
-| 53 | `spec job` | known divergence | D6 |
-| 54 | `spec depot` | known divergence | D6 |
-| 55 | `spec user` | known divergence | D6 |
-| 56 | `spec group` | known divergence | D7 |
-| 57 | `negative change` | match | — |
-| 58 | `negative stream` | match | — |
-| 59 | `negative file` | match | — |
-| 60 | `add -n new.txt` | match | — |
-| 61 | `add new.txt` | match | — |
-| 62 | `opened (new)` | match | — |
-| 63 | `submit third` | match | — |
-| 64 | `changes -m 1 (third)` | match | — |
-| 65 | `describe -s 3` | match | — |
-| 66 | `edit file.txt (again)` | match | — |
-| 67 | `lock file.txt` | match | — |
-| 68 | `opened (locked)` | match | — |
-| 69 | `unlock file.txt` | match | — |
-| 70 | `revert file.txt` | match | — |
-| 71 | `sync (after revert)` | match | — |
+| 21 | `describe -ds 1` | match | — |
+| 22 | `describe -du 1` | match | — |
+| 23 | `describe -s 2` | match | — |
+| 24 | `describe -ds 2` | match | — |
+| 25 | `describe -du 2` | match | — |
+| 26 | `print //depot/file.txt` | match | — |
+| 27 | `print -a //depot/file.txt` | match | — |
+| 28 | `print -q //depot/file.txt` | match | — |
+| 29 | `print -q -a //depot/file.txt` | match | — |
+| 30 | `print binary` | match | — |
+| 31 | `filelog //depot/file.txt` | match | — |
+| 32 | `filelog -m 1 //depot/file.txt` | match | — |
+| 33 | `annotate //depot/file.txt` | match | — |
+| 34 | `opened` | match | — |
+| 35 | `opened -a` | match | — |
+| 36 | `have` | match | — |
+| 37 | `where file.txt` | match | — |
+| 38 | `where //depot/file.txt` | match | — |
+| 39 | `sizes //depot/...` | match | — |
+| 40 | `sizes -s //depot/...` | match | — |
+| 41 | `counters` | known divergence | D1 |
+| 42 | `labels` | match | — |
+| 43 | `branches` | match | — |
+| 44 | `streams` | match | — |
+| 45 | `servers` | match | — |
+| 46 | `repos` | match | — |
+| 47 | `protects` | known divergence | D2 |
+| 48 | `typemap -o` | known divergence | D3 |
+| 49 | `configure show` | known divergence | D4 |
+| 50 | `spec client` | known divergence | D5 |
+| 51 | `spec label` | known divergence | D6 |
+| 52 | `spec branch` | known divergence | D6 |
+| 53 | `spec stream` | match | — |
+| 54 | `spec job` | known divergence | D6 |
+| 55 | `spec depot` | known divergence | D6 |
+| 56 | `spec user` | known divergence | D6 |
+| 57 | `spec group` | known divergence | D7 |
+| 58 | `negative change` | match | — |
+| 59 | `negative stream` | match | — |
+| 60 | `negative file` | match | — |
+| 61 | `add -n new.txt` | match | — |
+| 62 | `add new.txt` | match | — |
+| 63 | `opened (new)` | match | — |
+| 64 | `submit third` | match | — |
+| 65 | `changes -m 1 (third)` | match | — |
+| 66 | `describe -s 3` | match | — |
+| 67 | `describe -ds 3` | match | — |
+| 68 | `edit file.txt (again)` | match | — |
+| 69 | `lock file.txt` | match | — |
+| 70 | `opened (locked)` | match | — |
+| 71 | `unlock file.txt` | match | — |
+| 72 | `revert file.txt` | match | — |
+| 73 | `sync (after revert)` | match | — |
 
 ## Known differences
 
@@ -376,7 +378,7 @@ comment/formatting divergence.
 | Plan phase | Exercised here | Notes |
 |---|---|---|
 | [Phase 0 — Foundation](PLAN.md#phase-0--foundation-done) | `info`, `depots`, client spec, `clients`, two-revision history | Mostly matches; `spec client` is D5. |
-| [Phase 1 — Read commands](PLAN.md#phase-1--read-commands-done) | inventory, history, content, workspace, specs, config, negatives | 60 matches; D1–D7 (D2 is also a Phase 3 concern). |
+| [Phase 1 — Read commands](PLAN.md#phase-1--read-commands-done) | inventory, history, content, workspace, specs, config, negatives | 62 matches; D1–D7 (D2 is also a Phase 3 concern). |
 | [Phase 2 — Workspace lifecycle](PLAN.md#phase-2--workspace-lifecycle-done) | `add`, `edit`, two setup `submit`s; later `add`/`submit`/`lock`/`revert`/`sync` | Setup output is not compared; the later write flow is. |
 | [Phase 3 — Authentication & security](PLAN.md#phase-3--authentication--security-done) | default `protects` read | D2; no login/tickets/TLS/installed protection table. |
 | [Phase 4 — Branching, labels, jobs](PLAN.md#phase-4--branching-labels-jobs-done) | empty lists, label/branch/job templates | Labels/branches match; job template D6; no creation/integration. |
@@ -409,7 +411,7 @@ comment/formatting divergence.
   empty `opened`/`opened -a`, binary `print`, `print -a`, `filelog -m`,
   `fstat -T`, `spec stream`, missing change, and missing file now match; do not
   drop those cases from the matrix when editing the harness.
-- **Do not treat 60/71 as overall parity.** This matrix is deliberately narrow:
+- **Do not treat 62/73 as overall parity.** This matrix is deliberately narrow:
   one user, one workspace, fresh defaults, three changes, and a small set of
   mutations.
 - **Keep the reference version pinned** in the run record above. A different
