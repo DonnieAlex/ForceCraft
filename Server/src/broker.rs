@@ -399,6 +399,9 @@ impl BrokerConfig {
                 "{origin}: configuration is missing the required parameter 'directory'"
             ));
         }
+        if config.directory.as_os_str().is_empty() {
+            return Err(format!("{origin}: directory must not be empty"));
+        }
         if config
             .admin_name
             .as_deref()
@@ -898,6 +901,10 @@ fn parse_debug_level(values: &[String]) -> u32 {
             let Ok(number) = number.parse::<u32>() else {
                 continue;
             };
+            if key.parse::<u32>().is_ok() {
+                level = level.max(number);
+                continue;
+            }
             if matches!(key, "server" | "broker" | "time" | "rpl") {
                 level = level.max(number);
             }
@@ -966,11 +973,35 @@ impl BrokerCli {
                 arg if arg.starts_with("--ssl-cert=") => {
                     cli.tls_cert = Some(arg["--ssl-cert=".len()..].to_string())
                 }
+                "--ssl-cert" => {
+                    cli.tls_cert = Some(
+                        all.get(index)
+                            .ok_or("--ssl-cert requires a file")?
+                            .clone(),
+                    );
+                    index += 1;
+                }
                 arg if arg.starts_with("--ssl-key=") => {
                     cli.tls_key = Some(arg["--ssl-key=".len()..].to_string())
                 }
+                "--ssl-key" => {
+                    cli.tls_key = Some(
+                        all.get(index)
+                            .ok_or("--ssl-key requires a file")?
+                            .clone(),
+                    );
+                    index += 1;
+                }
                 arg if arg.starts_with("--ssl-ca=") => {
                     cli.tls_ca = Some(arg["--ssl-ca=".len()..].to_string())
+                }
+                "--ssl-ca" => {
+                    cli.tls_ca = Some(
+                        all.get(index)
+                            .ok_or("--ssl-ca requires a file")?
+                            .clone(),
+                    );
+                    index += 1;
                 }
                 other => return Err(format!("unknown p4broker option '{other}' (try -h)")),
             }
@@ -1024,21 +1055,28 @@ impl BrokerState {
         rule: Option<&Rule>,
         decision: &str,
     ) {
+        fn field(value: &str) -> String {
+            value
+                .chars()
+                .map(|ch| if ch.is_control() { '?' } else { ch })
+                .collect()
+        }
         let rule = rule
-            .map(|rule| rule.describe())
+            .map(|rule| field(&rule.describe()))
             .unwrap_or_else(|| "-".to_string());
         self.log(&format!(
             "command={} user={} client={} prog={} ip={} rule={} decision={}",
-            info.name,
-            info.user,
-            info.workspace,
-            info.prog,
-            ctx.peer_ip,
+            field(&info.name),
+            field(&info.user),
+            field(&info.workspace),
+            field(&info.prog),
+            field(&ctx.peer_ip),
             rule,
-            decision
+            field(decision)
         ));
     }
 
+    #[allow(dead_code)]
     fn service_ticket_for(&self, endpoint: &Endpoint, raw: &str) -> Option<ServiceTicket> {
         select_service_ticket(
             &self.config_ticket_entries(),
@@ -1072,6 +1110,7 @@ impl BrokerState {
 
 /// Broker entry point used by the `forcecraft-broker` binary.
 pub fn main() -> i32 {
+    crate::relay::reset_sigpipe();
     match run() {
         Ok(()) => 0,
         Err(error) => {
@@ -1195,13 +1234,24 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         .as_deref()
         .map(|path| resolve_path(&directory, path));
     let log = match log_path {
-        Some(path) => Some(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
+        Some(path) => {
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options
                 .open(&path)
-                .map_err(|e| format!("open logfile {path}: {e}"))?,
-        ),
+                .map_err(|e| format!("open logfile {path}: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+            Some(file)
+        }
         None => None,
     };
     let upstream_tls = UpstreamTls {
@@ -1360,6 +1410,10 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
         }
         None => return Ok(()),
     };
+    if let Some(reason) = duplicate_identity(&hello) {
+        closer.close();
+        return Err(reason);
+    }
     let ctx = ClientContext::new(&hello, peer);
 
     // Send the greeting upstream immediately and relay it. Clients that wait
@@ -1378,6 +1432,11 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
         };
         if frame.func() == Some("protocol") || frame.func() == Some("release2") {
             continue;
+        }
+        if let Some(reason) = duplicate_identity(&frame) {
+            reject_command(&mut client, "Invalid request.")?;
+            closer.close();
+            return Err(reason);
         }
         let Some(info) = CommandInfo::from_frame(&frame) else {
             // Follow-up frames outside a command are not expected; ignore them
@@ -1790,22 +1849,7 @@ fn unquote_trigger_message(value: &str) -> String {
     } else {
         value
     };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+    inner.to_string()
 }
 
 /// Parse and validate a reference trigger response. Only the documented
@@ -1883,17 +1927,38 @@ fn trigger_input(
         "brokerTargetPort: {}\n",
         state.target_raw
     ));
-    out.push_str(&format!("command: {}\n", info.name));
-    out.push_str(&format!("clientProg: {}\n", info.prog));
-    out.push_str(&format!("clientVersion: {}\n", info.version));
-    out.push_str(&format!("clientProtocol: {}\n", ctx.client_protocol));
-    out.push_str(&format!("apiProtocol: {}\n", ctx.api_protocol));
-    out.push_str(&format!("workspace: {}\n", info.workspace));
-    out.push_str(&format!("user: {}\n", info.user));
-    out.push_str(&format!("clientIp: {}\n", ctx.peer_ip));
-    out.push_str(&format!("clientHost: {}\n", info.host));
-    out.push_str(&format!("cwd: {}\n", info.cwd));
-    out.push_str(&format!("clientPort: {}\n", ctx.client_port));
+    out.push_str(&format!("command: {}\n", percent_encode_nonprintable(&info.name)));
+    out.push_str(&format!("clientProg: {}\n", percent_encode_nonprintable(&info.prog)));
+    out.push_str(&format!(
+        "clientVersion: {}\n",
+        percent_encode_nonprintable(&info.version)
+    ));
+    out.push_str(&format!(
+        "clientProtocol: {}\n",
+        percent_encode_nonprintable(&ctx.client_protocol)
+    ));
+    out.push_str(&format!(
+        "apiProtocol: {}\n",
+        percent_encode_nonprintable(&ctx.api_protocol)
+    ));
+    out.push_str(&format!(
+        "workspace: {}\n",
+        percent_encode_nonprintable(&info.workspace)
+    ));
+    out.push_str(&format!("user: {}\n", percent_encode_nonprintable(&info.user)));
+    out.push_str(&format!(
+        "clientIp: {}\n",
+        percent_encode_nonprintable(&ctx.peer_ip)
+    ));
+    out.push_str(&format!(
+        "clientHost: {}\n",
+        percent_encode_nonprintable(&info.host)
+    ));
+    out.push_str(&format!("cwd: {}\n", percent_encode_nonprintable(&info.cwd)));
+    out.push_str(&format!(
+        "clientPort: {}\n",
+        percent_encode_nonprintable(&ctx.client_port)
+    ));
     if let Some(perm) = max_perm {
         out.push_str(&format!("maxPerm: {perm}\n"));
     }
@@ -1962,14 +2027,13 @@ fn run_checkauth(
     let server_socket = upstream.connection().socket_clone();
     let closer = relay::SocketCloser::new(server_socket.into_iter());
 
-    let service_ticket = if state.config.service_user.is_some() {
-        state.service_ticket_for(&state.target, &state.target_raw)
-    } else {
-        None
-    };
-    let service_auth = state.config.service_user.is_some();
+    // Client-originated probes never use the service ticket: a client must
+    // present its own ticket for the identity it claims.
+    let service_ticket = None::<ServiceTicket>;
+    let service_auth = false;
     let mut service_pending = false;
     let mut failed = false;
+    let mut completed = false;
     let mut failure_detail = String::new();
     let mut max_perm: Option<String> = None;
     let mut protocol_sent = false;
@@ -2075,7 +2139,10 @@ fn run_checkauth(
                         // Probe output is intentionally hidden from the client.
                         continue;
                     }
-                    Some("release") => break 'probe,
+                    Some("release") => {
+                        completed = true;
+                        break 'probe;
+                    }
                     _ => {
                         // Other probe output (e.g. client-FstatInfo) is hidden.
                         continue;
@@ -2083,13 +2150,26 @@ fn run_checkauth(
                 }
             }
             Poll::Idle => {}
-            Poll::Closed => break 'probe,
+            Poll::Closed => {
+                failed = true;
+                failure_detail = "authentication probe closed before release".to_string();
+                break 'probe;
+            }
         }
         match client.poll().map_err(|e| e.to_string())? {
             Poll::Frame(frame) => {
-                if frame.func() == Some("crypto")
-                    && frame.get_str("token").unwrap_or("").is_empty()
-                {
+                let func = frame.func().unwrap_or("");
+                if let Some(reason) = duplicate_identity(&frame) {
+                    failed = true;
+                    failure_detail = reason;
+                    break 'probe;
+                }
+                if !is_control_frame(func) {
+                    failed = true;
+                    failure_detail = "unexpected client frame during authentication".to_string();
+                    break 'probe;
+                }
+                if func == "crypto" && frame.get_str("token").unwrap_or("").is_empty() {
                     failed = true;
                     failure_detail = "empty client ticket response".to_string();
                 }
@@ -2105,6 +2185,10 @@ fn run_checkauth(
         }
     }
     closer.close();
+    if !completed && !failed {
+        failed = true;
+        failure_detail = "authentication probe ended without release".to_string();
+    }
     if failed {
         return Err(failure_detail);
     }
@@ -2139,7 +2223,8 @@ fn run_program(
         }
     };
     let program = PathBuf::from(resolve_path(&state.directory, execute));
-    let mut child = Command::new(&program)
+    let mut command = Command::new(&program);
+    command
         // Explicit, bounded sandbox: no inherited environment, fixed working
         // directory, no shell interpretation.
         .current_dir(&state.directory)
@@ -2161,13 +2246,15 @@ fn run_program(
         .env("FCCBROKER_TARGET", &state.target_raw)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "Broker error executing '{execute}': {e}"
-            )
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        format!("Broker error executing '{execute}': {e}")
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(error) = stdin.write_all(payload.as_bytes()) {
             state.trace(&format!("trigger {execute}: write input: {error}"));
@@ -2198,6 +2285,10 @@ fn run_program(
         {
             Some(_) => break,
             None if Instant::now() >= deadline => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
@@ -2222,7 +2313,8 @@ fn run_program(
         if !detail.is_empty() {
             state.trace(&format!("trigger {execute}: {status}: {detail}"));
         }
-        return Err(format!("Broker error executing '{execute}'"));
+        // The reference broker honours a syntactically valid response even if
+        // the program exits non-zero; invalid output is rejected below.
     }
     let text = String::from_utf8_lossy(&stdout).into_owned();
     match mode {
@@ -2301,6 +2393,7 @@ enum RemoteOutcome {
     Rejected,
 }
 
+#[allow(dead_code)]
 fn is_auth_command(name: &str) -> bool {
     matches!(name, "login" | "login2" | "logout" | "passwd")
 }
@@ -2401,6 +2494,9 @@ fn run_remote(
     primed: Option<PrimedUpstream>,
     forward_protocol: bool,
 ) -> Result<RemoteOutcome, String> {
+    // Retained for signature stability; policy/trigger data comes from info at
+    // the call site.
+    let _ = (target_raw, info);
     let mut protocol_forwarded = false;
     let mut hello_written = false;
     let mut upstream = match primed {
@@ -2431,12 +2527,12 @@ fn run_remote(
     // ticket. Every other user's challenge is relayed to that client so its
     // own ticket is used (a ticket is bound to the challenged user).
     // Client login/password commands always pass through untouched.
-    let service_ticket = if state.config.service_user.is_some() && !is_auth_command(&info.name) {
-        state.service_ticket_for(target, target_raw)
-    } else {
-        None
-    };
-    let service_auth = state.config.service_user.is_some() && !is_auth_command(&info.name);
+    // The service-user ticket is for broker-originated probes (checkauth), not
+    // for answering a client's challenge: doing so would let any client claim
+    // the service user's identity without a ticket. Client challenges are
+    // relayed so the client's own ticket is used.
+    let service_ticket = None::<ServiceTicket>;
+    let service_auth = false;
     let mut service_pending = false;
     let mut service_failed = false;
     let mut service_attempted = false;
@@ -2563,10 +2659,22 @@ fn run_remote(
         }
         match client.poll().map_err(|e| e.to_string())? {
             Poll::Frame(frame) => {
-                if frame.func() == Some("release2") {
+                let func = frame.func().unwrap_or("");
+                if func == "release2" {
                     // release2 belongs to the command that just completed; do
                     // not forward it to the next command's connection.
                     continue;
+                }
+                if let Some(reason) = duplicate_identity(&frame) {
+                    closer.close();
+                    reject_command(client, "Invalid request.")?;
+                    return Err(reason);
+                }
+                if !is_control_frame(func) {
+                    // A pipelined client command must not bypass policy.
+                    closer.close();
+                    reject_command(client, "Unexpected command during request.")?;
+                    return Ok(RemoteOutcome::Rejected);
                 }
                 upstream
                     .write(&frame)
@@ -2582,6 +2690,38 @@ fn run_remote(
         return Ok(RemoteOutcome::Rejected);
     }
     Ok(RemoteOutcome::Executed { protocol_forwarded })
+}
+
+/// Reject frames whose policy view would differ from what the server executes.
+/// p4d uses the first occurrence of each field; a duplicate with a different
+/// value is a policy/identity bypass.
+fn duplicate_identity(frame: &Message) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "func", "user", "client", "prog", "version", "host", "cwd", "port", "api",
+    ];
+    for key in KEYS {
+        let values: Vec<&[u8]> = frame
+            .fields
+            .iter()
+            .filter(|(name, _)| name.as_slice() == key.as_bytes())
+            .map(|(_, value)| value.as_slice())
+            .collect();
+        if values.is_empty() {
+            continue;
+        }
+        if *key == "func" && values.len() != 1 {
+            return Some("request contains multiple func fields".to_string());
+        }
+        if values.iter().any(|value| *value != values[0]) {
+            return Some(format!("request contains conflicting {key} fields"));
+        }
+    }
+    None
+}
+
+/// Client frames that may arrive while a command is in flight.
+fn is_control_frame(func: &str) -> bool {
+    matches!(func, "" | "crypto" | "flush2" | "release2" | "client-Stats")
 }
 
 fn reject_command(client: &mut FrameStream, message: &str) -> Result<(), String> {

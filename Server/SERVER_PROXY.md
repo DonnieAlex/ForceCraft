@@ -135,7 +135,10 @@ wins when both are set.
   content under another revision's digest. Hits trust the upstream metadata and
   stored size; they do not re-hash the object.
 - **Miss:** the proxy forwards the body while assembling it, and stores it when
-  `client-CloseFile` arrives. Interrupted transfers are never committed.
+  `client-CloseFile` arrives. A body is cached only when its length matches the
+  advertised `serverSize` and, for a raw (non-gzip) representation, its MD5
+  matches the digest. Interrupted transfers are never committed. Hits above
+  `proxy.maxfilesize` (1 GiB when unset) are discarded before reading.
 - **Size policy:** files below `-e`/`P4PFSIZE` are not stored. The optional
   `proxy.maxfilesize` caps a single body. The cache keeps running byte/file
   accounting; `proxy.maxcachesize` evicts the oldest (by access time) objects
@@ -159,14 +162,16 @@ wins when both are set.
   `DATABASE_ROOT/case-mode`; changing it prints a warning because existing
   entries may no longer resolve. The official documentation also requires
   clearing the cache after changing `lbr.proxy.case`.
-- **Cache-on-submit:** the relay recognizes a submitted file body
+- **Cache-on-submit (opt-in):** disabled by default. With
+  `-vproxy.submitcache=1`, the relay recognizes a submitted file body
   (`lbr-WriteFile` on handle `submit`) and stores the raw content only after the
   body matches the digest the client reports. It is served only when the server
   later advertises a transfer representation of exactly that size. That is safe
-  for upstreams that transfer the raw file; the reference server's binary
-  representation is normally gzip-compressed and includes framing, so the size
-  check rejects the raw entry rather than risking a corrupt client download.
-  Synthesizing that vendor representation is intentionally not attempted.
+  only for upstreams that transfer the raw file; the reference server's binary
+  representation is normally gzip-compressed and includes framing, so enabling
+  this against such a server can produce a same-length mismatch and a corrupt
+  client download. The default is off because representation equality cannot be
+  established from size and digest alone.
 
 Cache statistics (`hits`, `misses`, `stored`, `served`, `errors`, on-disk
 bytes/files, evictions) are logged at debug level; they are not part of the

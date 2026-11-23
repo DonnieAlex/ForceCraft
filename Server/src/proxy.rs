@@ -57,6 +57,10 @@ pub struct ProxyConfig {
     pub monitor: bool,
     pub monitor_summary: bool,
     pub monitor_detail: Option<u8>,
+    /// ForceCraft extension: cache raw submitted bodies. Off by default because
+    /// the upstream transfer representation may differ (gzip/framing), which
+    /// can poison cache hits.
+    pub submit_cache: bool,
     pub monitor_level: u8,
     pub monitor_interval: u64,
     pub stat_interval: u64,
@@ -108,6 +112,7 @@ impl Default for ProxyConfig {
             monitor: false,
             monitor_summary: false,
             monitor_detail: None,
+            submit_cache: false,
             monitor_level: 0,
             monitor_interval: 10,
             stat_interval: 10,
@@ -304,6 +309,9 @@ impl ProxyConfig {
         };
         let value = value.trim();
         match name {
+            "proxy.submitcache" => {
+                self.submit_cache = matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+            }
             "proxy.clearcachethresh" => {
                 self.clear_cache_thresh = value
                     .parse()
@@ -1337,16 +1345,18 @@ fn handle_connection(
                         monitor.set_func(conn_id, &func);
                     }
                 }
-                let submit_limit = relay
-                    .config
-                    .max_size
-                    .map(|size| size as usize)
-                    .unwrap_or(64 * 1024 * 1024)
-                    .min(crate::protocol::MAX_FRAME_SIZE);
-                if let Some((digest, size, data)) =
-                    observe_submit(&frame, &mut submit_body, submit_limit)
-                {
-                    finish_submit(&digest, size, &data, relay.cache, relay.stats);
+                if relay.config.submit_cache {
+                    let submit_limit = relay
+                        .config
+                        .max_size
+                        .map(|size| size as usize)
+                        .unwrap_or(64 * 1024 * 1024)
+                        .min(crate::protocol::MAX_FRAME_SIZE);
+                    if let Some((digest, size, data)) =
+                        observe_submit(&frame, &mut submit_body, submit_limit)
+                    {
+                        finish_submit(&digest, size, &data, relay.cache, relay.stats);
+                    }
                 }
                 upstream
                     .write(&frame)
@@ -1560,7 +1570,15 @@ fn handle_server_frame<'a>(
 
         // A cache hit is decided before forwarding OpenFile so the client sees
         // a normal OpenFile followed by local WriteFile frames.
+        let max_object = relay.config.max_size.unwrap_or(1 << 30);
         let cached = if digest.is_empty() {
+            None
+        } else if relay
+            .cache
+            .object_size(&digest)
+            .map_or(false, |bytes| bytes > max_object)
+        {
+            let _ = relay.cache.discard(&digest);
             None
         } else {
             relay
@@ -1760,8 +1778,11 @@ fn handle_server_frame<'a>(
                     // type fields) while the body itself came from cache.
                     return write_to_client(client, &frame);
                 }
-                PendingKind::Miss { digest, data, .. } => {
-                    if !data.is_empty() {
+                PendingKind::Miss { digest, data, size } => {
+                    let size_ok = size == 0 || data.len() as u64 == size;
+                    let raw_ok = data.starts_with(&[0x1f, 0x8b])
+                        || md5_hex(&data) == digest.to_ascii_lowercase();
+                    if !data.is_empty() && size_ok && raw_ok {
                         match relay.cache.put(&digest, &data) {
                             Ok(true) => {
                                 if relay.config.debug_enabled() {

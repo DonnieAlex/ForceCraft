@@ -89,7 +89,7 @@ braces on either the header line or the following line.
 | `admin-name`, `admin-phone`, `admin-email` | Required administrative contact metadata. |
 | `server.id` | Broker serverID shown in logs/startup. |
 | `compress` | Parsed and recorded. The relay currently forwards frames uncompressed. |
-| `service-user` | Account the broker uses to answer an authentication challenge addressed to that user. Client tickets still pass through for every other user. |
+| `service-user` | Parsed, validated, and logged for reference compatibility. It is never used to answer a client's challenge (that would let a client claim the service account without a ticket). |
 | `ticket-file` | P4TICKETS-format file used to look up the `service-user` ticket. Relative paths resolve under `directory`. |
 | `redirection` | `selective` (default) or `pedantic`. |
 
@@ -315,17 +315,17 @@ Client authentication normally passes straight through: the broker forwards the
 target's `client-Crypto` challenge and the client's `crypto` response. Tickets
 are never logged, copied into configuration, or placed in trigger environments.
 
-When `service-user` and `ticket-file` are configured, the broker loads the
-ticket file (current `server=user:hash` and legacy `user:server=hash` layouts)
-and answers authentication challenges whose `user` is the configured service
-user. This lets broker-initiated or service-user traffic reach a
-ticket-protected target without an interactive login. Challenges for any other
-user are still relayed to that client: a ticket is bound to the user named in
-the challenge, so a service ticket cannot stand in for a different user's
-identity (confirmed against official `p4d` 2025.2 and the shipped `p4broker`).
+`service-user` and `ticket-file` are parsed and the ticket file is validated
+(current `server=user:hash` and legacy `user:server=hash` layouts), but the
+service ticket is deliberately **not** used to answer challenges on
+client-originated connections. Doing so would let any client that claims the
+service user's name inherit that account without presenting a ticket. All
+client challenges are relayed so each client proves its own identity.
 
-If the service user is challenged and no usable ticket exists, or if
-`checkauth` fails, the broker fails closed:
+The only broker-originated authentication is the `checkauth` probe, which runs
+as the command's user and therefore also requires a client-usable path; it
+never substitutes another identity. If a probe or command cannot authenticate,
+the broker fails closed:
 
 ```text
 Authentication at broker failed!
@@ -399,8 +399,8 @@ WantedBy=multi-user.target
 - Each command opens a fresh upstream connection. This is correct but adds
   handshake overhead compared with a multiplexed implementation. The initial
   greeting uses one connection for the protocol handshake and first command.
-- A service-user ticket cannot answer a challenge for a different user; client
-  tickets must still be present for those users.
+- The service ticket is not used to answer client challenges (that path was a
+  critical impersonation bug); every client must present its own ticket.
 - A client's `user-discover` is handled before a normal command and always goes
   to the base target. Commands that are answered during discovery (for example
   parts of `p4 info`) may not be redirected by a rule written for `info`; use
