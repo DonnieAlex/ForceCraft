@@ -190,8 +190,18 @@ impl BrokerConfig {
             if line.starts_with("command:") || line.starts_with("altserver:") {
                 let header = line.clone();
                 let (head, inline_body) = match header.split_once('{') {
-                    Some((head, rest)) => (head.to_string(), Some(rest.trim().to_string())),
-                    None => (header.clone(), None),
+                    // A regex quantifier such as `opened{1}` is not an inline
+                    // block; only a `{` followed by non-numeric content starts
+                    // a body on the same line.
+                    Some((head, rest))
+                        if rest.trim().is_empty()
+                            || !rest
+                                .trim_start()
+                                .starts_with(|ch: char| ch.is_ascii_digit()) =>
+                    {
+                        (head.to_string(), Some(rest.trim().to_string()))
+                    }
+                    _ => (header.clone(), None),
                 };
                 let mut body = Vec::new();
                 let header_line = lines[index].0;
