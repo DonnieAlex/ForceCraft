@@ -37,8 +37,13 @@ pub enum Redirection {
 pub enum Action {
     Pass,
     Reject,
+    /// Informational reply; the command is not sent to any server.
+    Respond,
     Redirect,
-    Filter,
+    /// Reference-compatible trigger program (line-oriented protocol).
+    Trigger,
+    /// Clean-room JSON filter program (extension).
+    FilterJson,
 }
 
 impl Action {
@@ -46,8 +51,10 @@ impl Action {
         match value.trim().to_ascii_lowercase().as_str() {
             "pass" => Ok(Action::Pass),
             "reject" => Ok(Action::Reject),
+            "respond" => Ok(Action::Respond),
             "redirect" => Ok(Action::Redirect),
-            "filter" => Ok(Action::Filter),
+            "filter" => Ok(Action::Trigger),
+            "filter-json" => Ok(Action::FilterJson),
             other => Err(format!("unknown broker action '{other}'")),
         }
     }
@@ -57,7 +64,10 @@ impl Action {
 #[derive(Debug, Clone)]
 pub struct Rule {
     pub pattern: Regex,
-    pub flags: Option<Regex>,
+    /// Single-character (`-a`) or long (`--all`) flags that must all be
+    /// present. This mirrors the reference broker, where `flags` is a list of
+    /// flags rather than a regex.
+    pub flags: Option<Vec<String>>,
     pub args: Option<Regex>,
     pub user: Option<Regex>,
     pub workspace: Option<Regex>,
@@ -67,15 +77,26 @@ pub struct Rule {
     pub destination: Option<String>,
     pub execute: Option<String>,
     pub message: Option<String>,
+    /// Per-handler authentication check (`p4 protects -m`). Reference brokers
+    /// only accept this inside a command handler.
+    pub checkauth: Option<bool>,
+    /// Position in the configuration file; used for deterministic precedence
+    /// and audit output.
+    pub index: usize,
 }
 
 impl Rule {
+    /// Compact identity for audit lines. Never includes the message body.
+    fn describe(&self) -> String {
+        format!("#{}({})", self.index + 1, self.pattern.as_str())
+    }
+
     fn matches(&self, command: &CommandInfo) -> bool {
         if !self.pattern.is_match(&command.name) {
             return false;
         }
-        if let Some(regex) = &self.flags {
-            if !regex.is_match(&command.flags) {
+        if let Some(required) = &self.flags {
+            if !required.iter().all(|flag| command.has_flag(flag)) {
                 return false;
             }
         }
@@ -123,7 +144,6 @@ pub struct BrokerConfig {
     pub service_user: Option<String>,
     pub ticket_file: Option<String>,
     pub redirection: Redirection,
-    pub checkauth: Option<bool>,
     pub altservers: HashMap<String, String>,
     pub rules: Vec<Rule>,
 }
@@ -144,7 +164,6 @@ impl Default for BrokerConfig {
             service_user: None,
             ticket_file: None,
             redirection: Redirection::Selective,
-            checkauth: None,
             altservers: HashMap::new(),
             rules: Vec::new(),
         }
@@ -215,6 +234,13 @@ impl BrokerConfig {
                         return Err(format!("{origin}: altserver name 'random' is reserved"));
                     }
                     let values = parse_block(&body, origin)?;
+                    for key in values.keys() {
+                        if key != "target" {
+                            return Err(format!(
+                                "{origin}: unrecognized altserver parameter '{key}'"
+                            ));
+                        }
+                    }
                     let target = values
                         .get("target")
                         .cloned()
@@ -235,32 +261,81 @@ impl BrokerConfig {
                         return Err(format!("{origin}: empty command pattern"));
                     }
                     let values = parse_block(&body, origin)?;
+                    for key in values.keys() {
+                        if !matches!(
+                            key.as_str(),
+                            "flags"
+                                | "args"
+                                | "user"
+                                | "workspace"
+                                | "prog"
+                                | "version"
+                                | "action"
+                                | "destination"
+                                | "execute"
+                                | "message"
+                                | "checkauth"
+                        ) {
+                            return Err(format!(
+                                "{origin}: unrecognized command parameter '{key}'"
+                            ));
+                        }
+                    }
                     let action = values
                         .get("action")
                         .ok_or_else(|| format!("{origin}: command '{pattern}' is missing action"))
                         .and_then(|value| Action::parse(value))?;
+                    let message = values
+                        .get("message")
+                        .filter(|value| !value.trim().is_empty())
+                        .cloned();
+                    let execute = values
+                        .get("execute")
+                        .filter(|value| !value.trim().is_empty())
+                        .cloned();
+                    let destination = values
+                        .get("destination")
+                        .filter(|value| !value.trim().is_empty())
+                        .cloned();
+                    let checkauth = values
+                        .get("checkauth")
+                        .map(|value| parse_bool_strict(value))
+                        .transpose()
+                        .map_err(|e| format!("{origin}: checkauth {e}"))?;
                     let rule = Rule {
                         pattern: compile(&pattern, origin, "command")?,
-                        flags: optional_regex(&values, "flags", origin)?,
+                        flags: values
+                            .get("flags")
+                            .map(|value| parse_flags(value, origin))
+                            .transpose()?,
                         args: optional_regex(&values, "args", origin)?,
                         user: optional_regex(&values, "user", origin)?,
                         workspace: optional_regex(&values, "workspace", origin)?,
                         prog: optional_regex(&values, "prog", origin)?,
                         version: optional_regex(&values, "version", origin)?,
                         action,
-                        destination: values.get("destination").cloned(),
-                        execute: values.get("execute").cloned(),
-                        message: values.get("message").cloned(),
+                        destination,
+                        execute,
+                        message,
+                        checkauth,
+                        index: config.rules.len(),
                     };
                     match action {
-                        Action::Redirect if rule.destination.is_none() => {
+                        Action::Redirect => {
+                            if rule.destination.is_none() {
+                                return Err(format!(
+                                    "{origin}: required parameter 'destination' missing from 'command: {pattern}' block"
+                                ));
+                            }
+                        }
+                        Action::Reject | Action::Respond if rule.message.is_none() => {
                             return Err(format!(
-                                "{origin}: redirect rule '{pattern}' is missing destination"
+                                "{origin}: required parameter 'message' missing from 'command: {pattern}' block"
                             ))
                         }
-                        Action::Filter if rule.execute.is_none() => {
+                        Action::Trigger | Action::FilterJson if rule.execute.is_none() => {
                             return Err(format!(
-                                "{origin}: filter rule '{pattern}' is missing execute"
+                                "{origin}: required parameter 'execute' missing from 'command: {pattern}' block"
                             ))
                         }
                         _ => {}
@@ -285,7 +360,10 @@ impl BrokerConfig {
                 "admin-phone" => config.admin_phone = Some(value),
                 "admin-email" => config.admin_email = Some(value),
                 "server.id" => config.server_id = Some(value),
-                "compress" => config.compress = parse_bool(&value)?,
+                "compress" => {
+                    config.compress = parse_bool_strict(&value)
+                        .map_err(|e| format!("{origin}:{}: compress {e}", lines[index].0))?
+                }
                 "service-user" => config.service_user = Some(value),
                 "ticket-file" => config.ticket_file = Some(value),
                 "redirection" => {
@@ -300,10 +378,9 @@ impl BrokerConfig {
                         }
                     }
                 }
-                "checkauth" => config.checkauth = Some(parse_bool(&value)?),
                 other => {
                     return Err(format!(
-                        "{origin}:{}: unknown broker setting '{other}'",
+                        "{origin}:{}: unrecognized keyword '{other}'",
                         lines[index].0
                     ))
                 }
@@ -317,6 +394,41 @@ impl BrokerConfig {
         if config.listen.trim().is_empty() {
             return Err(format!("{origin}: listen is required"));
         }
+        if !saw_directory {
+            return Err(format!(
+                "{origin}: configuration is missing the required parameter 'directory'"
+            ));
+        }
+        if config
+            .admin_name
+            .as_deref()
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+        {
+            return Err(format!(
+                "{origin}: configuration is missing the required parameter 'admin-name'"
+            ));
+        }
+        if config
+            .admin_phone
+            .as_deref()
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+        {
+            return Err(format!(
+                "{origin}: configuration is missing the required parameter 'admin-phone'"
+            ));
+        }
+        if config
+            .admin_email
+            .as_deref()
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+        {
+            return Err(format!(
+                "{origin}: configuration is missing the required parameter 'admin-email'"
+            ));
+        }
         Endpoint::parse(&config.target).map_err(|e| format!("{origin}: target: {e}"))?;
         parse_listen(&config.listen).map_err(|e| format!("{origin}: listen: {e}"))?;
         if let Some(name) = &config.server_id {
@@ -324,8 +436,28 @@ impl BrokerConfig {
                 return Err(format!("{origin}: server.id must not be empty"));
             }
         }
-        if saw_directory {
-            // Relative log/ticket/certificate paths are resolved against this.
+        if let Some(user) = &config.service_user {
+            if user.trim().is_empty() {
+                return Err(format!("{origin}: service-user must not be empty"));
+            }
+        }
+        if let Some(path) = &config.ticket_file {
+            if path.trim().is_empty() {
+                return Err(format!("{origin}: ticket-file must not be empty"));
+            }
+        }
+        for rule in &config.rules {
+            if let Some(destination) = &rule.destination {
+                if rule.action == Action::Redirect
+                    && !destination.eq_ignore_ascii_case("random")
+                    && !config.altservers.contains_key(destination)
+                {
+                    return Err(format!(
+                        "{origin}: invalid destination '{destination}' in 'command: {}' (destination must name an altserver)",
+                        rule.pattern.as_str()
+                    ));
+                }
+            }
         }
         Ok(config)
     }
@@ -452,12 +584,44 @@ fn optional_regex(
         .transpose()
 }
 
+#[allow(dead_code)]
 fn parse_bool(value: &str) -> Result<bool, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "1" | "on" => Ok(true),
         "false" | "no" | "0" | "off" => Ok(false),
         other => Err(format!("invalid boolean '{other}'")),
     }
+}
+
+/// The reference broker only accepts the literal spellings `true`/`false`.
+fn parse_bool_strict(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "must be either 'true' or 'false' (got '{other}')"
+        )),
+    }
+}
+
+/// Parse the reference `flags` list: space-separated short (`-a`) or long
+/// (`--all`) flags. Combined short flags (`-al`) and bare words are rejected.
+fn parse_flags(value: &str, origin: &str) -> Result<Vec<String>, String> {
+    let mut flags = Vec::new();
+    for token in value.split_whitespace() {
+        let valid_short = token.len() == 2 && token.starts_with('-');
+        let valid_long = token.len() > 2 && token.starts_with("--");
+        if valid_short || valid_long {
+            flags.push(token.to_string());
+        } else if token.starts_with('-') {
+            return Err(format!(
+                "{origin}: '{token}': only single-character flags are allowed here"
+            ));
+        } else {
+            return Err(format!("{origin}: '{token}': is not a valid flag"));
+        }
+    }
+    Ok(flags)
 }
 
 fn parse_listen(value: &str) -> Result<Endpoint, String> {
@@ -495,12 +659,15 @@ fn parse_listen(value: &str) -> Result<Endpoint, String> {
 pub struct CommandInfo {
     pub name: String,
     pub flags: String,
+    pub flag_tokens: Vec<String>,
     pub args: String,
     pub positional: Vec<String>,
     pub user: String,
     pub workspace: String,
     pub prog: String,
     pub version: String,
+    pub host: String,
+    pub cwd: String,
     pub func: String,
 }
 
@@ -516,33 +683,227 @@ impl CommandInfo {
             .iter()
             .map(|arg| String::from_utf8_lossy(arg).into_owned())
             .collect();
-        let flags: Vec<&String> = positional
+        let flag_tokens: Vec<String> = positional
             .iter()
             .filter(|arg| arg.starts_with('-') && arg.as_str() != "-")
+            .cloned()
             .collect();
         Some(Self {
             name,
-            flags: flags
-                .iter()
-                .map(|value| value.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
+            flags: flag_tokens.join(" "),
+            flag_tokens,
             args: positional.join(" "),
             positional,
             user: frame.get_str("user").unwrap_or("").to_string(),
             workspace: frame.get_str("client").unwrap_or("").to_string(),
             prog: frame.get_str("prog").unwrap_or("").to_string(),
             version: frame.get_str("version").unwrap_or("").to_string(),
+            host: frame.get_str("host").unwrap_or("").to_string(),
+            cwd: frame.get_str("cwd").unwrap_or("").to_string(),
             func,
         })
+    }
+
+    /// True when the command carries the required flag. Short flags may be
+    /// combined by the client (`-al` satisfies `-a` and `-l`), matching the
+    /// reference broker's flag handling.
+    pub fn has_flag(&self, flag: &str) -> bool {
+        if self.flag_tokens.iter().any(|token| token == flag) {
+            return true;
+        }
+        if flag.len() == 2 && flag.starts_with('-') {
+            let wanted = flag.as_bytes()[1] as char;
+            return self.flag_tokens.iter().any(|token| {
+                token.starts_with('-')
+                    && !token.starts_with("--")
+                    && token[1..].chars().any(|ch| ch == wanted)
+            });
+        }
+        false
     }
 }
 
 #[derive(Debug, Clone)]
 enum Decision {
-    Pass,
+    Pass(Option<String>),
     Reject(String),
-    Redirect(String),
+    Respond(String),
+    Redirect {
+        destination: String,
+        notice: Option<String>,
+    },
+}
+
+/// Per-connection client facts used by filters, triggers, and audit output.
+#[derive(Debug, Clone, Default)]
+struct ClientContext {
+    peer_ip: String,
+    client_port: String,
+    client_protocol: String,
+    api_protocol: String,
+}
+
+impl ClientContext {
+    fn new(hello: &Message, peer: Option<std::net::SocketAddr>) -> Self {
+        Self {
+            peer_ip: peer
+                .map(|addr| addr.ip().to_string())
+                .unwrap_or_default(),
+            client_port: hello.get_str("port").unwrap_or("").to_string(),
+            client_protocol: hello.get_str("client").unwrap_or("").to_string(),
+            api_protocol: hello.get_str("api").unwrap_or("").to_string(),
+        }
+    }
+}
+
+/// A service-user ticket loaded from `ticket-file`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServiceTicket {
+    user: String,
+    /// The 32-character ticket hash, without the `user:` prefix.
+    hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TicketEntry {
+    user: Option<String>,
+    address: String,
+    hash: String,
+}
+
+/// Parse the p4 ticket file. Both current (`server=user:hash`) and legacy
+/// (`user:server=hash`) layouts are accepted. Malformed or unrelated lines are
+/// skipped.
+fn parse_ticket_file(text: &str) -> Vec<TicketEntry> {
+    let mut entries = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+
+        // Current layout: key is the server address, value is "user:hash".
+        let (value_user, hash) = match value.rsplit_once(':') {
+            Some((user, hash)) if !user.is_empty() && is_ticket_hash(hash) => {
+                (Some(user.to_string()), hash.to_string())
+            }
+            _ if is_ticket_hash(value) => (None, value.to_string()),
+            _ => continue,
+        };
+
+        // Legacy layout: key is "user:server", value is a bare hash.
+        let (user, address) = if value_user.is_none() {
+            match key.split_once(':') {
+                Some((user, rest))
+                    if !user.is_empty()
+                        && rest.contains(':')
+                        && rest.rsplit_once(':').map(|(_, p)| p.parse::<u16>().is_ok()).unwrap_or(false) =>
+                {
+                    (Some(user.to_string()), rest.to_string())
+                }
+                _ => (None, key.to_string()),
+            }
+        } else {
+            (value_user, key.to_string())
+        };
+
+        entries.push(TicketEntry {
+            user,
+            address,
+            hash,
+        });
+    }
+    entries
+}
+
+fn is_ticket_hash(value: &str) -> bool {
+    value.len() == 32 && value.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// Pick the best ticket for `service_user` and `target`. p4 ticket files are
+/// keyed by the address the client used (or the address the server
+/// advertised), so an exact address match wins, then a same-host match, then
+/// any ticket belonging to the requested user.
+fn select_service_ticket(
+    entries: &[TicketEntry],
+    service_user: &str,
+    target_raw: &str,
+    target: &Endpoint,
+) -> Option<ServiceTicket> {
+    let authority = target.authority();
+    let mut best: Option<(u8, &TicketEntry)> = None;
+    for entry in entries {
+        let user_matches = entry
+            .user
+            .as_deref()
+            .map(|user| user.eq_ignore_ascii_case(service_user))
+            .unwrap_or(false);
+        if !user_matches {
+            continue;
+        }
+        let score = if entry.address == authority || entry.address == target_raw {
+            3
+        } else if entry.address == target.host
+            || entry.address.ends_with(&format!(":{}", target.port))
+        {
+            2
+        } else {
+            1
+        };
+        if best.map(|(best_score, _)| score > best_score).unwrap_or(true) {
+            best = Some((score, entry));
+        }
+    }
+    best.map(|(_, entry)| ServiceTicket {
+        user: entry.user.clone().unwrap_or_else(|| service_user.to_string()),
+        hash: entry.hash.clone(),
+    })
+}
+
+/// Response to a `client-Crypto` challenge for a ticket. Derived from the
+/// reference client's on-the-wire behavior:
+/// `MD5(hex(MD5(challenge + ticket)) + destination-address)`.
+fn ticket_response(ticket_hash: &str, challenge: &str, daddr: &str) -> String {
+    let inner = md5_hex(format!("{challenge}{ticket_hash}").as_bytes());
+    md5_hex(format!("{}{}", inner.to_ascii_uppercase(), daddr).as_bytes()).to_ascii_uppercase()
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    format!("{:x}", md5::compute(data))
+}
+
+/// Parse debug settings (`server=1`, `broker=2`, comma/space separated) and
+/// return the effective audit/trace level. The reference uses `server=1` for
+/// per-command logging and `server=2` for completion detail.
+fn parse_debug_level(values: &[String]) -> u32 {
+    let mut level = 0;
+    for value in values {
+        for part in value.split([',', ' ', ';']) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (key, number) = match part.split_once('=') {
+                Some((key, number)) => (key.trim(), number.trim()),
+                None => (part, "1"),
+            };
+            let Ok(number) = number.parse::<u32>() else {
+                continue;
+            };
+            if matches!(key, "server" | "broker" | "time" | "rpl") {
+                level = level.max(number);
+            }
+        }
+    }
+    level
 }
 
 /// Parsed broker command line (distinct from the config file).
@@ -621,14 +982,19 @@ impl BrokerCli {
 struct BrokerState {
     config: BrokerConfig,
     target: Endpoint,
+    /// The original `target` string, used for ticket-file lookups.
+    target_raw: String,
     altservers: HashMap<String, Endpoint>,
+    altserver_raw: HashMap<String, String>,
     upstream_tls: UpstreamTls,
     active: AtomicU64,
     connections: AtomicU64,
     started: Instant,
     log: Mutex<Option<std::fs::File>>,
-    debug: bool,
+    debug_level: u32,
     quiet: bool,
+    listen_port: u16,
+    directory: PathBuf,
 }
 
 impl BrokerState {
@@ -639,16 +1005,68 @@ impl BrokerState {
                 let _ = file.flush();
             }
         }
-        if self.debug || !self.quiet {
+        if self.debug_level > 0 || !self.quiet {
             crate::safe_eprintln!("forcecraft-broker: {message}");
         }
     }
 
-    fn audit(&self, info: &CommandInfo, decision: &str) {
+    /// Operator diagnostics are emitted only when debugging is enabled.
+    fn trace(&self, message: &str) {
+        if self.debug_level > 0 {
+            self.log(message);
+        }
+    }
+
+    fn audit(
+        &self,
+        info: &CommandInfo,
+        ctx: &ClientContext,
+        rule: Option<&Rule>,
+        decision: &str,
+    ) {
+        let rule = rule
+            .map(|rule| rule.describe())
+            .unwrap_or_else(|| "-".to_string());
         self.log(&format!(
-            "command={} user={} client={} prog={} decision={}",
-            info.name, info.user, info.workspace, info.prog, decision
+            "command={} user={} client={} prog={} ip={} rule={} decision={}",
+            info.name,
+            info.user,
+            info.workspace,
+            info.prog,
+            ctx.peer_ip,
+            rule,
+            decision
         ));
+    }
+
+    fn service_ticket_for(&self, endpoint: &Endpoint, raw: &str) -> Option<ServiceTicket> {
+        select_service_ticket(
+            &self.config_ticket_entries(),
+            self.config.service_user.as_deref()?,
+            raw,
+            endpoint,
+        )
+    }
+
+    fn config_ticket_entries(&self) -> Vec<TicketEntry> {
+        // Parsed once at startup; cached in the state via a lazily re-read is
+        // unnecessary because tickets can be rotated. Re-reading keeps long
+        // running brokers working after a `p4 login`.
+        let Some(path) = self.ticket_path() else {
+            return Vec::new();
+        };
+        match fs::read_to_string(&path) {
+            Ok(text) => parse_ticket_file(&text),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn ticket_path(&self) -> Option<PathBuf> {
+        self.config
+            .ticket_file
+            .as_deref()
+            .map(|value| PathBuf::from(resolve_path(&self.directory, value)))
+            .or_else(|| relay::env_p4("P4TICKETS").map(PathBuf::from))
     }
 }
 
@@ -790,18 +1208,53 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         ca: tls_ca,
         insecure: cli.tls_insecure,
     };
+    let debug_level = parse_debug_level(
+        &cli.debug
+            .iter()
+            .cloned()
+            .chain(std::iter::once(config.debug_level.clone()))
+            .collect::<Vec<_>>(),
+    );
     let state = Arc::new(BrokerState {
         config: config.clone(),
         target,
+        target_raw: config.target.clone(),
         altservers,
+        altserver_raw: config.altservers.clone(),
         upstream_tls,
         active: AtomicU64::new(0),
         connections: AtomicU64::new(0),
         started: Instant::now(),
         log: Mutex::new(log),
-        debug: !cli.debug.is_empty() || !config.debug_level.is_empty(),
+        debug_level,
         quiet: cli.quiet,
+        listen_port: listen.port,
+        directory,
     });
+
+    if let Some(user) = &state.config.service_user {
+        // Never log the ticket itself, only the lookup configuration.
+        let path = state
+            .ticket_path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "(none)".to_string());
+        state.log(&format!(
+            "service-user configured: {user}; ticket-file: {path}"
+        ));
+        let entries = state.config_ticket_entries();
+        if select_service_ticket(
+            &entries,
+            user,
+            &state.target_raw,
+            &state.target,
+        )
+        .is_none()
+        {
+            state.log(&format!(
+                "warning: no ticket for service-user '{user}' in {path}; authenticated commands will be rejected"
+            ));
+        }
+    }
 
     if !cli.quiet {
         crate::safe_eprintln!(
@@ -812,16 +1265,13 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         );
     }
     state.log(&format!(
-        "configuration: server.id={} redirection={:?} compress={} checkauth={:?} started={}",
+        "configuration: server.id={} redirection={:?} compress={} debug-level={} started={}",
         state.config.server_id.as_deref().unwrap_or(""),
         state.config.redirection,
         state.config.compress,
-        state.config.checkauth,
+        state.debug_level,
         state.started.elapsed().as_millis()
     ));
-    if let Some(user) = &state.config.service_user {
-        state.log(&format!("service-user configured: {user}"));
-    }
 
     let listener = TcpListener::bind((listen.host.as_str(), listen.port))
         .map_err(|e| format!("bind {}: {e}", listen.display()))?;
@@ -886,6 +1336,12 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
     let _active = ActiveGuard(&state.active);
 
     client.set_read_timeout(Some(IDLE_POLL)).map_err(|e| e.to_string())?;
+    let peer = match &client {
+        Connection::Plain(stream) => stream.peer_addr().ok(),
+        Connection::ServerTls(stream) => stream.sock.peer_addr().ok(),
+        Connection::ClientTls(stream) => stream.sock.peer_addr().ok(),
+        Connection::Stdio { .. } => None,
+    };
     let mut client = FrameStream::new(client);
     let client_socket = client.connection().socket_clone();
     let closer = relay::SocketCloser::new(client_socket.into_iter());
@@ -904,9 +1360,17 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
         }
         None => return Ok(()),
     };
+    let ctx = ClientContext::new(&hello, peer);
 
+    // Send the greeting upstream immediately and relay it. Clients that wait
+    // for the protocol reply before issuing their first command (notably fcc)
+    // would otherwise deadlock behind the broker's first-command batching.
+    let mut primed = Some(prime_handshake(state, &state.target, &hello, &mut client)?);
     let mut master_executed = false;
-    let mut handshake_sent = false;
+    let mut handshake_sent = primed
+        .as_ref()
+        .map(|primed| primed.forwarded_protocol)
+        .unwrap_or(false);
     loop {
         let frame = match client.next_blocking().map_err(|e| e.to_string())? {
             Some(frame) => frame,
@@ -920,58 +1384,281 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
             // safely rather than corrupting a policy decision.
             continue;
         };
-        let (decision, rewrite) = decide(state, &info, master_executed)?;
+
+        // Evaluate the first matching handler. A trigger program may return
+        // CONTINUE, which defers to the next matching handler.
+        let mut start = 0usize;
+        let (decision, rewrite, matched_rule, source) = loop {
+            let Some(rule) = state.config.rules[start..]
+                .iter()
+                .find(|rule| rule.matches(&info))
+            else {
+                break (Decision::Pass(None), None, None, "default-pass".to_string());
+            };
+
+            let mut checkauth_perm: Option<String> = None;
+            if rule.checkauth == Some(true) {
+                match run_checkauth(state, &hello, &info, &ctx, &mut client, !handshake_sent) {
+                    Ok(outcome) => {
+                        if outcome.protocol_sent {
+                            handshake_sent = true;
+                        }
+                        checkauth_perm = outcome.max_perm;
+                    }
+                    Err(reason) => {
+                        break (
+                            Decision::Reject("Authentication at broker failed!".to_string()),
+                            None,
+                            Some(rule),
+                            format!("checkauth:{reason}"),
+                        );
+                    }
+                }
+            }
+
+            match rule.action {
+                Action::Pass => {
+                    break (
+                        Decision::Pass(rule.message.clone()),
+                        None,
+                        Some(rule),
+                        "pass".to_string(),
+                    )
+                }
+                Action::Reject => {
+                    let message = rule
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "Request rejected by broker policy.".to_string());
+                    break (
+                        Decision::Reject(message),
+                        None,
+                        Some(rule),
+                        "reject".to_string(),
+                    )
+                }
+                Action::Respond => {
+                    let message = rule
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "Request handled by broker policy.".to_string());
+                    break (
+                        Decision::Respond(message),
+                        None,
+                        Some(rule),
+                        "respond".to_string(),
+                    )
+                }
+                Action::Redirect => {
+                    match resolve_redirect(state, rule.destination.as_deref(), master_executed) {
+                        Ok(destination) => {
+                            break (
+                                Decision::Redirect {
+                                    destination,
+                                    notice: rule.message.clone(),
+                                },
+                                None,
+                                Some(rule),
+                                "redirect".to_string(),
+                            )
+                        }
+                        Err(reason) => {
+                            break (
+                                Decision::Reject(reason.clone()),
+                                None,
+                                Some(rule),
+                                "redirect-error".to_string(),
+                            )
+                        }
+                    }
+                }
+                Action::Trigger | Action::FilterJson => {
+                    let execute = rule
+                        .execute
+                        .as_deref()
+                        .ok_or_else(|| "handler has no execute path".to_string())?;
+                    let mode = if rule.action == Action::Trigger {
+                        ProgramMode::Trigger
+                    } else {
+                        ProgramMode::Json
+                    };
+                    match run_program(
+                        state,
+                        execute,
+                        mode,
+                        &info,
+                        &ctx,
+                        checkauth_perm.as_deref(),
+                    ) {
+                        Ok(outcome) => match outcome.action {
+                            ProgramAction::Continue => {
+                                start = rule.index + 1;
+                                continue;
+                            }
+                            ProgramAction::Pass => {
+                                break (
+                                    Decision::Pass(outcome.message),
+                                    outcome.args,
+                                    Some(rule),
+                                    format!("{}:pass", mode.name()),
+                                )
+                            }
+                            ProgramAction::Reject(message) => {
+                                break (
+                                    Decision::Reject(message),
+                                    outcome.args,
+                                    Some(rule),
+                                    format!("{}:reject", mode.name()),
+                                )
+                            }
+                            ProgramAction::Respond(message) => {
+                                break (
+                                    Decision::Respond(message),
+                                    outcome.args,
+                                    Some(rule),
+                                    format!("{}:respond", mode.name()),
+                                )
+                            }
+                            ProgramAction::Redirect(destination) => {
+                                match resolve_redirect(
+                                    state,
+                                    Some(&destination),
+                                    master_executed,
+                                ) {
+                                    Ok(destination) => {
+                                        break (
+                                            Decision::Redirect {
+                                                destination,
+                                                notice: outcome.message,
+                                            },
+                                            outcome.args,
+                                            Some(rule),
+                                            format!("{}:redirect", mode.name()),
+                                        )
+                                    }
+                                    Err(reason) => {
+                                        break (
+                                            Decision::Reject(reason.clone()),
+                                            outcome.args,
+                                            Some(rule),
+                                            format!("{}:redirect-error", mode.name()),
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        Err(reason) => {
+                            // Trigger/filter failures are surfaced as a reject
+                            // (fail closed) with the operator diagnostic logged.
+                            break (
+                                Decision::Reject(reason.clone()),
+                                None,
+                                Some(rule),
+                                format!("{}:error", mode.name()),
+                            )
+                        }
+                    }
+                }
+            }
+        };
+
         let mut frame = frame;
         if let Some(args) = rewrite {
             rewrite_frame_args(&mut frame, &args);
         }
         match decision {
-            Decision::Pass => {
-                run_remote(
+            Decision::Pass(notice) => {
+                if let Some(notice) = notice {
+                    send_notice(&mut client, &notice).map_err(|e| e.to_string())?;
+                }
+                match run_remote(
                     state,
                     &state.target,
+                    &state.target_raw,
                     &hello,
                     frame,
                     &mut client,
                     &info,
+                    primed.take(),
                     !handshake_sent,
-                )?;
-                handshake_sent = true;
-                if info.name != "discover" {
-                    master_executed = true;
+                )? {
+                    RemoteOutcome::Executed { protocol_forwarded } => {
+                        handshake_sent = handshake_sent || protocol_forwarded;
+                        if info.name != "discover" {
+                            master_executed = true;
+                        }
+                        state.audit(&info, &ctx, matched_rule, &format!("pass ({source})"));
+                    }
+                    RemoteOutcome::Rejected => {
+                        handshake_sent = true;
+                        state.audit(&info, &ctx, matched_rule, &format!("reject ({source})"));
+                    }
                 }
-                state.audit(&info, "pass");
             }
-            Decision::Redirect(destination) => {
-                let endpoint = state
-                    .altservers
-                    .get(&destination)
-                    .ok_or_else(|| format!("unknown altserver '{destination}'"))?;
+            Decision::Redirect { destination, notice } => {
+                if let Some(notice) = notice {
+                    send_notice(&mut client, &notice).map_err(|e| e.to_string())?;
+                }
                 let forward_protocol = !handshake_sent;
                 if state.config.redirection == Redirection::Selective && master_executed {
-                    run_remote(
+                    match run_remote(
                         state,
                         &state.target,
+                        &state.target_raw,
                         &hello,
                         frame,
                         &mut client,
                         &info,
+                        primed.take(),
                         forward_protocol,
-                    )?;
-                    state.audit(&info, "redirect->master (pinned)");
+                    )? {
+                        RemoteOutcome::Executed { protocol_forwarded } => {
+                            handshake_sent = handshake_sent || protocol_forwarded;
+                        }
+                        RemoteOutcome::Rejected => handshake_sent = true,
+                    }
+                    state.audit(
+                        &info,
+                        &ctx,
+                        matched_rule,
+                        &format!("redirect->master (pinned, requested={destination})"),
+                    );
                 } else {
-                    run_remote(
+                    let endpoint = state
+                        .altservers
+                        .get(&destination)
+                        .ok_or_else(|| format!("unknown altserver '{destination}'"))?;
+                    let raw = state
+                        .altserver_raw
+                        .get(&destination)
+                        .cloned()
+                        .unwrap_or_else(|| endpoint.display());
+                    // The primed greeting belongs to the base target; a
+                    // redirect uses its own connection.
+                    primed = None;
+                    match run_remote(
                         state,
                         endpoint,
+                        &raw,
                         &hello,
                         frame,
                         &mut client,
                         &info,
+                        None,
                         forward_protocol,
-                    )?;
-                    state.audit(&info, &format!("redirect->{destination}"));
+                    )? {
+                        RemoteOutcome::Executed { protocol_forwarded } => {
+                            handshake_sent = handshake_sent || protocol_forwarded;
+                        }
+                        RemoteOutcome::Rejected => handshake_sent = true,
+                    }
+                    state.audit(
+                        &info,
+                        &ctx,
+                        matched_rule,
+                        &format!("redirect->{destination} ({source})"),
+                    );
                 }
-                handshake_sent = true;
             }
             Decision::Reject(message) => {
                 if !handshake_sent {
@@ -981,7 +1668,27 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
                     handshake_sent = true;
                 }
                 reject_command(&mut client, &message)?;
-                state.audit(&info, &format!("reject: {message}"));
+                state.audit(
+                    &info,
+                    &ctx,
+                    matched_rule,
+                    &format!("reject: {message} ({source})"),
+                );
+            }
+            Decision::Respond(message) => {
+                if !handshake_sent {
+                    client
+                        .write(&synthetic_protocol_reply())
+                        .map_err(|e| format!("send handshake reply: {e}"))?;
+                    handshake_sent = true;
+                }
+                respond_command(&mut client, &message)?;
+                state.audit(
+                    &info,
+                    &ctx,
+                    matched_rule,
+                    &format!("respond: {message} ({source})"),
+                );
             }
         }
     }
@@ -989,9 +1696,40 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
     Ok(())
 }
 
+fn resolve_redirect(
+    state: &BrokerState,
+    destination: Option<&str>,
+    master_executed: bool,
+) -> Result<String, String> {
+    let destination =
+        destination.ok_or_else(|| "redirect rule has no destination".to_string())?;
+    if state.config.redirection == Redirection::Selective && master_executed {
+        return Ok(destination.to_string());
+    }
+    if destination.eq_ignore_ascii_case("random") {
+        let mut names: Vec<&String> = state.altservers.keys().collect();
+        if names.is_empty() {
+            return Err(
+                "Request for redirection to alternate server 'random' when no such server has been configured"
+                    .to_string(),
+            );
+        }
+        names.sort();
+        let index = (unix_timestamp() as usize) % names.len();
+        return Ok(names[index].clone());
+    }
+    if !state.altservers.contains_key(destination) {
+        return Err(format!(
+            "Request for redirection to alternate server '{destination}' when no such server has been configured"
+        ));
+    }
+    Ok(destination.to_string())
+}
+
 fn synthetic_protocol_reply() -> Message {
     let mut reply = Message::new();
     reply
+        .put("broker", "3")
         .put("xfiles", "7")
         .put("server", "3")
         .put("server2", "61")
@@ -1004,57 +1742,529 @@ fn synthetic_protocol_reply() -> Message {
     reply
 }
 
-fn decide(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgramMode {
+    /// Reference-compatible trigger: line-oriented request and response.
+    Trigger,
+    /// Clean-room JSON filter (extension).
+    Json,
+}
+
+impl ProgramMode {
+    fn name(self) -> &'static str {
+        match self {
+            ProgramMode::Trigger => "trigger",
+            ProgramMode::Json => "filter-json",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProgramAction {
+    Pass,
+    Reject(String),
+    Respond(String),
+    Redirect(String),
+    Continue,
+}
+
+#[derive(Debug, Clone)]
+struct ProgramOutcome {
+    action: ProgramAction,
+    message: Option<String>,
+    args: Option<Vec<String>>,
+}
+
+/// Render an invalid trigger response using the reference broker's wording.
+fn invalid_trigger_response(execute: &str, response: &str) -> String {
+    format!(
+        "Invalid response from broker trigger '{execute}':\n\n\t{}\n\nis not a valid response.",
+        response.trim_end()
+    )
+}
+
+fn unquote_trigger_message(value: &str) -> String {
+    let value = value.trim();
+    let inner = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Parse and validate a reference trigger response. Only the documented
+/// uppercase actions are accepted; REJECT/RESPOND require a message and
+/// REDIRECT requires an altserver name.
+fn parse_trigger_response(execute: &str, text: &str) -> Result<ProgramAction, String> {
+    let response = text.trim();
+    if response.is_empty() {
+        return Err(invalid_trigger_response(execute, text));
+    }
+    let mut action: Option<String> = None;
+    let mut message: Option<String> = None;
+    let mut altserver: Option<String> = None;
+    for line in response.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(invalid_trigger_response(execute, text));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "action" => action = Some(value.to_string()),
+            "message" => message = Some(unquote_trigger_message(value)),
+            "altserver" => altserver = Some(value.to_string()),
+            // Unknown response keys are ignored, as in the reference parser.
+            _ => {}
+        }
+    }
+    let Some(action) = action else {
+        return Err(invalid_trigger_response(execute, text));
+    };
+    match action.as_str() {
+        "PASS" => Ok(ProgramAction::Pass),
+        "REJECT" => match message.filter(|value| !value.is_empty()) {
+            Some(message) => Ok(ProgramAction::Reject(message)),
+            None => Err(invalid_trigger_response(execute, text)),
+        },
+        "RESPOND" => match message.filter(|value| !value.is_empty()) {
+            Some(message) => Ok(ProgramAction::Respond(message)),
+            None => Err(invalid_trigger_response(execute, text)),
+        },
+        "REDIRECT" => match altserver.filter(|value| !value.is_empty()) {
+            Some(altserver) => Ok(ProgramAction::Redirect(altserver)),
+            None => Err(invalid_trigger_response(execute, text)),
+        },
+        "CONTINUE" => Ok(ProgramAction::Continue),
+        other => Err(format!("Invalid action '{other}'.")),
+    }
+}
+
+fn percent_encode_nonprintable(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if (0x20..=0x7e).contains(byte) {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn trigger_input(
     state: &BrokerState,
     info: &CommandInfo,
-    master_executed: bool,
-) -> Result<(Decision, Option<Vec<String>>), String> {
-    let Some(rule) = state.config.rules.iter().find(|rule| rule.matches(info)) else {
-        return Ok((Decision::Pass, None));
-    };
-    let mut action = rule.action;
-    let mut destination = rule.destination.clone();
-    let mut message = rule
-        .message
-        .clone()
-        .unwrap_or_else(|| "Request rejected by broker policy.".to_string());
-    let mut frame_args: Option<Vec<String>> = None;
-
-    if action == Action::Filter {
-        let execute = rule
-            .execute
-            .as_deref()
-            .ok_or_else(|| "filter rule has no execute path".to_string())?;
-        let outcome = run_filter(execute, info, &state.target)?;
-        action = outcome.action;
-        destination = outcome.destination.or(destination);
-        message = outcome.message.unwrap_or(message);
-        frame_args = outcome.args;
+    ctx: &ClientContext,
+    max_perm: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("brokerListenPort: {}\n", state.listen_port));
+    out.push_str(&format!(
+        "brokerTargetPort: {}\n",
+        state.target_raw
+    ));
+    out.push_str(&format!("command: {}\n", info.name));
+    out.push_str(&format!("clientProg: {}\n", info.prog));
+    out.push_str(&format!("clientVersion: {}\n", info.version));
+    out.push_str(&format!("clientProtocol: {}\n", ctx.client_protocol));
+    out.push_str(&format!("apiProtocol: {}\n", ctx.api_protocol));
+    out.push_str(&format!("workspace: {}\n", info.workspace));
+    out.push_str(&format!("user: {}\n", info.user));
+    out.push_str(&format!("clientIp: {}\n", ctx.peer_ip));
+    out.push_str(&format!("clientHost: {}\n", info.host));
+    out.push_str(&format!("cwd: {}\n", info.cwd));
+    out.push_str(&format!("clientPort: {}\n", ctx.client_port));
+    if let Some(perm) = max_perm {
+        out.push_str(&format!("maxPerm: {perm}\n"));
     }
+    out.push_str(&format!("argCount: {}\n", info.positional.len()));
+    for (index, arg) in info.positional.iter().enumerate() {
+        out.push_str(&format!(
+            "Arg{index}: {}\n",
+            percent_encode_nonprintable(arg)
+        ));
+    }
+    out
+}
 
-    match action {
-        Action::Pass => Ok((Decision::Pass, frame_args)),
-        Action::Reject => Ok((Decision::Reject(message), frame_args)),
-        Action::Redirect => {
-            let destination = destination
-                .ok_or_else(|| "redirect rule has no destination".to_string())?;
-            if state.config.redirection == Redirection::Selective && master_executed {
-                return Ok((Decision::Pass, frame_args));
-            }
-            if destination.eq_ignore_ascii_case("random") {
-                let names: Vec<&String> = state.altservers.keys().collect();
-                if names.is_empty() {
-                    return Err("redirect destination is 'random' but no altservers exist".to_string());
+#[derive(Debug, Clone)]
+struct CheckAuthOutcome {
+    max_perm: Option<String>,
+    protocol_sent: bool,
+}
+
+fn perm_rank(value: &str) -> u8 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "super" => 7,
+        "admin" => 6,
+        "write" => 5,
+        "open" => 4,
+        "read" => 3,
+        "list" => 2,
+        "review" => 1,
+        _ => 0,
+    }
+}
+
+fn checkauth_probe_command(info: &CommandInfo) -> Message {
+    let mut probe = Message::new();
+    probe
+        .put("user", info.user.as_str())
+        .put("client", info.workspace.as_str())
+        .put("cwd", info.cwd.as_str())
+        .put("host", info.host.as_str())
+        .put("prog", info.prog.as_str())
+        .put("version", info.version.as_str())
+        .put("os", "UNIX")
+        .put("", "-m")
+        .put("func", "user-protects");
+    probe
+}
+
+/// Validate the user's access before honoring a handler with
+/// `checkauth = true`, mirroring the reference broker's `p4 protects -m`
+/// probe on the user's connection. Auth challenges are relayed to the client
+/// when no service-user ticket is in play; probe output is not shown to the
+/// user.
+fn run_checkauth(
+    state: &BrokerState,
+    hello: &Message,
+    info: &CommandInfo,
+    _ctx: &ClientContext,
+    client: &mut FrameStream,
+    forward_protocol: bool,
+) -> Result<CheckAuthOutcome, String> {
+    let upstream = connect_endpoint(&state.target, &state.upstream_tls)?;
+    let mut upstream = FrameStream::new(upstream);
+    upstream
+        .set_read_timeout(Some(IDLE_POLL))
+        .map_err(|e| e.to_string())?;
+    let server_socket = upstream.connection().socket_clone();
+    let closer = relay::SocketCloser::new(server_socket.into_iter());
+
+    let service_ticket = if state.config.service_user.is_some() {
+        state.service_ticket_for(&state.target, &state.target_raw)
+    } else {
+        None
+    };
+    let service_auth = state.config.service_user.is_some();
+    let mut service_pending = false;
+    let mut failed = false;
+    let mut failure_detail = String::new();
+    let mut max_perm: Option<String> = None;
+    let mut protocol_sent = false;
+    let mut protocol_handled = false;
+
+    upstream
+        .write(hello)
+        .map_err(|e| format!("checkauth handshake: {e}"))?;
+    upstream
+        .write(&checkauth_probe_command(info))
+        .map_err(|e| format!("checkauth probe: {e}"))?;
+
+    'probe: loop {
+        match upstream.poll().map_err(|e| e.to_string())? {
+            Poll::Frame(frame) => {
+                match frame.func() {
+                    Some("protocol") => {
+                        if forward_protocol && !protocol_handled {
+                            client
+                                .write(&frame)
+                                .map_err(|e| format!("checkauth protocol -> client: {e}"))?;
+                            protocol_sent = true;
+                        }
+                        protocol_handled = true;
+                        continue;
+                    }
+                    Some("client-Crypto") if service_auth => {
+                        let challenge_user = frame.get_str("user").unwrap_or("");
+                        let is_service_user = state
+                            .config
+                            .service_user
+                            .as_deref()
+                            .map(|user| user.eq_ignore_ascii_case(challenge_user))
+                            .unwrap_or(false);
+                        if is_service_user {
+                            if let Some(ticket) = &service_ticket {
+                                let challenge = frame.get_str("token").unwrap_or("");
+                                let response = ticket_response(
+                                    &ticket.hash,
+                                    challenge,
+                                    &state.target.authority(),
+                                );
+                                let mut reply = Message::new();
+                                reply
+                                    .put("daddr", state.target.authority())
+                                    .put("token", response)
+                                    .put("func", "crypto");
+                                upstream
+                                    .write(&reply)
+                                    .map_err(|e| format!("checkauth service-user: {e}"))?;
+                                service_pending = true;
+                            } else {
+                                let mut reply = Message::new();
+                                reply
+                                    .put("daddr", state.target.authority())
+                                    .put("token", "")
+                                    .put("func", "crypto");
+                                upstream
+                                    .write(&reply)
+                                    .map_err(|e| format!("checkauth service-user: {e}"))?;
+                                service_pending = true;
+                                failed = true;
+                                failure_detail = "no service-user ticket".to_string();
+                            }
+                            continue;
+                        }
+                        // Otherwise fall through and relay the challenge.
+                        client
+                            .write(&frame)
+                            .map_err(|e| format!("checkauth auth -> client: {e}"))?;
+                        continue;
+                    }
+                    Some("flush1") if service_pending => {
+                        upstream
+                            .write(&flush2_for(&frame))
+                            .map_err(|e| format!("checkauth flush: {e}"))?;
+                        service_pending = false;
+                        continue;
+                    }
+                    Some("client-Crypto") | Some("flush1") => {
+                        // Pass-through authentication: the client supplies the
+                        // ticket response.
+                        client
+                            .write(&frame)
+                            .map_err(|e| format!("checkauth auth -> client: {e}"))?;
+                        continue;
+                    }
+                    Some("client-Message") => {
+                        if frame_mentions_auth_failure(&frame) {
+                            failed = true;
+                            failure_detail = "authentication failed".to_string();
+                        }
+                        if let Some(perm) = frame.get_str("perm") {
+                            if perm_rank(perm) >= max_perm.as_deref().map(perm_rank).unwrap_or(0) {
+                                max_perm = Some(perm.to_string());
+                            }
+                        } else if let Some(fmt) = frame.get_str("fmt0") {
+                            let first = fmt.split_whitespace().next().unwrap_or("");
+                            if perm_rank(first) > 0 {
+                                max_perm = Some(first.to_string());
+                            }
+                        }
+                        // Probe output is intentionally hidden from the client.
+                        continue;
+                    }
+                    Some("release") => break 'probe,
+                    _ => {
+                        // Other probe output (e.g. client-FstatInfo) is hidden.
+                        continue;
+                    }
                 }
-                let index = (unix_timestamp() as usize) % names.len();
-                return Ok((Decision::Redirect(names[index].clone()), frame_args));
             }
-            if !state.altservers.contains_key(&destination) {
-                return Err(format!("redirect destination '{destination}' is not configured"));
-            }
-            Ok((Decision::Redirect(destination), frame_args))
+            Poll::Idle => {}
+            Poll::Closed => break 'probe,
         }
-        Action::Filter => Err("filter returned another filter action".to_string()),
+        match client.poll().map_err(|e| e.to_string())? {
+            Poll::Frame(frame) => {
+                if frame.func() == Some("crypto")
+                    && frame.get_str("token").unwrap_or("").is_empty()
+                {
+                    failed = true;
+                    failure_detail = "empty client ticket response".to_string();
+                }
+                upstream
+                    .write(&frame)
+                    .map_err(|e| format!("checkauth client -> upstream: {e}"))?;
+            }
+            Poll::Idle => {}
+            Poll::Closed => {
+                closer.close();
+                return Err("client disconnected during authentication check".to_string());
+            }
+        }
+    }
+    closer.close();
+    if failed {
+        return Err(failure_detail);
+    }
+    Ok(CheckAuthOutcome {
+        max_perm,
+        protocol_sent,
+    })
+}
+
+fn run_program(
+    state: &BrokerState,
+    execute: &str,
+    mode: ProgramMode,
+    info: &CommandInfo,
+    ctx: &ClientContext,
+    max_perm: Option<&str>,
+) -> Result<ProgramOutcome, String> {
+    let payload = match mode {
+        ProgramMode::Trigger => trigger_input(state, info, ctx, max_perm),
+        ProgramMode::Json => {
+            let input = FilterInput {
+                command: info.name.clone(),
+                args: info.positional.clone(),
+                flags: info.flags.clone(),
+                user: info.user.clone(),
+                workspace: info.workspace.clone(),
+                prog: info.prog.clone(),
+                version: info.version.clone(),
+                target: state.target_raw.clone(),
+            };
+            serde_json::to_string(&input).map_err(|e| format!("filter input: {e}"))?
+        }
+    };
+    let program = PathBuf::from(resolve_path(&state.directory, execute));
+    let mut child = Command::new(&program)
+        // Explicit, bounded sandbox: no inherited environment, fixed working
+        // directory, no shell interpretation.
+        .current_dir(&state.directory)
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", &state.directory)
+        .env("LC_ALL", "C")
+        .env("P4BROKER_COMMAND", &info.name)
+        .env("FCCBROKER_COMMAND", &info.name)
+        .env("P4BROKER_USER", &info.user)
+        .env("FCCBROKER_USER", &info.user)
+        .env("P4BROKER_CLIENT", &info.workspace)
+        .env("FCCBROKER_CLIENT", &info.workspace)
+        .env("P4BROKER_PROG", &info.prog)
+        .env("FCCBROKER_PROG", &info.prog)
+        .env("P4BROKER_VERSION", &info.version)
+        .env("FCCBROKER_VERSION", &info.version)
+        .env("P4BROKER_TARGET", &state.target_raw)
+        .env("FCCBROKER_TARGET", &state.target_raw)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "Broker error executing '{execute}': {e}"
+            )
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(error) = stdin.write_all(payload.as_bytes()) {
+            state.trace(&format!("trigger {execute}: write input: {error}"));
+        }
+        // Dropping stdin closes the pipe so the program sees EOF.
+    }
+    // Drain stdout/stderr concurrently so a chatty program cannot fill a pipe
+    // buffer and deadlock while we wait for it to exit.
+    let stdout_reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut data = Vec::new();
+            let _ = out.read_to_end(&mut data);
+            data
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut data = Vec::new();
+            let _ = err.read_to_end(&mut data);
+            data
+        })
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child
+            .try_wait()
+            .map_err(|e| format!("wait for '{execute}': {e}"))?
+        {
+            Some(_) => break,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Broker error executing '{execute}': timeout after 10 seconds"
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let stdout = stdout_reader
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    let status = child
+        .try_wait()
+        .map_err(|e| format!("program status: {e}"))?
+        .ok_or("program did not exit")?;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr).trim().to_string();
+        if !detail.is_empty() {
+            state.trace(&format!("trigger {execute}: {status}: {detail}"));
+        }
+        return Err(format!("Broker error executing '{execute}'"));
+    }
+    let text = String::from_utf8_lossy(&stdout).into_owned();
+    match mode {
+        ProgramMode::Trigger => {
+            let action = parse_trigger_response(execute, &text)?;
+            let message = if matches!(action, ProgramAction::Reject(_) | ProgramAction::Respond(_)) {
+                None
+            } else {
+                // PASS may carry an informational message.
+                text.lines()
+                    .find_map(|line| {
+                        line.trim()
+                            .strip_prefix("message:")
+                            .map(|value| unquote_trigger_message(value))
+                    })
+                    .filter(|value| !value.is_empty())
+            };
+            Ok(ProgramOutcome {
+                action,
+                message,
+                args: None,
+            })
+        }
+        ProgramMode::Json => {
+            let output: FilterOutput = serde_json::from_slice(&stdout)
+                .map_err(|e| format!("filter returned invalid JSON: {e}"))?;
+            let action = match output.action.trim().to_ascii_lowercase().as_str() {
+                "pass" => ProgramAction::Pass,
+                "reject" => ProgramAction::Reject(
+                    output.message.clone().unwrap_or_default(),
+                ),
+                "redirect" => {
+                    ProgramAction::Redirect(output.destination.clone().unwrap_or_default())
+                }
+                other => return Err(format!("unknown filter action '{other}'")),
+            };
+            Ok(ProgramOutcome {
+                action,
+                message: output.message,
+                args: output.args,
+            })
+        }
     }
 }
 
@@ -1085,34 +2295,164 @@ fn rewrite_frame_args(frame: &mut Message, args: &[String]) {
     frame.fields = fields;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteOutcome {
+    Executed { protocol_forwarded: bool },
+    Rejected,
+}
+
+fn is_auth_command(name: &str) -> bool {
+    matches!(name, "login" | "login2" | "logout" | "passwd")
+}
+
+struct PrimedUpstream {
+    stream: FrameStream,
+    /// True when the protocol reply was already relayed to the client.
+    forwarded_protocol: bool,
+}
+
+/// Send the client handshake to the base target immediately and relay any
+/// greeting frames. The p4 client protocol batcher means the reply may not
+/// arrive until a command is sent; in that case this returns the still-open
+/// connection after a short grace period so the first command can use it.
+fn prime_handshake(
+    state: &BrokerState,
+    target: &Endpoint,
+    hello: &Message,
+    client: &mut FrameStream,
+) -> Result<PrimedUpstream, String> {
+    let upstream = connect_endpoint(target, &state.upstream_tls)?;
+    let mut stream = FrameStream::new(upstream);
+    stream
+        .set_read_timeout(Some(IDLE_POLL))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write(hello)
+        .map_err(|e| format!("handshake {}: {e}", target.display()))?;
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut forwarded_protocol = false;
+    loop {
+        match stream.poll().map_err(|e| e.to_string())? {
+            Poll::Frame(frame) => {
+                if frame.func() == Some("protocol") && !forwarded_protocol {
+                    client
+                        .write(&frame)
+                        .map_err(|e| format!("handshake -> client: {e}"))?;
+                    forwarded_protocol = true;
+                    // The p4 client sends its first command as soon as it has
+                    // the greeting; return promptly so the command can use
+                    // this connection.
+                    break;
+                }
+                client
+                    .write(&frame)
+                    .map_err(|e| format!("handshake -> client: {e}"))?;
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            Poll::Idle => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Poll::Closed => break,
+        }
+    }
+    Ok(PrimedUpstream {
+        stream,
+        forwarded_protocol,
+    })
+}
+
+fn flush2_for(flush1: &Message) -> Message {
+    let mut reply = Message::new();
+    reply
+        .put("himark", flush1.get_str("himark").unwrap_or("0"))
+        .put("flushHard", flush1.get_str("flushHard").unwrap_or(""))
+        .put("fseq", flush1.get_str("fseq").unwrap_or("0"))
+        .put("func", "flush2");
+    reply
+}
+
+fn frame_mentions_auth_failure(frame: &Message) -> bool {
+    let mut text = String::new();
+    for (key, value) in &frame.fields {
+        if key.ends_with(b"fmt0") || key.ends_with(b"fmt1") || key == b"reason" {
+            text.push_str(&String::from_utf8_lossy(value));
+            text.push(' ');
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    ["invalid", "session has expired", "login again", "must be set", "authentication"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 fn run_remote(
     state: &BrokerState,
     target: &Endpoint,
+    target_raw: &str,
     hello: &Message,
     command: Message,
     client: &mut FrameStream,
     info: &CommandInfo,
+    primed: Option<PrimedUpstream>,
     forward_protocol: bool,
-) -> Result<(), String> {
-    let _ = info;
-    let upstream = connect_endpoint(target, &state.upstream_tls)?;
-    let mut upstream = FrameStream::new(upstream);
+) -> Result<RemoteOutcome, String> {
+    let mut protocol_forwarded = false;
+    let mut hello_written = false;
+    let mut upstream = match primed {
+        Some(primed) => {
+            protocol_forwarded = primed.forwarded_protocol;
+            primed.stream
+        }
+        None => {
+            let upstream = connect_endpoint(target, &state.upstream_tls)?;
+            let mut upstream = FrameStream::new(upstream);
+            upstream
+                .set_read_timeout(Some(IDLE_POLL))
+                .map_err(|e| e.to_string())?;
+            upstream
+                .write(hello)
+                .map_err(|e| format!("handshake {}: {e}", target.display()))?;
+            hello_written = true;
+            upstream
+        }
+    };
     upstream
         .set_read_timeout(Some(IDLE_POLL))
         .map_err(|e| e.to_string())?;
     let server_socket = upstream.connection().socket_clone();
     let closer = relay::SocketCloser::new(server_socket.into_iter());
-    // The server batches its protocol reply until it sees the next frame, so
-    // send the handshake and the command together.
-    upstream
-        .write(hello)
-        .map_err(|e| format!("handshake {}: {e}", target.display()))?;
+
+    // `service-user`: answer challenges addressed to the service user with its
+    // ticket. Every other user's challenge is relayed to that client so its
+    // own ticket is used (a ticket is bound to the challenged user).
+    // Client login/password commands always pass through untouched.
+    let service_ticket = if state.config.service_user.is_some() && !is_auth_command(&info.name) {
+        state.service_ticket_for(target, target_raw)
+    } else {
+        None
+    };
+    let service_auth = state.config.service_user.is_some() && !is_auth_command(&info.name);
+    let mut service_pending = false;
+    let mut service_failed = false;
+    let mut service_attempted = false;
+    let mut service_authed = false;
+
+    // The server batches its protocol reply until it sees the next frame; for
+    // a freshly opened connection send the handshake and the command together.
+    if !hello_written {
+        upstream
+            .write(hello)
+            .map_err(|e| format!("handshake {}: {e}", target.display()))?;
+    }
     upstream
         .write(&command)
         .map_err(|e| format!("send command to {}: {e}", target.display()))?;
 
-    let mut released = false;
-    let mut client_released = false;
     let mut protocol_skipped = false;
     loop {
         match upstream.poll().map_err(|e| e.to_string())? {
@@ -1123,15 +2463,100 @@ fn run_remote(
                     protocol_skipped = true;
                     continue;
                 }
+                if frame.func() == Some("protocol") {
+                    protocol_forwarded = true;
+                }
+                if frame.func() == Some("client-Crypto") && service_auth {
+                    let challenge_user = frame.get_str("user").unwrap_or("");
+                    let is_service_user = state
+                        .config
+                        .service_user
+                        .as_deref()
+                        .map(|user| user.eq_ignore_ascii_case(challenge_user))
+                        .unwrap_or(false);
+                    if is_service_user {
+                        if let Some(ticket) = &service_ticket {
+                            let challenge = frame.get_str("token").unwrap_or("");
+                            let response =
+                                ticket_response(&ticket.hash, challenge, &target.authority());
+                            let mut reply = Message::new();
+                            reply
+                                .put("daddr", target.authority())
+                                .put("token", response)
+                                .put("func", "crypto");
+                            upstream
+                                .write(&reply)
+                                .map_err(|e| format!("service-user authentication: {e}"))?;
+                            service_pending = true;
+                            service_attempted = true;
+                            state.trace(&format!(
+                                "service-user {} authenticated to {}",
+                                ticket.user,
+                                target.display()
+                            ));
+                        } else {
+                            // Fail closed, but still complete the server's
+                            // challenge handshake so it can release instead of
+                            // waiting forever for a response.
+                            let mut reply = Message::new();
+                            reply
+                                .put("daddr", target.authority())
+                                .put("token", "")
+                                .put("func", "crypto");
+                            upstream
+                                .write(&reply)
+                                .map_err(|e| format!("service-user authentication: {e}"))?;
+                            service_pending = true;
+                            service_attempted = true;
+                            service_failed = true;
+                        }
+                        continue;
+                    }
+                    // A challenge for any other user must be answered by the
+                    // client: a ticket is bound to the user named in the
+                    // challenge, so the service ticket cannot stand in for it.
+                }
+                if frame.func() == Some("flush1") && service_pending {
+                    upstream
+                        .write(&flush2_for(&frame))
+                        .map_err(|e| format!("service-user flush: {e}"))?;
+                    service_pending = false;
+                    service_authed = true;
+                    continue;
+                }
+                if frame.func() == Some("client-Message")
+                    && service_attempted
+                    && !service_authed
+                    && frame_mentions_auth_failure(&frame)
+                {
+                    service_failed = true;
+                }
+                if service_failed {
+                    if frame.func() == Some("release") {
+                        closer.close();
+                        reject_command(client, "Authentication at broker failed!")?;
+                        return Ok(RemoteOutcome::Rejected);
+                    }
+                    continue;
+                }
                 if frame.func() == Some("release") {
-                    released = true;
+                    if service_failed || (service_attempted && !service_authed) {
+                        closer.close();
+                        reject_command(client, "Authentication at broker failed!")?;
+                        return Ok(RemoteOutcome::Rejected);
+                    }
+                    // One command per upstream connection: do not consume the
+                    // client's next command (or release2) here. Leaving it in
+                    // the client stream lets the outer loop apply policy to it
+                    // and matches the reference broker's per-command model.
+                    client
+                        .write(&frame)
+                        .map_err(|e| format!("upstream -> client: {e}"))?;
+                    break;
                 }
                 client
                     .write(&frame)
                     .map_err(|e| format!("upstream -> client: {e}"))?;
-                if released && client_released {
-                    break;
-                }
             }
             Poll::Idle => {}
             Poll::Closed => break,
@@ -1139,29 +2564,31 @@ fn run_remote(
         match client.poll().map_err(|e| e.to_string())? {
             Poll::Frame(frame) => {
                 if frame.func() == Some("release2") {
-                    client_released = true;
+                    // release2 belongs to the command that just completed; do
+                    // not forward it to the next command's connection.
+                    continue;
                 }
-                let done = released && client_released;
                 upstream
                     .write(&frame)
                     .map_err(|e| format!("client -> upstream: {e}"))?;
-                if done {
-                    break;
-                }
             }
             Poll::Idle => {}
             Poll::Closed => break,
         }
     }
     closer.close();
-    Ok(())
+    if service_failed || (service_attempted && !service_authed) {
+        reject_command(client, "Authentication at broker failed!")?;
+        return Ok(RemoteOutcome::Rejected);
+    }
+    Ok(RemoteOutcome::Executed { protocol_forwarded })
 }
 
 fn reject_command(client: &mut FrameStream, message: &str) -> Result<(), String> {
     let mut msg = Message::new();
-    msg.put("code0", "822220069")
-        .put("fmt0", "%message%")
-        .put("message", message)
+    msg.put("code0", "822162650")
+        .put("fmt0", "%reason%")
+        .put("reason", message)
         .put("func", "client-Message");
     client
         .write(&msg)
@@ -1182,6 +2609,44 @@ fn reject_command(client: &mut FrameStream, message: &str) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+fn respond_command(client: &mut FrameStream, message: &str) -> Result<(), String> {
+    let mut msg = Message::new();
+    msg.put("code0", "285226586")
+        .put("fmt0", "%message%")
+        .put("message", message)
+        .put("func", "client-Message");
+    client
+        .write(&msg)
+        .map_err(|e| format!("send respond message: {e}"))?;
+    let mut release = Message::new();
+    release.put("func", "release");
+    client
+        .write(&release)
+        .map_err(|e| format!("send respond release: {e}"))?;
+    loop {
+        match client.poll().map_err(|e| e.to_string())? {
+            Poll::Frame(frame) if frame.func() == Some("release2") => break,
+            Poll::Frame(_) => {}
+            Poll::Idle => {}
+            Poll::Closed => break,
+        }
+    }
+    Ok(())
+}
+
+/// Informational message attached to a PASS handler or filter response. It is
+/// sent before the command output, matching the reference broker.
+fn send_notice(client: &mut FrameStream, message: &str) -> Result<(), String> {
+    let mut msg = Message::new();
+    msg.put("code0", "285226586")
+        .put("fmt0", "%message%")
+        .put("message", message)
+        .put("func", "client-Message");
+    client
+        .write(&msg)
+        .map_err(|e| format!("send notice: {e}"))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1205,102 +2670,6 @@ struct FilterOutput {
     destination: Option<String>,
     #[serde(default)]
     args: Option<Vec<String>>,
-}
-
-struct FilterDecision {
-    action: Action,
-    message: Option<String>,
-    destination: Option<String>,
-    args: Option<Vec<String>>,
-}
-
-fn run_filter(execute: &str, info: &CommandInfo, target: &Endpoint) -> Result<FilterDecision, String> {
-    let input = FilterInput {
-        command: info.name.clone(),
-        args: info.positional.clone(),
-        flags: info.flags.clone(),
-        user: info.user.clone(),
-        workspace: info.workspace.clone(),
-        prog: info.prog.clone(),
-        version: info.version.clone(),
-        target: target.display(),
-    };
-    let payload = serde_json::to_vec(&input).map_err(|e| format!("filter input: {e}"))?;
-    let mut child = Command::new(execute)
-        .env("P4BROKER_COMMAND", &info.name)
-        .env("FCCBROKER_COMMAND", &info.name)
-        .env("P4BROKER_USER", &info.user)
-        .env("FCCBROKER_USER", &info.user)
-        .env("P4BROKER_CLIENT", &info.workspace)
-        .env("FCCBROKER_CLIENT", &info.workspace)
-        .env("P4BROKER_PROG", &info.prog)
-        .env("FCCBROKER_PROG", &info.prog)
-        .env("P4BROKER_TARGET", target.display())
-        .env("FCCBROKER_TARGET", target.display())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("execute filter {execute}: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&payload)
-            .map_err(|e| format!("write filter input: {e}"))?;
-        // Dropping stdin closes the pipe so the filter sees EOF.
-    }
-    // Drain stdout/stderr concurrently so a chatty filter cannot fill a pipe
-    // buffer and deadlock while we wait for it to exit.
-    let stdout_reader = child.stdout.take().map(|mut out| {
-        std::thread::spawn(move || {
-            let mut data = Vec::new();
-            let _ = out.read_to_end(&mut data);
-            data
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut data = Vec::new();
-            let _ = err.read_to_end(&mut data);
-            data
-        })
-    });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match child.try_wait().map_err(|e| format!("wait for filter: {e}"))? {
-            Some(_) => break,
-            None if Instant::now() >= deadline => {
-                let _ = child.kill();
-                return Err("filter exceeded the 10 second time limit".to_string());
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    let stdout = stdout_reader
-        .map(|reader| reader.join().unwrap_or_default())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .map(|reader| reader.join().unwrap_or_default())
-        .unwrap_or_default();
-    let status = child
-        .try_wait()
-        .map_err(|e| format!("filter status: {e}"))?
-        .ok_or("filter did not exit")?;
-    if !status.success() {
-        let detail = String::from_utf8_lossy(&stderr).trim().to_string();
-        return Err(if detail.is_empty() {
-            format!("filter exited with {status}")
-        } else {
-            format!("filter exited with {status}: {detail}")
-        });
-    }
-    let output: FilterOutput = serde_json::from_slice(&stdout)
-        .map_err(|e| format!("filter returned invalid JSON: {e}"))?;
-    Ok(FilterDecision {
-        action: Action::parse(&output.action)?,
-        message: output.message,
-        destination: output.destination,
-        args: output.args,
-    })
 }
 
 fn resolve_directory(value: &Path) -> PathBuf {
@@ -1425,7 +2794,6 @@ compress    = false;
 # service-user = "svc-broker";
 # ticket-file  = ".p4tickets";
 redirection  = selective;
-# checkauth  = false;
 
 # Optional replicas. The target and altservers must share authentication
 # (for example with P4AUTH) so login tickets remain valid.
@@ -1439,6 +2807,13 @@ redirection  = selective;
 #{
 #    action  = reject;
 #    message = "Server down for maintenance. Back soon";
+#}
+
+# Return an informational message without running the command.
+#command: depots
+#{
+#    action  = respond;
+#    message = "Depot administration is disabled";
 #}
 
 # Allow one user to run `p4 opened -a`; reject it for everyone else.
@@ -1462,13 +2837,24 @@ redirection  = selective;
 #    destination = replica;
 #}
 
-# Filter a command through an external program. The program receives JSON on
-# stdin: {command,args,flags,user,workspace,prog,version,target}. It writes
-# JSON on stdout: {action,message,destination,args}.
+# Run a reference-compatible trigger program. It receives line-oriented
+# request fields on stdin and responds with `action: PASS|REJECT|RESPOND|
+# REDIRECT|CONTINUE` plus message/altserver as required.
 #command: changes
 #{
 #    action  = filter;
-#    execute = ./check_changes.rb;
+#    execute = ./check_changes.sh;
+#}
+
+# Use the clean-room JSON filter protocol instead (action = filter-json).
+# The program receives {command,args,flags,user,workspace,prog,version,target}
+# on stdin and returns {action,message,destination,args}.
+
+# Require a successful `p4 protects -m` probe before honoring a handler.
+#command: clients
+#{
+#    action    = pass;
+#    checkauth = true;
 #}
 "##
     );
@@ -1482,6 +2868,9 @@ mod tests {
 target = localhost:1666;
 listen = 1667;
 directory = /tmp/p4broker;
+admin-name = "P4 Admins";
+admin-phone = 999/911;
+admin-email = p4-admins@example.com;
 redirection = selective;
 
 altserver: replica
@@ -1520,12 +2909,15 @@ command: opened
         let info = CommandInfo {
             name: "opened".to_string(),
             flags: "-a".to_string(),
+            flag_tokens: vec!["-a".to_string()],
             args: "-a".to_string(),
             positional: vec!["-a".to_string()],
             user: "tony".to_string(),
             workspace: "ws".to_string(),
             prog: "p4".to_string(),
             version: "2026.1".to_string(),
+            host: "host".to_string(),
+            cwd: "/tmp".to_string(),
             func: "user-opened".to_string(),
         };
         let rule = config.rules.iter().find(|rule| rule.matches(&info)).unwrap();
@@ -1608,5 +3000,265 @@ redirection = selective;
     fn block_brace_on_next_line_is_accepted() {
         let config = BrokerConfig::parse_str(SAMPLE, "test").unwrap();
         assert_eq!(config.altservers.len(), 1);
+    }
+
+    fn config_with_rules(rules: &str) -> String {
+        format!(
+            "target = localhost:1666;\n\
+             listen = 1667;\n\
+             directory = /tmp/p4broker;\n\
+             admin-name = A;\n\
+             admin-phone = 1;\n\
+             admin-email = a@b;\n\
+             altserver: replica\n{{\n    target = localhost:1669;\n}}\n{rules}"
+        )
+    }
+
+    #[test]
+    fn requires_reference_mandatory_settings() {
+        for missing in ["directory", "admin-name", "admin-phone", "admin-email"] {
+            let mut text = config_with_rules("");
+            text = text
+                .lines()
+                .filter(|line| !line.starts_with(&format!("{missing} =")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let error = BrokerConfig::parse_str(&text, "test").unwrap_err();
+            assert!(
+                error.contains(missing),
+                "missing {missing} produced: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_global_checkauth() {
+        let text = format!("{}checkauth = true;\n", config_with_rules(""));
+        let error = BrokerConfig::parse_str(&text, "test").unwrap_err();
+        assert!(error.contains("checkauth"));
+    }
+
+    #[test]
+    fn parses_rule_checkauth_and_actions() {
+        let text = config_with_rules(
+            "command: clients\n{\n    action = pass;\n    checkauth = true;\n}\n\
+             command: info\n{\n    action = respond;\n    message = hi;\n}\n\
+             command: changes\n{\n    action = filter;\n    execute = ./x.sh;\n}\n\
+             command: users\n{\n    action = filter-json;\n    execute = ./y.sh;\n}\n",
+        );
+        let config = BrokerConfig::parse_str(&text, "test").unwrap();
+        assert_eq!(config.rules[0].checkauth, Some(true));
+        assert_eq!(config.rules[0].action, Action::Pass);
+        assert_eq!(config.rules[1].action, Action::Respond);
+        assert_eq!(config.rules[2].action, Action::Trigger);
+        assert_eq!(config.rules[3].action, Action::FilterJson);
+    }
+
+    #[test]
+    fn validates_action_specific_parameters() {
+        let cases = [
+            ("action = reject;", "message"),
+            ("action = respond;", "message"),
+            ("action = filter;", "execute"),
+            ("action = filter-json;", "execute"),
+            ("action = redirect;", "destination"),
+            (
+                "action = redirect;\n    destination = missing;",
+                "altserver",
+            ),
+        ];
+        for (body, needle) in cases {
+            let text = config_with_rules(&format!("command: info\n{{\n    {body}\n}}\n"));
+            let error = BrokerConfig::parse_str(&text, "test").unwrap_err();
+            assert!(
+                error.contains(needle),
+                "body '{body}' produced: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_flag_lists() {
+        assert_eq!(
+            parse_flags("-a -l --all", "test").unwrap(),
+            vec!["-a", "-l", "--all"]
+        );
+        assert!(parse_flags("-al", "test").unwrap_err().contains("single-character"));
+        assert!(parse_flags("a", "test").unwrap_err().contains("not a valid flag"));
+    }
+
+    #[test]
+    fn matches_short_and_long_flags() {
+        let info = CommandInfo {
+            name: "opened".to_string(),
+            flags: "-al".to_string(),
+            flag_tokens: vec!["-al".to_string()],
+            positional: vec!["-al".to_string()],
+            ..CommandInfo::default()
+        };
+        assert!(info.has_flag("-a"));
+        assert!(info.has_flag("-l"));
+        assert!(!info.has_flag("-m"));
+        let text = config_with_rules(
+            "command: opened\n{\n    flags = -a -l;\n    action = pass;\n}\n",
+        );
+        let config = BrokerConfig::parse_str(&text, "test").unwrap();
+        assert!(config.rules[0].matches(&info));
+        let text = config_with_rules(
+            "command: opened\n{\n    flags = -a -m;\n    action = pass;\n}\n",
+        );
+        let config = BrokerConfig::parse_str(&text, "test").unwrap();
+        assert!(!config.rules[0].matches(&info));
+    }
+
+    #[test]
+    fn parses_valid_trigger_responses() {
+        assert!(matches!(
+            parse_trigger_response("t", "action: PASS").unwrap(),
+            ProgramAction::Pass
+        ));
+        assert!(matches!(
+            parse_trigger_response("t", "action: PASS\nmessage: hello").unwrap(),
+            ProgramAction::Pass
+        ));
+        assert!(matches!(
+            parse_trigger_response("t", "action: REJECT\nmessage: denied").unwrap(),
+            ProgramAction::Reject(ref message) if message == "denied"
+        ));
+        assert!(matches!(
+            parse_trigger_response("t", "action: RESPOND\nmessage: note").unwrap(),
+            ProgramAction::Respond(ref message) if message == "note"
+        ));
+        assert!(matches!(
+            parse_trigger_response("t", "action: REDIRECT\naltserver: replica").unwrap(),
+            ProgramAction::Redirect(ref server) if server == "replica"
+        ));
+        assert!(matches!(
+            parse_trigger_response("t", "action: CONTINUE").unwrap(),
+            ProgramAction::Continue
+        ));
+        assert_eq!(
+            parse_trigger_response("t", "action: PASS\nmessage: \"a\\nb\"").unwrap(),
+            ProgramAction::Pass
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_trigger_responses() {
+        for response in [
+            "",
+            "garbage",
+            "action: pass",
+            "action: reject",
+            "action: respond",
+            "action: redirect",
+            "action: UNKNOWN",
+        ] {
+            let error = parse_trigger_response("/f.sh", response).unwrap_err();
+            assert!(!error.is_empty(), "response {response:?} was accepted");
+        }
+        assert!(parse_trigger_response("/f.sh", "action: UNKNOWN")
+            .unwrap_err()
+            .contains("Invalid action 'UNKNOWN'"));
+        assert!(parse_trigger_response("/f.sh", "action: REJECT")
+            .unwrap_err()
+            .contains("Invalid response from broker trigger '/f.sh'"));
+    }
+
+    #[test]
+    fn parses_ticket_files() {
+        let text = "localhost:1666=alice:00112233445566778899AABBCCDDEEFF\n\
+                    bob:localhost:1667=FFEEDDCCBBAA99887766554433221100\n\
+                    malformed\n";
+        let entries = parse_ticket_file(text);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].user.as_deref(), Some("alice"));
+        assert_eq!(entries[0].address, "localhost:1666");
+        assert_eq!(entries[1].user.as_deref(), Some("bob"));
+        assert_eq!(entries[1].address, "localhost:1667");
+    }
+
+    #[test]
+    fn selects_service_ticket_and_computes_response() {
+        let entries = parse_ticket_file(
+            "127.0.0.1:1666=svc:1C671D922B7B3EF709B7EA40CB71E783\n\
+             127.0.0.1:1667=other:AA671D922B7B3EF709B7EA40CB71E783\n",
+        );
+        let target = Endpoint {
+            host: "127.0.0.1".to_string(),
+            port: 1666,
+            tls: false,
+        };
+        let ticket =
+            select_service_ticket(&entries, "svc", "127.0.0.1:1666", &target).unwrap();
+        assert_eq!(ticket.user, "svc");
+        assert_eq!(ticket.hash, "1C671D922B7B3EF709B7EA40CB71E783");
+        // Reference vector captured from the official client and confirmed
+        // against the shipped broker binary.
+        assert_eq!(
+            ticket_response(
+                "1C671D922B7B3EF709B7EA40CB71E783",
+                "127.0.0.1.1795396928",
+                "127.0.0.1:17702"
+            ),
+            "204A2A7386977453092F7D2B49AA830C"
+        );
+    }
+
+    #[test]
+    fn renders_trigger_input() {
+        let state = BrokerState {
+            config: BrokerConfig::default(),
+            target: Endpoint {
+                host: "127.0.0.1".to_string(),
+                port: 1666,
+                tls: false,
+            },
+            target_raw: "127.0.0.1:1666".to_string(),
+            altservers: HashMap::new(),
+            altserver_raw: HashMap::new(),
+            upstream_tls: UpstreamTls::default(),
+            active: AtomicU64::new(0),
+            connections: AtomicU64::new(0),
+            started: Instant::now(),
+            log: Mutex::new(None),
+            debug_level: 0,
+            quiet: true,
+            listen_port: 1667,
+            directory: PathBuf::from("."),
+        };
+        let info = CommandInfo {
+            name: "changes".to_string(),
+            positional: vec!["-m5".to_string(), "a\tb".to_string()],
+            user: "alice".to_string(),
+            workspace: "ws".to_string(),
+            prog: "p4".to_string(),
+            version: "2025.2".to_string(),
+            host: "host".to_string(),
+            cwd: "/tmp".to_string(),
+            ..CommandInfo::default()
+        };
+        let ctx = ClientContext {
+            peer_ip: "10.0.0.1".to_string(),
+            client_port: "127.0.0.1:1666".to_string(),
+            client_protocol: "99".to_string(),
+            api_protocol: "99999".to_string(),
+        };
+        let text = trigger_input(&state, &info, &ctx, Some("write"));
+        assert!(text.contains("brokerListenPort: 1667\n"));
+        assert!(text.contains("command: changes\n"));
+        assert!(text.contains("maxPerm: write\n"));
+        assert!(text.contains("argCount: 2\n"));
+        assert!(text.contains("Arg1: a%09b\n"));
+    }
+
+    #[test]
+    fn parses_debug_levels() {
+        assert_eq!(parse_debug_level(&["server=1".to_string()]), 1);
+        assert_eq!(
+            parse_debug_level(&["server=1, time=2".to_string(), "broker=0".to_string()]),
+            2
+        );
+        assert_eq!(parse_debug_level(&["".to_string()]), 0);
     }
 }
