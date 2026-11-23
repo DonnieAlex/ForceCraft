@@ -593,3 +593,32 @@ derivation used `objdump`/`gdb` directly on the same binary.
   was run. The exact API threshold is inferred from the compare at
   `0x44cdc7`.
 
+
+### Security/parity pass — second round (2026-11-23)
+
+- Ticket authentication now uses a fresh random challenge per login and per
+  connection. The official response (`MD5(challenge||ticket)`, then
+  `MD5(first||daddr)` for API > 28) was derived from the shipped client and
+  validated by derivation; stored responses are no longer trusted, so captured
+  responses cannot be replayed. fcc- and p4-issued tickets work both ways.
+- Authenticated connections are bound to the user that answered the challenge;
+  identity switching and password-reset takeover on the same connection are
+  rejected. Authentication is enforced from `security=1`.
+- `admin` is no longer `super`; super-only commands evaluate the protections
+  table (with exclusions and host rules), admin-only commands use
+  `require_admin`. Empty tables fail closed (the configured super user can
+  recover), legacy dash-mode exclusions apply, group owners are not members,
+  `=branch` blocks integrate, and integrate requires read on the source.
+- Initial-password bootstrap can be disabled with
+  `dm.user.setinitialpasswd=0`; non-loopback starts warn about passwordless
+  accounts. Protected-out depots disappear from `p4 depots`.
+- Client: TLS CertificateVerify signatures are verified while pinning,
+  SIGPIPE is restored, piped passwords work, streamlog indentation matches p4,
+  and binary prints are byte-exact (binary diffs remain text-converted).
+- p4p gained compression, cache policy/eviction/purge, case folding, monitor
+  queries, and cache-on-submit (see SERVER_PROXY.md and PLAN.md).
+- Harnesses: `scripts/parity.sh` 42/42 and `scripts/parity-authz.sh` 64/64
+  against the current server; CI runs both in fcc-only mode.
+- Remaining: broker parity (`trapProg`, service-user/checkauth/ticket-file),
+  upstream proxy recompression default once the server speaks `compress1`,
+  and binary-diff behaviour.
