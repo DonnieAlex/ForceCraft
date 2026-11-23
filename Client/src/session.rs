@@ -207,12 +207,14 @@ impl<'a> Session<'a> {
         if code.starts_with('8') {
             self.error = true;
         }
-        // p4 indents history/file continuation records with "... ".
-        let prefix = if matches!(code, "402725097" | "318839001") {
-            "... "
-        } else {
-            ""
+        // p4 indents history, affected-file, and streamlog continuation records,
+        // nested stream fields by two levels.
+        let indent = match code {
+            "335694874" => 2,
+            "402725097" | "318839001" | "369171432" => 1,
+            _ => 0,
         };
+        let prefix = "... ".repeat(indent);
         let line = format!("{prefix}{}", render(fmt, msg));
         if warning_or_error {
             eprintln!("{line}");
