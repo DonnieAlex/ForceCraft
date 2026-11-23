@@ -126,7 +126,7 @@ impl<'a> Session<'a> {
                 "flush1" => self.answer_flush(&msg)?,
                 "flush2" | "client-Stats" => {}
                 "client-Message" => self.show_message(&msg),
-                "client-OutputText" => {
+                "client-OutputText" | "client-OutputBinary" => {
                     if let Some(data) = msg.get(b"data") {
                         self.ui.text(data);
                     }

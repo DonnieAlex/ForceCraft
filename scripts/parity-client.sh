@@ -721,6 +721,24 @@ run_case "spec depot -o" depot -o depot
 run_case "spec user -o" user -o "$PARITY_USER"
 run_case "spec group -o" group -o "$GROUP_NAME"
 
+# History and metadata formatting for the same read state.
+run_case "files" files //depot/...
+run_case "fstat" fstat //depot/file.txt
+run_case "fstat -T" fstat -T depotFile,headRev,headType //depot/file.txt
+run_case "filelog" filelog //depot/file.txt
+run_case "filelog -m 1" filelog -m 1 //depot/file.txt
+run_case "annotate" annotate //depot/file.txt
+run_case "print -a" print -a //depot/file.txt
+run_case "where" where file.txt
+run_case "sizes" sizes //depot/...
+run_case "changes -m 1" changes -m 1
+run_case "changes -l" changes -l
+run_case "changes -s submitted" changes -s submitted
+run_case "describe -s 1" describe -s 1
+run_case "describe -ds 1" describe -ds 1
+run_case "opened -a" opened -a
+run_case "print -q -a" print -q -a //depot/file.txt
+
 # ---------------------------------------------------------------------------
 # Binary print: exact bytes and hash
 # ---------------------------------------------------------------------------
@@ -729,21 +747,27 @@ capture "$P4_BIN" "$CAP/p4" print //depot/bin.dat
 capture "$FCC_BIN" "$CAP/fcc" print //depot/bin.dat
 emit_compare_raw "print binary (raw bytes)"
 
-# Hash the complete print output (depot header plus payload). ForceCraft's
-# send_print currently routes every revision through `client-OutputText` and
-# String::from_utf8_lossy, so a binary revision arrives as the same lossy byte
-# stream for both clients. Parity is about the identical client-visible bytes;
-# the source-file hash is checked separately by the sync transfer case below.
+# Hash the complete print output (depot header plus payload), then strip the
+# first metadata line and require the printed payload to equal the source file
+# byte-for-byte. This catches a server that returns identical but lossy output
+# to both clients.
 P4_PRINT_HASH=$(file_md5 "$CAP/p4.stdout")
 FCC_PRINT_HASH=$(file_md5 "$CAP/fcc.stdout")
+P4_PRINT_HEADER=$(head -n 1 "$CAP/p4.stdout" | wc -c)
+FCC_PRINT_HEADER=$(head -n 1 "$CAP/fcc.stdout" | wc -c)
+P4_PRINT_PAYLOAD=$(tail -c +$((P4_PRINT_HEADER + 1)) "$CAP/p4.stdout" | md5sum | awk '{print $1}')
+FCC_PRINT_PAYLOAD=$(tail -c +$((FCC_PRINT_HEADER + 1)) "$CAP/fcc.stdout" | md5sum | awk '{print $1}')
 if [[ $(cat "$CAP/p4.rc") -eq 0 && $(cat "$CAP/fcc.rc") -eq 0 &&
-    -n $P4_PRINT_HASH && $P4_PRINT_HASH == "$FCC_PRINT_HASH" ]]; then
+    -n $P4_PRINT_HASH && $P4_PRINT_HASH == "$FCC_PRINT_HASH" &&
+    $P4_PRINT_PAYLOAD == "$BASE_BIN_MD5" &&
+    $FCC_PRINT_PAYLOAD == "$BASE_BIN_MD5" ]]; then
     pass_case "print binary output hash ($P4_PRINT_HASH)"
 else
     fail_case "print binary output hash"
     echo "      exit: p4=$(cat "$CAP/p4.rc") fcc=$(cat "$CAP/fcc.rc")"
     echo "      bytes: p4=$(wc -c <"$CAP/p4.stdout") fcc=$(wc -c <"$CAP/fcc.stdout")"
     echo "      md5: p4=$P4_PRINT_HASH fcc=$FCC_PRINT_HASH source=$BASE_BIN_MD5"
+    echo "      payload: p4=$P4_PRINT_PAYLOAD fcc=$FCC_PRINT_PAYLOAD"
 fi
 
 # ---------------------------------------------------------------------------

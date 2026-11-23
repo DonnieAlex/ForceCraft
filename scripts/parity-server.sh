@@ -629,6 +629,20 @@ printf 'nested\n' >"$P4D_WS/src/nested.txt"
 printf 'alpha\nbeta\ngamma\n' >"$FC_WS/file.txt"
 printf 'nested\n' >"$FC_WS/src/nested.txt"
 
+# Identical binary content on both sides: every byte value plus a tail.
+make_binary() {
+    local path=$1
+    {
+        for i in $(seq 0 255); do
+            printf "\\$(printf '%03o' "$i")"
+        done
+        printf '\000\377\200tail'
+    } >"$path"
+}
+make_binary "$P4D_WS/bin.dat"
+make_binary "$FC_WS/bin.dat"
+BIN_MD5=$(md5sum "$P4D_WS/bin.dat" | awk '{print $1}')
+
 setup_side() {
     local side=$1 spec
     if [[ $side == p4d ]]; then
@@ -639,6 +653,7 @@ setup_side() {
     require_setup_stdin "$side" "user spec" "$user_spec" user -i
     require_setup_stdin "$side" "client spec" "$spec" client -i
     require_setup "$side" "add" add file.txt src/nested.txt
+    require_setup "$side" "add binary" add -t binary bin.dat
     require_setup "$side" "submit first" submit -d "first parity change"
 }
 
@@ -747,6 +762,34 @@ run_case_keep() {
     save_case_capture "$label"
 }
 
+# Binary output cannot be canonicalized or line-compared. Require identical
+# stdout/stderr bytes and verify the printed payload against the source file.
+run_binary_print() {
+    local label=$1
+    capture p4d "$CAP/case.p4d" print //depot/bin.dat
+    capture fc "$CAP/case.fc" print //depot/bin.dat
+    local p4d_rc fc_rc header payload
+    p4d_rc=$(cat "$CAP/case.p4d.rc")
+    fc_rc=$(cat "$CAP/case.fc.rc")
+    header=$(head -n 1 "$CAP/case.p4d.stdout" | wc -c)
+    payload=$(tail -c +$((header + 1)) "$CAP/case.p4d.stdout" | md5sum | awk '{print $1}')
+    if [[ $p4d_rc -eq $fc_rc && $p4d_rc -eq 0 && $payload == "$BIN_MD5" ]] &&
+        cmp -s "$CAP/case.p4d.stdout" "$CAP/case.fc.stdout" &&
+        cmp -s "$CAP/case.p4d.stderr" "$CAP/case.fc.stderr"; then
+        pass_case "$label"
+    else
+        fail_case "$label"
+        echo "      exit: p4d=$p4d_rc forcecraft=$fc_rc"
+        echo "      bytes: p4d=$(wc -c <"$CAP/case.p4d.stdout") forcecraft=$(wc -c <"$CAP/case.fc.stdout")"
+        echo "      payload md5: p4d=$payload source=$BIN_MD5"
+    fi
+    for kind in p4d fc; do
+        cp "$CAP/case.$kind.stdout" "$CAP/print-binary.$kind.stdout" 2>/dev/null || true
+        cp "$CAP/case.$kind.stderr" "$CAP/print-binary.$kind.stderr" 2>/dev/null || true
+        cp "$CAP/case.$kind.rc" "$CAP/print-binary.$kind.rc" 2>/dev/null || true
+    done
+}
+
 # ---------------------------------------------------------------------------
 # Capture `opened` while the edit is pending, then submit the second revision
 # on both sides so the read matrix sees the full two-revision history.
@@ -773,26 +816,44 @@ run_case_keep "users" users
 run_case_keep "groups" groups
 run_case_keep "dirs //depot/*" dirs '//depot/*'
 run_case_keep "files //depot/..." files '//depot/...'
+run_case_keep "files -e //depot/file.txt" files -e '//depot/file.txt'
 run_case_keep "fstat //depot/file.txt" fstat '//depot/file.txt'
+run_case_keep "fstat -T //depot/file.txt" fstat -T depotFile,headRev,headType '//depot/file.txt'
 run_case_keep "changes" changes
+run_case_keep "changes -m 1" changes -m 1
+run_case_keep "changes //depot/file.txt" changes '//depot/file.txt'
+run_case_keep "changes -s submitted" changes -s submitted
+run_case_keep "changes -c" changes -c "$PARITY_CLIENT"
+run_case_keep "changes -u" changes -u "$PARITY_USER"
+run_case_keep "changes -l" changes -l
+run_case_keep "clients -u" clients -u "$PARITY_USER"
 
 # describe: -s and -du for the first (add) and second (edit) changes.
 run_case_keep "describe -s 1" describe -s 1
 run_case_keep "describe -du 1" describe -du 1
 run_case_keep "describe -s 2" describe -s 2
+run_case_keep "describe -ds 2" describe -ds 2
 run_case_keep "describe -du 2" describe -du 2
 
 # File content, history, and annotation.
 run_case_keep "print //depot/file.txt" print //depot/file.txt
+run_case_keep "print -a //depot/file.txt" print -a //depot/file.txt
+run_case_keep "print -q //depot/file.txt" print -q //depot/file.txt
+run_case_keep "print -q -a //depot/file.txt" print -q -a //depot/file.txt
+run_binary_print "print binary"
 run_case_keep "filelog //depot/file.txt" filelog //depot/file.txt
+run_case_keep "filelog -m 1 //depot/file.txt" filelog -m 1 //depot/file.txt
 run_case_keep "annotate //depot/file.txt" annotate //depot/file.txt
 
 # Client state. `opened (edit)` was captured while file.txt was open above;
 # this one runs after both submits, when nothing is open.
 run_case_keep "opened" opened
+run_case_keep "opened -a" opened -a
 run_case_keep "have" have
 run_case_keep "where file.txt" where file.txt
+run_case_keep "where //depot/file.txt" where '//depot/file.txt'
 run_case_keep "sizes //depot/..." sizes '//depot/...'
+run_case_keep "sizes -s //depot/..." sizes -s '//depot/...'
 
 # Server inventory and configuration.
 run_case_keep "counters" counters
@@ -819,6 +880,25 @@ run_case_keep "spec group" group -o "$GROUP_NAME"
 run_case_keep "negative change" change -o "$MISSING_CHANGE"
 run_case_keep "negative stream" streams "//depot/$MISSING_STREAM"
 run_case_keep "negative file" print "//depot/$MISSING_FILE"
+
+# ---------------------------------------------------------------------------
+# Stateful write/read flow after the read matrix
+# ---------------------------------------------------------------------------
+
+printf 'new\n' >"$P4D_WS/new.txt"
+printf 'new\n' >"$FC_WS/new.txt"
+run_case_keep "add -n new.txt" add -n new.txt
+run_case_keep "add new.txt" add new.txt
+run_case_keep "opened (new)" opened
+run_case_keep "submit third" submit -d "third parity change"
+run_case_keep "changes -m 1 (third)" changes -m 1
+run_case_keep "describe -s 3" describe -s 3
+run_case_keep "edit file.txt (again)" edit file.txt
+run_case_keep "lock file.txt" lock file.txt
+run_case_keep "opened (locked)" opened
+run_case_keep "unlock file.txt" unlock file.txt
+run_case_keep "revert file.txt" revert file.txt
+run_case_keep "sync (after revert)" sync
 
 # ---------------------------------------------------------------------------
 # Summary

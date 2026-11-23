@@ -19,15 +19,15 @@ Results on **2026-11-23**, Linux x86_64:
 
 | Suite | Reference version | Subject version | Cases | Match | Divergence |
 |---|---|---|---:|---:|---:|
-| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.1.0` | 41 | **30** | **11** |
-| Client | `p4` `2025.2/2882317` | `fcc` `0.1.0` | 53 | **53** | **0** |
+| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.1.0` | 71 | **60** | **11** |
+| Client | `p4` `2025.2/2882317` | `fcc` `0.1.0` | 69 | **69** | **0** |
 
 The client suite exits `0`. The server suite exits `1` while the divergences
 below remain, by design: known differences are reported, never allowlisted.
 
 These numbers are a measured status, not a claim of complete parity. The
-server suite covers a 41-case read-command matrix after an identical
-two-revision write flow; the client suite covers 53 client-focused cases. Other
+server suite covers a 71-case read/write-command matrix after an identical
+two-revision write flow; the client suite covers 69 client-focused cases. Other
 harnesses cover commands, authorization, daemons, and topology (see
 [Coverage](#coverage)).
 
@@ -42,13 +42,13 @@ differences rather than protocol failures:
 | `protects` | With no explicit protections table, `p4d` exits `1` with `Protections table is empty.`; ForceCraft reports a default table (`super user ...`, `write user * * //...`) and exits `0`. |
 | `typemap -o` | The specification comment/help block and blank lines differ; the `TypeMap:` form itself is present. |
 | `configure show` | Reported tunables differ (`P4PORT` rendering, log/journal keys, debug/threading names). |
-| `spec client` | ForceCraft's own template omits `Update`/`Access` and `noaltsync`, and omits the long help block. |
+| `spec client` | ForceCraft uses its own short help block; `Update`/`Access` and the `noaltsync` default now match. |
 | `spec label` | ForceCraft uses its own short header instead of the reference help block. |
 | `spec branch` | Same: short ForceCraft header, no reference help block. |
 | `spec job` | Same, plus a trailing blank-line difference. |
 | `spec depot` | Same: short ForceCraft header, no reference help block. |
 | `spec user` | Same: short ForceCraft header, no reference help block. |
-| `spec group` | Short ForceCraft header, missing optional limit/timeout fields, and `Timeout: unset` instead of `43200`. |
+| `spec group` | Short ForceCraft header and small blank-line/description layout differences; `Timeout: 43200` now matches. |
 
 `spec stream` is not in this list: the server now rejects a non-stream depot
 with the reference error and exit status.
@@ -61,13 +61,13 @@ individually with the exact observed text.
 
 | Harness | Cases | What it checks |
 |---|---:|---|
-| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 41 | Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
-| [`scripts/parity-client.sh`](scripts/parity-client.sh) | 53 | Official `p4` vs `fcc` on one ForceCraft server: specs, diffs, binary print, sync bytes/permissions, status/reconcile/clean/revert, aliases, error streams, `FCC*` aliases, ticket interop. |
+| [`scripts/parity-server.sh`](scripts/parity-server.sh) | 71 | Same write flow on `p4d` and ForceCraft, then read-command output/exit parity through official `p4`. |
+| [`scripts/parity-client.sh`](scripts/parity-client.sh) | 69 | Official `p4` vs `fcc` on one ForceCraft server: specs, diffs, binary print, sync bytes/permissions, status/reconcile/clean/revert, aliases, error streams, `FCC*` aliases, ticket interop. |
 | [`scripts/parity.sh`](scripts/parity.sh) | 42 | Broad command/output parity between `p4` and `fcc`. |
 | [`scripts/parity-authz.sh`](scripts/parity-authz.sh) | 70 | Protections, security levels, ownership, and restricted commands. |
 | [`scripts/daemons.sh`](scripts/daemons.sh) | — | Proxy and broker pass-through smoke tests. |
 | [`scripts/topology.sh`](scripts/topology.sh) | — | Broker → proxy → server integrated smoke test. |
-| `cargo test --workspace` | 103 | 56 library + 25 server-bin + 22 client tests. |
+| `cargo test --workspace` | 104 | 56 library + 26 server-bin + 22 client tests. |
 
 All of the above pass as of the date above, except the 11 documented server
 parity divergences.
@@ -110,7 +110,12 @@ The focused suites found and drove fixes for real behaviour, including:
 - empty `opened` output (`File(s) not opened on this client.`);
 - `spec stream` rejection for non-stream depots;
 - missing-change and missing-file wording and exit status;
-- client rendering of quoted `%'...'%` literals such as the `dbstat` usage text.
+- client rendering of quoted `%'...'%` literals such as the `dbstat` usage text;
+- binary `print` through `client-OutputBinary`, `print -a` head-first ordering,
+  `filelog -m` argument parsing, `fstat -T` field filtering, `describe -ds`
+  summaries, and `opened -a` empty wording;
+- client-spec `Update`/`Access`/`noaltsync` defaults and the group `Timeout`
+  default.
 
 ## Known limits outside these suites
 
@@ -128,9 +133,9 @@ The parity documents record the remaining gaps rather than hiding them:
 
 ## Documents
 
-- [Server parity](Server/PARITY.md) — scope, 41-case table, and all 11
+- [Server parity](Server/PARITY.md) — scope, 71-case table, and all 11
   differences with exact observed text.
-- [Client parity](Client/PARITY.md) — scope, 53-case table, normalization, and
+- [Client parity](Client/PARITY.md) — scope, 69-case table, normalization, and
   caveats.
 - [Server README](Server/README.md) and [Client README](Client/README.md) —
   implemented feature surface.

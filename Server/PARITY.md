@@ -14,12 +14,12 @@ Run on **2026-11-23** on Linux x86_64 after the latest server fixes/rebuild:
 | Reference server | official `p4d` `P4D/LINUX26X86_64/2025.2/2882317` |
 | Reference client | official `p4` `P4/LINUX26X86_64/2025.2/2882317` (2026/01/27) |
 | Subject | ForceCraft `ForceCraft/LINUX26X86_64/0.1.0` (2026/11/22) |
-| Compared cases | **41** |
-| Matched | **30** |
+| Compared cases | **71** |
+| Matched | **60** |
 | Known divergences | **11** |
 | Script exit status | **1** (as required on divergence) |
 
-**This is not a claim of complete parity.** 30 of 41 compared read cases match
+**This is not a claim of complete parity.** 60 of 71 compared cases match
 byte-for-byte after environment normalization. The remaining 11 are limited to
 server-specific spec help/template and default-field differences, plus counters,
 protections, typemap, and configure reporting:
@@ -37,16 +37,18 @@ counters, protects, typemap -o, configure show, spec client, spec label,
 spec branch, spec job, spec depot, spec user, spec group
 ```
 
-Since the previously documented 22/19 run, the rebuilt server now matches for
-`describe` history and `describe -s`, `annotate`, empty `opened`,
-`spec stream //depot/main`, missing change, and missing file. Those are
-confirmed by the run below, not assumed.
+Since the earlier runs, the rebuilt server now matches for `describe` history,
+`describe -s`, `describe -ds`, `annotate`, empty `opened` and `opened -a`,
+`spec stream //depot/main`, missing change/file, binary `print`, `print -a`
+ordering, `filelog -m`, and `fstat -T`. Client specs now carry `Update`/`Access`
+and the `noaltsync` default, and group templates use the reference `Timeout`
+default. Those are confirmed by the run below, not assumed.
 
 The recorded result was confirmed with `scripts/parity-server.sh --timeout 20`,
 passing `P4D_BIN` for `p4d` because it was not on `PATH` in this environment;
 `p4` resolved from `PATH` (the same 2025.2/2882317 release). A `--keep` run was
 used to inspect the remaining diffs. The confirmation run produced the same
-30/11/41 split.
+60/11/71 split.
 
 ## Scope and methodology
 
@@ -125,17 +127,18 @@ workflow change is made here.
 
 ## What is covered
 
-The write flow is setup: it must succeed on both servers, but its output is not
-part of the pass/fail matrix. The compared matrix is:
+The initial two-revision write flow is setup: it must succeed on both servers,
+but its output is not part of the pass/fail matrix. The compared matrix is:
 
 - `info`, `depots`, `clients`, `users`, `groups`
-- `dirs '//depot/*'`, `files '//depot/...'`, `fstat '//depot/file.txt'`
-- `changes`
-- `describe -s 1`, `describe -du 1`, `describe -s 2`, `describe -du 2`
-- `print '//depot/file.txt'`, `filelog '//depot/file.txt'`,
-  `annotate '//depot/file.txt'`
-- `opened` (empty) and `opened (edit)` (one open file)
-- `have`, `where file.txt`, `sizes '//depot/...'`
+- `dirs '//depot/*'`, `files '//depot/...'`, `files -e`,
+  `fstat` with and without `-T`
+- `changes` with `-m`, file, status, user, client, and long forms
+- `describe -s`, `-ds`, and `-du` for the add and edit changes
+- `print`, `print -a`, `print -q`, `print -q -a`, and binary `print`
+- `filelog` with and without `-m`, and `annotate`
+- `opened` empty, `opened (edit)`, and `opened -a`
+- `have`, `where` in client and depot form, `sizes` and `sizes -s`
 - `counters`, `labels`, `branches`, `streams`, `servers`, `repos`
 - `protects`, `typemap -o`, `configure show`
 - spec prints: `client -o`, `label -o`, `branch -o`, `stream -o`,
@@ -143,21 +146,24 @@ part of the pass/fail matrix. The compared matrix is:
 - negative cases: missing change `987654`, missing stream
   `//depot/no-such-stream-<tag>`, missing file
   `//depot/no-such-file-<tag>.txt`
+- a later write flow: `add -n`, `add`, `submit`, `edit`, `lock`, `unlock`,
+  `revert`, and `sync` with a third change
 
 The spec prints use fresh/template objects; no label, branch, stream, job,
 group, or extra depot is created. The protection table is left at each server's
-default. This is intentional: the test compares the read behavior of a fresh
+default. This is intentional: the test compares the behavior of a fresh
 server, not a fully configured site.
 
 ### Not covered
 
-Not exercised by this harness: `sync`, `diff`, `integrate`/`merge`/`resolve`,
-`shelve`/`unshelve`, `labelsync`/`tag`, job creation/fixes, created
-labels/branches/streams/graph repos, installed protection tables, login/tickets/
-TLS/security levels, multiple users or clients, restart and durability,
-checkpoints/journals/admin, proxy/broker topologies, multi-server replication,
-Windows, and concurrency/performance. The write flow's own output is also not
-compared. The existing [`scripts/parity.sh`](../scripts/parity.sh) and
+Not exercised by this harness: full file-transfer `sync`, `diff`,
+`integrate`/`merge`/`resolve`, `shelve`/`unshelve`, `labelsync`/`tag`, job
+creation/fixes, created labels/branches/streams/graph repos, installed
+protection tables, login/tickets/TLS/security levels, multiple users or
+clients, restart and durability, checkpoints/journals/admin, proxy/broker
+topologies, multi-server replication,
+Windows, and concurrency/performance. The initial setup write flow's output is
+also not compared. The existing [`scripts/parity.sh`](../scripts/parity.sh) and
 [`scripts/parity-authz.sh`](../scripts/parity-authz.sh) cover different slices
 (ForceCraft client/server and authorization).
 
@@ -200,7 +206,7 @@ difference and is not smoothed over.
 
 ## Actual per-command results
 
-All 41 cases ran against both servers. **No case is "not applicable"** in this
+All 71 cases ran against both servers. **No case is "not applicable"** in this
 run: every command executed with the same arguments and state on both sides.
 The status below is from the run recorded at the top of this file.
 
@@ -214,39 +220,69 @@ The status below is from the run recorded at the top of this file.
 | 6 | `groups` | match | — |
 | 7 | `dirs //depot/*` | match | — |
 | 8 | `files //depot/...` | match | — |
-| 9 | `fstat //depot/file.txt` | match | — |
-| 10 | `changes` | match | — |
-| 11 | `describe -s 1` | match | — |
-| 12 | `describe -du 1` | match | — |
-| 13 | `describe -s 2` | match | — |
-| 14 | `describe -du 2` | match | — |
-| 15 | `print //depot/file.txt` | match | — |
-| 16 | `filelog //depot/file.txt` | match | — |
-| 17 | `annotate //depot/file.txt` | match | — |
-| 18 | `opened` | match | — |
-| 19 | `have` | match | — |
-| 20 | `where file.txt` | match | — |
-| 21 | `sizes //depot/...` | match | — |
-| 22 | `counters` | known divergence | D1 |
-| 23 | `labels` | match | — |
-| 24 | `branches` | match | — |
-| 25 | `streams` | match | — |
-| 26 | `servers` | match | — |
-| 27 | `repos` | match | — |
-| 28 | `protects` | known divergence | D2 |
-| 29 | `typemap -o` | known divergence | D3 |
-| 30 | `configure show` | known divergence | D4 |
-| 31 | `spec client` | known divergence | D5 |
-| 32 | `spec label` | known divergence | D6 |
-| 33 | `spec branch` | known divergence | D6 |
-| 34 | `spec stream` | match | — |
-| 35 | `spec job` | known divergence | D6 |
-| 36 | `spec depot` | known divergence | D6 |
-| 37 | `spec user` | known divergence | D6 |
-| 38 | `spec group` | known divergence | D7 |
-| 39 | `negative change` | match | — |
-| 40 | `negative stream` | match | — |
-| 41 | `negative file` | match | — |
+| 9 | `files -e //depot/file.txt` | match | — |
+| 10 | `fstat //depot/file.txt` | match | — |
+| 11 | `fstat -T //depot/file.txt` | match | — |
+| 12 | `changes` | match | — |
+| 13 | `changes -m 1` | match | — |
+| 14 | `changes //depot/file.txt` | match | — |
+| 15 | `changes -s submitted` | match | — |
+| 16 | `changes -c` | match | — |
+| 17 | `changes -u` | match | — |
+| 18 | `changes -l` | match | — |
+| 19 | `clients -u` | match | — |
+| 20 | `describe -s 1` | match | — |
+| 21 | `describe -du 1` | match | — |
+| 22 | `describe -s 2` | match | — |
+| 23 | `describe -ds 2` | match | — |
+| 24 | `describe -du 2` | match | — |
+| 25 | `print //depot/file.txt` | match | — |
+| 26 | `print -a //depot/file.txt` | match | — |
+| 27 | `print -q //depot/file.txt` | match | — |
+| 28 | `print -q -a //depot/file.txt` | match | — |
+| 29 | `print binary` | match | — |
+| 30 | `filelog //depot/file.txt` | match | — |
+| 31 | `filelog -m 1 //depot/file.txt` | match | — |
+| 32 | `annotate //depot/file.txt` | match | — |
+| 33 | `opened` | match | — |
+| 34 | `opened -a` | match | — |
+| 35 | `have` | match | — |
+| 36 | `where file.txt` | match | — |
+| 37 | `where //depot/file.txt` | match | — |
+| 38 | `sizes //depot/...` | match | — |
+| 39 | `sizes -s //depot/...` | match | — |
+| 40 | `counters` | known divergence | D1 |
+| 41 | `labels` | match | — |
+| 42 | `branches` | match | — |
+| 43 | `streams` | match | — |
+| 44 | `servers` | match | — |
+| 45 | `repos` | match | — |
+| 46 | `protects` | known divergence | D2 |
+| 47 | `typemap -o` | known divergence | D3 |
+| 48 | `configure show` | known divergence | D4 |
+| 49 | `spec client` | known divergence | D5 |
+| 50 | `spec label` | known divergence | D6 |
+| 51 | `spec branch` | known divergence | D6 |
+| 52 | `spec stream` | match | — |
+| 53 | `spec job` | known divergence | D6 |
+| 54 | `spec depot` | known divergence | D6 |
+| 55 | `spec user` | known divergence | D6 |
+| 56 | `spec group` | known divergence | D7 |
+| 57 | `negative change` | match | — |
+| 58 | `negative stream` | match | — |
+| 59 | `negative file` | match | — |
+| 60 | `add -n new.txt` | match | — |
+| 61 | `add new.txt` | match | — |
+| 62 | `opened (new)` | match | — |
+| 63 | `submit third` | match | — |
+| 64 | `changes -m 1 (third)` | match | — |
+| 65 | `describe -s 3` | match | — |
+| 66 | `edit file.txt (again)` | match | — |
+| 67 | `lock file.txt` | match | — |
+| 68 | `opened (locked)` | match | — |
+| 69 | `unlock file.txt` | match | — |
+| 70 | `revert file.txt` | match | — |
+| 71 | `sync (after revert)` | match | — |
 
 ## Known differences
 
@@ -311,13 +347,12 @@ ForceCraft omits the bind host from `P4PORT`, does not report `P4JOURNAL`/
 how the harness launches p4d, but the reported surface is still genuinely
 different. Known divergence.
 
-### D5 — `spec client` omits fields and a default option
+### D5 — `spec client` help text differs
 
-Beyond the shorter help text, the reference output includes `Update:` and
-`Access:` fields and saves `Options:` with `noaltsync`:
-`... normdir noaltsync`. ForceCraft omits `Update:`/`Access:` and the
-`noaltsync` default, and uses tighter blank-line formatting. These are real
-spec-field/default differences, not only comment text.
+The functional fields now match: `Update:`/`Access:` are present and
+`Options:` includes `noaltsync`, with the same ordering. The remaining
+difference is the ForceCraft-specific help/comment block; blank-line layout is
+close but not byte-identical around the header.
 
 ### D6 — Spec templates use server-specific help text (and one extra blank line)
 
@@ -329,20 +364,20 @@ actual field values below the header otherwise correspond. This is the
 "server-specific text" category; it is not normalized because the reference and
 subject are supposed to be interchangeable for the official client.
 
-### D7 — `spec group` default `Timeout` and formatting differ
+### D7 — `spec group` help text and formatting differ
 
-In addition to the shorter help block, the reference prints
-`Timeout: 43200` (the default login lifetime) while ForceCraft prints
-`Timeout: unset`. The `Description:` and empty `Owners:`/`Users:` sections also
-differ by a tab line and extra blank lines. Known default/formatting divergence.
+`Timeout: 43200` now matches the reference default. The remaining difference
+is the shorter help block plus the `Description:`/empty `Owners:`/`Users:`
+layout, which differs by a tab line and extra blank lines. Known
+comment/formatting divergence.
 
 ## Mapping to the parity plan
 
 | Plan phase | Exercised here | Notes |
 |---|---|---|
 | [Phase 0 — Foundation](PLAN.md#phase-0--foundation-done) | `info`, `depots`, client spec, `clients`, two-revision history | Mostly matches; `spec client` is D5. |
-| [Phase 1 — Read commands](PLAN.md#phase-1--read-commands-done) | inventory, history, content, workspace, specs, config, negatives | 30 matches; D1–D7 (D2 is also a Phase 3 concern). |
-| [Phase 2 — Workspace lifecycle](PLAN.md#phase-2--workspace-lifecycle-done) | `add`, `edit`, two `submit`s as setup | Flow succeeds on both; write output not compared. |
+| [Phase 1 — Read commands](PLAN.md#phase-1--read-commands-done) | inventory, history, content, workspace, specs, config, negatives | 60 matches; D1–D7 (D2 is also a Phase 3 concern). |
+| [Phase 2 — Workspace lifecycle](PLAN.md#phase-2--workspace-lifecycle-done) | `add`, `edit`, two setup `submit`s; later `add`/`submit`/`lock`/`revert`/`sync` | Setup output is not compared; the later write flow is. |
 | [Phase 3 — Authentication & security](PLAN.md#phase-3--authentication--security-done) | default `protects` read | D2; no login/tickets/TLS/installed protection table. |
 | [Phase 4 — Branching, labels, jobs](PLAN.md#phase-4--branching-labels-jobs-done) | empty lists, label/branch/job templates | Labels/branches match; job template D6; no creation/integration. |
 | [Phase 5 — Streams & graph](PLAN.md#phase-5--streams--graph-done) | `streams`, `servers`, `repos`, stream template | Lists and `spec stream` match; no stream depot/switch/graph. |
@@ -370,12 +405,13 @@ differ by a tab line and extra blank lines. Known default/formatting divergence.
   server-internal counters, default protections, typemap help, and configure
   reporting (D1, D2, D3, D4). Decide explicitly whether each should be aligned
   with the reference or documented as an intentional product difference.
-- **Keep the fixed cases covered.** `describe` history/`-s`, `annotate`, empty
-  `opened`, `spec stream`, missing change, and missing file now match; do not
+- **Keep the fixed cases covered.** `describe` history/`-s`/`-ds`, `annotate`,
+  empty `opened`/`opened -a`, binary `print`, `print -a`, `filelog -m`,
+  `fstat -T`, `spec stream`, missing change, and missing file now match; do not
   drop those cases from the matrix when editing the harness.
-- **Do not treat 30/41 as overall parity.** This matrix is deliberately narrow:
-  one user, one workspace, fresh defaults, two revisions, and no mutations
-  beyond the setup flow.
+- **Do not treat 60/71 as overall parity.** This matrix is deliberately narrow:
+  one user, one workspace, fresh defaults, three changes, and a small set of
+  mutations.
 - **Keep the reference version pinned** in the run record above. A different
   `p4d`/`p4` release can change help text, defaults, or error wording and must
   be recorded as a new run.

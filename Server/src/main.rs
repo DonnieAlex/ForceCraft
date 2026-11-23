@@ -1469,7 +1469,7 @@ fn handle_client<S: ClientIo + Send>(
                 st.clients.entry(client.clone()).or_insert_with(|| {
                     let now = fmt_date_time(unix_now());
                     format!(
-                        "# A ForceCraft Client Specification.\n#\n\nClient:\t{client}\n\nUpdate:\t{now}\n\nAccess:\t{now}\n\nOwner:\t{user}\n\nHost:\t{host}\n\nDescription:\n\t\n\nRoot:\t{cwd}\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //{client}/...\n"
+                        "# A ForceCraft Client Specification.\n#\n\nClient:\t{client}\n\nUpdate:\t{now}\n\nAccess:\t{now}\n\nOwner:\t{user}\n\nHost:\t{host}\n\nDescription:\n\t\n\nRoot:\t{cwd}\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //{client}/...\n"
                     )
                 });
             }
@@ -1841,7 +1841,20 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-fstat" => {
-                let pattern = last_nonflag_arg(&msg).unwrap_or_default();
+                let args = msg.args();
+                let mut pattern = String::new();
+                let mut index = 0;
+                while index < args.len() {
+                    let arg = String::from_utf8_lossy(args[index]).into_owned();
+                    if arg == "-T" {
+                        index += 2;
+                        continue;
+                    }
+                    if !arg.starts_with('-') {
+                        pattern = arg;
+                    }
+                    index += 1;
+                }
                 send_fstat(&mut stream, state, &client, &cwd, &user, &pattern, &msg)?;
             }
 
@@ -2838,7 +2851,20 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-filelog" => {
-                let pattern = first_arg(&msg);
+                let args = msg.args();
+                let mut pattern = String::new();
+                let mut index = 0;
+                while index < args.len() {
+                    let arg = String::from_utf8_lossy(args[index]).into_owned();
+                    if arg == "-m" {
+                        index += 2;
+                        continue;
+                    }
+                    if !arg.starts_with('-') {
+                        pattern = arg;
+                    }
+                    index += 1;
+                }
                 send_filelog(&mut stream, state, &pattern, &msg, &user)?;
             }
 
@@ -8178,6 +8204,24 @@ fn handle_client<S: ClientIo + Send>(
                     if !super_user {
                         spec = set_spec_field(&spec, "Owner", &user);
                     }
+                    // p4d stamps these fields and supplies the noaltsync
+                    // default when a submitted client spec omits them.
+                    let now = fmt_date_time(unix_now());
+                    spec = insert_spec_field_after(&spec, "Client", "Update", &now);
+                    spec = insert_spec_field_after(&spec, "Update", "Access", &now);
+                    let options = spec_field(&spec, "Options").unwrap_or_default();
+                    if !options
+                        .split_whitespace()
+                        .any(|option| option == "altsync" || option == "noaltsync")
+                    {
+                        let options = if options.is_empty() {
+                            "noallwrite noclobber nocompress unlocked nomodtime normdir noaltsync"
+                                .to_string()
+                        } else {
+                            format!("{} noaltsync", options)
+                        };
+                        spec = set_spec_field(&spec, "Options", &options);
+                    }
                     state.lock().unwrap().clients.insert(client.clone(), spec);
                 }
                 send_message_line(
@@ -8403,6 +8447,10 @@ fn default_client_spec(host: &str, user: &str, client: &str, cwd: &str) -> Strin
          #\n\
          Client:\t{name}\n\
          \n\
+         Update:\t{now}\n\
+         \n\
+         Access:\t{now}\n\
+         \n\
          Owner:\t{owner}\n\
          \n\
          Host:\t{host}\n\
@@ -8412,7 +8460,7 @@ fn default_client_spec(host: &str, user: &str, client: &str, cwd: &str) -> Strin
          \n\
          Root:\t{root}\n\
          \n\
-         Options:\tnoallwrite noclobber nocompress unlocked nomodtime normdir\n\
+         Options:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\
          \n\
          SubmitOptions:\tsubmitunchanged\n\
          \n\
@@ -8424,6 +8472,7 @@ fn default_client_spec(host: &str, user: &str, client: &str, cwd: &str) -> Strin
         owner = owner,
         host = host,
         root = root,
+        now = fmt_date_time(unix_now()),
     )
 }
 
@@ -8538,14 +8587,47 @@ fn md5_hex(data: &[u8]) -> String {
     format!("{:X}", md5::compute(data))
 }
 
-/// Count added/deleted lines between two texts (approximate).
-fn diff_counts(a: &str, b: &str) -> (usize, usize) {
+/// Count chunks/lines for `describe -ds`: add-only, delete-only, and changed
+/// blocks. A block containing both removals and additions is a change.
+fn diff_summary_counts(a: &str, b: &str) -> (usize, usize, usize, usize, usize, usize, usize) {
     let la: Vec<&str> = a.lines().collect();
     let lb: Vec<&str> = b.lines().collect();
     let ops = diff_ops(&la, &lb);
-    let added = ops.iter().filter(|(t, _)| *t == '+').count();
-    let deleted = ops.iter().filter(|(t, _)| *t == '-').count();
-    (added, deleted)
+    let (mut add_chunks, mut add_lines) = (0, 0);
+    let (mut del_chunks, mut del_lines) = (0, 0);
+    let (mut chg_chunks, mut chg_old, mut chg_new) = (0, 0, 0);
+    let mut i = 0;
+    while i < ops.len() {
+        if ops[i].0 == ' ' {
+            i += 1;
+            continue;
+        }
+        let (mut removed, mut added) = (0, 0);
+        while i < ops.len() && ops[i].0 != ' ' {
+            match ops[i].0 {
+                '-' => removed += 1,
+                '+' => added += 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        match (removed, added) {
+            (0, lines) => {
+                add_chunks += 1;
+                add_lines += lines;
+            }
+            (lines, 0) => {
+                del_chunks += 1;
+                del_lines += lines;
+            }
+            (old, new) => {
+                chg_chunks += 1;
+                chg_old += old;
+                chg_new += new;
+            }
+        }
+    }
+    (add_chunks, add_lines, del_chunks, del_lines, chg_chunks, chg_old, chg_new)
 }
 
 /// Compute a line-level edit script via LCS (bounded for very large files).
@@ -9001,26 +9083,64 @@ fn send_fstat(
         let client_file = opened_entry
             .map(|o| o.local_file.clone())
             .unwrap_or_else(|| local.clone());
-        let mut m = Message::new();
-        m.put("depotFile", depot_path.as_str())
-            .put("clientFile", client_file.as_str())
-            .put("isMapped", "")
-            .put("headAction", rec.head_action.as_str())
-            .put("headType", rec.head_type.as_str())
-            .put("headTime", rec.head_time.to_string())
-            .put("headRev", rec.head_rev.to_string())
-            .put("headChange", rec.head_change.to_string())
-            .put("headModTime", rec.head_mod_time.to_string());
+        let filter = msg
+            .args()
+            .iter()
+            .position(|a| *a == b"-T".as_slice())
+            .and_then(|index| msg.args().get(index + 1).copied())
+            .map(|value| {
+                String::from_utf8_lossy(value)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|field| !field.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            });
+        let wanted = |name: &str| {
+            filter.as_ref().map_or(true, |patterns| {
+                patterns.iter().any(|pattern| {
+                    pattern == "*"
+                        || pattern == name
+                        || (pattern.ends_with('*')
+                            && name.starts_with(&pattern[..pattern.len() - 1]))
+                })
+            })
+        };
+        let mut fields: Vec<(String, String)> = vec![
+            ("depotFile".to_string(), depot_path.clone()),
+            ("clientFile".to_string(), client_file.clone()),
+            ("isMapped".to_string(), String::new()),
+            ("headAction".to_string(), rec.head_action.clone()),
+            ("headType".to_string(), rec.head_type.clone()),
+            ("headTime".to_string(), rec.head_time.to_string()),
+            ("headRev".to_string(), rec.head_rev.to_string()),
+            ("headChange".to_string(), rec.head_change.to_string()),
+            ("headModTime".to_string(), rec.head_mod_time.to_string()),
+        ];
         let hk = have_key(client, depot_path);
         if have.contains_key(&hk) {
-            m.put("haveRev", rec.head_rev.to_string());
+            fields.push(("haveRev".to_string(), rec.head_rev.to_string()));
         }
         if let Some(o) = opened_entry {
-            m.put("action", o.action.as_str())
-                .put("change", if o.change == 0 { "default".to_string() } else { format!("change {}", o.change) })
-                .put("type", if o.file_type.is_empty() { rec.head_type.as_str() } else { o.file_type.as_str() })
-                .put("actionOwner", user)
-                .put("workRev", rec.head_rev.to_string());
+            fields.push(("action".to_string(), o.action.clone()));
+            fields.push((
+                "change".to_string(),
+                if o.change == 0 {
+                    "default".to_string()
+                } else {
+                    format!("change {}", o.change)
+                },
+            ));
+            fields.push((
+                "type".to_string(),
+                if o.file_type.is_empty() {
+                    rec.head_type.clone()
+                } else {
+                    o.file_type.clone()
+                },
+            ));
+            fields.push(("actionOwner".to_string(), user.to_string()));
+            fields.push(("workRev".to_string(), rec.head_rev.to_string()));
         }
         if show_attrs {
             if let Some(attrs) = attributes.get(depot_path) {
@@ -9030,8 +9150,14 @@ fn send_fstat(
                     } else {
                         format!("attr-{}", name)
                     };
-                    m.put(key.as_str(), value.as_str());
+                    fields.push((key, value.clone()));
                 }
+            }
+        }
+        let mut m = Message::new();
+        for (key, value) in fields {
+            if wanted(&key) {
+                m.put(key, value);
             }
         }
         m.put("func", "client-FstatInfo");
@@ -9265,6 +9391,31 @@ fn set_spec_field(spec: &str, key: &str, value: &str) -> String {
     out
 }
 
+/// Insert a missing single-line field immediately after `after`, preserving the
+/// blank-line layout used by the reference client spec.
+fn insert_spec_field_after(spec: &str, after: &str, key: &str, value: &str) -> String {
+    if spec_field(spec, key).is_some() {
+        return set_spec_field(spec, key, value);
+    }
+    let mut lines: Vec<String> = spec.lines().map(str::to_string).collect();
+    let prefix = format!("{}:", after);
+    let position = lines.iter().position(|line| line.trim_start().starts_with(&prefix));
+    match position {
+        Some(index) => {
+            let mut insert_at = index + 1;
+            if lines.get(insert_at).map_or(false, |line| line.trim().is_empty()) {
+                insert_at += 1;
+            }
+            lines.insert(insert_at, format!("{}:\t{}", key, value));
+            lines.insert(insert_at + 1, String::new());
+            let mut out = lines.join("\n");
+            out.push('\n');
+            out
+        }
+        None => set_spec_field(spec, key, value),
+    }
+}
+
 /// Read a single-line spec field, e.g. `Description: hello`.
 fn spec_field(data: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}:");
@@ -9295,6 +9446,23 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
 fn send_output_text(stream: &mut impl Write, text: &str) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("data", text).put("func", "client-OutputText");
+    send(stream, &m)
+}
+
+/// Send a raw file-content chunk. The official client expects binary revisions
+/// through `client-OutputBinary`; routing them through `OutputText` would
+/// force a lossy UTF-8 conversion. The final empty chunk carries `commit`.
+fn send_output_binary(
+    stream: &mut impl Write,
+    data: &[u8],
+    commit: bool,
+) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("data", data.to_vec());
+    if commit {
+        m.put("commit", b"".to_vec());
+    }
+    m.put("func", "client-OutputBinary");
     send(stream, &m)
 }
 
@@ -9476,13 +9644,14 @@ fn send_describe(
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect();
     let show_diff = args.iter().any(|a| a.starts_with("-d") && a != "-ds");
-    let show_summary = args.iter().any(|a| a == "-ds" || a == "-s");
-    if !show_summary {
+    let short = args.iter().any(|a| a == "-s");
+    let show_summary = args.iter().any(|a| a == "-ds");
+    if !short {
         send_output_text(stream, "\nDifferences ...\n")?;
     }
     let files = { state.lock().unwrap().files.clone() };
     for depot in &affected {
-        if show_summary {
+        if short {
             break;
         }
         let readable = {
@@ -9502,22 +9671,19 @@ fn send_describe(
         let new = String::from_utf8_lossy(&cur.content).into_owned();
         send_output_text(stream, &format!("\n==== {}#{} ({}) ====\n\n", depot, cur.rev, f.head_type))?;
         if show_summary {
-            let (added, deleted) = diff_counts(&old, &new);
+            let (add_chunks, add_lines, del_chunks, del_lines, chg_chunks, chg_old, chg_new) =
+                diff_summary_counts(&old, &new);
             send_output_text(
                 stream,
                 &format!(
-                    "add {} chunks {} lines\ndeleted {} chunks {} lines\nchanged 0 chunks 0 / 0 lines\n",
-                    if added > 0 { 1 } else { 0 },
-                    added,
-                    if deleted > 0 { 1 } else { 0 },
-                    deleted
+                    "add {add_chunks} chunks {add_lines} lines\ndeleted {del_chunks} chunks {del_lines} lines\nchanged {chg_chunks} chunks {chg_old} / {chg_new} lines\n"
                 ),
             )?;
         } else if show_diff {
             send_output_text(stream, &unified_diff(&old, &new))?;
         }
     }
-    if show_summary {
+    if short {
         send_output_text(stream, "\n")?;
     }
     send_output_text(stream, "")?;
@@ -9622,7 +9788,7 @@ fn send_print(
         return send_release(stream);
     }
     for (depot, rec, want_rev) in selected {
-        let revisions: Vec<Revision> = if all_revs {
+        let mut revisions: Vec<Revision> = if all_revs {
             rec.revisions.clone()
         } else {
             let revision = match want_rev {
@@ -9637,6 +9803,9 @@ fn send_print(
                 }
             }
         };
+        if all_revs {
+            revisions.sort_by(|a, b| b.rev.cmp(&a.rev));
+        }
         for revision in revisions {
         let rev = format!("#{}", revision.rev);
         let is_head = revision.rev == rec.head_rev;
@@ -9683,10 +9852,19 @@ fn send_print(
         let archived = archives
             .iter()
             .any(|e| e.depot == depot && e.rev == revision.rev);
+        let binary = rec.head_type.starts_with("binary");
         if !archived {
-            send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
+            if binary {
+                send_output_binary(stream, &revision.content, false)?;
+            } else {
+                send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
+            }
         }
-        send_output_text(stream, "")?;
+        if binary {
+            send_output_binary(stream, &[], true)?;
+        } else {
+            send_output_text(stream, "")?;
+        }
         }
     }
     send_release(stream)
@@ -9915,12 +10093,12 @@ fn send_opened(
         )?;
     }
     if empty {
-        send_message_line(
-            stream,
-            "554768759",
-            "File(s) not opened on this client.",
-            &[],
-        )?;
+        let message = if all {
+            "File(s) not opened anywhere."
+        } else {
+            "File(s) not opened on this client."
+        };
+        send_message_line(stream, "554768759", message, &[])?;
     }
     send_release(stream)
 }
@@ -10628,7 +10806,7 @@ fn send_group_spec(stream: &mut impl Write, state: &Arc<Mutex<State>>, name: &st
          \n\
          MaxMemory:\tunset\n\
          \n\
-         Timeout:\tunset\n\
+         Timeout:\t43200\n\
          \n\
          IdleTimeout:\tunset\n\
          \n\
@@ -10994,6 +11172,22 @@ mod security_tests {
                 "127.0.0.1:1989"
             ),
             "8CDF2A25F59DA5045946D5581F498306"
+        );
+    }
+
+    #[test]
+    fn describe_summary_classifies_changed_lines() {
+        assert_eq!(
+            diff_summary_counts("a\nb\nc\n", "a\nB\nc\n"),
+            (0, 0, 0, 0, 1, 1, 1)
+        );
+        assert_eq!(
+            diff_summary_counts("a\nc\n", "a\nb\nc\n"),
+            (1, 1, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            diff_summary_counts("a\nb\nc\n", "a\nc\n"),
+            (0, 0, 1, 1, 0, 0, 0)
         );
     }
 

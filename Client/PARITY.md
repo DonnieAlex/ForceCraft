@@ -13,19 +13,19 @@ interoperability for the same operations.
 
 ## Result at a glance
 
-Final confirmation run on **2026-11-23 17:29 UTC** on Linux x86_64:
+Final confirmation run on **2026-11-23 18:04 UTC** on Linux x86_64:
 
 | Item | Value |
 |---|---|
 | Reference client | official `p4` `P4/LINUX26X86_64/2025.2/2882317` (2026/01/27) |
 | Subject client | `fcc 0.1.0` |
 | Server | ForceCraft `ForceCraft/LINUX26X86_64/0.1.0` (2026/11/22) |
-| Compared cases | **53** |
-| Passed | **53** |
+| Compared cases | **69** |
+| Passed | **69** |
 | Failed | **0** |
 | Script exit status | **0** |
 
-**This is not a claim of complete client parity.** All 53 client-focused cases
+**This is not a claim of complete client parity.** All 69 client-focused cases
 pass: the output-comparison cases match after environment normalization, and
 the password/ticket cases pass their interop assertions. The suite covers a
 deliberately narrow slice of client behaviour and is not a universal parity
@@ -41,12 +41,12 @@ PARITY_TMPDIR=/tmp scripts/parity-client.sh
 The exact summary was:
 
 ```text
-parity-client: 53 passed, 0 failed, 53 total
+parity-client: 69 passed, 0 failed, 69 total
 ```
 
 This run selected the `p4` found on `PATH` (`P4/LINUX26X86_64/2025.2/2882317`).
 
-The confirmation run covers the same 53 cases and the same binary-print output
+The confirmation run covers the same 69 cases and the same binary-print output
 hash as the pre-fix run; the previously failing `dbstat` case now passes.
 
 ## Scope and methodology
@@ -135,11 +135,12 @@ server. No workflow change is made here.
 
 ## Coverage
 
-The 53 cases break down as follows.
+The 69 cases break down as follows.
 
 | Area | Cases | Result | What is checked |
 |---|---:|---|---|
 | Specification `-o` output | 8 | 8/8 | `client`, `label`, `branch`, `stream`, `job`, `depot`, `user`, `group`; exact lines, fields, blank lines, and trailing newline |
+| History and metadata | 16 | 16/16 | `files`, `fstat` and `fstat -T`, `filelog` and `filelog -m`, `annotate`, `print -a`/`-q -a`, `where`, `sizes`, `changes` filters, `describe -s`/`-ds`, `opened -a` |
 | Local `diff` | 2 | 2/2 | `diff` and `diff -du` on a modified, opened text file; depot/workspace headers, hunk, and context |
 | Binary `print` | 2 | 2/2 | Raw bytes via `cmp`, then complete-output hash |
 | `sync` | 7 | 7/7 | `sync -n` up-to-date, `sync` up-to-date, forced preview, preview writes nothing, forced transfer output, transferred hashes/modes, up-to-date after transfer |
@@ -164,12 +165,11 @@ Highlights:
   executable-script text, and binary hashes match, and all synced files are
   mode `444`. `revert` restores the depot content and mode `444`.
 - **Binary `print`.** The official client and `fcc` produce identical complete
-  output bytes (shared hash `fae8b9329f669861df0997a2f0e87b0c` in the recorded
-  run). ForceCraft currently sends every revision through its text output path
-  (`client-OutputText` plus lossy UTF-8 conversion in `send_print`), so this
-  binary revision is not delivered as its original source bytes by either
-  client. That is a server-side observation, not a client divergence; the
-  `sync` case separately proves byte-perfect binary transfer.
+  output bytes (shared hash `54191c9652799623735db59dc6048854` in the recorded
+  run). The harness strips the first metadata line and verifies that the
+  remaining payload hashes to the original source bytes, so this is not merely
+  two clients agreeing on the same lossy output. ForceCraft now sends binary
+  revisions through `client-OutputBinary`; `fcc` writes those chunks raw.
 - **Errors.** Missing files exit `1` with the message on stderr. Missing
   changes and streams exit `0` with the message on stderr, exactly as the
   official client does. Submitting with nothing open exits `1` with
@@ -241,11 +241,9 @@ These are documented in more detail in [`README.md`](README.md) and
 - **Replication commands.** `pull`, `push`, and `fetch` assume the server has
   `FORCECRAFT_REPL_SECRET` and peer addresses configured; replication is not
   exercised here.
-- **Binary `print` and the ForceCraft server.** The server's `send_print`
-  currently uses the text output path for all revisions. Both clients therefore
-  receive the same lossy bytes for a binary file; client parity holds, but the
-  bytes are not the original source bytes. See the binary-print note under
-  [Coverage](#coverage).
+- **Binary `print`.** The server now uses the binary output path for binary
+  revisions, and the suite verifies the printed payload against the source
+  file rather than only comparing the two clients.
 
 ## Relationship to the other parity harnesses
 
