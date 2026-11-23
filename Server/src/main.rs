@@ -9824,6 +9824,9 @@ fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> 
 
 /// Whether `user` may open a file for add/edit/delete/integrate.
 fn has_open_access(st: &State, user: &str, path: &str) -> bool {
+    if is_super_user(st, user) {
+        return true;
+    }
     matches!(
         protection_for(st, user, path),
         Some("open") | Some("write") | Some("admin") | Some("super")
@@ -9832,6 +9835,9 @@ fn has_open_access(st: &State, user: &str, path: &str) -> bool {
 
 /// Whether `user` may modify `path` (submit revisions).
 fn has_write_access(st: &State, user: &str, path: &str) -> bool {
+    if is_super_user(st, user) {
+        return true;
+    }
     matches!(
         protection_for(st, user, path),
         Some("write") | Some("admin") | Some("super")
@@ -10031,11 +10037,14 @@ fn right_denied(st: &State, user: &str, path: &str, right: &str) -> bool {
 
 /// Whether `user` may see `path` in listings (any permission level).
 fn has_list_access(st: &State, user: &str, path: &str) -> bool {
-    !matches!(protection_for(st, user, path), Some("none"))
+    is_super_user(st, user) || !matches!(protection_for(st, user, path), Some("none"))
 }
 
 /// Whether `user` may read file contents.
 fn has_read_access(st: &State, user: &str, path: &str) -> bool {
+    if is_super_user(st, user) {
+        return true;
+    }
     matches!(
         protection_for(st, user, path),
         Some("read")
