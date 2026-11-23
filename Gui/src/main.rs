@@ -29,6 +29,8 @@ enum Job {
     Revert,
     Submit,
     SyncAll,
+    Describe,
+    RevertAll,
 }
 
 enum UiEvent {
@@ -325,6 +327,8 @@ impl App {
             Job::Revert => "Reverting file…",
             Job::Submit => "Submitting…",
             Job::SyncAll => "Synchronizing workspace…",
+            Job::Describe => "Describing change…",
+            Job::RevertAll => "Reverting opened files…",
         }
         .to_string();
         if job == Job::Files {
@@ -576,8 +580,32 @@ impl eframe::App for App {
                     args.push(self.description.trim().to_string());
                     self.start(Job::Submit, "user-submit", args);
                 }
+                if ui
+                    .add_enabled(
+                        self.busy.is_none() && self.selected_change > 0,
+                        egui::Button::new("Describe change"),
+                    )
+                    .clicked()
+                {
+                    self.start(
+                        Job::Describe,
+                        "user-describe",
+                        vec!["-s".into(), self.selected_change.to_string()],
+                    );
+                }
+                if ui
+                    .add_enabled(self.busy.is_none(), egui::Button::new("Revert all"))
+                    .clicked()
+                {
+                    self.start(Job::RevertAll, "user-revert", vec!["-a".into()]);
+                }
             });
-            ui.label(format!("Status: {}", self.status));
+            ui.horizontal(|ui| {
+                if self.busy.is_some() {
+                    ui.spinner();
+                }
+                ui.label(format!("Status: {}", self.status));
+            });
         });
 
         egui::SidePanel::left("files")
@@ -623,6 +651,7 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut self.spec_text)
+                            .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY)
                             .desired_rows(8),
                     );
@@ -649,10 +678,11 @@ impl eframe::App for App {
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     for line in &self.log {
+                        let text = egui::RichText::new(&line.text).monospace();
                         if line.error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, &line.text);
+                            ui.colored_label(egui::Color32::LIGHT_RED, text);
                         } else {
-                            ui.label(&line.text);
+                            ui.label(text);
                         }
                     }
                 });
