@@ -1223,6 +1223,7 @@ fn handle_client<S: ClientIo + Send>(
     let mut revert_restored = 0usize;
     let mut revert_targets: HashMap<String, (String, String)> = HashMap::new(); // local -> (depot, action)
     let mut auth_ok = false;
+    let mut auth_user: Option<String> = None;
     let mut auth_failed = false;
     let mut challenge_sent = false;
     let mut login_crypto_pending = false;
@@ -1282,6 +1283,27 @@ fn handle_client<S: ClientIo + Send>(
                 }
             },
         };
+
+        // Authenticated connections are bound to the user that answered the
+        // challenge; a later frame cannot claim another identity.
+        if let Some(locked) = auth_user.as_deref() {
+            if let Some(claimed) = msg.get_str("user") {
+                let reply_identity = matches!(
+                    msg.func().unwrap_or(""),
+                    "dm-Passwd" | "dm-Login"
+                ) && passwd_target.as_deref() == Some(claimed);
+                if claimed != locked && !reply_identity {
+                    send_message_line(
+                        &mut stream,
+                        "822286363",
+                        "Your session has expired, please login again.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
+            }
+        }
 
         // Remember client facts whenever they are offered.
         for (key, slot) in [
@@ -1405,7 +1427,14 @@ fn handle_client<S: ClientIo + Send>(
                 | "fc-dumpstate"
                 | "fc-loadstate"
         );
-        if security >= 2 && !auth_ok && !exempt {
+        let initial_password = matches!(
+            fname.as_str(),
+            "user-passwd" | "dm-Passwd"
+        ) && {
+            let st = state.lock().unwrap();
+            st.passwords.get(&user).is_none()
+        };
+        if security >= 1 && !auth_ok && !exempt && !initial_password {
             if auth_failed || challenge_sent {
                 send_message_line(
                     &mut stream,
@@ -1441,6 +1470,7 @@ fn handle_client<S: ClientIo + Send>(
                         let token = m.get_str("token").unwrap_or_default();
                         if validate_ticket_response(state, &user, token) {
                             auth_ok = true;
+                            auth_user = Some(user.clone());
                         } else {
                             auth_failed = true;
                         }
@@ -4327,11 +4357,15 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let allowed = {
+                let (allowed, branch_denied) = {
                     let st = state.lock().unwrap();
-                    has_open_access(&st, &user, &to_depot)
+                    let target = has_open_access(&st, &user, &to_depot);
+                    let source = has_read_access(&st, &user, &from_depot);
+                    let branch = msg.func() == Some("user-integrate")
+                        && right_denied(&st, &user, &from_depot, "branch");
+                    (target && source, branch)
                 };
-                if !allowed {
+                if !allowed || branch_denied {
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
                     send_release(&mut stream)?;
                     continue 'session;
@@ -4732,7 +4766,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-typemap" => {
                 if msg.args().iter().any(|a| *a == b"-i".as_slice()) {
-                    if !require_super(&mut stream, state, &user)? {
+                    if !require_admin(&mut stream, state, &user)? {
                         continue;
                     }
                     fseq += 1;
@@ -4766,7 +4800,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-UpdateTypeMapSpec" => {
-                if !require_super(&mut stream, state, &user)? {
+                if !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
                 if let Some(data) = msg.get(b"data") {
@@ -4833,7 +4867,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-archive" => {
-                if !require_super(&mut stream, state, &user)? {
+                if !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
                 let args: Vec<String> = msg
@@ -4912,7 +4946,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-restore" => {
-                if !require_super(&mut stream, state, &user)? {
+                if !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
                 let args: Vec<String> = msg
@@ -4971,7 +5005,7 @@ fn handle_client<S: ClientIo + Send>(
                 let name = flag_value(&msg.args(), "-n").unwrap_or_default();
                 let value = flag_value(&msg.args(), "-v");
                 let force = args.iter().any(|a| a == "-f");
-                if force && !require_super(&mut stream, state, &user)? {
+                if force && !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
                 let mut files = Vec::new();
@@ -5717,7 +5751,7 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                if (add || delete) && !require_super(&mut stream, state, &user)? {
+                if (add || delete) && !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
                 let name = flag_value(&msg.args(), "-n").unwrap_or_default();
@@ -5982,7 +6016,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-unsubmit" => {
-                if !require_super(&mut stream, state, &user)? {
+                if !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
                 let enabled = {
@@ -6091,7 +6125,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-verify" => {
-                if !require_super(&mut stream, state, &user)? {
+                if !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
                 let arg = first_arg(&msg);
@@ -6131,7 +6165,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-dbstat" => {
-                if !require_super(&mut stream, state, &user)? {
+                if !require_admin(&mut stream, state, &user)? {
                     continue;
                 }
                 let args: Vec<String> = msg
@@ -7195,11 +7229,13 @@ fn handle_client<S: ClientIo + Send>(
                             .ticket_checks
                             .insert(user.clone(), sha256_hex(token.as_bytes()));
                         auth_ok = true;
+                        auth_user = Some(user.clone());
                         send_message_line(&mut stream, "285220165", "User %user% logged in.", &[("user", &user)])?;
                         send_release(&mut stream)?;
                     }
                 } else if validate_ticket_response(state, &user, &token) {
                     auth_ok = true;
+                    auth_user = Some(user.clone());
                 } else {
                     auth_failed = true;
                 }
@@ -7220,6 +7256,8 @@ fn handle_client<S: ClientIo + Send>(
                     st.ticket_checks.remove(&user);
                     st.ticket_expiry.remove(&user);
                 }
+                auth_ok = false;
+                auth_user = None;
                 send_message_line(&mut stream, "301997371", "User %user% logged out[ on host %target%].", &[("user", &user), ("target", "")])?;
                 send_release(&mut stream)?;
             }
@@ -9684,7 +9722,7 @@ fn who_matches(st: &State, isgroup: &str, who: &str, user: &str) -> bool {
     }
     if isgroup.starts_with("group") {
         if let Some(g) = st.groups.get(who) {
-            if g.users.iter().any(|u| u == user) || g.owners.iter().any(|u| u == user) {
+            if g.users.iter().any(|u| u == user) {
                 return true;
             }
             return g
@@ -9719,7 +9757,9 @@ fn permission_rank(mode: &str) -> Option<u8> {
 /// exclusions lower only the named right and leave lesser levels intact.
 fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> {
     if st.protects.trim().is_empty() {
-        return Some("write");
+        // An empty table grants nothing; the first connection normally seeds
+        // a super/write default before any command is dispatched.
+        return Some("none");
     }
     let mut level: u8 = 0;
     for line in st.protects.lines() {
@@ -9727,7 +9767,7 @@ fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> 
         if parts.len() < 5 {
             continue;
         }
-        let mode = parts[0];
+        let mut mode = parts[0];
         let rule_host = parts[3];
         if !rule_host.is_empty() && rule_host != "*" {
             let host = CLIENT_HOST.with(|h| h.borrow().clone());
@@ -9739,14 +9779,21 @@ fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> 
             continue;
         }
         let raw = parts[4];
-        let (pat, exclusion) = match raw.strip_prefix('-') {
+        let (pat, path_exclusion) = match raw.strip_prefix('-') {
             Some(pat) => (pat, true),
             None => (raw, false),
         };
         if !depot_matches(pat, path) {
             continue;
         }
-        if exclusion {
+        let mode_exclusion = match mode.strip_prefix('-') {
+            Some(stripped) => {
+                mode = stripped;
+                true
+            }
+            None => false,
+        };
+        if path_exclusion || mode_exclusion {
             if mode.starts_with('=') {
                 // A denied right keeps the levels below it.
                 let cap = match mode {
@@ -9791,46 +9838,44 @@ fn has_write_access(st: &State, user: &str, path: &str) -> bool {
     )
 }
 
-/// Whether `user` has server-administrator (super/admin) access.
+/// Whether `user` has server-administrator (super) access.
+///
+/// Super is evaluated through the protections table so exclusions and host
+/// rules apply. `admin` is not super; it cannot change protections, triggers,
+/// configuration, or server specs.
 fn is_super_user(st: &State, user: &str) -> bool {
     if let Ok(env) = std::env::var("FORCECRAFT_SUPERUSER") {
         if !env.is_empty() && env == user {
             return true;
         }
     }
-    for line in st.protects.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 5 {
-            continue;
-        }
-        if parts[4].starts_with('-') {
-            // An exclusion never grants administrative access.
-            continue;
-        }
-        let perm = parts[0].trim_start_matches('-');
-        if perm != "super" && perm != "admin" {
-            continue;
-        }
-        let rule_host = parts[3];
-        if !rule_host.is_empty() && rule_host != "*" {
-            let host = CLIENT_HOST.with(|h| h.borrow().clone());
-            if !host_matches(rule_host, &host) {
-                continue;
-            }
-        }
-        // Only a server-wide rule grants administrative command access.
-        let pat = parts[4].trim_start_matches('-');
-        if pat != "//..." && pat != "//" {
-            continue;
-        }
-        if who_matches(st, parts[1], parts[2], user) {
-            return true;
-        }
-    }
-    false
+    matches!(protection_for(st, user, "//..."), Some("super"))
+}
+
+/// Whether `user` has admin or super access.
+fn is_admin_user(st: &State, user: &str) -> bool {
+    is_super_user(st, user)
+        || matches!(protection_for(st, user, "//..."), Some("admin"))
 }
 
 /// Emit a denial and release if `user` is not a server administrator.
+fn require_admin(
+    stream: &mut impl Write,
+    state: &Arc<Mutex<State>>,
+    user: &str,
+) -> std::io::Result<bool> {
+    let ok = {
+        let st = state.lock().unwrap();
+        is_admin_user(&st, user)
+    };
+    if !ok {
+        deny_permission(stream)?;
+        send_release(stream)?;
+    }
+    Ok(ok)
+}
+
+/// Emit a denial and release if `user` is not a server super user.
 fn require_super(
     stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
@@ -9914,7 +9959,7 @@ fn ip_in_network(
 /// p4 grants non-file commands (spec edits, labels, branches) to users with
 /// the required level on at least one file in any depot.
 fn has_level_somewhere(st: &State, user: &str, needed: u8) -> bool {
-    if st.protects.trim().is_empty() || is_super_user(st, user) {
+    if is_super_user(st, user) {
         return true;
     }
     for root in ["//...", "//"] {
@@ -9953,6 +9998,35 @@ fn deny_permission(stream: &mut impl Write) -> std::io::Result<()> {
         "You don't have permission for this operation.",
         &[],
     )
+}
+
+/// Whether a protection right (`=read`, `=open`, `=write`, `=branch`) is
+/// explicitly denied for `path`. Rights only take effect through an
+/// exclusionary mapping.
+fn right_denied(st: &State, user: &str, path: &str, right: &str) -> bool {
+    let wanted = format!("={right}");
+    for line in st.protects.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 || parts[0] != wanted {
+            continue;
+        }
+        let rule_host = parts[3];
+        if !rule_host.is_empty() && rule_host != "*" {
+            let host = CLIENT_HOST.with(|h| h.borrow().clone());
+            if !host_matches(rule_host, &host) {
+                continue;
+            }
+        }
+        if !who_matches(st, parts[1], parts[2], user) {
+            continue;
+        }
+        if let Some(pat) = parts[4].strip_prefix('-') {
+            if depot_matches(pat, path) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `user` may see `path` in listings (any permission level).
@@ -10523,6 +10597,60 @@ mod security_tests {
         let st = protected("open user bob * //...\n");
         assert!(has_level_somewhere(&st, "bob", 3));
         assert!(!has_level_somewhere(&st, "carol", 3));
+    }
+
+    #[test]
+    fn admin_is_not_super() {
+        let st = protected("admin user alice * //...\n");
+        assert!(is_admin_user(&st, "alice"));
+        assert!(!is_super_user(&st, "alice"));
+        let st = protected("super user bob * //...\n");
+        assert!(is_super_user(&st, "bob"));
+    }
+
+    #[test]
+    fn exclusions_and_legacy_dashes_revoke_super() {
+        let st = protected(
+            "super user alice * //...\nsuper user * * -//...\n",
+        );
+        assert!(!is_super_user(&st, "alice"));
+        let st = protected("-super user alice * //...\n");
+        assert!(!is_super_user(&st, "alice"));
+    }
+
+    #[test]
+    fn empty_protections_deny_by_default() {
+        let st = default_state();
+        assert_eq!(protection_for(&st, "alice", "//depot/x"), Some("none"));
+        assert!(!has_read_access(&st, "alice", "//depot/x"));
+    }
+
+    #[test]
+    fn group_owners_are_not_members() {
+        let mut st = protected("write group g * //...\n");
+        st.groups.insert(
+            "g".to_string(),
+            GroupRecord {
+                name: "g".to_string(),
+                description: String::new(),
+                max_results: String::new(),
+                owners: vec!["alice".to_string()],
+                users: vec!["bob".to_string()],
+                subgroups: Vec::new(),
+            },
+        );
+        assert_eq!(protection_for(&st, "alice", "//depot/x"), Some("none"));
+        assert_eq!(protection_for(&st, "bob", "//depot/x"), Some("write"));
+    }
+
+    #[test]
+    fn branch_right_denial_is_detected() {
+        let st = protected(
+            "write user bob * //...\n=branch user bob * -//depot/x\n",
+        );
+        assert!(right_denied(&st, "bob", "//depot/x", "branch"));
+        assert!(!right_denied(&st, "bob", "//depot/y", "branch"));
+        assert!(has_write_access(&st, "bob", "//depot/x"));
     }
 
     #[test]

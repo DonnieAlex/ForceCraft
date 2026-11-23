@@ -182,6 +182,14 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   client's undocumented response algorithm; tickets issued by `fcc` are for
   `fcc`.) The challenge token is fixed for client compatibility, so use TLS
   when ticket replay matters.
+- Authentication is enforced at `security` level 1 and above (level 0 trusts
+  client-supplied user names). The first password for a user may be set without
+  a ticket so a fresh server can bootstrap; set passwords **before** raising
+  `security`, or a server with no passwords becomes unreachable except through
+  `FORCECRAFT_SUPERUSER`.
+- `admin` access covers metadata administration but is not `super`: changing
+  protections, triggers, configuration, server specs, or administrative
+  commands requires `super`.
 - Protections follow the reference semantics: permission levels are cumulative
   (`list` < `read` < `open` < `write` < `admin` < `super`), the table is
   evaluated in order, and exclusionary path mappings lower the level for
@@ -189,6 +197,8 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   exclusions remove only that right. List access reveals names and metadata;
   read access is required for file content. Host fields accept IP addresses,
   comma-separated lists, CIDR notation (IPv4 and IPv6), and `proxy-` prefixes.
+  Group owners are not group members, `=branch` denials are honoured, and an
+  empty protections table grants nothing.
 - Administrative commands (`protect`, `triggers`, `configure`, depot/stream/
   server/repo specs, groups, `admin`, keys/properties, archive/restore) require
   super access.
