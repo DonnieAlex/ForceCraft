@@ -5,12 +5,18 @@
 //! stores the bytes streamed in the following `client-WriteFile` frames. A
 //! later transfer with the same digest can be satisfied from local storage
 //! without reading the file body from the upstream server.
+//!
+//! The cache never serves a partially written object: writes go to a temporary
+//! file in the destination directory, are fsynced, and are renamed into place
+//! atomically. The proxy additionally compares the stored size against the
+//! `serverSize` advertised by the server before using an entry, so a truncated
+//! or mismatched object is discarded instead of delivered to a client.
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -22,7 +28,11 @@ pub struct CacheStats {
     pub bytes_served: AtomicU64,
     pub bytes_stored: AtomicU64,
     pub files_stored: AtomicU64,
+    pub files_evicted: AtomicU64,
+    pub bytes_evicted: AtomicU64,
     pub errors: AtomicU64,
+    pub bytes_on_disk: AtomicU64,
+    pub files_on_disk: AtomicU64,
 }
 
 impl CacheStats {
@@ -33,7 +43,11 @@ impl CacheStats {
             bytes_served: self.bytes_served.load(Ordering::Relaxed),
             bytes_stored: self.bytes_stored.load(Ordering::Relaxed),
             files_stored: self.files_stored.load(Ordering::Relaxed),
+            files_evicted: self.files_evicted.load(Ordering::Relaxed),
+            bytes_evicted: self.bytes_evicted.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
+            bytes_on_disk: self.bytes_on_disk.load(Ordering::Relaxed),
+            files_on_disk: self.files_on_disk.load(Ordering::Relaxed),
         }
     }
 }
@@ -45,7 +59,11 @@ pub struct StatsSnapshot {
     pub bytes_served: u64,
     pub bytes_stored: u64,
     pub files_stored: u64,
+    pub files_evicted: u64,
+    pub bytes_evicted: u64,
     pub errors: u64,
+    pub bytes_on_disk: u64,
+    pub files_on_disk: u64,
 }
 
 /// Coordinates concurrent fetches of the same digest so only one client writes
@@ -92,17 +110,38 @@ impl Drop for GateGuard<'_> {
     }
 }
 
+/// One cache object found by the accounting scan.
+struct ObjectEntry {
+    path: PathBuf,
+    size: u64,
+    last_use: SystemTime,
+}
+
 /// On-disk cache.
 pub struct Cache {
     root: PathBuf,
     min_size: u64,
     max_size: Option<u64>,
+    max_total: Option<u64>,
     pub stats: Arc<CacheStats>,
     gate: Gate,
+    case_insensitive: AtomicBool,
 }
 
 impl Cache {
-    pub fn open(root: impl Into<PathBuf>, min_size: u64, max_size: Option<u64>) -> io::Result<Self> {
+    /// Open (and account for) a cache directory.
+    ///
+    /// * `min_size` / `max_size` apply to a single stored body (`-e` and the
+    ///   ForceCraft `proxy.maxfilesize` extension).
+    /// * `max_total` bounds the whole cache and enables oldest-first eviction
+    ///   (ForceCraft `proxy.maxcachesize` extension). The reference proxy does
+    ///   not manage disk space itself; this is an additive safety policy.
+    pub fn open(
+        root: impl Into<PathBuf>,
+        min_size: u64,
+        max_size: Option<u64>,
+        max_total: Option<u64>,
+    ) -> io::Result<Self> {
         let root = root.into();
         fs::create_dir_all(root.join("objects"))?;
         #[cfg(unix)]
@@ -112,13 +151,19 @@ impl Cache {
             permissions.set_mode(0o700);
             let _ = fs::set_permissions(&root, permissions);
         }
-        Ok(Self {
+        let cache = Self {
             root,
             min_size,
             max_size,
+            max_total,
             stats: Arc::new(CacheStats::default()),
             gate: Gate::default(),
-        })
+            case_insensitive: AtomicBool::new(true),
+        };
+        cache.remove_stale_temps()?;
+        cache.rebuild_accounting()?;
+        cache.evict(None)?;
+        Ok(cache)
     }
 
     pub fn root(&self) -> &Path {
@@ -127,6 +172,17 @@ impl Cache {
 
     pub fn stats(&self) -> Arc<CacheStats> {
         Arc::clone(&self.stats)
+    }
+
+    /// `lbr.proxy.case=1` folds case unconditionally, `3` never folds, and `2`
+    /// follows the upstream server (the relay sets this after learning the
+    /// server's case handling; the safe default is case-sensitive).
+    pub fn set_case_insensitive(&self, value: bool) {
+        self.case_insensitive.store(value, Ordering::Relaxed);
+    }
+
+    pub fn case_insensitive(&self) -> bool {
+        self.case_insensitive.load(Ordering::Relaxed)
     }
 
     pub fn should_cache_size(&self, size: u64) -> bool {
@@ -138,7 +194,24 @@ impl Cache {
                 return false;
             }
         }
+        if let Some(max) = self.max_total {
+            if size > max {
+                return false;
+            }
+        }
         true
+    }
+
+    fn normalize_digest(&self, digest: &str) -> Option<String> {
+        let digest = if self.case_insensitive() {
+            digest.to_ascii_lowercase()
+        } else {
+            digest.to_string()
+        };
+        if digest.len() < 4 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(digest)
     }
 
     /// Wait for any in-flight writer of `digest` and take ownership.
@@ -203,11 +276,42 @@ impl Cache {
             .bytes_stored
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         self.stats.files_stored.fetch_add(1, Ordering::Relaxed);
+        self.note_stored(data.len() as u64);
+        if let Err(error) = self.evict(Some(&path)) {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            let _ = error;
+        }
         Ok(true)
     }
 
-    /// Remove cached objects whose last modification is older than `days`.
-    /// A threshold of zero means "disabled", matching `proxy.clearcachethresh`.
+    /// Delete a cache entry that failed validation (for example a size
+    /// mismatch against the server's `serverSize`).
+    pub fn discard(&self, digest: &str) -> io::Result<bool> {
+        let Some(path) = self.object_path(digest) else {
+            return Ok(false);
+        };
+        match fs::metadata(&path) {
+            Ok(metadata) => {
+                fs::remove_file(&path)?;
+                let on_disk = self.stats.bytes_on_disk.load(Ordering::Relaxed);
+                self.stats
+                    .bytes_on_disk
+                    .store(on_disk.saturating_sub(metadata.len()), Ordering::Relaxed);
+                let files = self.stats.files_on_disk.load(Ordering::Relaxed);
+                self.stats.files_on_disk.store(files.saturating_sub(1), Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Remove cached objects whose last access (or modification, on file
+    /// systems without atime) is older than `days`.
+    ///
+    /// A threshold of zero means "disabled", matching
+    /// `proxy.clearcachethresh`. `--cache-purge` in the reference proxy is an
+    /// explicit maintenance command, not an automatic daemon timer.
     pub fn purge(&self, days: u64) -> io::Result<u64> {
         if days == 0 {
             return Ok(0);
@@ -216,38 +320,60 @@ impl Cache {
             .checked_sub(Duration::from_secs(days.saturating_mul(86_400)))
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let mut removed = 0u64;
-        let objects = self.root.join("objects");
-        for entry in fs::read_dir(&objects)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                for sub in fs::read_dir(&path)? {
-                    let sub = sub?;
-                    let sub_path = sub.path();
-                    if sub_path.is_dir() {
-                        for file in fs::read_dir(&sub_path)? {
-                            let file = file?;
-                            let file_path = file.path();
-                            let metadata = file.metadata()?;
-                            if metadata.is_file()
-                                && metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH) < cutoff
-                            {
-                                fs::remove_file(&file_path)?;
-                                removed += 1;
-                            }
-                        }
-                    }
+        for entry in self.objects()? {
+            if entry.last_use < cutoff {
+                if fs::remove_file(&entry.path).is_ok() {
+                    removed += 1;
+                    self.stats.files_evicted.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .bytes_evicted
+                        .fetch_add(entry.size, Ordering::Relaxed);
+                    self.note_removed(entry.size);
                 }
             }
         }
         Ok(removed)
     }
 
-    pub fn object_path(&self, digest: &str) -> Option<PathBuf> {
-        let digest = digest.to_ascii_lowercase();
-        if digest.len() < 4 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
+    /// Evict oldest objects until the cache fits in `max_total`. The object at
+    /// `keep` (the one just written) is retained when possible.
+    pub fn evict(&self, keep: Option<&Path>) -> io::Result<()> {
+        let Some(limit) = self.max_total else {
+            return Ok(());
+        };
+        if self.stats.bytes_on_disk.load(Ordering::Relaxed) <= limit {
+            return Ok(());
         }
+        let mut entries = self.objects()?;
+        entries.sort_by_key(|entry| entry.last_use);
+        let mut removed_bytes = 0u64;
+        let mut removed_files = 0u64;
+        for entry in entries {
+            if self.stats.bytes_on_disk.load(Ordering::Relaxed) <= limit {
+                break;
+            }
+            if keep.is_some_and(|path| path == entry.path) {
+                continue;
+            }
+            if fs::remove_file(&entry.path).is_ok() {
+                removed_bytes += entry.size;
+                removed_files += 1;
+                self.note_removed(entry.size);
+            }
+        }
+        if removed_files > 0 {
+            self.stats
+                .files_evicted
+                .fetch_add(removed_files, Ordering::Relaxed);
+            self.stats
+                .bytes_evicted
+                .fetch_add(removed_bytes, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub fn object_path(&self, digest: &str) -> Option<PathBuf> {
+        let digest = self.normalize_digest(digest)?;
         Some(
             self.root
                 .join("objects")
@@ -271,6 +397,124 @@ impl Cache {
         let copied = io::copy(&mut reader, sink)?;
         Ok(Some(copied))
     }
+
+    fn objects(&self) -> io::Result<Vec<ObjectEntry>> {
+        let mut out = Vec::new();
+        let objects = self.root.join("objects");
+        let read = match fs::read_dir(&objects) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(error) => return Err(error),
+        };
+        for entry in read {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            for sub in fs::read_dir(entry.path())? {
+                let sub = sub?;
+                if !sub.file_type()?.is_dir() {
+                    continue;
+                }
+                for file in fs::read_dir(sub.path())? {
+                    let file = file?;
+                    let name = file.file_name();
+                    if name.to_string_lossy().starts_with('.') {
+                        // In-progress temporary files are never cache objects.
+                        continue;
+                    }
+                    let metadata = match file.metadata() {
+                        Ok(metadata) => metadata,
+                        Err(_) => continue,
+                    };
+                    if !metadata.is_file() {
+                        continue;
+                    }
+                    out.push(ObjectEntry {
+                        path: file.path(),
+                        size: metadata.len(),
+                        last_use: last_use_time(&metadata),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn rebuild_accounting(&self) -> io::Result<()> {
+        let objects = self.objects()?;
+        let bytes: u64 = objects.iter().map(|entry| entry.size).sum();
+        self.stats.bytes_on_disk.store(bytes, Ordering::Relaxed);
+        self.stats
+            .files_on_disk
+            .store(objects.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Keep the on-disk counters in sync after a store.
+    fn note_stored(&self, bytes: u64) {
+        self.stats
+            .bytes_on_disk
+            .fetch_add(bytes, Ordering::Relaxed);
+        self.stats.files_on_disk.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Keep the on-disk counters in sync after a removal.
+    fn note_removed(&self, bytes: u64) {
+        let on_disk = self.stats.bytes_on_disk.load(Ordering::Relaxed);
+        self.stats
+            .bytes_on_disk
+            .store(on_disk.saturating_sub(bytes), Ordering::Relaxed);
+        let files = self.stats.files_on_disk.load(Ordering::Relaxed);
+        self.stats
+            .files_on_disk
+            .store(files.saturating_sub(1), Ordering::Relaxed);
+    }
+
+    fn remove_stale_temps(&self) -> io::Result<()> {
+        let cutoff = SystemTime::now()
+            .checked_sub(Duration::from_secs(3_600))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let objects = self.root.join("objects");
+        let read = match fs::read_dir(&objects) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in read {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            for sub in fs::read_dir(entry.path())? {
+                let sub = sub?;
+                if !sub.file_type()?.is_dir() {
+                    continue;
+                }
+                for file in fs::read_dir(sub.path())? {
+                    let file = file?;
+                    let name = file.file_name();
+                    let name = name.to_string_lossy();
+                    if !name.starts_with('.') || !name.ends_with(".tmp") {
+                        continue;
+                    }
+                    if let Ok(metadata) = file.metadata() {
+                        if last_use_time(&metadata) < cutoff {
+                            let _ = fs::remove_file(file.path());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn last_use_time(metadata: &fs::Metadata) -> SystemTime {
+    metadata
+        .accessed()
+        .or_else(|_| metadata.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 fn digest_for_name(digest: &str) -> String {
@@ -298,22 +542,89 @@ mod tests {
     #[test]
     fn stores_and_reads_by_digest() {
         let root = temp_root("store");
-        let cache = Cache::open(&root, 0, None).unwrap();
+        let cache = Cache::open(&root, 0, None, None).unwrap();
         let digest = "0123456789abcdef0123456789abcdef";
         assert!(cache.get(digest).unwrap().is_none());
         assert!(cache.put(digest, b"hello").unwrap());
         assert_eq!(cache.get(digest).unwrap().unwrap(), b"hello");
+        assert_eq!(cache.stats().snapshot().bytes_on_disk, 5);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn respects_size_limits() {
         let root = temp_root("size");
-        let cache = Cache::open(&root, 10, Some(20)).unwrap();
+        let cache = Cache::open(&root, 10, Some(20), None).unwrap();
         assert!(!cache.should_cache_size(9));
         assert!(cache.should_cache_size(10));
         assert!(cache.should_cache_size(20));
         assert!(!cache.should_cache_size(21));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn evicts_oldest_objects_to_fit_total_size() {
+        let root = temp_root("evict");
+        let cache = Cache::open(&root, 0, None, Some(40)).unwrap();
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let c = "cccccccccccccccccccccccccccccccc";
+        assert!(cache.put(a, &[0u8; 20]).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(cache.put(b, &[1u8; 20]).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(cache.put(c, &[2u8; 20]).unwrap());
+        // Making room for 60 bytes in a 40-byte cache evicts the oldest entry.
+        assert!(cache.get(a).unwrap().is_none());
+        assert!(cache.get(b).unwrap().is_some());
+        assert!(cache.get(c).unwrap().is_some());
+        let snapshot = cache.stats().snapshot();
+        assert_eq!(snapshot.files_on_disk, 2);
+        assert_eq!(snapshot.bytes_on_disk, 40);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn case_mode_changes_the_key_not_the_content() {
+        let root = temp_root("case");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let upper = "ABCDEFABCDEFABCDEFABCDEFABCDEF12";
+        let lower = upper.to_ascii_lowercase();
+        // Case-insensitive (the default for lbr.proxy.case=1) folds the key.
+        assert!(cache.put(upper, b"data").unwrap());
+        assert_eq!(cache.get(&lower).unwrap().unwrap(), b"data");
+        cache.set_case_insensitive(false);
+        // The entry was stored under the folded name; an exact, differently
+        // cased key no longer resolves. Changing the mode requires clearing
+        // the cache, as the reference documentation warns.
+        assert!(cache.get(upper).unwrap().is_none());
+        assert_eq!(cache.get(&lower).unwrap().unwrap(), b"data");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn purge_removes_old_entries_and_updates_accounting() {
+        let root = temp_root("purge");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let digest = "dddddddddddddddddddddddddddddddd";
+        assert!(cache.put(digest, &[7u8; 32]).unwrap());
+        let path = cache.object_path(digest).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(4 * 86_400);
+        set_times(&path, old);
+        assert_eq!(cache.purge(1).unwrap(), 1);
+        assert_eq!(cache.stats().snapshot().files_on_disk, 0);
+        assert_eq!(cache.stats().snapshot().bytes_on_disk, 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discard_removes_an_entry() {
+        let root = temp_root("discard");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let digest = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        assert!(cache.put(digest, b"1234").unwrap());
+        assert!(cache.discard(digest).unwrap());
+        assert!(cache.get(digest).unwrap().is_none());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -323,5 +634,13 @@ mod tests {
         let first = gate.acquire("abc");
         drop(first);
         let _second = gate.acquire("abc");
+    }
+
+    fn set_times(path: &Path, time: SystemTime) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        let times = std::fs::FileTimes::new()
+            .set_accessed(time)
+            .set_modified(time);
+        file.set_times(times).unwrap();
     }
 }

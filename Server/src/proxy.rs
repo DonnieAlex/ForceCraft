@@ -4,6 +4,10 @@
 //! to an upstream server, and caches file bodies by their p4 digest. It is
 //! deliberately independent of the ForceCraft server: it can sit in front of
 //! the official `p4d` as well.
+//!
+//! Reference behavior was established from the 2025.2 `p4p` embedded help,
+//! black-box wire capture against official `p4`/`p4d`, and Ghidra confirmation
+//! of non-obvious paths in the shipped `p4p` (see `SERVER_PROXY.md`).
 
 use crate::cache::{Cache, GateGuard};
 use crate::protocol::Message;
@@ -11,19 +15,21 @@ use crate::relay::{
     self, accept_tls, connect_endpoint, daemonize, daemonized, ensure_private_dir,
     split_options, Connection, Endpoint, FrameStream, Poll, SocketCloser, UpstreamTls,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
-use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PROXY_VERSION: &str = "ForceCraft-P4P/LINUX26X86_64/0.1.0";
 const PROXY_VERSION_DATE: &str = "2026/11/23";
 const IDLE_POLL: Duration = Duration::from_millis(5);
+const DEFAULT_MAX_FAULT_PUB_MB: u64 = 100;
 
 /// Parsed `p4p` command line and environment.
 #[derive(Debug, Clone)]
@@ -34,7 +40,13 @@ pub struct ProxyConfig {
     pub root: Option<String>,
     pub min_size: u64,
     pub max_size: Option<u64>,
+    pub max_cache_size: Option<u64>,
     pub no_compression: bool,
+    /// ForceCraft extension: compress the proxy <-> server link like the
+    /// reference proxy does by default. Disabled by default because the
+    /// ForceCraft server does not implement `compress1` and the relay must not
+    /// wait for a capability probe. `-c` always wins.
+    pub compress_server: bool,
     pub daemon: bool,
     pub single_threaded: bool,
     pub inetd: bool,
@@ -43,9 +55,16 @@ pub struct ProxyConfig {
     pub debug: Vec<String>,
     pub service_user: Option<String>,
     pub monitor: bool,
+    pub monitor_summary: bool,
     pub monitor_detail: Option<u8>,
+    pub monitor_level: u8,
     pub monitor_interval: u64,
+    pub stat_interval: u64,
     pub disable_coordination: bool,
+    pub max_fault_pub_mb: u64,
+    pub clear_cache_thresh: u64,
+    pub case_mode: u8,
+    pub case_mode_set: bool,
     pub server_id: Option<Option<String>>,
     pub cache_purge: Option<Option<u64>>,
     pub generate_cert: bool,
@@ -65,9 +84,18 @@ impl Default for ProxyConfig {
             target: relay::env_p4("P4TARGET").unwrap_or_else(|| "perforce:1666".to_string()),
             cache: relay::env_p4("P4PCACHE"),
             root: relay::env_p4("P4PROOT"),
-            min_size: 0,
-            max_size: relay::env_p4("P4PFSIZE").and_then(|v| parse_size(&v).ok()),
+            // Official p4p: `-e` defaults to P4PFSIZE, or zero (cache
+            // everything) when P4PFSIZE is unset.
+            min_size: relay::env_p4("P4PFSIZE")
+                .and_then(|value| parse_size(&value).ok())
+                .unwrap_or(0),
+            max_size: None,
+            max_cache_size: relay::env_p4("P4PCACHEMAX")
+                .and_then(|value| parse_size(&value).ok()),
             no_compression: false,
+            compress_server: relay::env_p4("P4PCOMPRESS")
+                .map(|value| parse_bool(&value).unwrap_or(false))
+                .unwrap_or(false),
             daemon: false,
             single_threaded: false,
             inetd: false,
@@ -78,9 +106,16 @@ impl Default for ProxyConfig {
                 .unwrap_or_default(),
             service_user: None,
             monitor: false,
+            monitor_summary: false,
             monitor_detail: None,
+            monitor_level: 0,
             monitor_interval: 10,
+            stat_interval: 10,
             disable_coordination: false,
+            max_fault_pub_mb: DEFAULT_MAX_FAULT_PUB_MB,
+            clear_cache_thresh: 0,
+            case_mode: 1,
+            case_mode_set: false,
             server_id: None,
             cache_purge: None,
             generate_cert: false,
@@ -150,6 +185,10 @@ impl ProxyConfig {
             }
             if arg == "-l" {
                 self.monitor = true;
+                continue;
+            }
+            if arg == "-s" {
+                self.monitor_summary = true;
                 continue;
             }
             if arg == "-Gc" {
@@ -225,21 +264,16 @@ impl ProxyConfig {
                 "-u" => self.service_user = Some(value()?),
                 "-v" => {
                     let setting = value()?;
-                    if let Some(days) = setting.strip_prefix("proxy.clearcachethresh=") {
-                        self.cache_purge = Some(Some(days.parse().map_err(|_| {
-                            format!("invalid proxy.clearcachethresh '{days}'")
-                        })?));
-                    }
-                    if let Some(interval) = setting.strip_prefix("proxy.monitor.interval=") {
-                        self.monitor_interval = interval.parse().map_err(|_| {
-                            format!("invalid proxy.monitor.interval '{interval}'")
-                        })?;
-                    }
-                    self.debug.push(setting);
+                    self.apply_tunable(&setting)?;
                 }
                 "-m" => {
                     let detail = value()?;
-                    let level = detail.parse::<u8>().unwrap_or(1).clamp(1, 3);
+                    let level = detail
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid -m level '{detail}'"))?;
+                    if !(1..=3).contains(&level) {
+                        return Err(format!("invalid -m level '{detail}' (expected 1, 2, or 3)"));
+                    }
                     self.monitor_detail = Some(level);
                 }
                 "-xD" => {
@@ -263,6 +297,82 @@ impl ProxyConfig {
         Ok(())
     }
 
+    fn apply_tunable(&mut self, setting: &str) -> Result<(), String> {
+        let Some((name, value)) = setting.split_once('=') else {
+            self.debug.push(setting.to_string());
+            return Ok(());
+        };
+        let value = value.trim();
+        match name {
+            "proxy.clearcachethresh" => {
+                self.clear_cache_thresh = value
+                    .parse()
+                    .map_err(|_| format!("invalid proxy.clearcachethresh '{value}'"))?;
+            }
+            "proxy.monitor.level" => {
+                let level: u8 = value
+                    .parse()
+                    .map_err(|_| format!("invalid proxy.monitor.level '{value}'"))?;
+                if level > 3 {
+                    return Err(format!(
+                        "invalid proxy.monitor.level '{value}' (expected 0-3)"
+                    ));
+                }
+                self.monitor_level = level;
+            }
+            "proxy.monitor.interval" => {
+                let interval: u64 = value
+                    .parse()
+                    .map_err(|_| format!("invalid proxy.monitor.interval '{value}'"))?;
+                if interval == 0 {
+                    return Err("proxy.monitor.interval must be at least 1 second".to_string());
+                }
+                self.monitor_interval = interval;
+            }
+            "lbr.stat.interval" => {
+                let interval: u64 = value
+                    .parse()
+                    .map_err(|_| format!("invalid lbr.stat.interval '{value}'"))?;
+                if interval == 0 {
+                    return Err("lbr.stat.interval must be at least 1 second".to_string());
+                }
+                self.stat_interval = interval;
+            }
+            "lbr.proxy.case" => {
+                let mode: u8 = value
+                    .parse()
+                    .map_err(|_| format!("invalid lbr.proxy.case '{value}'"))?;
+                if !(1..=3).contains(&mode) {
+                    return Err(format!(
+                        "invalid lbr.proxy.case '{value}' (expected 1, 2, or 3)"
+                    ));
+                }
+                self.case_mode = mode;
+                self.case_mode_set = true;
+            }
+            "net.maxfaultpub" => {
+                self.max_fault_pub_mb = value
+                    .parse()
+                    .map_err(|_| format!("invalid net.maxfaultpub '{value}'"))?;
+            }
+            "proxy.maxcachesize" => {
+                self.max_cache_size = Some(parse_size(value)?);
+            }
+            "proxy.maxfilesize" => {
+                self.max_size = Some(parse_size(value)?);
+            }
+            "proxy.compress" | "proxy.compress.server" => {
+                self.compress_server = parse_bool(value)?;
+            }
+            _ => self.debug.push(setting.to_string()),
+        }
+        Ok(())
+    }
+
+    fn debug_enabled(&self) -> bool {
+        self.debug.iter().any(|value| value != "0")
+    }
+
     fn cache_root(&self) -> PathBuf {
         PathBuf::from(
             self.cache
@@ -279,6 +389,18 @@ impl ProxyConfig {
                 .or_else(|| self.cache.clone())
                 .unwrap_or_else(|| "./p4p-cache".to_string()),
         )
+    }
+
+    fn effective_case_insensitive(&self, server_case_insensitive: &AtomicU64) -> bool {
+        match self.case_mode {
+            1 => true,
+            3 => false,
+            // Mode 2 follows the upstream server. The p4 handshake does not
+            // carry case handling, so the relay learns it from `caseHandling`
+            // fields seen in `p4 info` output; until then the conservative
+            // default is case-sensitive (the p4d default).
+            _ => server_case_insensitive.load(Ordering::Relaxed) != 0,
+        }
     }
 }
 
@@ -316,6 +438,14 @@ fn parse_size(value: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("size '{value}' is too large"))
 }
 
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("invalid boolean '{value}'")),
+    }
+}
+
 fn parse_listen(value: &str) -> Result<Endpoint, String> {
     let value = value.trim();
     if let Ok(port) = value.parse::<u16>() {
@@ -346,14 +476,414 @@ fn parse_listen(value: &str) -> Result<Endpoint, String> {
     Endpoint::parse(value)
 }
 
+// ---------------------------------------------------------------------------
+// Monitoring
+//
+// The reference proxy does not print periodic monitor lines. It records file
+// transfers and connections in its database (`pdb.monitor`) and the `-l` /
+// `-m1..-m3` invocations are one-shot queries that read that state and exit.
+// The relay reproduces that model with a small JSON snapshot under the proxy
+// database root; the daemon refreshes it every `proxy.monitor.interval`
+// seconds and `lbr.stat.interval` throttles per-file status updates.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct MonitorFile {
+    pid: u32,
+    level: u8,
+    updated: u64,
+    transfers_total: u64,
+    bytes_total: u64,
+    connections: Vec<ConnectionRecord>,
+    transfers: Vec<TransferRecord>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ConnectionRecord {
+    id: u64,
+    addr: String,
+    started: u64,
+    func: String,
+    sent_to_client: u64,
+    recvd_from_client: u64,
+    sent_to_server: u64,
+    recvd_from_server: u64,
+    faults: u64,
+    fault_bytes: u64,
+    cur_file: String,
+    last_update: u64,
+    // Live totals accumulated on every frame; copied to the reported fields
+    // above at `lbr.stat.interval` boundaries.
+    #[serde(skip)]
+    live_sent_to_client: u64,
+    #[serde(skip)]
+    live_recvd_from_client: u64,
+    #[serde(skip)]
+    live_sent_to_server: u64,
+    #[serde(skip)]
+    live_recvd_from_server: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TransferRecord {
+    file: String,
+    rev: String,
+    type_name: String,
+    type_code: u32,
+    state: String,
+    process: String,
+    digest: String,
+    file_size: u64,
+    server_size: u64,
+    mtime: u64,
+    pid: u32,
+    updated: u64,
+    handle: String,
+    conn_id: u64,
+    bytes: u64,
+}
+
+struct Monitor {
+    level: u8,
+    interval: u64,
+    stat_interval: u64,
+    path: PathBuf,
+    state: Mutex<MonitorFile>,
+}
+
+impl Monitor {
+    fn new(root: &Path, level: u8, interval: u64, stat_interval: u64) -> Self {
+        Self {
+            level,
+            interval: interval.max(1),
+            stat_interval: stat_interval.max(1),
+            path: root.join("monitor.json"),
+            state: Mutex::new(MonitorFile {
+                pid: std::process::id(),
+                level,
+                ..MonitorFile::default()
+            }),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn register(&self, id: u64, addr: &str) {
+        if self.level < 2 {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            let now = now_epoch();
+            state.connections.push(ConnectionRecord {
+                id,
+                addr: addr.to_string(),
+                started: now,
+                last_update: now,
+                ..ConnectionRecord::default()
+            });
+        }
+    }
+
+    fn unregister(&self, id: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            if self.level >= 2 {
+                state.connections.retain(|record| record.id != id);
+            }
+            // Interrupted transfers must not remain visible as forever-active.
+            state.transfers.retain(|record| record.conn_id != id);
+        }
+    }
+
+    fn set_func(&self, id: u64, func: &str) {
+        if self.level < 2 {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(record) = state.connections.iter_mut().find(|record| record.id == id) {
+                record.func = command_name(func).to_string();
+            }
+        }
+    }
+
+    fn count_client_frame(&self, id: u64, bytes: u64, to_server: bool) {
+        if self.level < 3 {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            let now = now_epoch();
+            if let Some(record) = state.connections.iter_mut().find(|record| record.id == id) {
+                record.live_recvd_from_client += bytes;
+                if to_server {
+                    record.live_sent_to_server += bytes;
+                }
+                // lbr.stat.interval controls how often the reference proxy
+                // refreshes per-connection traffic counters.
+                if now.saturating_sub(record.last_update) >= self.stat_interval {
+                    record.recvd_from_client = record.live_recvd_from_client;
+                    record.sent_to_server = record.live_sent_to_server;
+                    record.last_update = now;
+                }
+            }
+        }
+    }
+
+    fn count_server_frame(&self, id: u64, bytes: u64) {
+        if self.level < 3 {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            let now = now_epoch();
+            if let Some(record) = state.connections.iter_mut().find(|record| record.id == id) {
+                record.live_recvd_from_server += bytes;
+                record.live_sent_to_client += bytes;
+                if now.saturating_sub(record.last_update) >= self.stat_interval {
+                    record.recvd_from_server = record.live_recvd_from_server;
+                    record.sent_to_client = record.live_sent_to_client;
+                    record.last_update = now;
+                }
+            }
+        }
+    }
+
+    fn transfer_start(&self, record: TransferRecord) {
+        if self.level < 1 {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(conn) = state
+                .connections
+                .iter_mut()
+                .find(|conn| conn.id == record.conn_id)
+            {
+                conn.faults += 1;
+                conn.fault_bytes += record.server_size;
+                conn.cur_file = record.file.clone();
+            }
+            state.transfers.push(record);
+        }
+    }
+
+    fn transfer_progress(&self, handle: &str, bytes: u64) {
+        if self.level < 1 {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            let now = now_epoch();
+            if let Some(record) = state
+                .transfers
+                .iter_mut()
+                .find(|record| record.handle == handle)
+            {
+                if now.saturating_sub(record.updated) >= self.stat_interval {
+                    record.bytes = record.bytes.saturating_add(bytes);
+                    record.updated = now;
+                }
+            }
+        }
+    }
+
+    fn transfer_done(&self, handle: &str) {
+        if self.level < 1 {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(position) = state
+                .transfers
+                .iter()
+                .position(|record| record.handle == handle)
+            {
+                let record = state.transfers.remove(position);
+                state.transfers_total += 1;
+                state.bytes_total += record.server_size.max(record.bytes);
+                if let Some(conn) = state
+                    .connections
+                    .iter_mut()
+                    .find(|conn| conn.id == record.conn_id)
+                {
+                    if conn.cur_file == record.file {
+                        conn.cur_file.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_snapshot(&self) {
+        let snapshot = match self.state.lock() {
+            Ok(mut state) => {
+                state.updated = now_epoch();
+                state.clone()
+            }
+            Err(_) => return,
+        };
+        let Ok(json) = serde_json::to_vec_pretty(&snapshot) else {
+            return;
+        };
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let tmp = parent.join(format!(".monitor.{}.tmp", std::process::id()));
+        let write = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            file.write_all(&json)?;
+            file.flush()?;
+            fs::rename(&tmp, &self.path)
+        })();
+        if write.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn read_monitor(root: &Path) -> MonitorFile {
+    let path = root.join("monitor.json");
+    let Ok(bytes) = fs::read(path) else {
+        return MonitorFile::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn command_name(func: &str) -> &str {
+    func.strip_prefix("user-").unwrap_or(func)
+}
+
+fn print_monitor_transfers(state: &MonitorFile, summary: bool) {
+    if summary {
+        let active: u64 = state.transfers.iter().map(|record| record.server_size).sum();
+        let active_count = state.transfers.len() as u64;
+        let (total_count, total_bytes) = if state.transfers_total >= active_count {
+            (
+                state.transfers_total,
+                state.bytes_total,
+            )
+        } else {
+            (active_count, active)
+        };
+        println!(
+            "File transfers: {active_count} active/{total_count} total, bytes: {active} active/{total_bytes} total."
+        );
+        return;
+    }
+    for record in &state.transfers {
+        let now = now_epoch();
+        let mtime = format_timestamp(if record.mtime > 0 { record.mtime } else { now });
+        let rev = if record.rev.is_empty() {
+            "1"
+        } else {
+            record.rev.as_str()
+        };
+        println!(
+            "{} {}.{} {} {} {} {} {} {} {} {} {} {}  0 0 0 ",
+            record.file,
+            rev,
+            record.type_code,
+            record.type_name,
+            record.state,
+            record.process,
+            record.digest,
+            record.file_size,
+            record.type_code,
+            mtime,
+            mtime,
+            state.pid,
+            format_timestamp(now)
+        );
+    }
+}
+
+fn print_monitor_connections(state: &MonitorFile, detail: u8) {
+    if state.connections.is_empty() {
+        return;
+    }
+    let now = now_epoch();
+    match detail {
+        1 => {
+            println!("{:>8} {:>8} {:<12}", "pid/thd", "start_tm", "func");
+            for record in &state.connections {
+                println!(
+                    "{:>8} {:>8} {:<12}",
+                    state.pid,
+                    format_elapsed(now.saturating_sub(record.started)),
+                    record.func
+                );
+            }
+        }
+        2 => {
+            println!(
+                "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8}",
+                "pid/thd", "client_addr", "start_tm", "func", "snd2clnt", "rcvfrmc", "snd2svr",
+                "rcvfrms"
+            );
+            for record in &state.connections {
+                println!(
+                    "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8}",
+                    state.pid,
+                    record.addr,
+                    format_elapsed(now.saturating_sub(record.started)),
+                    record.func,
+                    record.sent_to_client,
+                    record.recvd_from_client,
+                    record.sent_to_server,
+                    record.recvd_from_server
+                );
+            }
+        }
+        _ => {
+            println!(
+                "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>40}",
+                "pid/thd", "client_addr", "start_tm", "func", "faults", "faultsmb", "snd2clnt",
+                "rcvfrmc", "snd2svr", "rcvfrms", "last_upd", "file"
+            );
+            for record in &state.connections {
+                println!(
+                    "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>40}",
+                    state.pid,
+                    record.addr,
+                    format_elapsed(now.saturating_sub(record.started)),
+                    record.func,
+                    record.faults,
+                    record.fault_bytes.div_ceil(1024 * 1024),
+                    record.sent_to_client,
+                    record.recvd_from_client,
+                    record.sent_to_server,
+                    record.recvd_from_server,
+                    format_elapsed(now.saturating_sub(record.last_update)),
+                    record.cur_file
+                );
+            }
+        }
+    }
+}
+
+fn start_monitor_writer(state: Arc<ProxyState>) {
+    let Some(monitor) = state.monitor.clone() else {
+        return;
+    };
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(monitor.interval));
+        monitor.write_snapshot();
+    });
+}
+
 struct ProxyState {
     cache: Arc<Cache>,
     config: ProxyConfig,
     active: AtomicU64,
     connections: AtomicU64,
-    started: Instant,
     log: Mutex<Option<std::fs::File>>,
-    server_id: String,
+    monitor: Option<Arc<Monitor>>,
+    /// 0 = case-sensitive (default), 1 = case-insensitive. Learned from
+    /// `caseHandling` fields relayed through this proxy.
+    server_case_insensitive: AtomicU64,
 }
 
 impl ProxyState {
@@ -364,7 +894,7 @@ impl ProxyState {
                 let _ = file.flush();
             }
         }
-        if !self.config.quiet && self.config.debug.iter().any(|d| d != "0") {
+        if !self.config.quiet && self.config.debug_enabled() {
             crate::safe_eprintln!("forcecraft-p4p: {message}");
         }
     }
@@ -407,17 +937,32 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     let cache_root = config.cache_root();
     let database_root = config.database_root();
 
-    if let Some(purge) = &config.cache_purge {
-        let days = purge.unwrap_or(0);
-        if days == 0 {
-            return Err(
-                "--cache-purge requires proxy.clearcachethresh=N (N > 0) or --cache-purge=DAYS"
-                    .to_string(),
-            );
+    // `-l` and `-mN` are one-shot monitor queries, matching the reference
+    // proxy: they read the daemon's recorded state and exit.
+    if config.monitor || config.monitor_detail.is_some() {
+        let snapshot = read_monitor(&database_root);
+        if config.monitor {
+            print_monitor_transfers(&snapshot, config.monitor_summary);
         }
-        let cache = Cache::open(&cache_root, 0, None).map_err(|e| e.to_string())?;
+        if let Some(detail) = config.monitor_detail {
+            print_monitor_connections(&snapshot, detail);
+        }
+        return Ok(());
+    }
+
+    if let Some(purge) = &config.cache_purge {
+        let days = purge.unwrap_or(config.clear_cache_thresh);
+        if days == 0 {
+            // Same guidance as the reference proxy.
+            println!("Perforce proxy info:");
+            println!(
+                "\tProxy cache-purge needs configurable 'proxy.clearcachethresh'. Please set it and try again."
+            );
+            return Ok(());
+        }
+        let cache = Cache::open(&cache_root, 0, None, None).map_err(|e| e.to_string())?;
         let removed = cache.purge(days).map_err(|e| e.to_string())?;
-        println!("purged {removed} cached object(s) older than {days} day(s)");
+        println!("purged {removed} cached object(s) inactive for {days} day(s)");
         return Ok(());
     }
 
@@ -463,9 +1008,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     };
 
     let inbound_tls = match (&config.tls_cert, &config.tls_key) {
-        (Some(cert), Some(key)) => {
-            Some(relay::load_server_tls(cert, key)?)
-        }
+        (Some(cert), Some(key)) => Some(relay::load_server_tls(cert, key)?),
         (None, None) if listen.tls => {
             return Err("ssl: listen endpoint requires --ssl-cert and --ssl-key".to_string())
         }
@@ -476,12 +1019,14 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     };
 
     let cache = Arc::new(
-        Cache::open(&cache_root, config.min_size, config.max_size)
-            .map_err(|e| format!("open cache {}: {e}", cache_root.display()))?,
+        Cache::open(
+            &cache_root,
+            config.min_size,
+            config.max_size,
+            config.max_cache_size,
+        )
+        .map_err(|e| format!("open cache {}: {e}", cache_root.display()))?,
     );
-    let server_id = fs::read_to_string(database_root.join("serverid"))
-        .map(|v| v.trim().to_string())
-        .unwrap_or_default();
     let log = match &config.log {
         Some(path) => Some(
             OpenOptions::new()
@@ -492,15 +1037,34 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         ),
         None => None,
     };
+    let monitor = if config.monitor_level > 0 {
+        Some(Arc::new(Monitor::new(
+            &database_root,
+            config.monitor_level,
+            config.monitor_interval,
+            config.stat_interval,
+        )))
+    } else {
+        None
+    };
     let state = Arc::new(ProxyState {
         cache,
         config: config.clone(),
         active: AtomicU64::new(0),
         connections: AtomicU64::new(0),
-        started: Instant::now(),
         log: Mutex::new(log),
-        server_id,
+        monitor,
+        server_case_insensitive: AtomicU64::new(0),
     });
+
+    // Case-folding mode applies to cache keys. The reference proxy warns that
+    // changing it requires clearing the cache; detect the change across runs.
+    if let Err(error) = prepare_case_mode(&state, &database_root) {
+        state.log(&format!("case mode: {error}"));
+    }
+    state
+        .cache
+        .set_case_insensitive(config.effective_case_insensitive(&state.server_case_insensitive));
 
     if !config.quiet {
         crate::safe_eprintln!(
@@ -512,13 +1076,24 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     }
     if config.no_compression {
         state.log("compression between proxy and server disabled (-c)");
+    } else if config.compress_server {
+        state.log("proxy <-> server compression enabled (proxy.compress)");
     }
     if let Some(user) = &config.service_user {
         state.log(&format!("proxy service user configured: {user}"));
     }
-
-    if config.monitor || config.monitor_detail.is_some() {
-        start_monitor(Arc::clone(&state));
+    if config.monitor_level > 0 {
+        state.log(&format!(
+            "monitoring level {} interval {}s (state {})",
+            config.monitor_level,
+            config.monitor_interval,
+            state
+                .monitor
+                .as_ref()
+                .map(|monitor| monitor.path().display().to_string())
+                .unwrap_or_default()
+        ));
+        start_monitor_writer(Arc::clone(&state));
     }
 
     if config.inetd {
@@ -526,7 +1101,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
             input: io::stdin(),
             output: io::stdout(),
         };
-        handle_connection(client, &target, &upstream_tls, &state)?;
+        handle_connection(client, "stdio", &target, &upstream_tls, &state)?;
         return Ok(());
     }
 
@@ -571,6 +1146,35 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Persist the selected `lbr.proxy.case` mode and warn when it changes between
+/// runs, matching the reference documentation's "clear the cache" advice.
+fn prepare_case_mode(state: &ProxyState, database_root: &Path) -> io::Result<()> {
+    if !state.config.case_mode_set {
+        return Ok(());
+    }
+    ensure_private_dir(database_root)?;
+    let path = database_root.join("case-mode");
+    let previous = fs::read_to_string(&path)
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok());
+    if let Some(previous) = previous {
+        if previous != state.config.case_mode {
+            let warning = format!(
+                "lbr.proxy.case changed from {previous} to {}; remove the proxy cache \
+                 ({}) to ensure all cached contents obey the new setting",
+                state.config.case_mode,
+                state.cache.root().display()
+            );
+            if !state.config.quiet {
+                crate::safe_eprintln!("forcecraft-p4p: warning: {warning}");
+            }
+            state.log(&warning);
+        }
+    }
+    fs::write(&path, format!("{}\n", state.config.case_mode))?;
+    Ok(())
+}
+
 fn accept_and_run(
     stream: TcpStream,
     inbound_tls: Option<Arc<rustls::ServerConfig>>,
@@ -579,15 +1183,33 @@ fn accept_and_run(
     state: &Arc<ProxyState>,
 ) -> Result<(), String> {
     stream.set_nodelay(true).ok();
+    let peer = stream
+        .peer_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     let client = match inbound_tls {
         Some(config) => accept_tls(stream, config)?,
         None => Connection::Plain(stream),
     };
-    handle_connection(client, target, upstream_tls, state)
+    handle_connection(client, &peer, target, upstream_tls, state)
+}
+
+/// Per-connection relay context shared by the client/upstream handling.
+struct RelayState<'a> {
+    cache: &'a Cache,
+    config: &'a ProxyConfig,
+    stats: &'a crate::cache::CacheStats,
+    monitor: Option<&'a Arc<Monitor>>,
+    server_case_insensitive: &'a AtomicU64,
+    conn_id: u64,
+    /// Remaining `net.maxfaultpub` budget in bytes. `None` means the limit is
+    /// disabled (0 MB was configured).
+    fault_remaining: Option<u64>,
 }
 
 fn handle_connection(
     client: Connection,
+    peer: &str,
     target: &Endpoint,
     upstream_tls: &UpstreamTls,
     state: &Arc<ProxyState>,
@@ -595,8 +1217,12 @@ fn handle_connection(
     state.connections.fetch_add(1, Ordering::Relaxed);
     state.active.fetch_add(1, Ordering::Relaxed);
     let _active = ActiveGuard(&state.active);
-    if state.config.debug.iter().any(|d| d != "0") {
+    let conn_id = state.connections.load(Ordering::Relaxed);
+    if state.config.debug_enabled() {
         crate::safe_eprintln!("forcecraft-p4p: connection accepted");
+    }
+    if let Some(monitor) = &state.monitor {
+        monitor.register(conn_id, peer);
     }
 
     client
@@ -620,55 +1246,205 @@ fn handle_connection(
     // the reference server may batch its handshake reply until the client
     // sends the next frame (for example the pipelined `user-discover`).
     let mut pending: HashMap<String, Pending<'_>> = HashMap::new();
+    let mut relay = RelayState {
+        cache: &state.cache,
+        config: &state.config,
+        stats: &state.cache.stats,
+        monitor: state.monitor.as_ref(),
+        server_case_insensitive: &state.server_case_insensitive,
+        conn_id,
+        fault_remaining: fault_budget(state.config.max_fault_pub_mb),
+    };
+    let mut submit_body = SubmitBody::default();
+
+    // Transport compression is negotiated separately per direction. We decode
+    // any incoming compressed stream and, when the peer asked for it, compress
+    // our own outbound stream. The client only expects compressed data after
+    // it has sent `user-discover`; the reference server answers that handshake
+    // with a `release` frame and then switches to `compress1`.
+    let mut client_sent_discover = false;
+    let mut client_compression_enabled = false;
+    let mut upstream_compression_enabled = false;
+
     loop {
-        let mut saw_frame = false;
         match client.poll().map_err(|e| e.to_string())? {
             Poll::Frame(frame) => {
-                saw_frame = true;
-                if state.config.debug.iter().any(|d| d != "0") {
+                let func = frame.func().unwrap_or("").to_string();
+                if state.config.debug_enabled() {
                     crate::safe_eprintln!(
                         "forcecraft-p4p: client -> upstream {}",
-                        frame.func().unwrap_or("(none)")
+                        if func.is_empty() { "(none)" } else { &func }
                     );
+                }
+                if let Some(monitor) = &relay.monitor {
+                    monitor.count_client_frame(conn_id, frame_size(&frame), true);
+                }
+
+                if is_compress_marker(&func) {
+                    // The client switches its own stream to compression. We
+                    // terminate that layer and re-encode toward the server.
+                    client.enable_decompression().map_err(|e| e.to_string())?;
+                    if relay.config.compress_server
+                        && !relay.config.no_compression
+                        && !upstream_compression_enabled
+                    {
+                        upstream.enable_compression().map_err(|e| e.to_string())?;
+                        upstream_compression_enabled = true;
+                    }
+                    continue;
+                }
+
+                if func == "user-discover" {
+                    client_sent_discover = true;
+                }
+                if let Some(monitor) = &relay.monitor {
+                    if func.starts_with("user-") {
+                        monitor.set_func(conn_id, &func);
+                    }
+                }
+                if let Some((digest, size, data)) = observe_submit(&frame, &mut submit_body) {
+                    finish_submit(&digest, size, &data, relay.cache, relay.stats);
                 }
                 upstream
                     .write(&frame)
                     .map_err(|e| format!("client -> upstream: {e}"))?;
+
+                if func == "protocol"
+                    && relay.config.compress_server
+                    && !relay.config.no_compression
+                    && !upstream_compression_enabled
+                {
+                    // Reference proxy behavior: send `compress1` right after
+                    // the protocol request and compress the server link.
+                    upstream.enable_compression().map_err(|e| e.to_string())?;
+                    upstream_compression_enabled = true;
+                }
             }
             Poll::Idle => {}
             Poll::Closed => break,
         }
+
         match upstream.poll().map_err(|e| e.to_string())? {
             Poll::Frame(frame) => {
-                saw_frame = true;
-                if state.config.debug.iter().any(|d| d != "0") {
+                let func = frame.func().unwrap_or("").to_string();
+                if state.config.debug_enabled() {
                     crate::safe_eprintln!(
                         "forcecraft-p4p: upstream -> client {}",
-                        frame.func().unwrap_or("(none)")
+                        if func.is_empty() { "(none)" } else { &func }
                     );
                 }
-                handle_server_frame(
-                    frame,
-                    &mut client,
-                    &state.cache,
-                    &mut pending,
-                    &state.config,
-                    &state.cache.stats,
-                )?;
+                if let Some(monitor) = &relay.monitor {
+                    monitor.count_server_frame(conn_id, frame_size(&frame));
+                }
+
+                if is_compress_marker(&func) {
+                    upstream.enable_decompression().map_err(|e| e.to_string())?;
+                    if !client_compression_enabled && client_sent_discover {
+                        client.enable_compression().map_err(|e| e.to_string())?;
+                        client_compression_enabled = true;
+                    }
+                    continue;
+                }
+                if func.starts_with("px-") {
+                    // Proxy-private server messages (e.g. px-ClientCompress)
+                    // are not part of the client protocol.
+                    continue;
+                }
+                if func == "release" && client_sent_discover && !client_compression_enabled {
+                    handle_server_frame(frame, &mut client, &mut relay, &mut pending)?;
+                    client.enable_compression().map_err(|e| e.to_string())?;
+                    client_compression_enabled = true;
+                    continue;
+                }
+                handle_server_frame(frame, &mut client, &mut relay, &mut pending)?;
             }
             Poll::Idle => {}
             Poll::Closed => break,
         }
-        let _ = saw_frame;
     }
     drop(pending);
+    if let Some(monitor) = &state.monitor {
+        monitor.unregister(conn_id);
+    }
     closer.close();
     Ok(())
 }
 
+fn frame_size(frame: &Message) -> u64 {
+    crate::protocol::encode(frame).len() as u64
+}
+
+fn is_compress_marker(func: &str) -> bool {
+    func == "compress1" || func == "compress2"
+}
+
+fn fault_budget(max_mb: u64) -> Option<u64> {
+    if max_mb == 0 {
+        return None;
+    }
+    max_mb.checked_mul(1024 * 1024)
+}
+
+/// Accumulate a submitted file body so a later sync can be served from cache
+/// when (and only when) the server's transfer representation is the raw file
+/// (binary revisions). The hit path verifies `serverSize`, so a text revision's
+/// compressed archive is never replaced by raw submitted text.
+struct SubmitBody {
+    data: Vec<u8>,
+    overflow: bool,
+}
+
+impl Default for SubmitBody {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            overflow: false,
+        }
+    }
+}
+
+/// Observe one client->server frame. When the client closes a submitted file
+/// (`digest` + `fileSize`), return the raw content so it can be cached.
+fn observe_submit(frame: &Message, submit: &mut SubmitBody) -> Option<(String, u64, Vec<u8>)> {
+    let func = frame.func().unwrap_or("");
+    if func == "user-submit" {
+        submit.data.clear();
+        submit.overflow = false;
+        return None;
+    }
+    let handle = frame.get_str("handle").unwrap_or("");
+    if (func == "lbr-WriteFile" || func == "client-WriteFile") && handle == "submit" {
+        if submit.overflow {
+            return None;
+        }
+        if let Some(chunk) = frame.get(b"data") {
+            if submit.data.len() + chunk.len() <= crate::protocol::MAX_FRAME_SIZE {
+                submit.data.extend_from_slice(chunk);
+            } else {
+                submit.data.clear();
+                submit.overflow = true;
+            }
+        }
+        return None;
+    }
+    let digest = frame.get_str("digest")?.to_string();
+    let file_size = frame.get_str("fileSize")?.parse::<u64>().ok()?;
+    let data = std::mem::take(&mut submit.data);
+    submit.overflow = false;
+    if data.len() as u64 == file_size {
+        Some((digest, file_size, data))
+    } else {
+        None
+    }
+}
+
 enum PendingKind {
     Hit,
-    Miss { digest: String, data: Vec<u8>, size: u64 },
+    Miss {
+        digest: String,
+        data: Vec<u8>,
+        size: u64,
+    },
     Ignore,
 }
 
@@ -680,11 +1456,21 @@ struct Pending<'a> {
 fn handle_server_frame<'a>(
     frame: Message,
     client: &mut FrameStream,
-    cache: &'a Cache,
+    relay: &mut RelayState<'a>,
     pending: &mut HashMap<String, Pending<'a>>,
-    config: &ProxyConfig,
-    stats: &crate::cache::CacheStats,
 ) -> Result<(), String> {
+    // Learn the server's case handling from `p4 info` output when mode 2 is in
+    // effect. The string is `sensitive` or `insensitive`.
+    if relay.config.case_mode == 2 {
+        if let Some(value) = frame.get_str("caseHandling") {
+            let insensitive = value.eq_ignore_ascii_case("insensitive");
+            relay
+                .server_case_insensitive
+                .store(insensitive as u64, Ordering::Relaxed);
+            relay.cache.set_case_insensitive(insensitive);
+        }
+    }
+
     let func = frame.func().unwrap_or("").to_string();
     if func == "client-OpenFile" {
         let handle = frame.get_str("handle").unwrap_or("").to_string();
@@ -693,43 +1479,59 @@ fn handle_server_frame<'a>(
         }
         let digest = frame
             .get_str("digest")
-            .map(|d| d.to_ascii_lowercase())
+            .map(|d| d.to_string())
             .unwrap_or_default();
         let size = frame
             .get_str("serverSize")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
 
-        // A cache hit is decided before forwarding OpenFile so the client sees a
-        // normal OpenFile followed by local WriteFile/CloseFile frames.
+        // A cache hit is decided before forwarding OpenFile so the client sees
+        // a normal OpenFile followed by local WriteFile frames.
         let cached = if digest.is_empty() {
             None
         } else {
-            cache
+            relay
+                .cache
                 .get(&digest)
                 .map_err(|e| format!("read cache {digest}: {e}"))?
         };
         if let Some(data) = cached {
-            if config.debug.iter().any(|d| d != "0") {
-                crate::safe_eprintln!("forcecraft-p4p: cache hit {digest} ({} bytes)", data.len());
+            let mismatched = size > 0 && data.len() as u64 != size;
+            if mismatched {
+                // Never serve a partial, stale, or representation-mismatched
+                // entry. Drop it and fall through to an upstream miss.
+                let _ = relay.cache.discard(&digest);
+                relay
+                    .config
+                    .debug_enabled()
+                    .then(|| crate::safe_eprintln!("forcecraft-p4p: dropped mismatched cache entry {digest}"));
+            } else {
+                if relay.config.debug_enabled() {
+                    crate::safe_eprintln!(
+                        "forcecraft-p4p: cache hit {digest} ({} bytes)",
+                        data.len()
+                    );
+                }
+                write_to_client(client, &frame)?;
+                send_cached_body(client, &handle, &data)?;
+                relay.stats.hits.fetch_add(1, Ordering::Relaxed);
+                relay
+                    .stats
+                    .bytes_served
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                pending.insert(
+                    handle,
+                    Pending {
+                        kind: PendingKind::Hit,
+                        _gate: None,
+                    },
+                );
+                return Ok(());
             }
-            write_to_client(client, &frame)?;
-            send_cached_body(client, &handle, &data)?;
-            stats.hits.fetch_add(1, Ordering::Relaxed);
-            stats
-                .bytes_served
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
-            pending.insert(
-                handle,
-                Pending {
-                    kind: PendingKind::Hit,
-                    _gate: None,
-                },
-            );
-            return Ok(());
         }
 
-        if digest.is_empty() || !cache.should_cache_size(size) {
+        if digest.is_empty() || !relay.cache.should_cache_size(size) {
             write_to_client(client, &frame)?;
             pending.insert(
                 handle,
@@ -741,35 +1543,75 @@ fn handle_server_frame<'a>(
             return Ok(());
         }
 
-        // Coordinate concurrent misses for the same digest. While waiting for
-        // another connection to finish, the upstream transfer is backpressured
-        // by TCP, not lost.
-        let gate = if config.disable_coordination {
+        // Coordinate concurrent misses for the same digest, subject to the
+        // net.maxfaultpub budget. While waiting for another connection to
+        // finish, the upstream transfer is backpressured by TCP, not lost.
+        let publish = relay.fault_remaining.map_or(true, |remaining| {
+            remaining >= size || size == 0
+        });
+        let gate = if relay.config.disable_coordination || !publish {
             None
         } else {
-            Some(cache.acquire(&digest))
+            Some(relay.cache.acquire(&digest))
         };
-        if let Some(again) = cache
+        if let Some(again) = relay
+            .cache
             .get(&digest)
             .map_err(|e| format!("read cache {digest}: {e}"))?
         {
-            write_to_client(client, &frame)?;
-            send_cached_body(client, &handle, &again)?;
-            stats.hits.fetch_add(1, Ordering::Relaxed);
-            stats
-                .bytes_served
-                .fetch_add(again.len() as u64, Ordering::Relaxed);
-            drop(gate);
-            pending.insert(
-                handle,
-                Pending {
-                    kind: PendingKind::Hit,
-                    _gate: None,
-                },
-            );
-            return Ok(());
+            let mismatched = size > 0 && again.len() as u64 != size;
+            if !mismatched {
+                write_to_client(client, &frame)?;
+                send_cached_body(client, &handle, &again)?;
+                relay.stats.hits.fetch_add(1, Ordering::Relaxed);
+                relay
+                    .stats
+                    .bytes_served
+                    .fetch_add(again.len() as u64, Ordering::Relaxed);
+                drop(gate);
+                pending.insert(
+                    handle,
+                    Pending {
+                        kind: PendingKind::Hit,
+                        _gate: None,
+                    },
+                );
+                return Ok(());
+            }
+            let _ = relay.cache.discard(&digest);
         }
-        stats.misses.fetch_add(1, Ordering::Relaxed);
+        if let Some(remaining) = relay.fault_remaining.as_mut() {
+            *remaining = remaining.saturating_sub(size);
+        }
+        relay.stats.misses.fetch_add(1, Ordering::Relaxed);
+
+        if let Some(monitor) = &relay.monitor {
+            monitor.transfer_start(TransferRecord {
+                file: depot_path(&frame),
+                rev: revision(&frame),
+                type_name: type_name(&frame).0,
+                type_code: type_name(&frame).1,
+                state: "active".to_string(),
+                process: "add".to_string(),
+                digest: digest.clone(),
+                file_size: frame
+                    .get_str("fileSize")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(size),
+                server_size: size,
+                mtime: frame
+                    .get_str("revtime")
+                    .or_else(|| frame.get_str("time"))
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or_else(now_epoch),
+                pid: std::process::id(),
+                updated: now_epoch(),
+                handle: handle.clone(),
+                conn_id: relay.conn_id,
+                bytes: 0,
+            });
+        }
+
         write_to_client(client, &frame)?;
         pending.insert(
             handle,
@@ -805,6 +1647,9 @@ fn handle_server_frame<'a>(
                         };
                         if data.len() + chunk.len() <= cap {
                             data.extend_from_slice(chunk);
+                            if let Some(monitor) = &relay.monitor {
+                                monitor.transfer_progress(&handle, chunk.len() as u64);
+                            }
                         } else {
                             entry.kind = PendingKind::Ignore;
                         }
@@ -827,9 +1672,9 @@ fn handle_server_frame<'a>(
                 }
                 PendingKind::Miss { digest, data, .. } => {
                     if !data.is_empty() {
-                        match cache.put(&digest, &data) {
+                        match relay.cache.put(&digest, &data) {
                             Ok(true) => {
-                                if config.debug.iter().any(|d| d != "0") {
+                                if relay.config.debug_enabled() {
                                     crate::safe_eprintln!(
                                         "forcecraft-p4p: cached {digest} ({} bytes)",
                                         data.len()
@@ -838,10 +1683,13 @@ fn handle_server_frame<'a>(
                             }
                             Ok(false) => {}
                             Err(error) => {
-                                stats.errors.fetch_add(1, Ordering::Relaxed);
+                                relay.stats.errors.fetch_add(1, Ordering::Relaxed);
                                 let _ = error;
                             }
                         }
+                    }
+                    if let Some(monitor) = &relay.monitor {
+                        monitor.transfer_done(&handle);
                     }
                     // Drop the gate before forwarding CloseFile so waiters can
                     // immediately read the completed object.
@@ -849,6 +1697,9 @@ fn handle_server_frame<'a>(
                     return write_to_client(client, &frame);
                 }
                 PendingKind::Ignore => {
+                    if let Some(monitor) = &relay.monitor {
+                        monitor.transfer_done(&handle);
+                    }
                     drop(entry._gate);
                     return write_to_client(client, &frame);
                 }
@@ -858,6 +1709,78 @@ fn handle_server_frame<'a>(
     }
 
     write_to_client(client, &frame)
+}
+
+/// Deposit cache-on-submit data when the client closes a submitted file.
+fn finish_submit(
+    digest: &str,
+    file_size: u64,
+    data: &[u8],
+    cache: &Cache,
+    stats: &crate::cache::CacheStats,
+) {
+    if file_size == 0 || data.len() as u64 != file_size {
+        return;
+    }
+    match cache.put(digest, data) {
+        Ok(true) => {}
+        Ok(false) => {}
+        Err(error) => {
+            stats.errors.fetch_add(1, Ordering::Relaxed);
+            let _ = error;
+        }
+    }
+}
+
+fn depot_path(frame: &Message) -> String {
+    if let Some(value) = frame.get_str("depotFile") {
+        return value.to_string();
+    }
+    if let Some(have) = frame.get(b"haveRec") {
+        if let Some((_client, depot, _rest)) = split_have_record(have) {
+            if !depot.is_empty() {
+                return String::from_utf8_lossy(depot).into_owned();
+            }
+        }
+    }
+    frame.get_str("path").unwrap_or("").to_string()
+}
+
+fn revision(frame: &Message) -> String {
+    if let Some(value) = frame.get_str("rev") {
+        return value.to_string();
+    }
+    if let Some(have) = frame.get(b"haveRec") {
+        if let Some((_client, _depot, rest)) = split_have_record(have) {
+            if rest.len() >= 4 {
+                let value = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                return value.to_string();
+            }
+        }
+    }
+    "1".to_string()
+}
+
+/// Split a `haveRec`: client path, NUL, depot path, NUL, binary record data.
+/// The record data is not NUL-separated (it contains revision bytes), so a
+/// simple split on NUL is not sufficient.
+fn split_have_record(have: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let first = have.iter().position(|byte| *byte == 0)?;
+    let rest = &have[first + 1..];
+    let second = rest.iter().position(|byte| *byte == 0)?;
+    Some((&have[..first], &rest[..second], &rest[second + 1..]))
+}
+
+fn type_name(frame: &Message) -> (String, u32) {
+    // The wire `type` is the numeric file-type bitmask rendered as three
+    // decimal digits. Observed p4d values: text = 001, binary = 101. The
+    // reference monitor prints a compact index (text 5, binary 4).
+    match frame.get_str("type").unwrap_or("") {
+        "001" => ("text".to_string(), 5),
+        "101" => ("binary".to_string(), 4),
+        other if !other.is_empty() => (other.to_string(), 0),
+        _ => ("unknown".to_string(), 0),
+    }
 }
 
 fn write_to_client(client: &mut FrameStream, frame: &Message) -> Result<(), String> {
@@ -894,29 +1817,7 @@ fn send_cached_body(client: &mut FrameStream, handle: &str, data: &[u8]) -> Resu
     Ok(())
 }
 
-fn start_monitor(state: Arc<ProxyState>) {
-    let interval = state.config.monitor_interval.max(1);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(interval));
-        let stats = state.cache.stats();
-        let snapshot = stats.snapshot();
-        let uptime = state.started.elapsed().as_secs();
-        crate::safe_eprintln!(
-            "forcecraft-p4p: {} active={} total={} cache hits={} misses={} stored={} served={}B errors={} uptime={}s",
-            state.server_id,
-            state.active.load(Ordering::Relaxed),
-            state.connections.load(Ordering::Relaxed),
-            snapshot.hits,
-            snapshot.misses,
-            snapshot.files_stored,
-            snapshot.bytes_served,
-            snapshot.errors,
-            uptime
-        );
-    });
-}
-
-fn generate_certificate(config: &ProxyConfig, root: &std::path::Path) -> Result<(), String> {
+fn generate_certificate(config: &ProxyConfig, root: &Path) -> Result<(), String> {
     let cert = config
         .tls_cert
         .clone()
@@ -965,10 +1866,49 @@ fn generate_certificate(config: &ProxyConfig, root: &std::path::Path) -> Result<
 }
 
 fn unix_timestamp() -> u64 {
+    now_epoch()
+}
+
+fn now_epoch() -> u64 {
     SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
+        .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn format_elapsed(seconds: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
+
+fn format_timestamp(epoch: u64) -> String {
+    let days = (epoch / 86_400) as i64;
+    let seconds = epoch % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}/{month:02}/{day:02} {:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
+
+/// Howard Hinnant's civil-from-days algorithm (UTC).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 fn print_usage() {
@@ -980,7 +1920,7 @@ Usage: forcecraft-p4p [options]\n\n\
 \t-f              run single-threaded\n\
 \t-i              run for inetd (socket on stdin/stdout)\n\
 \t-q              suppress startup messages\n\
-\t-c              do not compress proxy <-> server (accepted; frames are uncompressed)\n\
+\t-c              do not compress the proxy <-> server link\n\
 \t-R root         proxy database root (default $P4PROOT)\n\n\
     General options:\n\
 \t-h -?           print this message\n\
@@ -988,18 +1928,27 @@ Usage: forcecraft-p4p [options]\n\n\
 \t-r cache        cache directory (default $P4PCACHE)\n\
 \t-p port         port the proxy serves (default $P4PORT, 1666)\n\
 \t-t target       upstream server (default $P4TARGET, perforce:1666)\n\
-\t-e size         only cache files at least this large (K/M/G suffix accepted)\n\
+\t-e size         only cache files at least this large (default $P4PFSIZE)\n\
 \t-v level        debug/tunable setting (repeatable)\n\
 \t-L log          error log (default $P4LOG)\n\
 \t-u service      Perforce user used to authorize the proxy\n\n\
     Proxy monitoring options:\n\
-\t-l              periodically print cache/connection statistics\n\
-\t-mN             print monitor detail level (1-3)\n\
-\t--monitor-interval=N  seconds between monitor lines (default 10)\n\n\
+\t-l [-s]         list pending archive transfers (-s: summary) and quit\n\
+\t-mN             show active connections at detail level 1-3 and quit\n\
+\t-v lbr.stat.interval=N        file status interval (default 10)\n\
+\t-v proxy.monitor.level=N      0-3 (default 0)\n\
+\t-v proxy.monitor.interval=N   monitor refresh interval (default 10)\n\n\
     Cache options:\n\
 \t-S              disable cache fault coordination\n\
-\t--cache-purge[=N]  purge objects inactive for N days\n\
-\t-v proxy.clearcachethresh=N  cache purge threshold\n\n\
+\t--cache-purge   purge files inactive beyond proxy.clearcachethresh and quit\n\
+\t-v proxy.clearcachethresh=N   cache purge threshold in days (0 disables)\n\
+\t-v net.maxfaultpub=N          MB of coordinated faults per sync (default 100)\n\
+\t-v lbr.proxy.case=N           1 fold always, 2 follow server, 3 never fold\n\
+\t-v proxy.maxcachesize=SIZE    evict oldest objects beyond SIZE (extension)\n\
+\t-v proxy.maxfilesize=SIZE     largest file to store (extension)\n\n\
+    Compression:\n\
+\t-v proxy.compress=1           compress the proxy <-> server link (extension;\n\
+\t                              requires an upstream that understands compress1)\n\n\
     TLS options:\n\
 \t--ssl-cert FILE / --ssl-key FILE  serve and use TLS\n\
 \t--ssl-ca FILE                     CA for an ssl: upstream\n\
@@ -1054,5 +2003,96 @@ mod tests {
             ("-v", Some("proxy.monitor.level=1"))
         );
         assert_eq!(split_flag("-h"), ("-h", None));
+    }
+
+    #[test]
+    fn parses_monitor_and_cache_tunables() {
+        let config = ProxyConfig::parse(&[
+            "-vproxy.monitor.level=3".to_string(),
+            "-vproxy.monitor.interval=2".to_string(),
+            "-vlbr.stat.interval=5".to_string(),
+            "-vlbr.proxy.case=3".to_string(),
+            "-vnet.maxfaultpub=7".to_string(),
+            "-vproxy.clearcachethresh=14".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(config.monitor_level, 3);
+        assert_eq!(config.monitor_interval, 2);
+        assert_eq!(config.stat_interval, 5);
+        assert_eq!(config.case_mode, 3);
+        assert_eq!(config.max_fault_pub_mb, 7);
+        assert_eq!(config.clear_cache_thresh, 14);
+    }
+
+    #[test]
+    fn rejects_invalid_case_and_monitor_levels() {
+        assert!(ProxyConfig::parse(&["-vlbr.proxy.case=4".to_string()]).is_err());
+        assert!(ProxyConfig::parse(&["-vproxy.monitor.level=9".to_string()]).is_err());
+        assert!(ProxyConfig::parse(&["-m4".to_string()]).is_err());
+    }
+
+    #[test]
+    fn formats_timestamps_in_utc() {
+        assert_eq!(format_timestamp(0), "1970/01/01 00:00:00");
+        assert_eq!(format_timestamp(1_700_000_000), "2023/11/14 22:13:20");
+    }
+
+    #[test]
+    fn observes_a_submitted_file_body() {
+        let mut submit = SubmitBody::default();
+        let mut start = Message::new();
+        start.put("func", "user-submit");
+        assert!(observe_submit(&start, &mut submit).is_none());
+
+        for chunk in [b"hello ".as_slice(), b"world".as_slice()] {
+            let mut write = Message::new();
+            write
+                .put("func", "lbr-WriteFile")
+                .put("handle", "submit")
+                .put("data", chunk);
+            assert!(observe_submit(&write, &mut submit).is_none());
+        }
+
+        let mut close = Message::new();
+        close
+            .put("digest", "ABCDEF0123456789ABCDEF0123456789")
+            .put("fileSize", "11")
+            .put("path", "/tmp/file");
+        let (digest, size, data) = observe_submit(&close, &mut submit).unwrap();
+        assert_eq!(digest, "ABCDEF0123456789ABCDEF0123456789");
+        assert_eq!(size, 11);
+        assert_eq!(data, b"hello world");
+        assert!(submit.data.is_empty());
+    }
+
+    #[test]
+    fn maps_reference_file_type_codes() {
+        let mut text = Message::new();
+        text.put("type", "001");
+        assert_eq!(type_name(&text), ("text".to_string(), 5));
+        let mut binary = Message::new();
+        binary.put("type", "101");
+        assert_eq!(type_name(&binary), ("binary".to_string(), 4));
+    }
+
+    #[test]
+    fn extracts_revision_and_depot_path_from_have_record() {
+        let mut frame = Message::new();
+        let mut have = b"//client/file".to_vec();
+        have.push(0);
+        have.extend_from_slice(b"//depot/file");
+        have.push(0);
+        have.extend_from_slice(&2u32.to_le_bytes());
+        have.extend_from_slice(b"\0\0\0\0");
+        have.push(0);
+        frame.put("haveRec", have);
+        assert_eq!(depot_path(&frame), "//depot/file");
+        assert_eq!(revision(&frame), "2");
+    }
+
+    #[test]
+    fn max_fault_budget_uses_megabytes() {
+        assert_eq!(fault_budget(1), Some(1024 * 1024));
+        assert_eq!(fault_budget(0), None);
     }
 }
