@@ -249,13 +249,26 @@ impl TicketStore {
 }
 
 fn write_private(path: &PathBuf, data: &[u8]) -> io::Result<()> {
-    fs::write(path, data)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Create the file already private so there is no readable window.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(data)?;
+        // Tighten an existing file that predates this code.
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data)
+    }
 }
 
 pub enum TrustPolicy {

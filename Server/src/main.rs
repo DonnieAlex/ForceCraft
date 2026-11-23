@@ -5,6 +5,7 @@
 
 use forcecraft::protocol::{decode, encode, Message};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
@@ -611,6 +612,8 @@ struct State {
     #[serde(default)]
     ticket_checks: HashMap<String, String>,
     #[serde(default)]
+    ticket_expiry: HashMap<String, i64>, // user -> unix expiry
+    #[serde(default)]
     depots: HashMap<String, DepotRecord>,
     #[serde(default)]
     streams: HashMap<String, StreamRecord>,
@@ -673,7 +676,111 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Validate a client's challenge response against the ticket established at login.
+/// Fresh cryptographic randomness from the OS, with a time/pid fallback.
+fn random_bytes(len: usize) -> Vec<u8> {
+    use std::io::Read;
+    if let Ok(mut file) = File::open("/dev/urandom") {
+        let mut buf = vec![0u8; len];
+        if file.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    let mut seed = Vec::new();
+    seed.extend_from_slice(&unix_now().to_le_bytes());
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    let mut out = Vec::new();
+    let mut counter = 0u64;
+    while out.len() < len {
+        let mut h = Sha256::new();
+        h.update(&seed);
+        h.update(counter.to_le_bytes());
+        out.extend_from_slice(&h.finalize());
+        counter += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+fn hex_bytes(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn random_hex(len: usize) -> String {
+    hex_bytes(&random_bytes(len))
+}
+
+const PASSWORD_ITERATIONS: u32 = 120_000;
+
+fn stretch_password(secret: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut initial = Sha256::new();
+    initial.update(salt);
+    initial.update(secret);
+    let mut digest = initial.finalize();
+    for _ in 0..iterations {
+        let mut h = Sha256::new();
+        h.update(digest);
+        h.update(salt);
+        digest = h.finalize();
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Hash a client-supplied password value for storage at rest.
+///
+/// The server never needs the plaintext; the exact bytes the client sends are
+/// salted and stretched with SHA-256 so a copied `state.json` does not disclose
+/// reusable password material.
+fn hash_password(secret: &str) -> String {
+    let salt = random_bytes(16);
+    let digest = stretch_password(secret.as_bytes(), &salt, PASSWORD_ITERATIONS);
+    format!(
+        "fc1${}${}${}",
+        PASSWORD_ITERATIONS,
+        hex_bytes(&salt),
+        hex_bytes(&digest)
+    )
+}
+
+fn verify_password(stored: &str, secret: &str) -> bool {
+    let Some(rest) = stored.strip_prefix("fc1$") else {
+        // Legacy record written before hashing: compare and upgrade on login.
+        return constant_time_eq(stored.as_bytes(), secret.as_bytes());
+    };
+    let mut parts = rest.splitn(3, '$');
+    let (Some(iterations), Some(salt), Some(hash)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let Ok(iterations) = iterations.parse::<u32>() else {
+        return false;
+    };
+    let (Ok(salt), Ok(expected)) = (decode_hex(salt), decode_hex(hash)) else {
+        return false;
+    };
+    let digest = stretch_password(secret.as_bytes(), &salt, iterations);
+    constant_time_eq(&digest, &expected)
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>, ()> {
+    if text.len() % 2 != 0 {
+        return Err(());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16).ok_or(())? as u8;
+        let lo = (pair[1] as char).to_digit(16).ok_or(())? as u8;
+        out.push(hi << 4 | lo);
+    }
+    Ok(out)
+}
+
+const TICKET_LIFETIME_SECS: i64 = 12 * 60 * 60;
+
+/// Validate a client's challenge response against the ticket established at
+/// login. Fail closed: a ticket with no recorded challenge response never
+/// authenticates, so a forged first response cannot claim an existing session.
 fn validate_ticket_response(
     state: &Arc<Mutex<State>>,
     user: &str,
@@ -682,17 +789,24 @@ fn validate_ticket_response(
     if token.is_empty() {
         return false;
     }
+    let now = unix_now();
     let mut st = state.lock().unwrap();
     if !st.tickets.contains_key(user) {
         return false;
     }
+    let expired = match st.ticket_expiry.get(user) {
+        Some(&expiry) => expiry <= now,
+        None => true,
+    };
+    if expired {
+        st.tickets.remove(user);
+        st.ticket_checks.remove(user);
+        st.ticket_expiry.remove(user);
+        return false;
+    }
     match st.ticket_checks.get(user) {
         Some(expected) => constant_time_eq(expected.as_bytes(), token.as_bytes()),
-        None => {
-            // First authenticated use after an older login record: remember it.
-            st.ticket_checks.insert(user.to_string(), token.to_string());
-            true
-        }
+        None => false,
     }
 }
 
@@ -776,6 +890,39 @@ fn main() -> std::io::Result<()> {
 
     // Shared state, loaded from disk if a previous run left one.
     let state: Arc<Mutex<State>> = Arc::new(Mutex::new(load_state(&root)));
+    // Deployment warnings: both of these are reference-compatible defaults that
+    // are unsafe on a reachable interface.
+    let loopback = bind_addr == "127.0.0.1"
+        || bind_addr == "::1"
+        || bind_addr == "localhost"
+        || bind_addr.starts_with("127.");
+    if !loopback {
+        let superuser_set = std::env::var("FORCECRAFT_SUPERUSER")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if !superuser_set {
+            eprintln!(
+                "forcecraft: warning: no FORCECRAFT_SUPERUSER is set; the first client to \
+                 connect becomes the super user. Set it before exposing this server."
+            );
+        }
+        let security = {
+            let st = state.lock().unwrap();
+            st.config.get("security").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
+        };
+        if security == 0 {
+            eprintln!(
+                "forcecraft: warning: security=0 lets clients claim any user name. Set \
+                 'p4 configure set security=2' (or the fcc equivalent) for authenticated access."
+            );
+        }
+        if tls_config.is_none() {
+            eprintln!(
+                "forcecraft: warning: serving plain TCP on {bind_addr}; use TLS for any \
+                 non-loopback deployment."
+            );
+        }
+    }
     let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
     let mut conn_seq: u32 = 0;
 
@@ -849,6 +996,7 @@ fn default_state() -> State {
         config: HashMap::new(),
         tickets: HashMap::new(),
         ticket_checks: HashMap::new(),
+        ticket_expiry: HashMap::new(),
         depots: HashMap::new(),
         streams: HashMap::new(),
         servers: HashMap::new(),
@@ -1223,6 +1371,7 @@ fn handle_client<S: ClientIo + Send>(
                 | "user-info"
                 | "user-discover"
                 | "client-Stats"
+                | "flush2"
                 | "release2"
         );
         if security >= 2 && !auth_ok && !exempt {
@@ -6655,9 +6804,10 @@ fn handle_client<S: ClientIo + Send>(
                     if data == first {
                         {
                             let mut st = state.lock().unwrap();
-                            st.passwords.insert(target.clone(), data);
+                            st.passwords.insert(target.clone(), hash_password(&data));
                             st.tickets.remove(&target);
                             st.ticket_checks.remove(&target);
+                            st.ticket_expiry.remove(&target);
                         }
                         send_message_line(&mut stream, "268442745", "Password updated.", &[])?;
                     } else {
@@ -6671,13 +6821,30 @@ fn handle_client<S: ClientIo + Send>(
             "user-login" => {
                 let status_only = msg.args().iter().any(|a| *a == b"-s".as_slice());
                 if status_only {
-                    let has_ticket = { state.lock().unwrap().tickets.contains_key(&user) };
-                    if has_ticket {
+                    let now = unix_now();
+                    let expiry = {
+                        let mut st = state.lock().unwrap();
+                        match st.ticket_expiry.get(&user).copied() {
+                            Some(expiry) if st.tickets.contains_key(&user) && expiry > now => {
+                                Some(expiry)
+                            }
+                            _ => {
+                                st.tickets.remove(&user);
+                                st.ticket_checks.remove(&user);
+                                st.ticket_expiry.remove(&user);
+                                None
+                            }
+                        }
+                    };
+                    if let Some(expiry) = expiry {
+                        let remaining = (expiry - now).max(0);
+                        let hours = (remaining / 3600).to_string();
+                        let minutes = ((remaining % 3600) / 60).to_string();
                         send_message_line(
                             &mut stream,
                             "318774598",
                             "User %user% ticket expires in %hours% hours %minutes% minutes.",
-                            &[("user", &user), ("hours", "12"), ("minutes", "0")],
+                            &[("user", &user), ("hours", &hours), ("minutes", &minutes)],
                         )?;
                     } else {
                         send_message_line(
@@ -6701,14 +6868,21 @@ fn handle_client<S: ClientIo + Send>(
                         send_message_line(&mut stream, "805379379", "Password must be set before access can be granted.", &[])?;
                         send_release(&mut stream)?;
                     }
-                    Some(p) if p == data => {
+                    Some(p) if verify_password(&p, &data) => {
+                        // Upgrade legacy plaintext/hash records on successful login.
+                        let needs_upgrade = !p.starts_with("fc1$");
                         let server_addr = local
                             .map(|l| l.to_string())
                             .unwrap_or_else(|| "127.0.0.1:1666".to_string());
-                        let ticket = md5_hex(format!("{}:{}:{}", user, p, unix_now()).as_bytes());
+                        let ticket = random_hex(16);
+                        let expires = unix_now() + TICKET_LIFETIME_SECS;
                         {
                             let mut st = state.lock().unwrap();
+                            if needs_upgrade {
+                                st.passwords.insert(user.clone(), hash_password(&data));
+                            }
                             st.tickets.insert(user.clone(), ticket.clone());
+                            st.ticket_expiry.insert(user.clone(), expires);
                             st.ticket_checks.remove(&user);
                         }
                         let mut sp = Message::new();
@@ -6773,6 +6947,7 @@ fn handle_client<S: ClientIo + Send>(
                     let mut st = state.lock().unwrap();
                     st.tickets.remove(&user);
                     st.ticket_checks.remove(&user);
+                    st.ticket_expiry.remove(&user);
                 }
                 send_message_line(&mut stream, "301997371", "User %user% logged out[ on host %target%].", &[("user", &user), ("target", "")])?;
                 send_release(&mut stream)?;
@@ -9671,4 +9846,39 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 fn format_uptime(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn password_hash_roundtrips_and_rejects_wrong_secret() {
+        let stored = hash_password("secret-value");
+        assert!(stored.starts_with("fc1$"));
+        assert!(verify_password(&stored, "secret-value"));
+        assert!(!verify_password(&stored, "secret-valuX"));
+        // Different salts mean the same password hashes differently.
+        assert_ne!(stored, hash_password("secret-value"));
+    }
+
+    #[test]
+    fn legacy_password_records_still_verify() {
+        assert!(verify_password("plain-record", "plain-record"));
+        assert!(!verify_password("plain-record", "other"));
+    }
+
+    #[test]
+    fn hex_helpers_roundtrip() {
+        let bytes = [0x00u8, 0x1f, 0xa5, 0xff];
+        assert_eq!(decode_hex(&hex_bytes(&bytes)).unwrap(), bytes.to_vec());
+        assert!(decode_hex("abc").is_err());
+        assert!(decode_hex("zz").is_err());
+    }
+
+    #[test]
+    fn random_bytes_are_not_trivially_repeated() {
+        assert_ne!(random_bytes(32), random_bytes(32));
+        assert_eq!(random_hex(16).len(), 32);
+    }
 }
