@@ -11015,6 +11015,19 @@ mod security_tests {
     }
 
     #[test]
+    fn security_config_is_parsed_strictly() {
+        let mut st = default_state();
+        st.config.insert("security".to_string(), " 2 ".to_string());
+        assert_eq!(configured_security(&st), 2);
+        st.config.insert("security".to_string(), "99".to_string());
+        assert_eq!(configured_security(&st), 6);
+        st.config.insert("security".to_string(), "2x".to_string());
+        assert_eq!(configured_security(&st), 0);
+        st.config.remove("security");
+        assert_eq!(configured_security(&st), 0);
+    }
+
+    #[test]
     fn exclusion_cannot_grant_super() {
         let st = protected("super user bob * -//...\n");
         assert!(!is_super_user(&st, "bob"));
