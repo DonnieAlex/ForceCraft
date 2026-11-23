@@ -179,7 +179,7 @@ fn icon_uri(name: &str) -> String {
 }
 
 fn icon_image(name: &str) -> egui::Image<'static> {
-    egui::Image::new(icon_uri(name)).fit_to_exact_size(egui::vec2(18.0, 18.0))
+    egui::Image::new(icon_uri(name)).fit_to_exact_size(egui::vec2(20.0, 20.0))
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> bool {
