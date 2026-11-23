@@ -7722,9 +7722,9 @@ fn handle_client<S: ClientIo + Send>(
                     let num = if change_field == "new" || change_field.is_empty() {
                         let n = st.next_change;
                         st.next_change += 1;
-                        // Files opened in the default changelist join the new one.
+                        // Files opened in this workspace's default changelist join it.
                         for of in st.opened.values_mut() {
-                            if of.change == 0 {
+                            if of.change == 0 && (of.client.is_empty() || of.client == client) {
                                 of.change = n;
                             }
                         }
@@ -7745,6 +7745,18 @@ fn handle_client<S: ClientIo + Send>(
                         n
                     } else {
                         let n = change_field.parse::<u32>().unwrap_or(0);
+                        let allowed = st
+                            .changes
+                            .get(&n)
+                            .map(|rec| rec.user == user)
+                            .unwrap_or(true)
+                            || is_super_user(&st, &user);
+                        if !allowed {
+                            drop(st);
+                            deny_permission(&mut stream)?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
                         if let Some(rec) = st.changes.get_mut(&n) {
                             rec.description = desc.clone();
                         }
