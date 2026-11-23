@@ -18,6 +18,11 @@ enum Job {
     Opened,
     Changes,
     Sync,
+    Login,
+    Logout,
+    Print,
+    Diff,
+    Trust,
 }
 
 enum UiEvent {
@@ -57,6 +62,24 @@ impl Ui for ChannelUi {
 struct LogLine {
     text: String,
     error: bool,
+}
+
+fn trust_server(cfg: &Config) -> Result<String, String> {
+    if !cfg.addr.tls {
+        return Err("the server is not using TLS".to_string());
+    }
+    let link = net::connect(&cfg.addr, net::TrustPolicy::AcceptAny)?;
+    let cert = link
+        .cert
+        .ok_or_else(|| "server did not present a certificate".to_string())?;
+    let fingerprint = net::fingerprint(&cert);
+    let mut store = net::TrustStore::load_from(&cfg.trust);
+    store.set(&cfg.addr.key(), &fingerprint);
+    Ok(format!(
+        "Pinned {} for {}",
+        fingerprint,
+        cfg.addr.key()
+    ))
 }
 
 struct App {
@@ -136,6 +159,26 @@ impl App {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.busy = Some(job);
+        if job == Job::Trust {
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let tx_events = tx.clone();
+                let mut ui = ChannelUi { tx: tx_events };
+                let error = match trust_server(&cfg) {
+                    Ok(message) => {
+                        ui.line(&message, false);
+                        false
+                    }
+                    Err(message) => {
+                        ui.line(&format!("fcc: {message}"), true);
+                        true
+                    }
+                };
+                let _ = tx.send(UiEvent::Finished { job, error });
+                ctx.request_repaint();
+            });
+            return;
+        }
         self.status = match job {
             Job::Info => "Reading server info…",
             Job::Depots => "Listing depots…",
@@ -143,6 +186,11 @@ impl App {
             Job::Opened => "Listing opened files…",
             Job::Changes => "Listing changes…",
             Job::Sync => "Synchronizing…",
+            Job::Login => "Logging in…",
+            Job::Logout => "Logging out…",
+            Job::Print => "Reading file…",
+            Job::Diff => "Comparing file…",
+            Job::Trust => "Pinning server certificate…",
         }
         .to_string();
         if job == Job::Files {
@@ -246,24 +294,49 @@ impl eframe::App for App {
                 ui.label("Workspace");
                 ui.add(egui::TextEdit::singleline(&mut self.cwd).desired_width(420.0));
                 self.action_button(ui, "Info", Job::Info, "user-info", vec![]);
+                self.action_button(ui, "Login", Job::Login, "user-login", vec![]);
+                self.action_button(ui, "Logout", Job::Logout, "user-logout", vec![]);
+                self.action_button(ui, "Trust server", Job::Trust, "", vec![]);
                 self.action_button(ui, "Depots", Job::Depots, "user-depots", vec![]);
                 self.action_button(ui, "Files", Job::Files, "user-files", vec!["//...".into()]);
                 self.action_button(ui, "Opened", Job::Opened, "user-opened", vec![]);
                 self.action_button(ui, "Changes", Job::Changes, "user-changes", vec![]);
-                let sync_target = self
+                let target = self
                     .selected
                     .and_then(|index| self.files.get(index))
                     .and_then(|line| line.split('#').next())
                     .map(str::to_string);
                 if ui
                     .add_enabled(
-                        self.busy.is_none() && sync_target.is_some(),
+                        self.busy.is_none() && target.is_some(),
                         egui::Button::new("Sync selected"),
                     )
                     .clicked()
                 {
-                    if let Some(path) = sync_target {
+                    if let Some(path) = target.clone() {
                         self.start(Job::Sync, "user-sync", vec!["-f".into(), path]);
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        self.busy.is_none() && target.is_some(),
+                        egui::Button::new("Print selected"),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = target.clone() {
+                        self.start(Job::Print, "user-print", vec![path]);
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        self.busy.is_none() && target.is_some(),
+                        egui::Button::new("Diff selected"),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = target {
+                        self.start(Job::Diff, "user-diff", vec![path]);
                     }
                 }
             });
