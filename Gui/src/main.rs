@@ -23,6 +23,8 @@ enum Job {
     Print,
     Diff,
     Trust,
+    GetClientSpec,
+    SaveClientSpec,
 }
 
 enum UiEvent {
@@ -95,6 +97,7 @@ struct App {
     busy: Option<Job>,
     rx: Option<Receiver<UiEvent>>,
     status: String,
+    spec_text: String,
     ctx: egui::Context,
 }
 
@@ -119,11 +122,12 @@ impl App {
             busy: None,
             rx: None,
             status: "Ready".to_string(),
+            spec_text: String::new(),
             ctx,
         }
     }
 
-    fn config(&self) -> Result<Config, String> {
+    fn config(&self, input_spec: Option<String>) -> Result<Config, String> {
         let addr = net::ServerAddr::parse(&self.server)?;
         Ok(Config {
             addr,
@@ -137,7 +141,7 @@ impl App {
             } else {
                 Some(self.password.clone())
             },
-            input_spec: None,
+            input_spec,
             verbose: false,
             tickets: net::tickets_path(),
             trust: net::trust_path(),
@@ -145,10 +149,20 @@ impl App {
     }
 
     fn start(&mut self, job: Job, func: &str, args: Vec<String>) {
+        self.start_with(job, func, args, None);
+    }
+
+    fn start_with(
+        &mut self,
+        job: Job,
+        func: &str,
+        args: Vec<String>,
+        input_spec: Option<String>,
+    ) {
         if self.busy.is_some() {
             return;
         }
-        let cfg = match self.config() {
+        let cfg = match self.config(input_spec) {
             Ok(cfg) => cfg,
             Err(error) => {
                 self.push(format!("fcc: {error}"), true);
@@ -191,6 +205,8 @@ impl App {
             Job::Print => "Reading file…",
             Job::Diff => "Comparing file…",
             Job::Trust => "Pinning server certificate…",
+            Job::GetClientSpec => "Loading client spec…",
+            Job::SaveClientSpec => "Saving client spec…",
         }
         .to_string();
         if job == Job::Files {
@@ -244,7 +260,11 @@ impl App {
                 }
                 UiEvent::Text(data) => {
                     let text = String::from_utf8_lossy(&data).into_owned();
-                    self.push(text, false);
+                    if self.busy == Some(Job::GetClientSpec) {
+                        self.spec_text = text;
+                    } else {
+                        self.push(text, false);
+                    }
                 }
                 UiEvent::Finished { job, error } => finished = Some((job, error)),
             }
@@ -348,13 +368,47 @@ impl eframe::App for App {
             .default_width(430.0)
             .show(ctx, |ui| {
                 ui.heading("Depot files");
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (index, line) in self.files.iter().enumerate() {
-                        let selected = self.selected == Some(index);
-                        if ui.selectable_label(selected, line).clicked() {
-                            self.selected = Some(index);
+                let list_height = (ui.available_height() - 190.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .max_height(list_height)
+                    .show(ui, |ui| {
+                        for (index, line) in self.files.iter().enumerate() {
+                            let selected = self.selected == Some(index);
+                            if ui.selectable_label(selected, line).clicked() {
+                                self.selected = Some(index);
+                            }
                         }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.heading("Client spec");
+                    if ui
+                        .add_enabled(self.busy.is_none(), egui::Button::new("Load"))
+                        .clicked()
+                    {
+                        self.start(Job::GetClientSpec, "user-client", vec!["-o".into()]);
                     }
+                    if ui
+                        .add_enabled(
+                            self.busy.is_none() && !self.spec_text.is_empty(),
+                            egui::Button::new("Save"),
+                        )
+                        .clicked()
+                    {
+                        self.start_with(
+                            Job::SaveClientSpec,
+                            "user-client",
+                            vec!["-i".into()],
+                            Some(self.spec_text.clone()),
+                        );
+                    }
+                });
+                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.spec_text)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(8),
+                    );
                 });
             });
 
