@@ -1,0 +1,324 @@
+//! ForceCraft desktop client.
+//!
+//! A thin egui front end over the clean-room `forcecraft-client` core: the same
+//! framing, TLS trust, tickets, password mangling, and transfer code as `fcc`.
+//! Commands run on a worker thread and stream output events back to the UI.
+
+use eframe::egui;
+use forcecraft_client::net;
+use forcecraft_client::session::{Config, Session};
+use forcecraft_client::ui::Ui;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Job {
+    Info,
+    Depots,
+    Files,
+    Opened,
+    Changes,
+    Sync,
+}
+
+enum UiEvent {
+    Line { text: String, error: bool },
+    Text(Vec<u8>),
+    Finished { job: Job, error: bool },
+}
+
+struct ChannelUi {
+    tx: Sender<UiEvent>,
+}
+
+impl Ui for ChannelUi {
+    fn line(&mut self, text: &str, error: bool) {
+        let _ = self.tx.send(UiEvent::Line {
+            text: text.to_string(),
+            error,
+        });
+    }
+
+    fn text(&mut self, data: &[u8]) {
+        let _ = self.tx.send(UiEvent::Text(data.to_vec()));
+    }
+
+    fn debug(&mut self, text: &str) {
+        let _ = self.tx.send(UiEvent::Line {
+            text: text.to_string(),
+            error: false,
+        });
+    }
+
+    fn password(&mut self, _prompt: &str) -> Result<String, String> {
+        Err("enter the password in the connection panel".to_string())
+    }
+}
+
+struct LogLine {
+    text: String,
+    error: bool,
+}
+
+struct App {
+    server: String,
+    user: String,
+    client: String,
+    cwd: String,
+    password: String,
+    insecure: bool,
+    files: Vec<String>,
+    selected: Option<usize>,
+    log: Vec<LogLine>,
+    busy: Option<Job>,
+    rx: Option<Receiver<UiEvent>>,
+    status: String,
+    ctx: egui::Context,
+}
+
+impl App {
+    fn new(ctx: egui::Context) -> Self {
+        Self {
+            server: std::env::var("P4PORT").unwrap_or_else(|_| "localhost:1666".to_string()),
+            user: std::env::var("P4USER").unwrap_or_else(|_| {
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_else(|_| "user".to_string())
+            }),
+            client: std::env::var("P4CLIENT").unwrap_or_else(|_| "workspace".to_string()),
+            cwd: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| ".".to_string()),
+            password: std::env::var("P4PASSWD").unwrap_or_default(),
+            insecure: false,
+            files: Vec::new(),
+            selected: None,
+            log: Vec::new(),
+            busy: None,
+            rx: None,
+            status: "Ready".to_string(),
+            ctx,
+        }
+    }
+
+    fn config(&self) -> Result<Config, String> {
+        let addr = net::ServerAddr::parse(&self.server)?;
+        Ok(Config {
+            addr,
+            user: self.user.trim().to_string(),
+            client: self.client.trim().to_string(),
+            cwd: self.cwd.clone(),
+            host: net::hostname(),
+            insecure: self.insecure,
+            password: if self.password.is_empty() {
+                None
+            } else {
+                Some(self.password.clone())
+            },
+            input_spec: None,
+            verbose: false,
+            tickets: net::tickets_path(),
+            trust: net::trust_path(),
+        })
+    }
+
+    fn start(&mut self, job: Job, func: &str, args: Vec<String>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let cfg = match self.config() {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                self.push(format!("fcc: {error}"), true);
+                return;
+            }
+        };
+        let func = func.to_string();
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        self.busy = Some(job);
+        self.status = match job {
+            Job::Info => "Reading server info…",
+            Job::Depots => "Listing depots…",
+            Job::Files => "Listing files…",
+            Job::Opened => "Listing opened files…",
+            Job::Changes => "Listing changes…",
+            Job::Sync => "Synchronizing…",
+        }
+        .to_string();
+        if job == Job::Files {
+            self.files.clear();
+            self.selected = None;
+        }
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let tx_events = tx.clone();
+            let mut ui = ChannelUi { tx: tx_events };
+            let outcome = Session::open(&cfg, &mut ui).and_then(|session| session.run(func.as_str(), &args));
+            let error = match outcome {
+                Ok(outcome) => {
+                    if let Some(spec) = outcome.spec {
+                        ui.text(spec.as_bytes());
+                    }
+                    outcome.error
+                }
+                Err(message) => {
+                    ui.line(&format!("fcc: {message}"), true);
+                    true
+                }
+            };
+            let _ = tx.send(UiEvent::Finished { job, error });
+            ctx.request_repaint();
+        });
+    }
+
+    fn push(&mut self, text: String, error: bool) {
+        self.log.push(LogLine { text, error });
+        if self.log.len() > 5000 {
+            self.log.drain(..1000);
+        }
+    }
+
+    fn poll(&mut self) {
+        let mut finished = None;
+        let mut events = Vec::new();
+        if let Some(rx) = &self.rx {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                UiEvent::Line { text, error } => {
+                    if self.busy == Some(Job::Files) && text.starts_with("//") {
+                        self.files.push(text.clone());
+                    }
+                    self.push(text, error);
+                }
+                UiEvent::Text(data) => {
+                    let text = String::from_utf8_lossy(&data).into_owned();
+                    self.push(text, false);
+                }
+                UiEvent::Finished { job, error } => finished = Some((job, error)),
+            }
+        }
+        if let Some((job, error)) = finished {
+            self.busy = None;
+            self.rx = None;
+            self.status = if error {
+                format!("{job:?} failed")
+            } else {
+                format!("{job:?} complete")
+            };
+        }
+    }
+
+    fn action_button(&mut self, ui: &mut egui::Ui, label: &str, job: Job, func: &str, args: Vec<String>) {
+        if ui
+            .add_enabled(self.busy.is_none(), egui::Button::new(label))
+            .clicked()
+        {
+            self.start(job, func, args);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+
+        egui::TopBottomPanel::top("connection").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Server");
+                ui.add(egui::TextEdit::singleline(&mut self.server).desired_width(150.0));
+                ui.label("User");
+                ui.add(egui::TextEdit::singleline(&mut self.user).desired_width(110.0));
+                ui.label("Client");
+                ui.add(egui::TextEdit::singleline(&mut self.client).desired_width(110.0));
+                ui.label("Password");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.password)
+                        .password(true)
+                        .desired_width(110.0),
+                );
+                ui.checkbox(&mut self.insecure, "insecure TLS");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Workspace");
+                ui.add(egui::TextEdit::singleline(&mut self.cwd).desired_width(420.0));
+                self.action_button(ui, "Info", Job::Info, "user-info", vec![]);
+                self.action_button(ui, "Depots", Job::Depots, "user-depots", vec![]);
+                self.action_button(ui, "Files", Job::Files, "user-files", vec!["//...".into()]);
+                self.action_button(ui, "Opened", Job::Opened, "user-opened", vec![]);
+                self.action_button(ui, "Changes", Job::Changes, "user-changes", vec![]);
+                let sync_target = self
+                    .selected
+                    .and_then(|index| self.files.get(index))
+                    .and_then(|line| line.split('#').next())
+                    .map(str::to_string);
+                if ui
+                    .add_enabled(
+                        self.busy.is_none() && sync_target.is_some(),
+                        egui::Button::new("Sync selected"),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = sync_target {
+                        self.start(Job::Sync, "user-sync", vec!["-f".into(), path]);
+                    }
+                }
+            });
+            ui.label(format!("Status: {}", self.status));
+        });
+
+        egui::SidePanel::left("files")
+            .resizable(true)
+            .default_width(430.0)
+            .show(ctx, |ui| {
+                ui.heading("Depot files");
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (index, line) in self.files.iter().enumerate() {
+                        let selected = self.selected == Some(index);
+                        if ui.selectable_label(selected, line).clicked() {
+                            self.selected = Some(index);
+                        }
+                    }
+                });
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Output");
+                if ui.button("Clear").clicked() {
+                    self.log.clear();
+                }
+            });
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &self.log {
+                        if line.error {
+                            ui.colored_label(egui::Color32::LIGHT_RED, &line.text);
+                        } else {
+                            ui.label(&line.text);
+                        }
+                    }
+                });
+        });
+
+        if self.busy.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ForceCraft",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))),
+    )
+}

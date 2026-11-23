@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["Server", "Client"]
+members = ["Server", "Client", "Gui"]
 
 [profile.release]
 strip = true
