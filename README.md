@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo/forcecraft-banner.svg" alt="ForceCraft — version control, forged" width="800">
+</p>
+
 # ForceCraft
 
 Clean-room version-control tooling for the p4 wire protocol, in Rust.
