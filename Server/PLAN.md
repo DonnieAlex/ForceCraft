@@ -251,6 +251,16 @@ Deliverable: `forcecraft-broker` (installable/aliasable as `p4broker`). It liste
 on its own port and forwards to `target`, applying per-command policy. Default
 behavior with no rules is transparent pass-through.
 
+> **Status (2026-11-23):** implemented in `Server/src/broker.rs` and documented
+> in [SERVER_BROKER.md](SERVER_BROKER.md), verified with official `p4`/`p4d` and
+> `fcc`. Implemented: config grammar/validation, command policy engine, pass/
+> reject/respond/redirect/filter actions, reference line-oriented trigger
+> programs with exact diagnostics and sandboxing, JSON filters as
+> `filter-json`, redirect (selective/pedantic), per-command checkauth with
+> maxPerm, service-user/ticket-file authentication, audit logging, and TLS.
+> Remaining: REWRITE/ROUTE trigger responses, DCS/`p4zk`, hot reload, and
+> transport compression.
+
 **8.0 — Configuration and lifecycle**
 
 - [ ] `-c <file>` load config; `-C` print a sample configuration; `-h`; `-V`

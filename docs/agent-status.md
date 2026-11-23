@@ -622,3 +622,20 @@ derivation used `objdump`/`gdb` directly on the same binary.
 - Remaining: broker parity (`trapProg`, service-user/checkauth/ticket-file),
   upstream proxy recompression default once the server speaks `compress1`,
   and binary-diff behaviour.
+
+### Third round — broker parity, ticket hardening, proxy audit (2026-11-23)
+
+- Broker: pass-through restored (handshake primed, one command per policy
+  check), reference trigger protocol (PASS/REJECT/RESPOND/REDIRECT/CONTINUE)
+  with sandboxing and exact diagnostics, checkauth/maxPerm, service-user and
+  ticket-file authentication, config validation, and audit logging.
+- Tickets: random per-connection challenges; official response derived from the
+  shipped client; captured responses cannot be replayed; p4/fcc tickets work in
+  both directions.
+- Proxy: MD5 verification before cache-on-submit storage (fixes cache
+  poisoning), single-flight timeout plus same-connection dedupe, bounded
+  submit/miss buffering and replacement accounting, private monitor/log files,
+  control-character sanitizing, non-ASCII option safety, SIGPIPE, half-close
+  response drain, and working `-i` inetd polling.
+- Harnesses: parity 42/42 and authorization parity 65/65; both run in CI.
+- Rotating reviewers are auditing broker/proxy and auth/protections.
