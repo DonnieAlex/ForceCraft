@@ -177,6 +177,11 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 - Tickets are random 128-bit values, expire after 12 hours, and their challenge
   responses are stored hashed. A ticket without a recorded response never
   authenticates (fail closed); `p4 login -s` reports the real remaining time.
+  `fcc`'s derived response is also accepted, so a ticket issued by the official
+  client works with `fcc`. (The reverse is not possible without the official
+  client's undocumented response algorithm; tickets issued by `fcc` are for
+  `fcc`.) The challenge token is fixed for client compatibility, so use TLS
+  when ticket replay matters.
 - Protections follow the reference semantics: permission levels are cumulative
   (`list` < `read` < `open` < `write` < `admin` < `super`), the table is
   evaluated in order, and exclusionary path mappings lower the level for

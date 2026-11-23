@@ -809,14 +809,26 @@ fn validate_ticket_response(
         return false;
     }
     let incoming = sha256_hex(token.as_bytes());
-    match st.ticket_checks.get(user).cloned() {
+    let ticket = st.tickets.get(user).cloned();
+    let stored = st.ticket_checks.get(user).cloned();
+    match stored {
         Some(expected) if constant_time_eq(expected.as_bytes(), incoming.as_bytes()) => true,
         // Upgrade a response recorded before hashing was introduced.
         Some(expected) if constant_time_eq(expected.as_bytes(), token.as_bytes()) => {
             st.ticket_checks.insert(user.to_string(), incoming);
             true
         }
-        _ => false,
+        _ => {
+            // `fcc` derives its response as md5(ticket:challenge). Accept it so
+            // a ticket issued by the official client also works with fcc.
+            if let Some(ticket) = ticket {
+                let computed =
+                    md5_hex(format!("{ticket}:{TICKET_CHALLENGE}").as_bytes());
+                constant_time_eq(computed.as_bytes(), token.as_bytes())
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -10285,6 +10297,28 @@ mod security_tests {
         CLIENT_HOST.with(|h| *h.borrow_mut() = "10.0.0.1".to_string());
         assert_eq!(protection_for(&st, "bob", "//depot/a.txt"), Some("read"));
         CLIENT_HOST.with(|h| h.borrow_mut().clear());
+    }
+
+    #[test]
+    fn fcc_style_ticket_response_is_accepted_for_p4_issued_tickets() {
+        let mut st = default_state();
+        st.tickets.insert("bob".to_string(), "ABC123".to_string());
+        st.ticket_expiry
+            .insert("bob".to_string(), unix_now() + 60);
+        let state = Arc::new(Mutex::new(st));
+        let good = md5_hex(format!("ABC123:{TICKET_CHALLENGE}").as_bytes());
+        assert!(validate_ticket_response(&state, "bob", &good));
+        assert!(!validate_ticket_response(&state, "bob", "00112233"));
+    }
+
+    #[test]
+    fn empty_or_expired_tickets_fail_closed() {
+        let mut st = default_state();
+        st.tickets.insert("bob".to_string(), "ABC123".to_string());
+        st.ticket_expiry.insert("bob".to_string(), 1);
+        let state = Arc::new(Mutex::new(st));
+        assert!(!validate_ticket_response(&state, "bob", "anything"));
+        assert!(!validate_ticket_response(&state, "alice", "anything"));
     }
 
     #[test]
