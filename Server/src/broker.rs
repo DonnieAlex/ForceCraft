@@ -1435,6 +1435,19 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
         .as_ref()
         .map(|primed| primed.forwarded_protocol)
         .unwrap_or(false);
+    if !handshake_sent {
+        // Some servers (notably official p4d) withhold the protocol reply until
+        // they see the first command, while some clients (fcc) wait for it.
+        // Send a synthetic greeting so the client can proceed; the real reply
+        // is suppressed later.
+        client
+            .write(&synthetic_protocol_reply())
+            .map_err(|e| format!("synthetic greeting: {e}"))?;
+        if let Some(primed) = primed.as_mut() {
+            primed.forwarded_protocol = true;
+        }
+        handshake_sent = true;
+    }
     loop {
         let frame = match client.next_blocking().map_err(|e| e.to_string())? {
             Some(frame) => frame,
