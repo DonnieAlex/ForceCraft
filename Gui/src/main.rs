@@ -188,6 +188,8 @@ struct App {
     status: String,
     spec_text: String,
     description: String,
+    changes: Vec<u32>,
+    selected_change: u32,
     ctx: egui::Context,
 }
 
@@ -233,6 +235,8 @@ impl App {
             status: "Ready".to_string(),
             spec_text: String::new(),
             description: String::new(),
+            changes: Vec::new(),
+            selected_change: 0,
             ctx,
         }
     }
@@ -327,6 +331,10 @@ impl App {
             self.files.clear();
             self.selected = None;
         }
+        if job == Job::Opened {
+            self.changes.clear();
+            self.selected_change = 0;
+        }
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let tx_events = tx.clone();
@@ -369,6 +377,20 @@ impl App {
                 UiEvent::Line { text, error } => {
                     if self.busy == Some(Job::Files) && text.starts_with("//") {
                         self.files.push(text.clone());
+                    }
+                    if self.busy == Some(Job::Opened) && text.starts_with("//") {
+                        if let Some(rest) = text.split("change ").nth(1) {
+                            if let Some(number) = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|value| value.parse::<u32>().ok())
+                            {
+                                if number > 0 && !self.changes.contains(&number) {
+                                    self.changes.push(number);
+                                    self.changes.sort_unstable();
+                                }
+                            }
+                        }
                     }
                     self.push(text, error);
                 }
@@ -514,6 +536,24 @@ impl eframe::App for App {
                     "user-sync",
                     vec!["-f".into(), "//...".into()],
                 );
+                if !self.changes.is_empty() {
+                    egui::ComboBox::from_label("Change")
+                        .selected_text(if self.selected_change == 0 {
+                            "default".to_string()
+                        } else {
+                            self.selected_change.to_string()
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.selected_change, 0, "default");
+                            for number in self.changes.clone() {
+                                ui.selectable_value(
+                                    &mut self.selected_change,
+                                    number,
+                                    number.to_string(),
+                                );
+                            }
+                        });
+                }
                 ui.label("Changelist description");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.description)
@@ -527,11 +567,14 @@ impl eframe::App for App {
                     )
                     .clicked()
                 {
-                    self.start(
-                        Job::Submit,
-                        "user-submit",
-                        vec!["-d".into(), self.description.trim().to_string()],
-                    );
+                    let mut args = Vec::new();
+                    if self.selected_change > 0 {
+                        args.push("-c".to_string());
+                        args.push(self.selected_change.to_string());
+                    }
+                    args.push("-d".to_string());
+                    args.push(self.description.trim().to_string());
+                    self.start(Job::Submit, "user-submit", args);
                 }
             });
             ui.label(format!("Status: {}", self.status));
