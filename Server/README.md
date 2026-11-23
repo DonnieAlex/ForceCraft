@@ -192,8 +192,10 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   configured `FORCECRAFT_SUPERUSER`) may set an initial password without a
   ticket; unknown names cannot self-provision. Set
   `dm.user.setinitialpasswd=0` to disable the bootstrap entirely, and set
-  passwords **before** raising `security`. An invalid `security` value is
-  reported and treated as level 0. The server warns about passwordless accounts on a
+  passwords **before** raising `security`. If `security` is already enabled
+  and no `FORCECRAFT_SUPERUSER` is configured, the first connection does not
+  become super; the empty table denies until an administrator sets it. An
+  invalid `security` value is reported and treated as level 0. The server warns about passwordless accounts on a
   non-loopback start. A server with no passwords is unreachable except through
   `FORCECRAFT_SUPERUSER` once initial password setting is disabled.
 - `admin` access covers metadata administration but is not `super`: changing

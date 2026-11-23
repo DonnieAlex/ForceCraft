@@ -1398,14 +1398,36 @@ fn handle_client<S: ClientIo + Send>(
             let mut st = state.lock().unwrap();
             st.users.entry(user.clone()).or_insert_with(|| format!("{}@{}", user, client));
             if !st.protects_seeded {
-                let superuser = std::env::var("FORCECRAFT_SUPERUSER")
+                let env_super = std::env::var("FORCECRAFT_SUPERUSER")
                     .ok()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| user.clone());
-                st.protects = format!(
-                    "super user {} * //...\nwrite user * * //...",
-                    superuser
-                );
+                    .filter(|value| !value.is_empty());
+                let security = configured_security(&st);
+                match env_super {
+                    Some(superuser) => {
+                        st.protects = format!(
+                            "super user {} * //...\nwrite user * * //...",
+                            superuser
+                        );
+                    }
+                    None if security == 0 => {
+                        st.protects = format!(
+                            "super user {} * //...\nwrite user * * //...",
+                            user
+                        );
+                    }
+                    None => {
+                        // A locked-down server must not make its first caller
+                        // the super user. Leave the table empty (deny) until an
+                        // administrator sets FORCECRAFT_SUPERUSER or edits state.
+                        static WARNED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!(
+                                "forcecraft: warning: security is enabled but no                                  FORCECRAFT_SUPERUSER is configured; no user is granted                                  access until one is set"
+                            );
+                        }
+                    }
+                }
                 st.protects_seeded = true;
             }
             let workspace_func = matches!(
