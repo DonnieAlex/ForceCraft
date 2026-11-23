@@ -168,3 +168,11 @@ There is no allowlist. A divergence fails the run even if it is understood.
 explicit timeout. It runs `cargo test --workspace`, then
 `scripts/parity.sh --fcc-only`, because the packaging images do not include the
 official `p4` client. The existing packaging and release jobs are unchanged.
+
+## Daemon smoke test
+
+`scripts/daemons.sh` starts a disposable server and checks that `fcc` can talk
+through the proxy and through a no-rule broker, including the greeting
+handshake and broker audit line. It needs the release binaries
+(`SERVER_BIN`, `PROXY_BIN`, `BROKER_BIN`, `FCC` override the defaults) and runs
+without the official client, so CI uses it after the parity smoke tests.
