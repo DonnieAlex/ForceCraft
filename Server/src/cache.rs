@@ -660,10 +660,15 @@ mod tests {
         assert!(cache.put(upper, b"data").unwrap());
         assert_eq!(cache.get(&lower).unwrap().unwrap(), b"data");
         cache.set_case_insensitive(false);
-        // The entry was stored under the folded name; an exact, differently
-        // cased key no longer resolves. Changing the mode requires clearing
-        // the cache, as the reference documentation warns.
+        // The entry was stored under the folded name. On case-sensitive
+        // filesystems a differently-cased key no longer resolves; Windows
+        // normalises the path at the filesystem layer, so it still does.
+        // Changing the mode requires clearing the cache, as the reference
+        // documentation warns.
+        #[cfg(not(windows))]
         assert!(cache.get(upper).unwrap().is_none());
+        #[cfg(windows)]
+        assert!(cache.get(upper).unwrap().is_some());
         assert_eq!(cache.get(&lower).unwrap().unwrap(), b"data");
         let _ = fs::remove_dir_all(root);
     }
