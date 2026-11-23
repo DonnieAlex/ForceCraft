@@ -188,10 +188,12 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   not consulted for authentication. Use TLS anyway: the ticket and challenge
   still travel on the wire.
 - Authentication is enforced at `security` level 1 and above (level 0 trusts
-  client-supplied user names). The first password for a user may be set without
-  a ticket so a fresh server can bootstrap; set passwords **before** raising
-  `security`, or a server with no passwords becomes unreachable except through
-  `FORCECRAFT_SUPERUSER`.
+  client-supplied user names). A user with no password may set an initial one
+  without a ticket so a fresh server can bootstrap; set
+  `dm.user.setinitialpasswd=0` to disable that, and set passwords **before**
+  raising `security`. The server warns about passwordless accounts on a
+  non-loopback start. A server with no passwords is unreachable except through
+  `FORCECRAFT_SUPERUSER` once initial password setting is disabled.
 - `admin` access covers metadata administration but is not `super`: changing
   protections, triggers, configuration, server specs, or administrative
   commands requires `super`.

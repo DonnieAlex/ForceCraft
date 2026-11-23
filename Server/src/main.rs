@@ -967,6 +967,39 @@ fn main() -> std::io::Result<()> {
             let st = state.lock().unwrap();
             st.config.get("security").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
         };
+        if security >= 1 {
+            let st = state.lock().unwrap();
+            let setinitial = !matches!(
+                st.config.get("dm.user.setinitialpasswd").map(|v| v.as_str()),
+                Some("0") | Some("false")
+            );
+            let missing: Vec<&String> = st
+                .users
+                .keys()
+                .filter(|u| !st.passwords.contains_key(*u))
+                .collect();
+            if !missing.is_empty() {
+                let sample: Vec<&str> = missing.iter().take(5).map(|u| u.as_str()).collect();
+                if setinitial {
+                    eprintln!(
+                        "forcecraft: warning: {} user(s) have no password ({}); at security>={} \
+                         any client can claim such an account and set its initial password. \
+                         Set passwords now, or set dm.user.setinitialpasswd=0.",
+                        missing.len(),
+                        sample.join(", "),
+                        security
+                    );
+                } else {
+                    eprintln!(
+                        "forcecraft: warning: {} user(s) have no password ({}) and \
+                         dm.user.setinitialpasswd=0; they cannot authenticate until an \
+                         administrator sets a password.",
+                        missing.len(),
+                        sample.join(", "),
+                    );
+                }
+            }
+        }
         if security == 0 {
             eprintln!(
                 "forcecraft: warning: security=0 lets clients claim any user name. Set \
@@ -1471,7 +1504,11 @@ fn handle_client<S: ClientIo + Send>(
             "user-passwd" | "dm-Passwd"
         ) && {
             let st = state.lock().unwrap();
-            st.passwords.get(&user).is_none()
+            let enabled = !matches!(
+                st.config.get("dm.user.setinitialpasswd").map(|v| v.as_str()),
+                Some("0") | Some("false")
+            );
+            enabled && st.passwords.get(&user).is_none()
         };
         if security >= 1 && !auth_ok && !exempt && !initial_password {
             if auth_failed || challenge_sent {
