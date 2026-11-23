@@ -619,8 +619,11 @@ fn set_perms(path: &Path, perms: &str) {
 }
 
 /// Render a server format string: `%key%` substitutions and `[one|many]`
-/// plural groups. A group chooses `many` when its first count is exactly 1
-/// only if the alternative is the singular; otherwise the first branch wins.
+/// plural groups. A group uses its single-value form when the first
+/// substitution inside it is present and non-empty, and the alternative form
+/// when it is absent or empty. That is why `"[%argc% - no|No] such stream."`
+/// renders as `"No such stream."` with no argument and
+/// `"name - no such stream."` with one.
 pub fn render(fmt: &str, msg: &Message) -> String {
     let mut out = String::new();
     let mut rest = fmt;
@@ -633,8 +636,7 @@ pub fn render(fmt: &str, msg: &Message) -> String {
         };
         let body = &after[..end];
         let (one, many) = body.split_once('|').unwrap_or((body, body));
-        let count = count_value(one, msg);
-        let chosen = if count == Some(1) { many } else { one };
+        let chosen = if first_value_empty(one, msg) { many } else { one };
         out.push_str(&substitute(chosen, msg));
         rest = &after[end + 1..];
     }
@@ -642,22 +644,21 @@ pub fn render(fmt: &str, msg: &Message) -> String {
     out
 }
 
-fn count_value(template: &str, msg: &Message) -> Option<u64> {
-    let mut rest = template;
-    while let Some(start) = rest.find('%') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('%') else {
-            break;
-        };
-        let key = &after[..end];
-        if let Some(v) = msg.get_str(key) {
-            if let Ok(n) = v.parse::<u64>() {
-                return Some(n);
-            }
-        }
-        rest = &after[end + 1..];
+/// True when the first `%key%` in `template` is absent or empty. Templates
+/// without a substitution always keep their single-value form.
+fn first_value_empty(template: &str, msg: &Message) -> bool {
+    let Some(start) = template.find('%') else {
+        return false;
+    };
+    let after = &template[start + 1..];
+    let Some(end) = after.find('%') else {
+        return false;
+    };
+    let key = after[..end].trim_matches('\'');
+    match msg.get(key.as_bytes()) {
+        Some(value) => value.is_empty(),
+        None => true,
     }
-    None
 }
 
 fn substitute(template: &str, msg: &Message) -> String {
@@ -983,6 +984,18 @@ mod tests {
             "Client root /tmp/ws"
         );
         assert_eq!(render("[%fileSize% - file(s)|File(s)]", &m), "12 - file(s)");
+        assert_eq!(
+            render("[%missing% - no|No] such stream.", &m),
+            "No such stream."
+        );
+        assert_eq!(
+            render("[%blockCount% - no|No] such stream.", &m),
+            "No such stream."
+        );
+        assert_eq!(
+            render("[%fileSize% - no|No] such file(s).", &m),
+            "12 - no such file(s)."
+        );
     }
 
     #[test]
