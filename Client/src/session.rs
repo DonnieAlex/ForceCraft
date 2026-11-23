@@ -203,6 +203,10 @@ impl<'a> Session<'a> {
         if code.starts_with('8') {
             self.error = true;
         }
+        // p4 indents history/file continuation records with "... ".
+        if matches!(code, "402725097" | "318839001") {
+            print!("... ");
+        }
         println!("{}", render(fmt, msg));
     }
 
@@ -219,6 +223,8 @@ impl<'a> Session<'a> {
                 println!("... {key} {value}");
             }
         }
+        // p4 separates records with a blank line, including after the last one.
+        println!();
     }
 
     fn answer_prompt(&mut self, msg: &Message) -> Result<(), String> {
@@ -635,8 +641,12 @@ pub fn render(fmt: &str, msg: &Message) -> String {
             return out;
         };
         let body = &after[..end];
-        let (one, many) = body.split_once('|').unwrap_or((body, body));
-        let chosen = if first_value_empty(one, msg) { many } else { one };
+        let chosen = match body.split_once('|') {
+            Some((one, many)) if first_value_empty(one, msg) => many,
+            Some((one, _)) => one,
+            None if first_value_empty(body, msg) => "",
+            None => body,
+        };
         out.push_str(&substitute(chosen, msg));
         rest = &after[end + 1..];
     }
@@ -977,7 +987,7 @@ mod tests {
         );
         assert_eq!(
             render("%path% %fileSize% bytes [%blockCount% blocks]", &m),
-            "//depot/a.txt 12 bytes  blocks"
+            "//depot/a.txt 12 bytes "
         );
         assert_eq!(
             render("%domainType% %'root'% %domainMount%", &m),
