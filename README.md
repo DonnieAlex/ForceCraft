@@ -47,6 +47,25 @@ Documentation:
 - [docs/agent-status.md](docs/agent-status.md) — current client work, the
   remaining password-mangling investigation, and hand-off notes.
 
+## Interchangeability with `p4`
+
+The server accepts either client and treats them identically on the wire:
+
+- **Commands** — `p4 info` and `fcc info` do the same thing; user-facing
+  messages use the caller's own program name (`Unknown command. Try 'p4 help'`
+  for `p4`, `'fcc help'` for `fcc`).
+- **Environment** — every `P4*` variable has an interchangeable `FCC*` spelling
+  (`P4USER`/`FCCUSER`, `P4PORT`/`FCCPORT`, `P4CLIENT`/`FCCCLIENT`,
+  `P4PASSWD`/`FCCPASSWD`, `P4TICKETS`/`FCCTICKETS`, `P4CONFIG`/`FCCCONFIG`,
+  `P4ENVIRO`/`FCCENVIRO`, `P4TARGET`/`FCCTARGET`, `P4PCACHE`/`FCCPCACHE`, ...).
+  The `FCC*` form wins when both are set; `P4*` remains a fallback, so existing
+  installations keep working untouched.
+- **Settings files** — `.p4config` / `P4ENVIRO` files accept `FCC*` keys too;
+  `.fccconfig` is discovered alongside `.p4config`.
+- **Companion daemons** — `forcecraft-p4p` and `forcecraft-broker` resolve their
+  `P4*` settings the same way, and trigger/filter child processes receive both
+  spellings (`P4BROKER_PROG` and `FCCBROKER_PROG`, `P4USER` and `FCCUSER`, ...).
+
 ## Clean-room
 
 No proprietary source was decompiled or copied. The protocol implementation and

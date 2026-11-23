@@ -50,11 +50,14 @@ fn real_main() -> Result<u8, String> {
     let settings = config::load_settings(Path::new(&cwd));
 
     // Precedence: command line, environment, P4CONFIG/P4ENVIRO, defaults.
+    // Both FCC* and P4* spellings are accepted; FCC wins when both are set.
     let lookup = |name: &str| {
-        std::env::var(name)
-            .ok()
+        let suffix = name.strip_prefix("P4").unwrap_or(name);
+        let fcc = format!("FCC{suffix}");
+        config::env_p4(name)
+            .or_else(|| settings.get(&fcc).cloned())
+            .or_else(|| settings.get(name).cloned())
             .filter(|v| !v.is_empty())
-            .or_else(|| settings.get(name).cloned().filter(|v| !v.is_empty()))
     };
     let port = if opts.port_cli {
         opts.port.clone()
@@ -77,6 +80,7 @@ fn real_main() -> Result<u8, String> {
         .map(PathBuf::from)
         .unwrap_or_else(net::tickets_path);
     let trust = lookup("FORCECRAFT_TRUST")
+        .or_else(|| lookup("P4TRUST"))
         .map(PathBuf::from)
         .unwrap_or_else(net::trust_path);
 
@@ -147,9 +151,7 @@ struct Options {
 
 fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>), String> {
     let mut opts = Options {
-        port: std::env::var("P4PORT")
-            .ok()
-            .filter(|s| !s.is_empty())
+        port: config::env_p4("P4PORT")
             .unwrap_or_else(|| "localhost:1666".to_string()),
         ..Options::default()
     };
@@ -421,11 +423,11 @@ fn print_help(topic: Option<&str>) {
     println!("usage: fcc [global options] <command> [command options] [arguments]");
     println!();
     println!("global options (before the command):");
-    println!("  -p, --port ADDR       server as host:port or ssl:host:port (env P4PORT)");
-    println!("  -u, --user NAME       user name (env P4USER)");
-    println!("  -c, --client NAME     client/workspace name (env P4CLIENT)");
+    println!("  -p, --port ADDR       server as host:port or ssl:host:port (env P4PORT/FCCPORT)");
+    println!("  -u, --user NAME       user name (env P4USER/FCCUSER)");
+    println!("  -c, --client NAME     client/workspace name (env P4CLIENT/FCCCLIENT)");
     println!("  -d, --cwd PATH        working directory sent to the server");
-    println!("  -P, --password PASS   password for login/passwd (env P4PASSWD)");
+    println!("  -P, --password PASS   password for login/passwd (env P4PASSWD/FCCPASSWD)");
     println!("      --insecure        accept any TLS certificate (testing only)");
     println!("  -v, --verbose         show wire message names on stderr");
     println!("  -h, --help            this help");
@@ -457,12 +459,15 @@ fn print_help(topic: Option<&str>) {
     println!("administration:");
     println!("  admin, key, keys, property, counter, counters, dbstat, monitor");
     println!();
-    println!("environment: P4PORT, P4USER, P4CLIENT, P4PASSWD, P4TICKETS,");
-    println!("             FORCECRAFT_TRUST (pin store), P4CONFIG, P4ENVIRO");
+    println!("environment: P4PORT|FCCPORT, P4USER|FCCUSER, P4CLIENT|FCCCLIENT,");
+    println!("             P4PASSWD|FCCPASSWD, P4TICKETS|FCCTICKETS, P4CONFIG|FCCCONFIG,");
+    println!("             P4ENVIRO|FCCENVIRO, FORCECRAFT_TRUST (pin store)");
     println!();
-    println!("P4CONFIG selects a per-directory settings file (default .p4config),");
-    println!("searched from the working directory upward. P4ENVIRO names a stored");
-    println!("settings file. Explicit options and environment variables override both.");
+    println!("Every p4-style variable has an interchangeable FCC spelling (the FCC form");
+    println!("wins when both are set). P4CONFIG selects a per-directory settings file");
+    println!("(default .p4config, .fccconfig also accepted), searched upward from the");
+    println!("working directory. P4ENVIRO names a stored settings file. Explicit options");
+    println!("and environment variables override both.");
 }
 
 pub fn now_secs() -> u64 {

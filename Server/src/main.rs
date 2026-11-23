@@ -1023,6 +1023,16 @@ fn push_remote_state(addr: &str, state: &Arc<Mutex<State>>) -> Result<(), String
     }
 }
 
+/// Program name to put in user-facing messages: the official client calls
+/// itself `p4`, the clean-room client `fcc`. Both are accepted on the wire.
+fn program_label(prog: &str) -> &'static str {
+    if prog.trim().to_ascii_lowercase().starts_with("fcc") {
+        "fcc"
+    } else {
+        "p4"
+    }
+}
+
 fn handle_client<S: ClientIo + Send>(
     mut stream: S,
     peer: Option<std::net::SocketAddr>,
@@ -1060,6 +1070,7 @@ fn handle_client<S: ClientIo + Send>(
     let mut user = String::new();
     let mut client = String::new();
     let mut cwd = String::new();
+    let mut prog = String::new();
 
     'session: loop {
         let msg = match deferred.pop() {
@@ -1108,6 +1119,7 @@ fn handle_client<S: ClientIo + Send>(
             ("user", &mut user),
             ("client", &mut client),
             ("cwd", &mut cwd),
+            ("prog", &mut prog),
         ] {
             if let Some(v) = msg.get_str(key) {
                 *slot = v.to_string();
@@ -1376,10 +1388,11 @@ fn handle_client<S: ClientIo + Send>(
                         st.repos.keys().any(|r| r.starts_with(&prefix))
                     };
                     if has_repos {
+                        let prog = program_label(&prog);
                         send_message_line(
                             &mut stream,
                             "839204982",
-                            "Depot %depot% isn't empty of repos. One or more repos are still present in the depot directory. Display the existing repos with p4 repos -e //%depot%/.... Delete those repos using p4 repo -d, then retry the depot deletion.",
+                            &format!("Depot %depot% isn't empty of repos. One or more repos are still present in the depot directory. Display the existing repos with {prog} repos -e //%depot%/.... Delete those repos using {prog} repo -d, then retry the depot deletion."),
                             &[("depot", &name)],
                         )?;
                         send_release(&mut stream)?;
@@ -1406,10 +1419,15 @@ fn handle_client<S: ClientIo + Send>(
                             || st.archives.iter().any(|e| e.archive_path.starts_with(&format!("//{}/", name)))
                     };
                     if non_empty {
+                        let fmt = if program_label(&prog) == "fcc" {
+                            "Depot %depot% isn't empty. All file revisions and lazy copy references from other depots must be removed before the depot can be deleted."
+                        } else {
+                            "Depot %depot% isn't empty. To delete a depot, all file revisions must be removed and all lazy copy references from other depots must be severed. Use 'p4 obliterate' or 'p4 snap' to break file linkages from other depots, then clear this depot with 'p4 obliterate', then retry the deletion."
+                        };
                         send_message_line(
                             &mut stream,
                             "822417475",
-                            "Depot %depot% isn't empty. To delete a depot, all file revisions must be removed and all lazy copy references from other depots must be severed. Use 'p4 obliterate' or 'p4 snap' to break file linkages from other depots, then clear this depot with 'p4 obliterate', then retry the deletion.",
+                            fmt,
                             &[("depot", &name)],
                         )?;
                         send_release(&mut stream)?;
@@ -1625,10 +1643,11 @@ fn handle_client<S: ClientIo + Send>(
             "user-dirs" => {
                 let pattern = first_arg(&msg);
                 if pattern.contains("...") {
+                    let prog = program_label(&prog);
                     send_message_line(
                         &mut stream,
                         "805379124",
-                        "Wildcard ... not allowed by 'p4 dirs'. Use * instead.",
+                        &format!("Wildcard ... not allowed by '{prog} dirs'. Use * instead."),
                         &[],
                     )?;
                     send_release(&mut stream)?;
@@ -5470,7 +5489,13 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-broker" => {
-                send_message_line(&mut stream, "805379098", "Unknown command.  Try '%'p4 help'%' for info.", &[])?;
+                let prog = program_label(&prog);
+                send_message_line(
+                    &mut stream,
+                    "805379098",
+                    &format!("Unknown command.  Try '%'{prog} help'%' for info."),
+                    &[],
+                )?;
                 send_release(&mut stream)?;
             }
 
@@ -6869,7 +6894,10 @@ fn handle_client<S: ClientIo + Send>(
                     send_message_line(
                         &mut stream,
                         "839195694",
-                        "Submit validation failed -- fix problems then use 'p4 submit -c %change%'.",
+                        &format!(
+                            "Submit validation failed -- fix problems then use '{} submit -c %change%'.",
+                            program_label(&prog)
+                        ),
                         &[("change", &change.to_string())],
                     )?;
                     send_message_line(
@@ -8535,8 +8563,11 @@ fn run_triggers(
             .arg("-c")
             .arg(&cmd)
             .env("P4USER", user)
+            .env("FCCUSER", user)
             .env("P4CLIENT", client)
+            .env("FCCCLIENT", client)
             .env("P4CHANGE", change.to_string())
+            .env("FCCHANGE", change.to_string())
             .output();
         match output {
             Ok(out) if out.status.success() => {}

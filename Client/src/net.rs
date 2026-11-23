@@ -86,13 +86,14 @@ pub fn home_file(name: &str) -> PathBuf {
 pub fn trust_path() -> PathBuf {
     std::env::var_os("FORCECRAFT_TRUST")
         .map(PathBuf::from)
+        .or_else(|| crate::config::env_p4("P4TRUST").map(PathBuf::from))
         .unwrap_or_else(|| home_file(".forcecraft_trust"))
 }
 
 pub fn tickets_path() -> PathBuf {
-    std::env::var_os("P4TICKETS")
-        .or_else(|| std::env::var_os("FORCECRAFT_TICKETS"))
+    crate::config::env_p4("P4TICKETS")
         .map(PathBuf::from)
+        .or_else(|| std::env::var_os("FORCECRAFT_TICKETS").map(PathBuf::from))
         .unwrap_or_else(|| home_file(".forcecraft_tickets"))
 }
 

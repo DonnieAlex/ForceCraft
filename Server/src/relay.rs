@@ -555,6 +555,25 @@ pub fn daemonized() -> bool {
     std::env::var("FORCECRAFT_DAEMONIZED").is_ok()
 }
 
+/// Resolve an environment variable that follows the p4 `P4...` naming.
+///
+/// The clean-room `FCC...` spelling takes precedence, so `env_p4("P4PORT")`
+/// reads `FCCPORT` first and falls back to `P4PORT`. This keeps every
+/// documented p4 variable interchangeable with its FCC variant while leaving
+/// existing p4 setups untouched.
+pub fn env_p4(name: &str) -> Option<String> {
+    let suffix = name.strip_prefix("P4").unwrap_or(name);
+    let fcc = format!("FCC{suffix}");
+    for key in [&fcc, name] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
 /// Simple shell-like splitter for `P4POPTIONS` / `P4BROKEROPTIONS`.
 pub fn split_options(input: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -627,6 +646,19 @@ pub fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fcc_env_alias_wins_over_p4() {
+        let p4 = "P4FCCTESTVALUE";
+        let fcc = "FCCFCCTESTVALUE";
+        std::env::set_var(p4, "from-p4");
+        std::env::set_var(fcc, "from-fcc");
+        assert_eq!(env_p4(p4).as_deref(), Some("from-fcc"));
+        std::env::remove_var(fcc);
+        assert_eq!(env_p4(p4).as_deref(), Some("from-p4"));
+        std::env::remove_var(p4);
+        assert_eq!(env_p4(p4), None);
+    }
 
     #[test]
     fn parses_plain_and_tls_endpoints() {

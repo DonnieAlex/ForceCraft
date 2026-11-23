@@ -61,20 +61,19 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
-            listen: std::env::var("P4PORT").unwrap_or_else(|_| "1666".to_string()),
-            target: std::env::var("P4TARGET").unwrap_or_else(|_| "perforce:1666".to_string()),
-            cache: std::env::var("P4PCACHE").ok(),
-            root: std::env::var("P4PROOT").ok(),
+            listen: relay::env_p4("P4PORT").unwrap_or_else(|| "1666".to_string()),
+            target: relay::env_p4("P4TARGET").unwrap_or_else(|| "perforce:1666".to_string()),
+            cache: relay::env_p4("P4PCACHE"),
+            root: relay::env_p4("P4PROOT"),
             min_size: 0,
-            max_size: std::env::var("P4PFSIZE").ok().and_then(|v| parse_size(&v).ok()),
+            max_size: relay::env_p4("P4PFSIZE").and_then(|v| parse_size(&v).ok()),
             no_compression: false,
             daemon: false,
             single_threaded: false,
             inetd: false,
             quiet: false,
-            log: std::env::var("P4LOG").ok(),
-            debug: std::env::var("P4DEBUG")
-                .ok()
+            log: relay::env_p4("P4LOG"),
+            debug: relay::env_p4("P4DEBUG")
                 .map(|v| vec![v])
                 .unwrap_or_default(),
             service_user: None,
@@ -88,10 +87,10 @@ impl Default for ProxyConfig {
             fingerprint: false,
             tls_cert: std::env::var("FORCECRAFT_SSL_CERT")
                 .ok()
-                .or_else(|| std::env::var("P4P_SSL_CERT").ok()),
+                .or_else(|| relay::env_p4("P4P_SSL_CERT")),
             tls_key: std::env::var("FORCECRAFT_SSL_KEY")
                 .ok()
-                .or_else(|| std::env::var("P4P_SSL_KEY").ok()),
+                .or_else(|| relay::env_p4("P4P_SSL_KEY")),
             tls_ca: std::env::var("FORCECRAFT_SSL_CA").ok(),
             tls_insecure: false,
             help: false,
@@ -104,7 +103,7 @@ impl ProxyConfig {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut config = Self::default();
         let mut all = Vec::new();
-        if let Ok(options) = std::env::var("P4POPTIONS") {
+        if let Some(options) = relay::env_p4("P4POPTIONS") {
             all.extend(split_options(&options));
         }
         all.extend(args.iter().cloned());

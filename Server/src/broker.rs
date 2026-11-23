@@ -568,7 +568,7 @@ impl BrokerCli {
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut cli = Self::default();
         let mut all = Vec::new();
-        if let Ok(options) = std::env::var("P4BROKEROPTIONS") {
+        if let Some(options) = relay::env_p4("P4BROKEROPTIONS") {
             all.extend(split_options(&options));
         }
         all.extend(args.iter().cloned());
@@ -1228,10 +1228,15 @@ fn run_filter(execute: &str, info: &CommandInfo, target: &Endpoint) -> Result<Fi
     let payload = serde_json::to_vec(&input).map_err(|e| format!("filter input: {e}"))?;
     let mut child = Command::new(execute)
         .env("P4BROKER_COMMAND", &info.name)
+        .env("FCCBROKER_COMMAND", &info.name)
         .env("P4BROKER_USER", &info.user)
+        .env("FCCBROKER_USER", &info.user)
         .env("P4BROKER_CLIENT", &info.workspace)
+        .env("FCCBROKER_CLIENT", &info.workspace)
         .env("P4BROKER_PROG", &info.prog)
+        .env("FCCBROKER_PROG", &info.prog)
         .env("P4BROKER_TARGET", target.display())
+        .env("FCCBROKER_TARGET", target.display())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
