@@ -2816,7 +2816,7 @@ fn handle_client<S: ClientIo + Send>(
                 for (depot, rec) in list {
                     let readable = {
                         let st = state.lock().unwrap();
-                        has_read_access(&st, &user, &depot)
+                        has_list_access(&st, &user, &depot)
                     };
                     if !readable {
                         continue;
@@ -8314,7 +8314,7 @@ fn send_files(
     let had_match = !selected.is_empty();
     selected.retain(|(depot, _)| {
         let st = state.lock().unwrap();
-        has_read_access(&st, user, depot)
+        has_list_access(&st, user, depot)
     });
     selected.truncate(max);
     if selected.is_empty() {
@@ -8386,7 +8386,7 @@ fn send_fstat(
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     selected.retain(|(depot, _)| {
         let st = state.lock().unwrap();
-        has_read_access(&st, user, depot)
+        has_list_access(&st, user, depot)
     });
     for (depot_path, rec) in &selected {
         let rel = depot_path.trim_start_matches("//depot/");
@@ -8843,6 +8843,13 @@ fn send_describe(
     send_output_text(stream, "Affected files ...\n\n")?;
     let files = { state.lock().unwrap().files.clone() };
     for depot in &rec.files {
+        let listed = {
+            let st = state.lock().unwrap();
+            has_list_access(&st, &user, depot)
+        };
+        if !listed {
+            continue;
+        }
         if let Some(f) = files.get(depot) {
             let rev = format!("#{}", f.head_rev);
             send_message_line(
@@ -8970,10 +8977,24 @@ fn send_print(
     selected.sort_by(|a, b| (a.0.as_str(), a.2).cmp(&(b.0.as_str(), b.2)));
     selected.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
     let had_match = !selected.is_empty();
+    let mut denied: Vec<String> = Vec::new();
     selected.retain(|(depot, _, _)| {
         let st = state.lock().unwrap();
-        has_read_access(&st, user, depot)
+        if has_read_access(&st, user, depot) {
+            true
+        } else {
+            denied.push(depot.clone());
+            false
+        }
     });
+    for depot in &denied {
+        send_message_line(
+            stream,
+            "554768753",
+            "[%argc% - no|No] permission for operation on file(s).",
+            &[("argc", depot)],
+        )?;
+    }
     if selected.is_empty() {
         if label_error || had_match {
             return send_release(stream);
@@ -9072,7 +9093,7 @@ fn send_filelog(
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     selected.retain(|(depot, _)| {
         let st = state.lock().unwrap();
-        has_read_access(&st, user, depot)
+        has_list_access(&st, user, depot)
     });
     if selected.is_empty() {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
@@ -9512,6 +9533,12 @@ fn require_super(
 }
 
 /// Whether `user` may read `path`.
+/// Whether `user` may see `path` in listings (any permission level).
+fn has_list_access(st: &State, user: &str, path: &str) -> bool {
+    !matches!(protection_for(st, user, path), Some("none"))
+}
+
+/// Whether `user` may read file contents.
 fn has_read_access(st: &State, user: &str, path: &str) -> bool {
     matches!(
         protection_for(st, user, path),
@@ -9801,7 +9828,7 @@ fn send_sizes(
     list.sort_by(|a, b| a.0.cmp(&b.0));
     list.retain(|(depot, _)| {
         let st = state.lock().unwrap();
-        has_read_access(&st, user, depot)
+        has_list_access(&st, user, depot)
     });
     if summary {
         let count = list.len().to_string();
