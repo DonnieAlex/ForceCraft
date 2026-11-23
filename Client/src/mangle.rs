@@ -210,12 +210,34 @@ mod tests {
 
     #[test]
     fn byte_variant_handles_non_ascii_passwords() {
-        // Same bytes as the `&str` form, including a multi-byte character.
-        assert_eq!(mangle_bytes("pässwörd".as_bytes(), "testuser", SEED), m("pässwörd"));
-        // Truncation is done by the caller on a byte boundary.
+        // Value captured from the official p4 client for this UTF-8 input.
         assert_eq!(
-            mangle_bytes(&b"12345678901234567"[..16], "testuser", SEED),
-            m("1234567890123456")
+            mangle_bytes("pässwörd".as_bytes(), "testuser", SEED),
+            "F1B17630C0F4B492F20E2DE120B8232D"
+        );
+        // Truncation is done by the caller on a byte boundary; this 16-byte
+        // cut splits the two-byte `ä`. Captured from p4 with a prompt carrying
+        // `truncate`.
+        assert_eq!(
+            mangle_bytes(&"0123456789abcdeä".as_bytes()[..16], "testuser", SEED),
+            "070236DCB78B3E21C0C002CC5132F4E3"
+        );
+    }
+
+    #[test]
+    fn official_edge_samples() {
+        // Captured from the official client's `dm-Passwd` packets on the wire.
+        assert_eq!(m("0123456789abcde"), "C537B919E1735CE84C5728096266AE33");
+        assert_eq!(m("%%%abc%%%"), "14758AE338049FFB5D968FDF430F738A");
+    }
+
+    #[test]
+    fn nul_byte_is_data_not_a_terminator() {
+        // A CLI password cannot contain NUL, but the byte-oriented helper must
+        // not truncate at one.
+        assert_eq!(
+            mangle_bytes(b"a\0b", "testuser", SEED),
+            "F616C9C333302C75CC74B6DEBE71D9C2"
         );
     }
 }

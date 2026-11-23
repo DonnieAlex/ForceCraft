@@ -241,6 +241,12 @@ impl<'a> Session<'a> {
     fn answer_prompt(&mut self, msg: &Message) -> Result<(), String> {
         let confirm = msg.get_str("confirm").unwrap_or("dm-Login").to_string();
         let prompt = msg.get_str("fmt0").unwrap_or("Password: ").to_string();
+        // The prompt's user is the account the reply belongs to; for
+        // `passwd otheruser` it is not the connecting user.
+        let prompt_user = msg
+            .get_str("user")
+            .unwrap_or(&self.cfg.user)
+            .to_string();
         let password = match &self.cfg.password {
             Some(p) => p.clone(),
             None => rpassword::prompt_password(prompt).map_err(|e| format!("read password: {e}"))?,
@@ -249,16 +255,19 @@ impl<'a> Session<'a> {
         // The server may ask for a mangled password. Its `mangle` field is the
         // seed, and `user` names the account whose key is used (a superuser
         // setting someone else's password gets that other user here).
-        let data = match msg.get_str("mangle") {
-            Some(seed) => {
-                let user = msg.get_str("user").unwrap_or(&self.cfg.user);
+        let data = match msg.get(b"mangle") {
+            Some(raw_seed) => {
+                let seed = std::str::from_utf8(raw_seed).map_err(|_| {
+                    "server sent a non-UTF-8 mangle seed; refusing to send a plaintext password"
+                        .to_string()
+                })?;
                 let bytes = password.as_bytes();
                 let bytes = if msg.get(b"truncate").is_some() && bytes.len() > 16 {
                     &bytes[..16]
                 } else {
                     bytes
                 };
-                crate::mangle::mangle_bytes(bytes, user, seed)
+                crate::mangle::mangle_bytes(bytes, &prompt_user, seed)
             }
             None => password.clone(),
         };
@@ -266,7 +275,7 @@ impl<'a> Session<'a> {
         let mut reply = Message::new();
         reply
             .put("data", data.as_str())
-            .put("user", self.cfg.user.as_str())
+            .put("user", prompt_user.as_str())
             .put("client", self.cfg.client.as_str())
             .put("cwd", self.cfg.cwd.as_str())
             .put("os", "UNIX")
