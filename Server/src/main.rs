@@ -1813,7 +1813,7 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 let name = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let value = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned());
-                send_counter(&mut stream, state, &name, value.as_deref())?;
+                send_counter(&mut stream, state, &user, &name, value.as_deref())?;
             }
 
             "user-dirs" => {
@@ -5570,8 +5570,16 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 };
-                if (delete || positional.len() >= 2) && !require_super(&mut stream, state, &user)? {
-                    continue;
+                if delete || positional.len() >= 2 {
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        has_level_somewhere(&st, &user, 2)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                 }
                 if delete {
                     state.lock().unwrap().keys.remove(name);
@@ -5581,6 +5589,15 @@ fn handle_client<S: ClientIo + Send>(
                     state.lock().unwrap().keys.insert(name.clone(), value);
                     send_message_line(&mut stream, "285220467", "Key %counterName% set.", &[("counterName", name)])?;
                 } else {
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        has_level_somewhere(&st, &user, 1)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     let value = { state.lock().unwrap().keys.get(name).cloned().unwrap_or_default() };
                     send_message_line(&mut stream, "285219942", "%counterValue%", &[("counterValue", &value)])?;
                 }
@@ -5588,6 +5605,15 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-keys" => {
+                let allowed = {
+                    let st = state.lock().unwrap();
+                    has_level_somewhere(&st, &user, 1)
+                };
+                if !allowed {
+                    deny_permission(&mut stream)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let mut keys: Vec<(String, String)> = {
                     let st = state.lock().unwrap();
                     st.keys.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -10047,9 +10073,35 @@ fn send_counters(stream: &mut impl Write, state: &Arc<Mutex<State>>) -> std::io:
 fn send_counter(
     stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
+    user: &str,
     name: &str,
     value: Option<&str>,
 ) -> std::io::Result<()> {
+    {
+        let st = state.lock().unwrap();
+        if value.is_some() {
+            if matches!(name, "change" | "maxCommitChange") {
+                drop(st);
+                send_message_line(
+                    stream,
+                    "822220069",
+                    "Too dangerous to touch counter '%counterName%'.",
+                    &[("counterName", name)],
+                )?;
+                return send_release(stream);
+            }
+            // The reference requires review access to change a counter.
+            if !has_level_somewhere(&st, user, 2) {
+                drop(st);
+                deny_permission(stream)?;
+                return send_release(stream);
+            }
+        } else if !has_level_somewhere(&st, user, 1) {
+            drop(st);
+            deny_permission(stream)?;
+            return send_release(stream);
+        }
+    }
     let val = {
         let mut st = state.lock().unwrap();
         if let Some(v) = value {
