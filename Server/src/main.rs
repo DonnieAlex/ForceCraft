@@ -1860,6 +1860,20 @@ fn handle_client<S: ClientIo + Send>(
                 } else {
                     let name = last_nonflag_arg(&msg);
                     if args.iter().any(|a| *a == b"-d".as_slice()) {
+                        if let Some(n) = name.as_ref() {
+                            let allowed = {
+                                let st = state.lock().unwrap();
+                                match st.label_specs.get(n) {
+                                    Some(l) => l.owner == user || is_super_user(&st, &user),
+                                    None => true,
+                                }
+                            };
+                            if !allowed {
+                                deny_permission(&mut stream)?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                        }
                         let deleted = name
                             .as_ref()
                             .map(|n| {
@@ -1916,6 +1930,18 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Label").unwrap_or_else(|| "newlabel".to_string());
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        match st.label_specs.get(&name) {
+                            Some(l) => l.owner == user || is_super_user(&st, &user),
+                            None => true,
+                        }
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
                     let desc = spec_field(&spec, "Description").unwrap_or_default();
                     let mut options = spec_field(&spec, "Options").unwrap_or_else(|| "unlocked noautoreload".to_string());
@@ -2013,6 +2039,20 @@ fn handle_client<S: ClientIo + Send>(
                 } else {
                     let name = last_nonflag_arg(&msg);
                     if args.iter().any(|a| *a == b"-d".as_slice()) {
+                        if let Some(n) = name.as_ref() {
+                            let allowed = {
+                                let st = state.lock().unwrap();
+                                match st.branches.get(n) {
+                                    Some(b) => b.owner == user || is_super_user(&st, &user),
+                                    None => true,
+                                }
+                            };
+                            if !allowed {
+                                deny_permission(&mut stream)?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                        }
                         let deleted = name
                             .as_ref()
                             .map(|n| state.lock().unwrap().branches.remove(n).is_some())
@@ -2064,6 +2104,18 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Branch").unwrap_or_else(|| "newbranch".to_string());
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        match st.branches.get(&name) {
+                            Some(b) => b.owner == user || is_super_user(&st, &user),
+                            None => true,
+                        }
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     let owner = spec_field(&spec, "Owner").unwrap_or_else(|| user.clone());
                     let desc = spec_field(&spec, "Description").unwrap_or_default();
                     let options = spec_field(&spec, "Options").unwrap_or_else(|| "unlocked".to_string());
