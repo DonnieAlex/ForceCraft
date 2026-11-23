@@ -91,7 +91,7 @@ Any implementation must be written from the derived behavior.
   - `0123456789abcdef` → `6DADA28F0DB3EF995197FCA5534D8410`
   - `0123456789abcdeX` → `95D8DE36979A11B25696138C41B0AE3D`
 
-**gdb observations on `p4`.**
+**gdb observations on the official `p4` binary.**
 
 - The binary is `ET_EXEC`, stripped, linked against system OpenSSL but with
   static OpenSSL internals for digest/cipher lookups.
@@ -163,7 +163,7 @@ Any implementation must be written from the derived behavior.
 # Start a test server and set a password with the official client.
 FORCECRAFT_PORT=1910 FORCECRAFT_ROOT=/tmp/fc-mangle ./target/release/forcecraft &
 P4PORT=localhost:1910 P4USER=testuser P4CLIENT=m P4TICKETS=/tmp/fc-mangle/tickets \
-  ./perforce/p4 passwd
+  p4 passwd
 python3 -c "import json;print(json.load(open('/tmp/fc-mangle/state.json'))['passwords'])"
 ```
 
@@ -226,7 +226,7 @@ in the client limitation list is already implemented and tested.
 Status: **core implementation complete and manually verified**; advanced parity
 items remain (see "Next work").
 
-Repository: `/path/to/ForceCraft`
+Repository: the ForceCraft checkout.
 
 The server workspace was split from the client before this work. Everything
 below belongs to the `Server` crate; the `Client` crate was not changed.
@@ -348,7 +348,7 @@ ForceCraft server:
   server, filter reject, filter argument rewrite, TLS listen.
 - Maintenance-mode `command: .*` reject on the first command.
 
-Official `p4d` 2025.2 (`perforce/p4d`):
+Official `p4d` 2025.2 (from `PATH` or `P4D_BIN`):
 
 - `p4 info`, client creation, `p4 add`, `p4 submit`, forced `sync`, cache miss,
   cache hit through the proxy.
@@ -356,7 +356,7 @@ Official `p4d` 2025.2 (`perforce/p4d`):
   maintenance-mode reject.
 - This exposed the batched-handshake behavior described above.
 
-Test artifacts from the manual runs live under `/tmp/fc-e2e` and can be deleted.
+Test artifacts from the manual runs live under a temporary directory and can be deleted.
 Several test daemons were launched with `setsid`; they are not part of the repo.
 
 ### Important design notes / gotchas

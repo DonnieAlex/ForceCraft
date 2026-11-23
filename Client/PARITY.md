@@ -44,8 +44,7 @@ The exact summary was:
 parity-client: 53 passed, 0 failed, 53 total
 ```
 
-With the updated PATH-first default, this run selected `/usr/bin/p4` (the same
-`P4/LINUX26X86_64/2025.2/2882317` revision as the sibling Helix Core copy).
+This run selected the `p4` found on `PATH` (`P4/LINUX26X86_64/2025.2/2882317`).
 
 The confirmation run covers the same 53 cases and the same binary-print output
 hash as the pre-fix run; the previously failing `dbstat` case now passes.
@@ -111,7 +110,7 @@ Options and environment:
 | `--keep` | Keep the temporary sandbox, server log, and captures. |
 | `--timeout SECONDS` | Per-command timeout; default `20` (also `PARITY_TIMEOUT`). |
 | `-h`, `--help` | Print usage and exit `0`. |
-| `P4BIN` | Official `p4` client. Defaults to `p4` on `PATH`, then `../perforce/p4` next to the repository; `P4BIN` overrides. |
+| `P4BIN` | Official `p4` client. Defaults to `p4` on `PATH`; `P4BIN` overrides. |
 | `FCC` | `fcc` binary. Defaults to `target/release/fcc`. |
 | `SERVER_BIN` | ForceCraft server. Defaults to `target/release/forcecraft`. |
 | `PARITY_TMPDIR` | Parent directory for the sandbox; default `/tmp`. |

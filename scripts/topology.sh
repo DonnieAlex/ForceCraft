@@ -21,7 +21,7 @@ SERVER_BIN=${SERVER_BIN:-"$REPO_ROOT/target/release/forcecraft"}
 PROXY_BIN=${PROXY_BIN:-"$REPO_ROOT/target/release/forcecraft-p4p"}
 BROKER_BIN=${BROKER_BIN:-"$REPO_ROOT/target/release/forcecraft-broker"}
 FCC_BIN=${FCC:-"$REPO_ROOT/target/release/fcc"}
-P4_BIN=${P4BIN:-p4}
+P4_BIN=${P4BIN:-$(command -v p4 2>/dev/null || true)}
 SANDBOX_BASE=${PARITY_TMPDIR:-/tmp}
 KEEP=0
 
@@ -145,7 +145,7 @@ grep -q 'cache hit' "$SANDBOX/proxy.log" || fail "proxy did not report a cache h
 grep -q 'decision=pass' "$SANDBOX/broker/broker.log" || fail "broker did not audit the chain"
 
 # Official p4 through the same chain when available (no tickets on this server).
-if [[ -x $P4_BIN ]]; then
+if [[ -n $P4_BIN && -x $P4_BIN ]]; then
     (cd "$WS" && "$P4_BIN" -p "$CHAIN" -u "$USER_NAME" -c "$CLIENT_NAME" files //depot/file.txt) |
         grep -q '//depot/file.txt#1' || fail "official p4 files through chain"
 fi

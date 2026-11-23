@@ -23,12 +23,10 @@ also adds `$HOME/.cargo/bin` to `PATH`. Existing binaries are used as-is, so
 rebuild (`cargo build --release`) after changing Rust sources before trusting a
 local parity run.
 
-The official client defaults to
-`p4`. Point it
-elsewhere with `P4BIN`:
+The official client is resolved from `P4BIN`, or from `p4` on `PATH`:
 
 ```sh
-P4BIN=/opt/perforce/bin/p4 scripts/parity.sh
+P4BIN=/path/to/p4 scripts/parity.sh
 ```
 
 ## Options and environment

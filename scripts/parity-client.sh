@@ -30,12 +30,8 @@ export PATH="${HOME:-}/.cargo/bin:$PATH"
 
 SERVER_BIN=${SERVER_BIN:-"$REPO_ROOT/target/release/forcecraft"}
 FCC_BIN=${FCC:-"$REPO_ROOT/target/release/fcc"}
-# The official client is not vendored. Prefer PATH, then the sibling Helix
-# Core download directory used in development; P4BIN always overrides.
-PERFORCE_DIR=${PERFORCE_DIR:-"$REPO_ROOT/../perforce"}
-DEFAULT_P4=$(command -v p4 2>/dev/null || true)
-DEFAULT_P4=${DEFAULT_P4:-"$PERFORCE_DIR/p4"}
-P4_BIN=${P4BIN:-"$DEFAULT_P4"}
+# The official client is not vendored. Resolve it from PATH unless overridden.
+P4_BIN=${P4BIN:-$(command -v p4 2>/dev/null || true)}
 
 KEEP=0
 CMD_TIMEOUT=${PARITY_TIMEOUT:-20}
@@ -57,8 +53,7 @@ Options:
   -h, --help         Show this help and exit.
 
 Environment:
-  P4BIN       Path to the official p4 client (default: p4 on PATH, then
-              ../perforce/p4).
+  P4BIN       Path to the official p4 client (default: p4 on PATH).
   FCC         Path to the fcc binary.
   SERVER_BIN  Path to the ForceCraft server binary.
   PARITY_TMPDIR  Parent directory for the temporary sandbox (default: /tmp).
@@ -107,8 +102,8 @@ die() {
 [[ -x $FCC_BIN ]] ||
     die "fcc client not found at $FCC_BIN (build it or set FCC)"
 
-if [[ ! -x $P4_BIN ]]; then
-    echo "parity-client: official p4 client not found at $P4_BIN" >&2
+if [[ -z $P4_BIN || ! -x $P4_BIN ]]; then
+    echo "parity-client: official p4 client not found on PATH" >&2
     echo "parity-client: set P4BIN=/path/to/p4 to run client parity" >&2
     echo "parity-client: without p4, use scripts/parity.sh --fcc-only for the smoke suite" >&2
     exit 2

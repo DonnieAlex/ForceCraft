@@ -75,8 +75,7 @@ parity divergences.
 ## Running the parity suites
 
 Requirements: a release build of ForceCraft and the official Helix Core
-`p4`/`p4d` binaries. The scripts look for `p4`/`p4d` on `PATH`, then in
-`../perforce/` next to the repository, and always accept
+`p4`/`p4d` binaries. The scripts resolve `p4`/`p4d` from `PATH` and accept
 `P4BIN`/`P4D_BIN` overrides.
 
 ```sh

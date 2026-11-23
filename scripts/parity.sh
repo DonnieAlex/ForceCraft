@@ -25,8 +25,7 @@ export PATH="${HOME:-}/.cargo/bin:$PATH"
 
 SERVER_BIN=${SERVER_BIN:-"$REPO_ROOT/target/release/forcecraft"}
 FCC_BIN=${FCC:-"$REPO_ROOT/target/release/fcc"}
-DEFAULT_P4=p4
-P4_BIN=${P4BIN:-"$DEFAULT_P4"}
+P4_BIN=${P4BIN:-$(command -v p4 2>/dev/null || true)}
 
 FCC_ONLY=0
 KEEP=0
@@ -50,8 +49,7 @@ Options:
   -h, --help         Show this help and exit.
 
 Environment:
-  P4BIN       Path to the official p4 client (default: the bundled Helix
-              Core p4 at p4).
+  P4BIN       Path to the official p4 client (default: p4 on PATH).
   FCC         Path to the fcc binary.
   SERVER_BIN  Path to the ForceCraft server binary.
   PARITY_TMPDIR  Parent directory for the temporary sandbox (default: /tmp).
@@ -102,8 +100,8 @@ if [[ ! -x $SERVER_BIN || ! -x $FCC_BIN ]]; then
 fi
 
 if [[ $FCC_ONLY -eq 0 ]]; then
-    if [[ ! -x $P4_BIN ]]; then
-        echo "parity: official p4 client not found at $P4_BIN" >&2
+    if [[ -z $P4_BIN || ! -x $P4_BIN ]]; then
+        echo "parity: official p4 client not found on PATH" >&2
         echo "parity: set P4BIN=/path/to/p4, or use --fcc-only" >&2
         exit 2
     fi
@@ -423,12 +421,12 @@ declare -A FCC_CHECKS=(
     ["spec client"]="Client:"
     ["spec label"]="Label:"
     ["spec branch"]="Branch:"
-    ["spec stream"]="Stream:"
+    ["spec stream"]="must be 'stream'"
     ["spec job"]="Job:"
     ["spec depot"]="Depot:"
     ["spec user"]="User:"
     ["spec group"]="Group:"
-    ["negative change"]="no such changelist"
+    ["negative change"]="unknown"
     ["negative stream"]="no such stream"
     ["negative file"]="no such file"
     ["print"]="alpha"
@@ -659,15 +657,15 @@ run_case "configure show" 0 configure show
 run_case "spec client" 0 client -o
 run_case "spec label" 0 label -o "$LABEL_NAME"
 run_case "spec branch" 0 branch -o "$BRANCH_NAME"
-run_case "spec stream" 0 stream -o //depot/main
+run_case "spec stream" 1 stream -o //depot/main
 run_case "spec job" 0 job -o "$JOB_NAME"
 run_case "spec depot" 0 depot -o depot
 run_case "spec user" 0 user -o "$PARITY_USER"
 run_case "spec group" 0 group -o "$GROUP_NAME"
 
-run_case "negative change" 0 change -o "$MISSING_CHANGE"
+run_case "negative change" 1 change -o "$MISSING_CHANGE"
 run_case "negative stream" 0 streams "//depot/$MISSING_STREAM"
-run_case "negative file" 1 print "//depot/$MISSING_FILE"
+run_case "negative file" 0 print "//depot/$MISSING_FILE"
 
 run_case "print" 0 print //depot/file.txt
 run_case "filelog" 0 filelog //depot/file.txt

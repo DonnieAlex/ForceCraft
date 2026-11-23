@@ -24,15 +24,9 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)
 # Cargo is not always on PATH (for example in a fresh login shell here).
 export PATH="${HOME:-}/.cargo/bin:$PATH"
 
-# Official tools are not vendored. Prefer PATH, then the sibling Helix Core
-# download directory used in development; P4D_BIN/P4BIN always override.
-PERFORCE_DIR=${PERFORCE_DIR:-"$REPO_ROOT/../perforce"}
-DEFAULT_P4D=$(command -v p4d 2>/dev/null || true)
-DEFAULT_P4D=${DEFAULT_P4D:-"$PERFORCE_DIR/p4d"}
-DEFAULT_P4=$(command -v p4 2>/dev/null || true)
-DEFAULT_P4=${DEFAULT_P4:-"$PERFORCE_DIR/p4"}
-P4D_BIN=${P4D_BIN:-"$DEFAULT_P4D"}
-P4_BIN=${P4BIN:-"$DEFAULT_P4"}
+# Official tools are not vendored. Resolve them from PATH unless overridden.
+P4D_BIN=${P4D_BIN:-$(command -v p4d 2>/dev/null || true)}
+P4_BIN=${P4BIN:-$(command -v p4 2>/dev/null || true)}
 SERVER_BIN=${SERVER_BIN:-"$REPO_ROOT/target/release/forcecraft"}
 
 KEEP=0
@@ -54,8 +48,7 @@ Options:
   -h, --help         Show this help and exit.
 
 Environment:
-  P4D_BIN       Path to the official p4d server (default: p4d on PATH, then
-                ../perforce/p4d).
+  P4D_BIN       Path to the official p4d server (default: p4d on PATH).
   P4BIN         Path to the official p4 client.
   SERVER_BIN    Path to the ForceCraft server binary.
   PARITY_TMPDIR Parent directory for the temporary sandbox (default: /tmp).
@@ -103,10 +96,10 @@ die() {
 
 # The official server and client are not vendored in this repository. Fail
 # loudly (never silently skip) so a run cannot be mistaken for parity.
-[[ -x $P4D_BIN ]] ||
-    die "official p4d not found at $P4D_BIN; set P4D_BIN=/path/to/p4d"
-[[ -x $P4_BIN ]] ||
-    die "official p4 client not found at $P4_BIN; set P4BIN=/path/to/p4"
+[[ -n $P4D_BIN && -x $P4D_BIN ]] ||
+    die "official p4d not found on PATH; set P4D_BIN=/path/to/p4d"
+[[ -n $P4_BIN && -x $P4_BIN ]] ||
+    die "official p4 client not found on PATH; set P4BIN=/path/to/p4"
 [[ -x $SERVER_BIN ]] ||
     die "ForceCraft server not found at $SERVER_BIN; build with 'cargo build --release -p forcecraft' or set SERVER_BIN=/path/to/forcecraft"
 

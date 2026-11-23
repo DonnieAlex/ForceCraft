@@ -118,8 +118,8 @@ a deterministic function of `(mangle seed, user, password)` with no nonce.
 
 ## Evidence from the shipped binary
 
-Ghidra/REA evidence for the functions named below (all from
-`perforce/p4`, SHA-256
+Ghidra/REA evidence for the functions named below (all from the official
+`p4` binary, SHA-256
 `41b2d2f9fa41b2e2775471103270c59d0b098504d52abf3e3e0ce6171ecdc877`):
 
 | Fact | Address | REA Evidence |

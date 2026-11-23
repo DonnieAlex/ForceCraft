@@ -23,8 +23,7 @@ export PATH="${HOME:-}/.cargo/bin:$PATH"
 
 SERVER_BIN=${SERVER_BIN:-"$REPO_ROOT/target/release/forcecraft"}
 FCC_BIN=${FCC:-"$REPO_ROOT/target/release/fcc"}
-DEFAULT_P4=p4
-P4_BIN=${P4BIN:-"$DEFAULT_P4"}
+P4_BIN=${P4BIN:-$(command -v p4 2>/dev/null || true)}
 
 FCC_ONLY=0
 KEEP=0
@@ -86,8 +85,8 @@ if [[ ! -x $SERVER_BIN || ! -x $FCC_BIN ]]; then
     (cd "$REPO_ROOT" && cargo build --release) || die "cargo build --release failed"
 fi
 
-if [[ $FCC_ONLY -eq 0 && ! -x $P4_BIN ]]; then
-    echo "parity-authz: official p4 client not found at $P4_BIN" >&2
+if [[ $FCC_ONLY -eq 0 && ( -z $P4_BIN || ! -x $P4_BIN ) ]]; then
+    echo "parity-authz: official p4 client not found on PATH" >&2
     echo "parity-authz: set P4BIN=/path/to/p4, or use --fcc-only" >&2
     exit 2
 fi

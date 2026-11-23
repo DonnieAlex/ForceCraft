@@ -42,23 +42,21 @@ Since the previously documented 22/19 run, the rebuilt server now matches for
 `spec stream //depot/main`, missing change, and missing file. Those are
 confirmed by the run below, not assumed.
 
-The recorded result was confirmed with `scripts/parity-server.sh --timeout 20`
-using the current default lookup: `p4d` resolved to the sibling
-`../perforce/p4d`, and `p4` resolved from `PATH` (the same
-2025.2/2882317 release). A `--keep` run was used to inspect the remaining
-diffs. The confirmation run produced the same 30/11/41 split.
+The recorded result was confirmed with `scripts/parity-server.sh --timeout 20`,
+passing `P4D_BIN` for `p4d` because it was not on `PATH` in this environment;
+`p4` resolved from `PATH` (the same 2025.2/2882317 release). A `--keep` run was
+used to inspect the remaining diffs. The confirmation run produced the same
+30/11/41 split.
 
 ## Scope and methodology
 
-- **Reference implementation:** the official `p4d`. The harness looks for `p4d`
-  on `PATH`, then falls back to `../perforce/p4d` next to the
-  repository; `P4D_BIN` overrides either default. If `p4d` cannot be found, the
-  harness exits `2` with an instruction to set `P4D_BIN`.
-- **Driver:** the official `p4` client. The harness looks for `p4` on `PATH`,
-  then falls back to `../perforce/p4` next to the repository;
-  `P4BIN` overrides either default. The recorded run used the same
-  2025.2/2882317 release as the server. ForceCraft is never driven by `fcc` in
-  this harness, so client differences cannot hide or create server differences.
+- **Reference implementation:** the official `p4d`. The harness resolves `p4d`
+  from `PATH`; `P4D_BIN` overrides it. If `p4d` cannot be found, the harness
+  exits `2` with an instruction to set `P4D_BIN`.
+- **Driver:** the official `p4` client. The harness resolves `p4` from `PATH`;
+  `P4BIN` overrides it. The recorded run used the same 2025.2/2882317 release
+  as the server. ForceCraft is never driven by `fcc` in this harness, so client
+  differences cannot hide or create server differences.
 - **Subject:** the prebuilt release server
   `target/release/forcecraft`.
 - **Clean-room, black-box only:** the harness starts the shipped binary,
@@ -102,18 +100,14 @@ Options and environment:
 |---|---|
 | `--keep` | Keep the sandbox, logs, and per-case captures for inspection. |
 | `--timeout SECONDS` | Per-command timeout; default `20` (also `PARITY_TIMEOUT`). |
-| `P4D_BIN` | Official `p4d` binary; overrides the default lookup. |
-| `P4BIN` | Official `p4` client; overrides the default lookup. |
-| `PERFORCE_DIR` | Optional directory containing `p4d`/`p4`; default is `../perforce/` next to the repo. |
+| `P4D_BIN` | Official `p4d` binary; defaults to `p4d` on `PATH`. |
+| `P4BIN` | Official `p4` client; defaults to `p4` on `PATH`. |
 | `SERVER_BIN` | ForceCraft server binary (default `target/release/forcecraft`). |
 | `PARITY_TMPDIR` | Parent directory for the sandbox; default `/tmp`. |
 
-By default the harness uses `p4d` and `p4` from `PATH`. If a tool is not found
-there, it falls back to `../perforce/p4d` and
-`../perforce/p4` next to the repository. Set `P4D_BIN`/`P4BIN`
-(or `PERFORCE_DIR`) if the official tools live elsewhere. Missing tools are a
-hard error: the script prints a clear message and exits `2`; it never silently
-skips.
+By default the harness uses `p4d` and `p4` from `PATH`. Set `P4D_BIN`/`P4BIN`
+if the official tools live elsewhere. Missing tools are a hard error: the
+script prints a clear message and exits `2`; it never silently skips.
 
 Exit status is `0` only when every compared case matches, `1` when at least one
 case diverges, and `2` for usage errors, missing binaries, server startup
