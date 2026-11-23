@@ -1128,6 +1128,10 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         start_monitor_writer(Arc::clone(&state));
     }
 
+    if config.tls_cert.is_some() || config.tls_key.is_some() {
+        state.log("inbound TLS enabled for accepted proxy connections");
+    }
+
     if config.inetd {
         let client = Connection::Stdio {
             input: io::stdin(),
@@ -1246,10 +1250,9 @@ fn handle_connection(
     upstream_tls: &UpstreamTls,
     state: &Arc<ProxyState>,
 ) -> Result<(), String> {
-    state.connections.fetch_add(1, Ordering::Relaxed);
-    state.active.fetch_add(1, Ordering::Relaxed);
     let _active = ActiveGuard(&state.active);
-    let conn_id = state.connections.load(Ordering::Relaxed);
+    let conn_id = state.connections.fetch_add(1, Ordering::Relaxed) + 1;
+    state.active.fetch_add(1, Ordering::Relaxed);
     if state.config.debug_enabled() {
         crate::safe_eprintln!("forcecraft-p4p: connection accepted");
     }
@@ -1297,6 +1300,7 @@ fn handle_connection(
     let mut client_sent_discover = false;
     let mut client_compression_enabled = false;
     let mut upstream_compression_enabled = false;
+    let mut client_closed = false;
 
     loop {
         match client.poll().map_err(|e| e.to_string())? {
@@ -1361,7 +1365,16 @@ fn handle_connection(
                 }
             }
             Poll::Idle => {}
-            Poll::Closed => break,
+            Poll::Closed => {
+                // A client that only shuts down its write side still needs the
+                // upstream response. Half-close downstream and keep reading.
+                if !client_closed {
+                    client_closed = true;
+                    if !upstream.half_close_write() {
+                        break;
+                    }
+                }
+            }
         }
 
         match upstream.poll().map_err(|e| e.to_string())? {

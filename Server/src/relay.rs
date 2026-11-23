@@ -117,6 +117,16 @@ impl Connection {
         }
     }
 
+    /// Half-close the write side of a plain TCP connection so the peer sees
+    /// EOF while we keep reading its response. TLS streams cannot be
+    /// half-closed safely; this returns false for them.
+    pub fn shutdown_write(&self) -> bool {
+        match self {
+            Connection::Plain(socket) => socket.shutdown(Shutdown::Write).is_ok(),
+            Connection::ServerTls(_) | Connection::ClientTls(_) | Connection::Stdio { .. } => false,
+        }
+    }
+
     /// A clone of the underlying socket, if this is a network connection.
     /// The clone is used only to shutdown both directions when one relay thread
     /// finishes.
@@ -217,6 +227,10 @@ fn feed_bounded(
 }
 
 impl FrameStream {
+    pub fn half_close_write(&self) -> bool {
+        self.conn.shutdown_write()
+    }
+
     pub fn new(conn: Connection) -> Self {
         Self {
             conn,

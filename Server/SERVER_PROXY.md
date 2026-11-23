@@ -349,8 +349,6 @@ WantedBy=multi-user.target
 - `-i` (inetd/stdio) is accepted but not reliable: stdio cannot be polled
   non-blockingly, so the relay can stop before the upstream response is read.
   Use a TCP listener.
-- A client `shutdown(SHUT_WR)` ends the session; the proxy does not half-close
-  the upstream side and keep reading its response.
 - Inbound TLS is TLS 1.2 only, matching the `p4` client compatibility target;
   TLS 1.3 clients are refused.
 
