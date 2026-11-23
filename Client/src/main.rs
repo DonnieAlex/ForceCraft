@@ -4,20 +4,59 @@
 //! supports plain TCP and TLS with trust-on-first-use, and covers the common
 //! workspace and administration commands implemented by the ForceCraft server.
 
-mod config;
-mod mangle;
-mod net;
-mod protocol;
-mod session;
-
-use net::{ServerAddr, TrustStore};
-use session::{Config, Session};
-use std::io::Read;
+use forcecraft_client::config;
+use forcecraft_client::net::{self, ServerAddr, TrustStore};
+use forcecraft_client::session::{Config, Session};
+use forcecraft_client::ui::Ui;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Terminal implementation of the session output sink.
+struct CliUi;
+
+impl Ui for CliUi {
+    fn line(&mut self, text: &str, error: bool) {
+        if error {
+            eprintln!("{text}");
+        } else {
+            println!("{text}");
+        }
+    }
+
+    fn text(&mut self, data: &[u8]) {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(data);
+        let _ = out.flush();
+    }
+
+    fn debug(&mut self, text: &str) {
+        eprintln!("{text}");
+    }
+
+    fn password(&mut self, prompt: &str) -> Result<String, String> {
+        match rpassword::prompt_password(prompt) {
+            Ok(password) => Ok(password),
+            Err(error) => {
+                // No terminal (piped stdin): read one line like p4 does.
+                use std::io::BufRead;
+                let mut line = String::new();
+                std::io::stdin()
+                    .lock()
+                    .read_line(&mut line)
+                    .map_err(|_| format!("read password: {error}"))?;
+                let value = line.trim_end_matches(['\r', '\n']).to_string();
+                if value.is_empty() {
+                    Err(format!("read password: {error}"))
+                } else {
+                    Ok(value)
+                }
+            }
+        }
+    }
+}
 
 fn main() -> ExitCode {
     #[cfg(unix)]
@@ -132,7 +171,7 @@ fn real_main() -> Result<u8, String> {
         trust,
     };
 
-    let outcome = Session::open(&cfg)?.run(func, &cmd_args)?;
+    let outcome = Session::open(&cfg, &mut CliUi)?.run(func, &cmd_args)?;
     if let Some(spec) = outcome.spec {
         print!("{spec}");
         if !spec.ends_with('\n') {
@@ -482,11 +521,4 @@ fn print_help(topic: Option<&str>) {
     println!("(default .p4config, .fccconfig also accepted), searched upward from the");
     println!("working directory. P4ENVIRO names a stored settings file. Explicit options");
     println!("and environment variables override both.");
-}
-
-pub fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }

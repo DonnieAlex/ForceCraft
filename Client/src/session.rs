@@ -3,9 +3,10 @@
 
 use crate::net::{self, Conn, ServerAddr, TicketStore, TrustStore};
 use crate::protocol::{decode, encode, Message};
+use crate::ui::Ui;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub struct Config {
@@ -37,6 +38,7 @@ struct Download {
 
 pub struct Session<'a> {
     cfg: &'a Config,
+    ui: &'a mut dyn Ui,
     conn: Conn,
     ticket: Option<String>,
     spec: Option<String>,
@@ -47,7 +49,7 @@ pub struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    pub fn open(cfg: &'a Config) -> Result<Self, String> {
+    pub fn open(cfg: &'a Config, ui: &'a mut dyn Ui) -> Result<Self, String> {
         let pinned = if cfg.addr.tls {
             TrustStore::load_from(&cfg.trust).get(&cfg.addr.key())
         } else {
@@ -64,6 +66,7 @@ impl<'a> Session<'a> {
         let ticket = tickets.get(&cfg.addr.key(), &cfg.user);
         Ok(Self {
             cfg,
+            ui,
             conn: link.conn,
             ticket,
             spec: None,
@@ -110,7 +113,8 @@ impl<'a> Session<'a> {
                 Err(e) => return Err(format!("read from server: {e}")),
             };
             if self.cfg.verbose {
-                eprintln!("<- {}", msg.func().unwrap_or("(none)"));
+                self.ui
+                    .debug(&format!("<- {}", msg.func().unwrap_or("(none)")));
             }
             let func = msg.func().unwrap_or("").to_string();
             match func.as_str() {
@@ -124,9 +128,7 @@ impl<'a> Session<'a> {
                 "client-Message" => self.show_message(&msg),
                 "client-OutputText" => {
                     if let Some(data) = msg.get(b"data") {
-                        let mut out = io::stdout().lock();
-                        let _ = out.write_all(data);
-                        let _ = out.flush();
+                        self.ui.text(data);
                     }
                 }
                 "client-OutputData" => {
@@ -156,12 +158,13 @@ impl<'a> Session<'a> {
                 other if other.starts_with("dm-") => {
                     // Follow-ups we do not need to answer.
                     if self.cfg.verbose {
-                        eprintln!("fcc: ignoring {other}");
+                        self.ui.debug(&format!("fcc: ignoring {other}"));
                     }
                 }
                 other => {
                     if self.cfg.verbose {
-                        eprintln!("fcc: unhandled server message '{other}'");
+                        self.ui
+                            .debug(&format!("fcc: unhandled server message '{other}'"));
                     }
                 }
             }
@@ -170,7 +173,8 @@ impl<'a> Session<'a> {
 
     fn send(&mut self, msg: &Message) -> Result<(), String> {
         if self.cfg.verbose {
-            eprintln!("-> {}", msg.func().unwrap_or("(none)"));
+            self.ui
+                .debug(&format!("-> {}", msg.func().unwrap_or("(none)")));
         }
         self.conn
             .write_all(&encode(msg))
@@ -216,28 +220,25 @@ impl<'a> Session<'a> {
         };
         let prefix = "... ".repeat(indent);
         let line = format!("{prefix}{}", render(fmt, msg));
-        if warning_or_error {
-            eprintln!("{line}");
-        } else {
-            println!("{line}");
-        }
+        self.ui.line(&line, warning_or_error);
     }
 
-    fn show_fstat(&self, msg: &Message) {
+    fn show_fstat(&mut self, msg: &Message) {
         for (key, value) in &msg.fields {
             if key.is_empty() || key == b"func" {
                 continue;
             }
             let key = String::from_utf8_lossy(key);
             let value = String::from_utf8_lossy(value);
-            if value.is_empty() {
-                println!("... {key} ");
+            let line = if value.is_empty() {
+                format!("... {key} ")
             } else {
-                println!("... {key} {value}");
-            }
+                format!("... {key} {value}")
+            };
+            self.ui.line(&line, false);
         }
         // p4 separates records with a blank line, including after the last one.
-        println!();
+        self.ui.line("", false);
     }
 
     fn answer_prompt(&mut self, msg: &Message) -> Result<(), String> {
@@ -251,23 +252,7 @@ impl<'a> Session<'a> {
             .to_string();
         let password = match &self.cfg.password {
             Some(p) => p.clone(),
-            None => match rpassword::prompt_password(prompt) {
-                Ok(p) => p,
-                Err(error) => {
-                    // No terminal (piped stdin): read one line like p4 does.
-                    use std::io::BufRead;
-                    let mut line = String::new();
-                    std::io::stdin()
-                        .lock()
-                        .read_line(&mut line)
-                        .map_err(|_| format!("read password: {error}"))?;
-                    let value = line.trim_end_matches(['\r', '\n']).to_string();
-                    if value.is_empty() {
-                        return Err(format!("read password: {error}"));
-                    }
-                    value
-                }
-            },
+            None => self.ui.password(&prompt)?,
         };
 
         // The server may ask for a mangled password. Its `mangle` field is the
@@ -323,9 +308,12 @@ impl<'a> Session<'a> {
             Some(ticket) => ticket_response(ticket, &challenge),
             None => {
                 self.error = true;
-                eprintln!(
-                    "fcc: no ticket for {}; run `fcc login` (security level requires one)",
-                    self.cfg.user
+                self.ui.line(
+                    &format!(
+                        "fcc: no ticket for {}; run `fcc login` (security level requires one)",
+                        self.cfg.user
+                    ),
+                    true,
                 );
                 String::new()
             }
@@ -342,7 +330,8 @@ impl<'a> Session<'a> {
     fn send_input_data(&mut self, msg: &Message) -> Result<(), String> {
         let Some(spec) = self.cfg.input_spec.clone() else {
             self.error = true;
-            eprintln!("fcc: this command needs a spec on standard input (use -i)");
+            self.ui
+                .line("fcc: this command needs a spec on standard input (use -i)", true);
             let mut reply = Message::new();
             reply.put("func", "dm-AbortCommand");
             return self.send(&reply);
@@ -402,7 +391,10 @@ impl<'a> Session<'a> {
                 self.received += dl.data.len() as u64;
             } else {
                 self.error = true;
-                eprintln!("fcc: refusing unsafe server path '{}'", dl.path);
+                self.ui.line(
+                    &format!("fcc: refusing unsafe server path '{}'", dl.path),
+                    true,
+                );
             }
         }
         Ok(())
@@ -474,7 +466,7 @@ impl<'a> Session<'a> {
             Ok(data) => data,
             Err(e) => {
                 self.error = true;
-                eprintln!("fcc: cannot read {path}: {e}");
+                self.ui.line(&format!("fcc: cannot read {path}: {e}"), true);
                 let mut abort = Message::new();
                 abort.put("func", "dm-AbortCommand");
                 self.send(&abort)?;
@@ -583,7 +575,8 @@ impl<'a> Session<'a> {
             let unified = dl.diff_flags.as_deref() == Some("u");
             // The server's header names the depot revision first and the
             // workspace file second, so the depot revision is the old side.
-            print!("{}", diff_text(&server_text, &local_text, unified));
+            let rendered = diff_text(&server_text, &local_text, unified);
+            self.ui.text(rendered.as_bytes());
         }
     }
 
