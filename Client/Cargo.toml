@@ -1,0 +1,18 @@
+[package]
+name = "forcecraft-client"
+version = "0.1.0"
+edition = "2021"
+description = "ForceCraft: a clean-room command-line client for the p4 wire protocol."
+license = "Apache-2.0"
+
+[[bin]]
+name = "fcc"
+path = "src/main.rs"
+
+# Wire framing, TLS (rustls/ring, no native OpenSSL), fingerprint pinning, and
+# password prompting. Nothing here links to the server crate.
+[dependencies]
+md5 = "0.7"
+rpassword = "7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"

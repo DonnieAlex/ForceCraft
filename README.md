@@ -1,174 +1,50 @@
 # ForceCraft
 
-A clean-room reimplementation of a version-control server in Rust,
-interoperable with the official `p4` command-line client.
+Clean-room version-control tooling for the p4 wire protocol, in Rust.
 
-> **Clean-room**: no proprietary source code was decompiled or copied. Everything
-> here is written from scratch against the `p4` wire protocol as observed on the
-> socket between the `p4` client and a running server (black-box), plus publicly
-> documented behavior.
+| Directory | Contents |
+|---|---|
+| [`Server/`](Server/) | The ForceCraft server: p4-compatible protocol, depots, history, streams, graph repos, authentication, TLS, replication. |
+| [`Client/`](Client/) | `fcc`, a clean-room command-line client that speaks the wire protocol directly. |
 
-## Status
-
-A working, durable server that speaks the `p4` wire protocol. The commands
-below are implemented and verified against the official `p4` client.
-
-**Protocol & foundation**
-
-- [x] Wire framing (checksum + length header, key/value records)
-- [x] Connection handshake (`protocol`, `user-discover`)
-- [x] Multi-revision file history (edit → submit creates a new revision)
-
-**Read commands**
-
-- [x] `p4 info`, `p4 depots`, `p4 depot -o` / `-i` / `-d` (local & stream depots)
-- [x] `p4 files` (`-e`, `-m`, `@label`), `p4 fstat`, `p4 filelog` (`-m`), `p4 annotate`, `p4 print` (patterns, `@label`, `-q`, `-a`, `-T attr`), `p4 diff` (`-du`), `p4 diff2`
-- [x] `p4 changes` (submitted/pending/shelved, file filters, `-l`/`-m`/`-c`/`-u`), `p4 change -o` / `-i` / `-d`, `p4 describe` (`-du`/`-ds`)
-- [x] `p4 opened`, `p4 have`, `p4 where`
-- [x] `p4 users`, `p4 user -o` / `-i` / `-d`, `p4 groups`, `p4 group -o` / `-i` / `-d` (nested subgroups)
-- [x] `p4 counters`, `p4 counter`, `p4 keys`, `p4 key`, `p4 dirs`, `p4 sizes` (`-s`), `p4 cstat`
-- [x] `p4 labels`, `p4 label -o` / `-i` / `-d`, `p4 labelsync` (revisioned), `p4 tag`
-- [x] `p4 jobs` (`-e`/`-l`/`-m`), `p4 job -o` / `-i` / `-d`, `p4 fix` (`-d`), `p4 fixes`
-- [x] `p4 branches`, `p4 branch -o` / `-i` / `-d`
-- [x] `p4 resolved`, `p4 integrated` (empty result), `p4 login2`, `p4 logger`, `p4 streamspec`, `p4 list`, `p4 review` / `p4 reviews` (listing)
-- [x] `p4 stream -o` / `-i` / `-d`, `p4 streams`, `p4 switch` (share/import/exclude views)
-- [x] `p4 servers`, `p4 server -o` / `-i` / `-d`
-- [x] `p4 repos`, `p4 repo -o` / `-i` / `-d` (graph-depot repo specs + bare Git storage)
-- [x] `p4 graph log` / `rev-list` / `cat-file` (read-only Git repos)
-- [x] `p4 protect -o` / `-i`, `p4 protects` (write/read enforcement), `p4 configure show` / `set` / `unset` (incl. `security`)
-- [x] `p4 typemap -o` / `-i` (applied on add), `p4 triggers -o` / `-i`, `p4 spec -o <type>` (field definitions)
-- [x] `p4 property -a` / `-d` / `-l`, `p4 attribute -n` (shown via `fstat -Oa` / `print -T`)
-- [x] `p4 archive -D`, `p4 restore -D` (archive depots)
-- [x] `p4 verify` (archive digests), `p4 dbstat -a`, `p4 monitor show` / `clear`, `p4 admin checkpoint` / `journal` / `stop`
-
-**Workspace & write commands**
-
-- [x] `p4 clients`, `p4 client -o` / `-i` / `-d` (client spec store, auto-registration)
-- [x] Client `View:` mapping and stream-generated views
-- [x] `p4 add` (multiple files, `-t`/`-n`), `p4 edit`/`open`/`delete` (`-n`), `p4 move`, `p4 revert` (`-k`/`-n`), `p4 reopen` (`-t`)
-- [x] `p4 submit` (file subsets, `-c`, `-r`, depot archive + change/rev records)
-- [x] `p4 sync` (patterns, `@label`, `-f`/`-n`/`-k`/`-q`, per-client have state), `p4 flush`
-- [x] `p4 status`, `p4 reconcile` (`-n`), `p4 clean` (`-n`)
-- [x] `p4 lock`, `p4 unlock` (lock state shown in `opened`)
-- [x] `p4 integrate`, `p4 copy`, `p4 merge`, `p4 resolve` (branching)
-- [x] `p4 shelve`, `p4 unshelve`, `p4 reshelve` (pending changelists)
-- [x] `p4 unsubmit` (`server.allowrewrite=1`; becomes a shelf), `p4 resubmit` (`-l`/automatic)
-
-**Authentication**
-
-- [x] `p4 passwd`, `p4 login`, `p4 logout` (tickets, `security=2..4` challenge)
-- [x] `p4 pull` / `p4 push` state replication between ForceCraft peers
-
-**Persistence & build**
-
-- [x] On-disk persistence (JSON metadata + depot archives), reload on startup
-- [x] CI on every commit (`build.yaml`): Rocky 8/9, Ubuntu 24.04/26.04, portable tarball, Windows
-
-See [PLAN.md](PLAN.md) for the full parity roadmap and what remains, and
-[INSTALLATION_INSTRUCTIONS.md](INSTALLATION_INSTRUCTIONS.md) for a complete
-production installation, TLS, first-super-user, user/group, protection, and
-reverse-proxy setup guide.
-
-## The wire protocol
-
-A packet is:
-
-```
-[ checksum: u8 ][ length: u32 little-endian ][ payload ]
-```
-
-where `checksum` is the XOR of the four length bytes. The payload is a sequence
-of records:
-
-```
-key \0   value_len: u32 LE   value   \0
-```
-
-An empty key marks a positional argument; the `func` field names the RPC.
-`func = protocol` is the handshake, `func = release` ends a server response,
-and `client-*` / `user-*` name the server→client / client→server calls.
-
-See [`src/protocol.rs`](src/protocol.rs) for the implementation and tests.
-
-## Build & run
+Both are members of one Cargo workspace:
 
 ```sh
 cargo build --release
-FORCECRAFT_PORT=1666 FORCECRAFT_ROOT=/tmp/forcecraft-root ./target/release/forcecraft
+# target/release/forcecraft   server
+# target/release/fcc          client
 ```
 
-### TLS (`ssl:host:port`)
-
-ForceCraft can serve the p4 protocol over TLS. Provide a PEM certificate chain
-and unencrypted PEM private key (or `FORCECRAFT_SSL=1` to use
-`$FORCECRAFT_ROOT/ssl-cert.pem` and `ssl-key.pem`):
+Run the server:
 
 ```sh
-FORCECRAFT_PORT=1666 \
-FORCECRAFT_ROOT=/srv/forcecraft \
-FORCECRAFT_SSL_CERT=/etc/forcecraft/server.pem \
-FORCECRAFT_SSL_KEY=/etc/forcecraft/server.key \
-./target/release/forcecraft
+FORCECRAFT_PORT=1666 FORCECRAFT_ROOT=/tmp/forcecraft ./target/release/forcecraft
 ```
 
-Connect with the official client using its SSL syntax and establish trust:
+Talk to it:
 
 ```sh
-p4 -p ssl:example-server.com:1666 trust -y
-p4 -p ssl:example-server.com:1666 info
-p4 -p ssl:example-server.com:1666 files //...
+target/release/fcc -p localhost:1666 -u alice -c myws info
+target/release/fcc -p localhost:1666 -u alice -c myws add file.txt
+target/release/fcc -p localhost:1666 -u alice -c myws submit -d "first change"
 ```
 
-ForceCraft serves TLS 1.2 for compatibility with current `p4` clients. The
-client stores the server fingerprint in its trust file; use a CA-signed
-certificate for normal deployments, or `p4 trust` for a self-signed one.
+Documentation:
 
-Replication peers must share a strong `FORCECRAFT_REPL_SECRET`; the internal
-state endpoints are disabled unless it is set. `FORCECRAFT_MASTER` /
-`FORCECRAFT_EDGE` also accept `ssl:host:port`, with `FORCECRAFT_SSL_CA` naming
-the peer CA certificate:
+- [Server README](Server/README.md) — protocol, features, TLS, replication.
+- [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — production setup,
+  first super user, users, protections, reverse proxy.
+- [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
+- [PLAN.md](Server/PLAN.md) — parity roadmap.
 
-```sh
-# replica that pulls from a TLS master
-FORCECRAFT_REPL_SECRET=change-me \
-FORCECRAFT_MASTER=ssl:master.example.com:1666 \
-FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
-# server that pushes to a TLS edge
-FORCECRAFT_REPL_SECRET=change-me \
-FORCECRAFT_EDGE=ssl:edge.example.com:1666 \
-FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
-```
+## Clean-room
 
-### Security settings
-
-- The first connected user becomes the initial super user. Set
-  `FORCECRAFT_SUPERUSER=<name>` before first start to choose explicitly.
-- Bind with `FORCECRAFT_BIND` (default `0.0.0.0`); behind a proxy use
-  `127.0.0.1`. Set `FORCECRAFT_ADVERTISE_ADDR=host:port` when the public
-  address differs from the backend address.
-- Administrative commands (`protect`, `triggers`, `configure`, depot/stream/
-  server/repo specs, groups, `admin`, keys/properties, archive/restore) require
-  super access.
-- Server state and archive files are written with mode `0600`; the root
-  directory is `0700`.
-- Wire frames are capped at 256 MiB; unsafe depot/repo paths are rejected.
-- Trigger substitutions (`%user%`, `%client%`, `%depotFile%`) are shell-quoted.
-- Use TLS for any non-loopback deployment; plain TCP and plain replication are
-  supported for trusted/internal networks.
-
-Then, using any official `p4` client:
-
-```sh
-p4 -p localhost:1666 info
-p4 -p localhost:1666 depots
-p4 -p localhost:1666 client -o testws
-```
-
-## Why "ForceCraft"
-
-A nod to the version-control lineage ("force") and the ArtCraft application
-suite, built on Rust.
+No proprietary source was decompiled or copied. The protocol implementation and
+both programs were written from black-box observation of traffic between the
+official `p4` client and a running server, plus public documentation. The
+`p4` command names are used only for wire compatibility; the server and client
+never require or bundle Perforce code.
 
 ## License
 
-Apache-2.0 (see [LICENSE](LICENSE)).
+Apache-2.0. See [LICENSE](LICENSE).

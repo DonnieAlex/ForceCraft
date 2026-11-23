@@ -57,11 +57,11 @@ jobs:
           if command -v dnf >/dev/null 2>&1; then
             # Rocky images already ship curl (curl or curl-minimal); --nobest tolerates
             # transient AppStream/BaseOS version drift when installing gcc.
-            dnf install -y --setopt=install_weak_deps=False --nobest gcc git
+            dnf install -y --setopt=install_weak_deps=False --nobest gcc git tar
           else
             # Ubuntu images ship without ca-certificates or curl, which rustup and
             # cargo need (TLS for crates.io, and rustup's bootstrap fetch).
-            apt-get update && apt-get install -y --no-install-recommends build-essential git ca-certificates curl
+            apt-get update && apt-get install -y --no-install-recommends build-essential git ca-certificates curl tar
           fi
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -69,12 +69,15 @@ jobs:
         run: cargo test
       - name: Build
         run: cargo build --release
-      - name: Name the binary
-        run: cp target/release/forcecraft forcecraft-${{ matrix.name }}
+      - name: Package server and client
+        run: |
+          mkdir -p dist
+          cp target/release/forcecraft target/release/fcc dist/
+          tar -czf forcecraft-${{ matrix.name }}.tar.gz -C dist forcecraft fcc
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-${{ matrix.name }}
-          path: forcecraft-${{ matrix.name }}
+          path: forcecraft-${{ matrix.name }}.tar.gz
 
   # One file for every other Linux: built on Rocky 8 (the oldest C library here),
   # so it runs on anything newer.
@@ -88,7 +91,7 @@ jobs:
         PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     steps:
       - name: Install prerequisites
-        run: dnf install -y --setopt=install_weak_deps=False --nobest gcc git
+        run: dnf install -y --setopt=install_weak_deps=False --nobest gcc git tar
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
@@ -96,8 +99,8 @@ jobs:
       - name: Package tarball
         run: |
           mkdir -p dist
-          cp target/release/forcecraft dist/forcecraft
-          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft
+          cp target/release/forcecraft target/release/fcc dist/
+          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft fcc
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-linux-x86_64
@@ -116,7 +119,7 @@ jobs:
         run: cargo build --release
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path target\release\forcecraft.exe -DestinationPath forcecraft-windows-x86_64.zip
+        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\fcc.exe -DestinationPath forcecraft-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-windows-x86_64

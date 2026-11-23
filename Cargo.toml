@@ -1,17 +1,6 @@
-[package]
-name = "forcecraft"
-version = "0.1.0"
-edition = "2021"
-description = "ForceCraft: a clean-room reimplementation of a version-control server compatible with the official p4 client."
-license = "Apache-2.0"
+[workspace]
+resolver = "2"
+members = ["Server", "Client"]
 
-# Small, portable dependency set: wire framing/persistence plus rustls (ring)
-# for TLS `ssl:` connections without native OpenSSL linking.
-
-[dependencies]
-md5 = "0.7"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-# TLS for `ssl:` client connections (pure-Rust crypto via ring).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
+[profile.release]
+strip = true

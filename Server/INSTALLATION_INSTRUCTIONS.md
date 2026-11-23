@@ -54,7 +54,7 @@ source "$HOME/.cargo/env"
 ```sh
 git clone https://github.com/DonnieAlex/ForceCraft.git
 cd ForceCraft
-cargo build --release
+cargo build --release -p forcecraft
 ./target/release/forcecraft --help 2>/dev/null || true
 ```
 
