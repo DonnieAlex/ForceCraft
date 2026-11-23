@@ -1833,6 +1833,15 @@ fn handle_client<S: ClientIo + Send>(
             "user-label" => {
                 let args = msg.args();
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        has_level_somewhere(&st, &user, 3)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     fseq += 1;
                     let token = new_token();
                     let mut id = Message::new();
@@ -1977,6 +1986,15 @@ fn handle_client<S: ClientIo + Send>(
             "user-branch" => {
                 let args = msg.args();
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        has_level_somewhere(&st, &user, 3)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     fseq += 1;
                     let token = new_token();
                     let mut id = Message::new();
@@ -2100,6 +2118,15 @@ fn handle_client<S: ClientIo + Send>(
             "user-job" => {
                 let args = msg.args();
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        has_level_somewhere(&st, &user, 3)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     fseq += 1;
                     let token = new_token();
                     let mut id = Message::new();
@@ -4546,6 +4573,9 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-typemap" => {
                 if msg.args().iter().any(|a| *a == b"-i".as_slice()) {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
                     fseq += 1;
                     let token = new_token();
                     let mut id = Message::new();
@@ -5120,7 +5150,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 {
                     let st = state.lock().unwrap();
-                    if !plan.iter().all(|(_, to, _, _)| has_write_access(&st, &user, to)) {
+                    if !plan.iter().all(|(_, to, _, _)| has_open_access(&st, &user, to)) {
                         drop(st);
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
                         send_release(&mut stream)?;
@@ -6583,7 +6613,18 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-stream" => {
                 let args = msg.args();
-                if args.iter().any(|a| *a == b"-i".as_slice() || *a == b"-d".as_slice()) {
+                if args.iter().any(|a| *a == b"-i".as_slice()) {
+                    let allowed = {
+                        let st = state.lock().unwrap();
+                        has_level_somewhere(&st, &user, 3)
+                    };
+                    if !allowed {
+                        deny_permission(&mut stream)?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
+                if args.iter().any(|a| *a == b"-d".as_slice()) {
                     if !require_super(&mut stream, state, &user)? {
                         continue;
                     }
@@ -9553,6 +9594,47 @@ fn require_super(
 }
 
 /// Whether `user` may read `path`.
+/// Whether `user` holds at least `needed` access anywhere in the server.
+///
+/// p4 grants non-file commands (spec edits, labels, branches) to users with
+/// the required level on at least one file in any depot.
+fn has_level_somewhere(st: &State, user: &str, needed: u8) -> bool {
+    if st.protects.trim().is_empty() {
+        return true;
+    }
+    let mut checked = 0usize;
+    for path in st.files.keys() {
+        if rank_of(st, user, path).map_or(false, |rank| rank >= needed) {
+            return true;
+        }
+        checked += 1;
+        if checked >= 4096 {
+            break;
+        }
+    }
+    for depot in st.depots.keys() {
+        let root = format!("//{depot}/...");
+        if rank_of(st, user, &root).map_or(false, |rank| rank >= needed) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rank_of(st: &State, user: &str, path: &str) -> Option<u8> {
+    permission_rank(protection_for(st, user, path)?)
+}
+
+/// Send the standard permission denial.
+fn deny_permission(stream: &mut impl Write) -> std::io::Result<()> {
+    send_message_line(
+        stream,
+        "805705769",
+        "You don't have permission for this operation.",
+        &[],
+    )
+}
+
 /// Whether `user` may see `path` in listings (any permission level).
 fn has_list_access(st: &State, user: &str, path: &str) -> bool {
     !matches!(protection_for(st, user, path), Some("none"))
