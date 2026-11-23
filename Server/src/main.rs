@@ -1400,6 +1400,10 @@ fn handle_client<S: ClientIo + Send>(
                 | "client-Stats"
                 | "flush2"
                 | "release2"
+                // Internal replication endpoints authenticate with the
+                // configured shared secret inside their handler.
+                | "fc-dumpstate"
+                | "fc-loadstate"
         );
         if security >= 2 && !auth_ok && !exempt {
             if auth_failed || challenge_sent {
