@@ -1645,7 +1645,7 @@ fn handle_client<S: ClientIo + Send>(
                 )?;
             }
 
-            "user-depots" => send_depots(&mut stream, state)?,
+            "user-depots" => send_depots(&mut stream, state, &user)?,
 
             "user-depot" => {
                 let args = msg.args();
@@ -8590,7 +8590,11 @@ fn new_token() -> String {
     s
 }
 
-fn send_depots(stream: &mut impl Write, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+fn send_depots(
+    stream: &mut impl Write,
+    state: &Arc<Mutex<State>>,
+    user: &str,
+) -> std::io::Result<()> {
     let (_, date) = utc_now();
     let stored: Vec<DepotRecord> = { state.lock().unwrap().depots.values().cloned().collect() };
     let has_default = stored.iter().any(|d| d.name == "depot");
@@ -8605,6 +8609,11 @@ fn send_depots(stream: &mut impl Write, state: &Arc<Mutex<State>>) -> std::io::R
             stream_depth: String::new(),
         });
     }
+    // Depots excluded by protections disappear from the inventory.
+    records.retain(|d| {
+        let st = state.lock().unwrap();
+        has_list_access(&st, user, &format!("//{}/...", d.name))
+    });
     records.sort_by(|a, b| a.name.cmp(&b.name));
     for d in records {
         let update_date = if d.time > 0 { fmt_date(d.time) } else { date.clone() };
