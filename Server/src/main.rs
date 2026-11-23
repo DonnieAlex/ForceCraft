@@ -5867,6 +5867,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-verify" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 let arg = first_arg(&msg);
                 let depot = depot_path(&arg);
                 let readable = {
@@ -5904,6 +5907,9 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-dbstat" => {
+                if !require_super(&mut stream, state, &user)? {
+                    continue;
+                }
                 let args: Vec<String> = msg
                     .args()
                     .iter()
@@ -6105,6 +6111,9 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let action = last_nonflag_arg(&msg).unwrap_or_else(|| "show".to_string());
                 if action == "clear" {
+                    if !require_super(&mut stream, state, &user)? {
+                        continue;
+                    }
                     let current = conn_id;
                     monitors.lock().unwrap().retain(|m| m.id == current);
                     send_release(&mut stream)?;
@@ -6113,6 +6122,18 @@ fn handle_client<S: ClientIo + Send>(
                 if action != "show" {
                     send_message_line(&mut stream, "805379416", "Usage: monitor show|clear", &[])?;
                     send_release(&mut stream)?;
+                    continue;
+                }
+                // Arguments, environment, and lock detail are super-only.
+                let raw_args: Vec<String> = msg
+                    .args()
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect();
+                let verbose = raw_args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-a" | "-l" | "-e" | "-L"));
+                if verbose && !require_super(&mut stream, state, &user)? {
                     continue;
                 }
                 let list: Vec<MonProc> = { monitors.lock().unwrap().iter().map(|m| MonProc { id: m.id, user: m.user.clone(), client: m.client.clone(), host: m.host.clone(), func: m.func.clone(), args: m.args.clone(), start: m.start }).collect() };
@@ -6132,7 +6153,7 @@ fn handle_client<S: ClientIo + Send>(
                             ("client", ""),
                             ("elapsed", &elapsed),
                             ("function", func),
-                            ("args", &p.args),
+                            ("args", if verbose { p.args.as_str() } else { "" }),
                         ],
                     )?;
                 }
