@@ -2721,7 +2721,10 @@ fn duplicate_identity(frame: &Message) -> Option<String> {
 
 /// Client frames that may arrive while a command is in flight.
 fn is_control_frame(func: &str) -> bool {
-    matches!(func, "crypto" | "flush2" | "release2" | "client-Stats")
+    // `dm-*` frames are replies to prompts/spec requests within the command and
+    // are safe to relay. A new `user-*` command is never part of an in-flight
+    // request and would bypass policy; empty funcs are rejected as malformed.
+    !func.is_empty() && !func.starts_with("user-")
 }
 
 fn reject_command(client: &mut FrameStream, message: &str) -> Result<(), String> {
@@ -3412,7 +3415,8 @@ redirection = selective;
         assert!(is_control_frame("crypto"));
         assert!(is_control_frame("release2"));
         assert!(!is_control_frame("user-counter"));
-        assert!(!is_control_frame("dm-UpdateChangeSpec"));
+        assert!(is_control_frame("dm-UpdateChangeSpec"));
+        assert!(is_control_frame("dm-Login"));
         assert!(!is_control_frame(""));
     }
 
