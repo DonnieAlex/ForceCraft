@@ -132,6 +132,7 @@ dependencies = [
 name = "forcecraft-client"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "md5",
  "rpassword",
  "rustls",

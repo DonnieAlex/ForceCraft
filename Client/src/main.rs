@@ -20,6 +20,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    unsafe {
+        // Restore default SIGPIPE so `fcc ... | head` exits quietly instead of
+        // panicking on a broken stdout.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     match real_main() {
         Ok(code) => ExitCode::from(code),
         Err(e) => {

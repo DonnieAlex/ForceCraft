@@ -12,6 +12,7 @@ path = "src/main.rs"
 # Wire framing, TLS (rustls/ring, no native OpenSSL), fingerprint pinning, and
 # password prompting. Nothing here links to the server crate.
 [dependencies]
+libc = "0.2"
 md5 = "0.7"
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

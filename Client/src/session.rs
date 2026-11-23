@@ -251,7 +251,23 @@ impl<'a> Session<'a> {
             .to_string();
         let password = match &self.cfg.password {
             Some(p) => p.clone(),
-            None => rpassword::prompt_password(prompt).map_err(|e| format!("read password: {e}"))?,
+            None => match rpassword::prompt_password(prompt) {
+                Ok(p) => p,
+                Err(error) => {
+                    // No terminal (piped stdin): read one line like p4 does.
+                    use std::io::BufRead;
+                    let mut line = String::new();
+                    std::io::stdin()
+                        .lock()
+                        .read_line(&mut line)
+                        .map_err(|_| format!("read password: {error}"))?;
+                    let value = line.trim_end_matches(['\r', '\n']).to_string();
+                    if value.is_empty() {
+                        return Err(format!("read password: {error}"));
+                    }
+                    value
+                }
+            },
         };
 
         // The server may ask for a mangled password. Its `mangle` field is the
