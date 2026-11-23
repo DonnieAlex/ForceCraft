@@ -66,6 +66,48 @@ struct LogLine {
     error: bool,
 }
 
+#[derive(Default)]
+struct FileTree {
+    dirs: std::collections::BTreeMap<String, FileTree>,
+    files: Vec<(String, usize)>,
+}
+
+fn build_file_tree(files: &[String]) -> FileTree {
+    let mut root = FileTree::default();
+    for (index, line) in files.iter().enumerate() {
+        let path = line.split('#').next().unwrap_or(line);
+        let mut parts = path.trim_start_matches("//").split('/');
+        let _depot = parts.next();
+        let mut node = &mut root;
+        let components: Vec<&str> = parts.collect();
+        for component in &components[..components.len().saturating_sub(1)] {
+            node = node.dirs.entry((*component).to_string()).or_default();
+        }
+        if let Some(name) = components.last() {
+            node.files.push(((*name).to_string(), index));
+        }
+    }
+    root
+}
+
+fn file_tree_ui(
+    ui: &mut egui::Ui,
+    node: &FileTree,
+    selected: Option<usize>,
+    clicked: &mut Option<usize>,
+) {
+    for (name, child) in &node.dirs {
+        egui::CollapsingHeader::new(name)
+            .default_open(true)
+            .show(ui, |ui| file_tree_ui(ui, child, selected, clicked));
+    }
+    for (name, index) in &node.files {
+        if ui.selectable_label(selected == Some(*index), name).clicked() {
+            *clicked = Some(*index);
+        }
+    }
+}
+
 fn trust_server(cfg: &Config) -> Result<String, String> {
     if !cfg.addr.tls {
         return Err("the server is not using TLS".to_string());
@@ -368,17 +410,17 @@ impl eframe::App for App {
             .default_width(430.0)
             .show(ctx, |ui| {
                 ui.heading("Depot files");
+                let tree = build_file_tree(&self.files);
                 let list_height = (ui.available_height() - 190.0).max(120.0);
+                let mut clicked = None;
                 egui::ScrollArea::vertical()
                     .max_height(list_height)
                     .show(ui, |ui| {
-                        for (index, line) in self.files.iter().enumerate() {
-                            let selected = self.selected == Some(index);
-                            if ui.selectable_label(selected, line).clicked() {
-                                self.selected = Some(index);
-                            }
-                        }
+                        file_tree_ui(ui, &tree, self.selected, &mut clicked);
                     });
+                if clicked.is_some() {
+                    self.selected = clicked;
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.heading("Client spec");
