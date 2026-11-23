@@ -1071,9 +1071,15 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            options
+            let file = options
                 .open(path)
-                .map_err(|e| format!("open log {path}: {e}"))?
+                .map_err(|e| format!("open log {path}: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+            file
         }),
         None => None,
     };
@@ -1316,7 +1322,11 @@ fn handle_connection(
                 if state.config.debug_enabled() {
                     crate::safe_eprintln!(
                         "forcecraft-p4p: client -> upstream {}",
-                        if func.is_empty() { "(none)" } else { &func }
+                        if func.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            sanitize_field(&func)
+                        }
                     );
                 }
                 if let Some(monitor) = &relay.monitor {
@@ -1392,7 +1402,11 @@ fn handle_connection(
                 if state.config.debug_enabled() {
                     crate::safe_eprintln!(
                         "forcecraft-p4p: upstream -> client {}",
-                        if func.is_empty() { "(none)" } else { &func }
+                        if func.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            sanitize_field(&func)
+                        }
                     );
                 }
                 if let Some(monitor) = &relay.monitor {

@@ -356,6 +356,9 @@ WantedBy=multi-user.target
   Use a TCP listener.
 - Inbound TLS is TLS 1.2 only, matching the `p4` client compatibility target;
   TLS 1.3 clients are refused.
+- Memory bounds are per connection; a single frame can be as large as the
+  protocol cap (256 MiB) before any policy limit applies. Use an OS-level
+  connection/memory limit when exposing the proxy to untrusted clients.
 
 ## Reference confirmation
 
