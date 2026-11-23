@@ -414,3 +414,56 @@ docs/agent-status.md           # this file
 ```
 
 No commit was made.
+
+## 2026-11-23 — security, parity, and rotation pass (lead + rotating agents)
+
+Work in this pass is committed incrementally on `master`. Rebase future work on
+the latest commit; the sections above describe the earlier baseline.
+
+### Completed
+
+- **p4/fcc interchangeability.** The server records each connection's `prog`
+  and uses it in user-facing messages (`p4` vs `fcc`), with reference-identical
+  text per client. Verified with `p4 dirs ...` / `fcc dirs ...`.
+- **Environment aliases.** Every `P4*` variable has an interchangeable `FCC*`
+  spelling across client, proxy, and broker (FCC wins, P4 falls back), including
+  settings files, tickets, trust, and trigger/filter child environments.
+- **Authentication hardening.** Ticket validation fails closed (the old
+  trust-on-first-use path was an authentication bypass), tickets are random
+  128-bit values with 12-hour expiry, challenge responses are stored as
+  SHA-256, and passwords are stored salted/stretched (120k SHA-256) instead of
+  reusable material. Legacy password records upgrade on login.
+- **Password mangling.** `fcc` now sends exactly the official client's mangled
+  value (Ghidra-confirmed; `Client/MANGLE.md`). Both directions verified:
+  `fcc passwd` → `p4 login`, `p4 passwd` → `fcc login`.
+- **Protections.** Sequential table evaluation with cumulative levels,
+  exclusions that lower earlier grants and can be re-granted below, `=read` /
+  `=open` / `=write` right denials, list-vs-read visibility, IP/CIDR host
+  matching, and owner checks for label/branch specs and shelf deletion.
+- **Command access levels.** `dbstat`, `verify`, `monitor` arguments/clear,
+  `unsubmit`, and `typemap -i` are restricted per the command reference;
+  label/branch/job/stream spec edits require `open` somewhere; `populate`
+  requires `open`.
+- **Client output parity.** Empty-bracket message rendering, fstat separators,
+  `sizes` brackets, and filelog/describe `...` indentation now match `p4`.
+- **Client TLS.** Fingerprint pinning now still verifies the TLS
+  CertificateVerify signature (previously a pinned public certificate could be
+  replayed by an attacker without its private key).
+- **Parity harness.** `scripts/parity.sh` (42 cases, p4 vs fcc) plus
+  `--fcc-only` for CI; `.github/workflows/build.yaml` gained a `parity` job.
+
+### In flight / next
+
+- Proxy parity work (compression, cache policy, monitor/admin, `lbr.*`).
+- Broker parity work (triggers, service-user/checkauth/ticket-file).
+- Client stdout/stderr routing and spec trailing blank line (known divergences
+  reported by the parity harness).
+- Independent review of the mangling implementation.
+
+### Rotation protocol
+
+Every three completed features, retire the finished agents and start reviewers
+that (a) reproduce the finished work from its evidence, (b) check it against
+the official documentation and, where behavior is non-obvious, decompile the
+shipped binary with Ghidra/REA as confirmation only, and (c) leave fixes
+uncommitted for the lead to review and commit.

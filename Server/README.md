@@ -182,7 +182,8 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   evaluated in order, and exclusionary path mappings lower the level for
   earlier lines while a later line may re-grant. `=read`/`=open`/`=write`
   exclusions remove only that right. List access reveals names and metadata;
-  read access is required for file content.
+  read access is required for file content. Host fields accept IP addresses,
+  comma-separated lists, CIDR notation (IPv4 and IPv6), and `proxy-` prefixes.
 - Administrative commands (`protect`, `triggers`, `configure`, depot/stream/
   server/repo specs, groups, `admin`, keys/properties, archive/restore) require
   super access.
