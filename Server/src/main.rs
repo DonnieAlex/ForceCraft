@@ -1335,7 +1335,12 @@ fn handle_client<S: ClientIo + Send>(
             }
         }
 
-        CLIENT_HOST.with(|h| *h.borrow_mut() = host.clone());
+        CLIENT_HOST.with(|h| {
+            *h.borrow_mut() = peer
+                .map(|p| p.ip().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| host.clone())
+        });
         refresh_view_ctx(state, &client, &cwd);
 
         // Security levels 2+ require a successful ticket challenge.
@@ -9548,7 +9553,7 @@ fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> 
         let rule_host = parts[3];
         if !rule_host.is_empty() && rule_host != "*" {
             let host = CLIENT_HOST.with(|h| h.borrow().clone());
-            if rule_host != host {
+            if !host_matches(rule_host, &host) {
                 continue;
             }
         }
@@ -9620,6 +9625,10 @@ fn is_super_user(st: &State, user: &str) -> bool {
         if parts.len() < 5 {
             continue;
         }
+        if parts[4].starts_with('-') {
+            // An exclusion never grants administrative access.
+            continue;
+        }
         let perm = parts[0].trim_start_matches('-');
         if perm != "super" && perm != "admin" {
             continue;
@@ -9627,7 +9636,7 @@ fn is_super_user(st: &State, user: &str) -> bool {
         let rule_host = parts[3];
         if !rule_host.is_empty() && rule_host != "*" {
             let host = CLIENT_HOST.with(|h| h.borrow().clone());
-            if rule_host != host {
+            if !host_matches(rule_host, &host) {
                 continue;
             }
         }
@@ -9660,7 +9669,68 @@ fn require_super(
     Ok(ok)
 }
 
-/// Whether `user` may read `path`.
+/// Match a protections `Host` field: exact address, `*`, a comma-separated
+/// list, or CIDR notation (IPv4 and IPv6). A `proxy-` prefix is accepted for
+/// deployments behind an intermediary.
+fn host_matches(rule: &str, client: &str) -> bool {
+    if rule.is_empty() || rule == "*" {
+        return true;
+    }
+    let client_ip = client.parse::<std::net::IpAddr>().ok();
+    for entry in rule.split(',') {
+        let entry = entry.trim();
+        let entry = entry.strip_prefix("proxy-").unwrap_or(entry);
+        if entry == "*" || entry == client {
+            return true;
+        }
+        if let Some((addr, bits)) = entry.split_once('/') {
+            let (Ok(network), Ok(prefix), Some(client_ip)) = (
+                addr.parse::<std::net::IpAddr>(),
+                bits.parse::<u8>(),
+                client_ip,
+            ) else {
+                continue;
+            };
+            if ip_in_network(client_ip, network, prefix) {
+                return true;
+            }
+        } else if let Ok(addr) = entry.parse::<std::net::IpAddr>() {
+            if Some(addr) == client_ip {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ip_in_network(
+    client: std::net::IpAddr,
+    network: std::net::IpAddr,
+    prefix: u8,
+) -> bool {
+    match (client, network) {
+        (std::net::IpAddr::V4(c), std::net::IpAddr::V4(n)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix as u32)
+            };
+            (u32::from(c) & mask) == (u32::from(n) & mask)
+        }
+        (std::net::IpAddr::V6(c), std::net::IpAddr::V6(n)) if prefix <= 128 => {
+            let c = u128::from(c);
+            let n = u128::from(n);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix as u32)
+            };
+            (c & mask) == (n & mask)
+        }
+        _ => false,
+    }
+}
+
 /// Whether `user` holds at least `needed` access anywhere in the server.
 ///
 /// p4 grants non-file commands (spec edits, labels, branches) to users with
@@ -10191,6 +10261,36 @@ mod security_tests {
         assert!(has_open_access(&st, "bob", "//depot/public.txt"));
         assert!(!has_write_access(&st, "bob", "//depot/public.txt"));
         assert!(has_write_access(&st, "bob", "//depot/other.txt"));
+    }
+
+    #[test]
+    fn host_rules_match_ips_and_cidr() {
+        assert!(host_matches("*", "127.0.0.1"));
+        assert!(host_matches("127.0.0.1", "127.0.0.1"));
+        assert!(!host_matches("10.0.0.1", "127.0.0.1"));
+        assert!(host_matches("127.0.0.0/8", "127.0.0.1"));
+        assert!(!host_matches("10.0.0.0/8", "127.0.0.1"));
+        assert!(host_matches("10.0.0.1,127.0.0.1", "127.0.0.1"));
+        assert!(host_matches("proxy-127.0.0.1", "127.0.0.1"));
+        assert!(host_matches("::1", "::1"));
+        assert!(host_matches("::1/128", "::1"));
+        assert!(!host_matches("::1/128", "::2"));
+    }
+
+    #[test]
+    fn host_rule_gates_protections() {
+        let mut st = default_state();
+        st.protects = "read user bob 10.0.0.1 //...\n".to_string();
+        assert_eq!(protection_for(&st, "bob", "//depot/a.txt"), Some("none"));
+        CLIENT_HOST.with(|h| *h.borrow_mut() = "10.0.0.1".to_string());
+        assert_eq!(protection_for(&st, "bob", "//depot/a.txt"), Some("read"));
+        CLIENT_HOST.with(|h| h.borrow_mut().clear());
+    }
+
+    #[test]
+    fn exclusion_cannot_grant_super() {
+        let st = protected("super user bob * -//...\n");
+        assert!(!is_super_user(&st, "bob"));
     }
 
     #[test]
