@@ -165,10 +165,24 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 ### Security settings
 
 - The first connected user becomes the initial super user. Set
-  `FORCECRAFT_SUPERUSER=<name>` before first start to choose explicitly.
+  `FORCECRAFT_SUPERUSER=<name>` before first start to choose explicitly. On a
+  non-loopback bind the server warns when this is unset, when `security` is
+  `0`, or when TLS is disabled.
 - Bind with `FORCECRAFT_BIND` (default `0.0.0.0`); behind a proxy use
   `127.0.0.1`. Set `FORCECRAFT_ADVERTISE_ADDR=host:port` when the public
   address differs from the backend address.
+- Passwords are stored salted and stretched (SHA-256, 120k iterations) rather
+  than as reusable material; legacy records are upgraded on the next successful
+  login. Comparisons are constant-time.
+- Tickets are random 128-bit values, expire after 12 hours, and their challenge
+  responses are stored hashed. A ticket without a recorded response never
+  authenticates (fail closed); `p4 login -s` reports the real remaining time.
+- Protections follow the reference semantics: permission levels are cumulative
+  (`list` < `read` < `open` < `write` < `admin` < `super`), the table is
+  evaluated in order, and exclusionary path mappings lower the level for
+  earlier lines while a later line may re-grant. `=read`/`=open`/`=write`
+  exclusions remove only that right. List access reveals names and metadata;
+  read access is required for file content.
 - Administrative commands (`protect`, `triggers`, `configure`, depot/stream/
   server/repo specs, groups, `admin`, keys/properties, archive/restore) require
   super access.
