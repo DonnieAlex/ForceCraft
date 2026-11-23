@@ -377,6 +377,8 @@ fn command_func(cmd: &str) -> Option<&'static str> {
         "counter" => "user-counter",
         "counters" => "user-counters",
         "dbstat" => "user-dbstat",
+        "verify" => "user-verify",
+        "update" => "user-update",
         "monitor" => "user-monitor",
         "logger" => "user-logger",
         "journalcopy" => "user-journalcopy",
@@ -461,7 +463,7 @@ fn print_help(topic: Option<&str>) {
     println!("  server, repo, job, protect, triggers, typemap, configure");
     println!();
     println!("administration:");
-    println!("  admin, key, keys, property, counter, counters, dbstat, monitor");
+    println!("  admin, key, keys, property, counter, counters, dbstat, verify, monitor");
     println!();
     println!("environment: P4PORT|FCCPORT, P4USER|FCCUSER, P4CLIENT|FCCCLIENT,");
     println!("             P4PASSWD|FCCPASSWD, P4TICKETS|FCCTICKETS, P4CONFIG|FCCCONFIG,");
