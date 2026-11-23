@@ -174,14 +174,19 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 - Passwords are stored salted and stretched (SHA-256, 120k iterations) rather
   than as reusable material; legacy records are upgraded on the next successful
   login. Comparisons are constant-time.
-- Tickets are random 128-bit values, expire after 12 hours, and their challenge
-  responses are stored hashed. A ticket without a recorded response never
-  authenticates (fail closed); `p4 login -s` reports the real remaining time.
-  `fcc`'s derived response is also accepted, so a ticket issued by the official
-  client works with `fcc`. (The reverse is not possible without the official
-  client's undocumented response algorithm; tickets issued by `fcc` are for
-  `fcc`.) The challenge token is fixed for client compatibility, so use TLS
-  when ticket replay matters.
+- Tickets are random 128-bit values and expire after 12 hours. Every challenge
+  (both `p4 login` and each later connection that needs authentication) carries a
+  fresh 128-bit random token, and the response is validated by deriving it from
+  the stored ticket and that exact token. A response captured from an earlier
+  challenge therefore does not authenticate, even if the ticket is unchanged.
+  The derived official response is
+  `MD5(MD5(challenge || ticket) || daddr)` (uppercase hex; `daddr` is the
+  `daddr` field of the client's `crypto` request), with the first digest alone
+  accepted for older clients. `fcc`'s `MD5(ticket + ":" + challenge)` is also
+  accepted, so tickets issued by either client work with the other. The stored
+  `ticket_checks` map is retained only for on-disk state compatibility; it is
+  not consulted for authentication. Use TLS anyway: the ticket and challenge
+  still travel on the wire.
 - Authentication is enforced at `security` level 1 and above (level 0 trusts
   client-supplied user names). The first password for a user may be set without
   a ticket so a fresh server can bootstrap; set passwords **before** raising

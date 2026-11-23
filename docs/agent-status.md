@@ -478,3 +478,118 @@ that (a) reproduce the finished work from its evidence, (b) check it against
 the official documentation and, where behavior is non-obvious, decompile the
 shipped binary with Ghidra/REA as confirmation only, and (c) leave fixes
 uncommitted for the lead to review and commit.
+
+## 2026-11-23 — replay-resistant official ticket challenge
+
+Status: **implemented and verified** at `security=2` with both clients. Changes
+are uncommitted in the worktree.
+
+### Derived algorithm (official `p4` 2025.2, SHA-256
+`41b2d2f9fa41b2e2775471103270c59d0b098504d52abf3e3e0ce6171ecdc877`)
+
+For the `client-Crypto` challenge (`confirm=crypto`, `token=<challenge>`,
+`daddr=<address the client connected to>`, `serverAddress=<advertised server
+address>`, `user=<user>`), the client response is uppercase hex:
+
+```text
+first  = MD5( challenge || ticket )          # challenge bytes then ticket bytes
+bound  = MD5( first || daddr )               # only when negotiated API > 28
+response = bound, or first for older clients
+```
+
+The ticket is the 32-character lowercase hex ticket exactly as stored/sent; the
+challenge is the token string exactly as sent (ASCII). `daddr` is the `daddr`
+field the client includes in its `crypto` request (the address it connected
+to), not `serverAddress`; the two can differ behind a proxy.
+
+`fcc`'s historical `MD5(ticket + ":" + challenge)` is still accepted. It has no
+address-binding stage because `fcc` does not send `daddr` here.
+
+### Evidence
+
+The REA session was pinned to another target by a concurrent agent, so the
+derivation used `objdump`/`gdb` directly on the same binary.
+
+- RPC dispatch entry: rodata pointer table at file offset `0x7b0710`
+  (VA `0xbb0710`) pairs the string `client-Crypto` (VA `0xbe0518`) with handler
+  function VA `0x44ca20`.
+- Handler `0x44ca20` reads `confirm` (VA `0xbdfc18`), `token` (VA `0xbdeb70`),
+  `serverAddress` (VA `0xbdee98`) and `user` (VA `0xbdeaac`). The ticket for
+  `user` is fetched by `0x447cf0` (called at `0x44cc4c`).
+- MD5 context creation is `0x68ff90` (EVP MD5, name at VA `0xa693e6`);
+  `0x6901a0` → `EVP_DigestUpdate` (`0x7a2a60`); `0x6901e0` → finalise
+  (`0x7a2b90`) plus uppercase hex (`0x69cce0`).
+- First stage: challenge update call site VA `0x44cd9a`; ticket update call site
+  VA `0x44cdaa`.
+- Second stage: branch at VA `0x44cdc7` compares `this+0x10` (negotiated API
+  level; 61 with ForceCraft) against `0x1c`; the address-bound path at
+  `0x44d1e0` starts a new MD5, feeds the first digest (`0x44d1f8`) and `daddr`
+  (`0x44d20a`), and finalises (`0x44d21a`). The result is stored in `token`
+  (also `token2` for the alternate branch) at `0x44cdd8`.
+- Runtime `gdb` breakpoints on `EVP_DigestUpdate` during a real ForceCraft login
+  showed, in order: challenge, ticket, `MD5(challenge||ticket)` uppercase hex,
+  then `127.0.0.1:<port>`. Reproduced for direct and tapped (`daddr` differs
+  from `serverAddress`) connections.
+- Confirmed vectors (all uppercase hex):
+  - ticket `1a0265314eced9dc2195e6e0425878a8`,
+    challenge `forcecraft.fixed.ticket.challenge.v1`, daddr
+    `127.0.0.1:1989` →
+    `8CDF2A25F59DA5045946D5581F498306` (the originally captured sample; the
+    first digest alone is `F03FEAA42C2509EB0F52B2624205F93E`).
+  - Further verified vectors:
+    - challenge `aa49129cd0e5155c263e4306d23ef608`, ticket
+      `e6ef3a0c55f0e26247bf190674bbd922`, daddr `127.0.0.1:24002` →
+      `2DB5508FEAAE0FC9FFE3C6AD53ED3CC8`.
+    - challenge `6d6759372ec17d0689656ba6dbe2754c`, ticket
+      `6ff3a21fe5c5de1cd10a2632961a62df`, daddr `127.0.0.1:24006` →
+      `EBFA34CB14F341F6CC9554DBF0A49E5A`.
+    - challenge `5acba8f4e96b9cc3cb03f7f96d689fe2`, ticket
+      `4247bd6d8e59d7c43372b6e11cb43787`, daddr `127.0.0.1:24001` →
+      `51BE3818A6BFBD667617F3714E2C8C86`.
+- A fake-server oracle over the official client (no negotiated server API
+  level) produced the unbound `MD5(challenge || ticket)`, which is why the
+  address-binding stage was initially missed. Against ForceCraft's protocol
+  reply (API level 61) the client switched to the bound form; the gdb branch
+  check at `0x44cdc7` shows the `this+0x10 > 0x1c` condition.
+
+### Implementation
+
+- `Server/src/main.rs`
+  - `official_ticket_response(challenge, ticket, daddr)` and
+    `official_ticket_response_unbound(...)` derive both accepted official forms;
+    `fcc_ticket_response(...)` keeps the legacy form.
+  - `validate_ticket_response(state, user, response, challenge, daddr)` derives
+    and compares in constant time. No stored response is consulted; the
+    `ticket_checks` field remains in `State` only for on-disk compatibility.
+  - Both the login path (`dm-Login` then `crypto`) and the per-connection
+    security gate now send `random_hex(16)` challenges and remember exactly the
+    token that was sent for validation.
+  - Tickets remain random 128-bit values with the 12-hour expiry.
+- `Server/README.md` — documents the algorithm and the replay guarantee.
+- Unit tests: official bound/unbound and fcc vectors, cross-acceptance, replay
+  under a different challenge, address-mismatch rejection, and empty/expired
+  fail-closed behaviour.
+
+### Verification
+
+- `cargo test -p forcecraft --release`: 23 server security/unit tests pass
+  (38 total in the library target).
+- `cargo build -p forcecraft --release`: clean.
+- `security=2` end-to-end on a fresh root:
+  - official `p4 login` → `User alice logged in.`; `p4 opened`, `p4 files`
+    (challenged) succeed.
+  - `fcc -P ... login` from an empty ticket store → `User alice logged in.`;
+    `fcc opened`, `fcc files` succeed.
+  - a ticket issued by `fcc` was then used by official `p4` for challenged
+    commands, and vice versa, proving both derivations are accepted.
+  - raw-protocol replay of a response captured under an earlier challenge →
+    `Your session has expired, please login again.`
+  - tampered response → same rejection; a response derived for the fresh
+    challenge is accepted.
+  - `p4 info` and `fcc info` are clean (`user-info` is exempt from the gate, so
+    the challenged commands above are the meaningful checks).
+- Not verified: an official client with negotiated API level ≤ 28; that path is
+  accepted from the derived conditional (`this+0x10 > 0x1c`) but no such client
+  was run. The exact API threshold is inferred from the compare at
+  `0x44cdc7`.
+

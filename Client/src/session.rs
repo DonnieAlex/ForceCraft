@@ -639,8 +639,10 @@ impl<'a> Session<'a> {
     }
 }
 
-/// Deterministic response to the fixed ticket challenge. The server records
-/// this exact value at login and requires it on later connections.
+/// Response to the ticket challenge: `MD5(ticket + ":" + challenge)` in
+/// uppercase hex. The server derives the expected value from the ticket and the
+/// fresh per-connection challenge, so this is replay-resistant as long as the
+/// challenge is unique. The official client's algorithm is accepted too.
 pub fn ticket_response(ticket: &str, challenge: &str) -> String {
     md5_hex(format!("{ticket}:{challenge}").as_bytes())
 }

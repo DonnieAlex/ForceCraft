@@ -21,7 +21,6 @@ const SERVER_VERSION_DATE: &str = "2026/11/22";
 // A fixed challenge salt for password hashing. Keeping it constant means the
 // client's hashed password is deterministic, so we can store and compare it.
 const PASSWORD_MANGLE: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
-const TICKET_CHALLENGE: &str = "forcecraft.fixed.ticket.challenge.v1";
 
 /// A client connection that can be cleanly finished (plain TCP or TLS).
 trait ClientIo: Read + Write {
@@ -609,6 +608,9 @@ struct State {
     config: HashMap<String, String>,
     #[serde(default)]
     tickets: HashMap<String, String>,
+    // Retained only for on-disk state compatibility. Authentication derives the
+    // expected response from the ticket and the challenge sent on this
+    // connection; it no longer trusts a response recorded at login.
     #[serde(default)]
     ticket_checks: HashMap<String, String>,
     #[serde(default)]
@@ -778,58 +780,91 @@ fn decode_hex(text: &str) -> Result<Vec<u8>, ()> {
 
 const TICKET_LIFETIME_SECS: i64 = 12 * 60 * 60;
 
-fn sha256_hex(data: &[u8]) -> String {
-    hex_bytes(&Sha256::digest(data))
+/// Official `p4` challenge response.
+///
+/// Derived from the shipped 2025.2 client (`p4` SHA-256
+/// `41b2d2f9fa41b2e2775471103270c59d0b098504d52abf3e3e0ce6171ecdc877`):
+/// the `client-Crypto` handler (VA 0x44ca20) hashes the challenge (`token`)
+/// followed by the ticket (updates at VA 0x44cd9a / 0x44cdaa), then, when the
+/// negotiated API level exceeds 28 and the client knows its address
+/// (VA 0x44cdc7), hashes that first digest followed by `daddr` (VA 0x44d1e0).
+/// The result is uppercase hex (VA 0x44cdd8). Confirmed with gdb runtime
+/// breakpoints and a fake-server oracle.
+fn official_ticket_response(challenge: &str, ticket: &str, daddr: &str) -> String {
+    let mut data = String::with_capacity(challenge.len() + ticket.len());
+    data.push_str(challenge);
+    data.push_str(ticket);
+    let first = md5_hex(data.as_bytes());
+    if daddr.is_empty() {
+        // Older clients (API level <= 28) stop after the first digest.
+        return first;
+    }
+    let mut bound = String::with_capacity(first.len() + daddr.len());
+    bound.push_str(&first);
+    bound.push_str(daddr);
+    md5_hex(bound.as_bytes())
 }
 
-/// Validate a client's challenge response against the ticket established at
-/// login. Fail closed: a ticket with no recorded challenge response never
-/// authenticates, so a forged first response cannot claim an existing session.
+/// The first-stage digest, used to accept clients that skip the address step.
+fn official_ticket_response_unbound(challenge: &str, ticket: &str) -> String {
+    let mut data = String::with_capacity(challenge.len() + ticket.len());
+    data.push_str(challenge);
+    data.push_str(ticket);
+    md5_hex(data.as_bytes())
+}
+
+/// `fcc`'s historical response, kept for compatibility: `MD5(ticket:challenge)`.
+fn fcc_ticket_response(challenge: &str, ticket: &str) -> String {
+    md5_hex(format!("{ticket}:{challenge}").as_bytes())
+}
+
+/// Validate a client's challenge response by derivation from the ticket and the
+/// challenge token that was actually sent on this connection. Fail closed: no
+/// ticket, an expired ticket, an empty challenge, or an empty response never
+/// authenticates. A response captured under another challenge cannot match.
 fn validate_ticket_response(
     state: &Arc<Mutex<State>>,
     user: &str,
-    token: &str,
+    response: &str,
+    challenge: &str,
+    daddr: &str,
 ) -> bool {
-    if token.is_empty() {
+    if response.is_empty() || challenge.is_empty() {
         return false;
     }
     let now = unix_now();
-    let mut st = state.lock().unwrap();
-    if !st.tickets.contains_key(user) {
-        return false;
-    }
-    let expired = match st.ticket_expiry.get(user) {
-        Some(&expiry) => expiry <= now,
-        None => true,
+    let ticket = {
+        let mut st = state.lock().unwrap();
+        if !st.tickets.contains_key(user) {
+            return false;
+        }
+        let expired = match st.ticket_expiry.get(user) {
+            Some(&expiry) => expiry <= now,
+            None => true,
+        };
+        if expired {
+            st.tickets.remove(user);
+            st.ticket_checks.remove(user);
+            st.ticket_expiry.remove(user);
+            return false;
+        }
+        st.tickets.get(user).cloned()
     };
-    if expired {
-        st.tickets.remove(user);
-        st.ticket_checks.remove(user);
-        st.ticket_expiry.remove(user);
+    let Some(ticket) = ticket else {
         return false;
+    };
+    let bound = official_ticket_response(challenge, &ticket, daddr);
+    if constant_time_eq(bound.as_bytes(), response.as_bytes()) {
+        return true;
     }
-    let incoming = sha256_hex(token.as_bytes());
-    let ticket = st.tickets.get(user).cloned();
-    let stored = st.ticket_checks.get(user).cloned();
-    match stored {
-        Some(expected) if constant_time_eq(expected.as_bytes(), incoming.as_bytes()) => true,
-        // Upgrade a response recorded before hashing was introduced.
-        Some(expected) if constant_time_eq(expected.as_bytes(), token.as_bytes()) => {
-            st.ticket_checks.insert(user.to_string(), incoming);
-            true
-        }
-        _ => {
-            // `fcc` derives its response as md5(ticket:challenge). Accept it so
-            // a ticket issued by the official client also works with fcc.
-            if let Some(ticket) = ticket {
-                let computed =
-                    md5_hex(format!("{ticket}:{TICKET_CHALLENGE}").as_bytes());
-                constant_time_eq(computed.as_bytes(), token.as_bytes())
-            } else {
-                false
-            }
-        }
+    // Accept clients that stop after the first digest (older API levels), and
+    // `fcc`, which derives its response as md5(ticket:challenge).
+    let unbound = official_ticket_response_unbound(challenge, &ticket);
+    if constant_time_eq(unbound.as_bytes(), response.as_bytes()) {
+        return true;
     }
+    let legacy = fcc_ticket_response(challenge, &ticket);
+    constant_time_eq(legacy.as_bytes(), response.as_bytes())
 }
 
 /// Public address advertised to clients (for reverse-proxy deployments).
@@ -1226,6 +1261,10 @@ fn handle_client<S: ClientIo + Send>(
     let mut auth_user: Option<String> = None;
     let mut auth_failed = false;
     let mut challenge_sent = false;
+    // Challenge sent on this connection, and the one sent after a successful
+    // password login. Responses are validated against exactly these values.
+    let mut conn_challenge: Option<String> = None;
+    let mut login_challenge: Option<String> = None;
     let mut login_crypto_pending = false;
     let mut deferred: Vec<Message> = Vec::new();
     let mut reconcile_mode = false;
@@ -1448,7 +1487,10 @@ fn handle_client<S: ClientIo + Send>(
             deferred.push(msg);
             challenge_sent = true;
             let server_addr = advertised_addr(&local);
-            let token = TICKET_CHALLENGE.to_string();
+            // Fresh per-connection challenge: a response captured from an
+            // earlier connection cannot be replayed here.
+            let token = random_hex(16);
+            conn_challenge = Some(token.clone());
             let mut ck = Message::new();
             ck.put("serverAddress", server_addr.as_str())
                 .put("token", token.as_str())
@@ -1467,8 +1509,10 @@ fn handle_client<S: ClientIo + Send>(
                 };
                 match m.func().unwrap_or("") {
                     "crypto" => {
-                        let token = m.get_str("token").unwrap_or_default();
-                        if validate_ticket_response(state, &user, token) {
+                        let response = m.get_str("token").unwrap_or_default();
+                        let daddr = m.get_str("daddr").unwrap_or_default();
+                        let challenge = conn_challenge.take().unwrap_or_default();
+                        if validate_ticket_response(state, &user, response, &challenge, daddr) {
                             auth_ok = true;
                             auth_user = Some(user.clone());
                         } else {
@@ -7177,6 +7221,8 @@ fn handle_client<S: ClientIo + Send>(
                             .unwrap_or_else(|| "127.0.0.1:1666".to_string());
                         let ticket = random_hex(16);
                         let expires = unix_now() + TICKET_LIFETIME_SECS;
+                        // Fresh challenge for the post-login proof of possession.
+                        let challenge = random_hex(16);
                         {
                             let mut st = state.lock().unwrap();
                             if needs_upgrade {
@@ -7195,7 +7241,7 @@ fn handle_client<S: ClientIo + Send>(
                         send(&mut stream, &sp)?;
                         let mut ck = Message::new();
                         ck.put("serverAddress", server_addr.as_str())
-                            .put("token", TICKET_CHALLENGE)
+                            .put("token", challenge.as_str())
                             .put("confirm", "crypto")
                             .put("user", user.as_str())
                             .put("func", "client-Crypto");
@@ -7204,6 +7250,7 @@ fn handle_client<S: ClientIo + Send>(
                         let mut fl = Message::new();
                         fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                         send(&mut stream, &fl)?;
+                        login_challenge = Some(challenge);
                         login_crypto_pending = true;
                         continue;
                     }
@@ -7215,29 +7262,32 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "crypto" => {
-                // Challenge response on a security-enabled server.
+                // Challenge response on a security-enabled server, or the
+                // post-login proof of possession for the ticket just issued.
                 let token = msg.get_str("token").unwrap_or_default().to_string();
+                let daddr = msg.get_str("daddr").unwrap_or_default().to_string();
                 if login_crypto_pending {
                     login_crypto_pending = false;
-                    if token.is_empty() {
+                    let challenge = login_challenge.take().unwrap_or_default();
+                    if token.is_empty()
+                        || !validate_ticket_response(state, &user, &token, &challenge, &daddr)
+                    {
                         send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
                         send_release(&mut stream)?;
                     } else {
-                        state
-                            .lock()
-                            .unwrap()
-                            .ticket_checks
-                            .insert(user.clone(), sha256_hex(token.as_bytes()));
                         auth_ok = true;
                         auth_user = Some(user.clone());
                         send_message_line(&mut stream, "285220165", "User %user% logged in.", &[("user", &user)])?;
                         send_release(&mut stream)?;
                     }
-                } else if validate_ticket_response(state, &user, &token) {
-                    auth_ok = true;
-                    auth_user = Some(user.clone());
                 } else {
-                    auth_failed = true;
+                    let challenge = conn_challenge.take().unwrap_or_default();
+                    if validate_ticket_response(state, &user, &token, &challenge, &daddr) {
+                        auth_ok = true;
+                        auth_user = Some(user.clone());
+                    } else {
+                        auth_failed = true;
+                    }
                 }
             }
 
@@ -10580,15 +10630,95 @@ mod security_tests {
     }
 
     #[test]
-    fn fcc_style_ticket_response_is_accepted_for_p4_issued_tickets() {
+    fn official_ticket_response_matches_derived_vectors() {
+        // Captured from the shipped p4 2025.2 client at API level 61: the
+        // response binds the first digest to the client's daddr.
+        assert_eq!(
+            official_ticket_response(
+                "aa49129cd0e5155c263e4306d23ef608",
+                "e6ef3a0c55f0e26247bf190674bbd922",
+                "127.0.0.1:24002"
+            ),
+            "2DB5508FEAAE0FC9FFE3C6AD53ED3CC8"
+        );
+        assert_eq!(
+            official_ticket_response(
+                "6d6759372ec17d0689656ba6dbe2754c",
+                "6ff3a21fe5c5de1cd10a2632961a62df",
+                "127.0.0.1:24006"
+            ),
+            "EBFA34CB14F341F6CC9554DBF0A49E5A"
+        );
+        // API <= 28 (no address binding) still produces the first digest.
+        assert_eq!(
+            official_ticket_response_unbound(
+                "TRACE-CHALLENGE-1234",
+                "1a0265314eced9dc2195e6e0425878a8"
+            ),
+            "EDBDA0A086ACD0BBA2EB03FBDDA4D4EA"
+        );
+        // The original captured sample from the task: serverAddress was
+        // 127.0.0.1:1988 but the client's daddr was 127.0.0.1:1989, and the
+        // response binds to that daddr.
+        assert_eq!(
+            official_ticket_response(
+                "forcecraft.fixed.ticket.challenge.v1",
+                "1a0265314eced9dc2195e6e0425878a8",
+                "127.0.0.1:1989"
+            ),
+            "8CDF2A25F59DA5045946D5581F498306"
+        );
+    }
+
+    #[test]
+    fn both_ticket_algorithms_are_accepted() {
         let mut st = default_state();
         st.tickets.insert("bob".to_string(), "ABC123".to_string());
         st.ticket_expiry
             .insert("bob".to_string(), unix_now() + 60);
         let state = Arc::new(Mutex::new(st));
-        let good = md5_hex(format!("ABC123:{TICKET_CHALLENGE}").as_bytes());
-        assert!(validate_ticket_response(&state, "bob", &good));
-        assert!(!validate_ticket_response(&state, "bob", "00112233"));
+        let challenge = "0123456789abcdef0123456789abcdef";
+        let daddr = "127.0.0.1:1666";
+        let official = official_ticket_response(challenge, "ABC123", daddr);
+        let unbound = official_ticket_response_unbound(challenge, "ABC123");
+        let legacy = fcc_ticket_response(challenge, "ABC123");
+        assert_ne!(official, unbound);
+        assert_ne!(official, legacy);
+        assert!(validate_ticket_response(&state, "bob", &official, challenge, daddr));
+        // Older clients and fcc (no daddr) are still accepted.
+        assert!(validate_ticket_response(&state, "bob", &unbound, challenge, daddr));
+        assert!(validate_ticket_response(&state, "bob", &legacy, challenge, ""));
+        assert!(!validate_ticket_response(&state, "bob", "00112233", challenge, daddr));
+    }
+
+    #[test]
+    fn response_captured_under_another_challenge_is_rejected() {
+        let mut st = default_state();
+        st.tickets.insert("bob".to_string(), "ABC123".to_string());
+        st.ticket_expiry
+            .insert("bob".to_string(), unix_now() + 60);
+        let state = Arc::new(Mutex::new(st));
+        let daddr = "127.0.0.1:1666";
+        let captured = official_ticket_response("challenge-one", "ABC123", daddr);
+        assert!(validate_ticket_response(&state, "bob", &captured, "challenge-one", daddr));
+        // Replaying the captured answer against a fresh challenge must fail,
+        // even when the client address is the same.
+        assert!(!validate_ticket_response(&state, "bob", &captured, "challenge-two", daddr));
+        // Same for fcc's derivation.
+        let captured_fcc = fcc_ticket_response("challenge-one", "ABC123");
+        assert!(validate_ticket_response(&state, "bob", &captured_fcc, "challenge-one", ""));
+        assert!(!validate_ticket_response(&state, "bob", &captured_fcc, "challenge-two", ""));
+        // A response bound to another address does not validate.
+        assert!(!validate_ticket_response(
+            &state,
+            "bob",
+            &captured,
+            "challenge-one",
+            "127.0.0.1:1667"
+        ));
+        // Empty challenge or response never authenticates.
+        assert!(!validate_ticket_response(&state, "bob", &captured, "", daddr));
+        assert!(!validate_ticket_response(&state, "bob", "", "challenge-one", daddr));
     }
 
     #[test]
@@ -10597,8 +10727,11 @@ mod security_tests {
         st.tickets.insert("bob".to_string(), "ABC123".to_string());
         st.ticket_expiry.insert("bob".to_string(), 1);
         let state = Arc::new(Mutex::new(st));
-        assert!(!validate_ticket_response(&state, "bob", "anything"));
-        assert!(!validate_ticket_response(&state, "alice", "anything"));
+        let challenge = "0123456789abcdef0123456789abcdef";
+        let daddr = "127.0.0.1:1666";
+        let response = official_ticket_response(challenge, "ABC123", daddr);
+        assert!(!validate_ticket_response(&state, "bob", &response, challenge, daddr));
+        assert!(!validate_ticket_response(&state, "alice", &response, challenge, daddr));
     }
 
     #[test]
