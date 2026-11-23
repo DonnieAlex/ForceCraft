@@ -1312,6 +1312,15 @@ pub fn daemonized() -> bool {
     std::env::var("FORCECRAFT_DAEMONIZED").is_ok()
 }
 
+/// Make stdin non-blocking for inetd mode so the relay can poll it alongside
+/// the upstream socket instead of blocking before it reads the response.
+pub fn set_stdin_nonblocking() {
+    #[cfg(unix)]
+    unsafe {
+        libc::fcntl(0, libc::F_SETFL, libc::O_NONBLOCK);
+    }
+}
+
 /// Restore the default SIGPIPE disposition so query output piped to `head`
 /// exits quietly instead of panicking on a broken stdout.
 pub fn reset_sigpipe() {

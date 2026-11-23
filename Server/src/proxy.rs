@@ -1133,6 +1133,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     }
 
     if config.inetd {
+        crate::relay::set_stdin_nonblocking();
         let client = Connection::Stdio {
             input: io::stdin(),
             output: io::stdout(),
