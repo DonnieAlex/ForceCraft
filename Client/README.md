@@ -210,13 +210,13 @@ Server-supplied paths are checked before writing: relative paths and paths with
 
 ## Limits and caveats
 
-- **Password encoding.** `fcc` sends the password exactly as typed; the
-  official `p4` client sends a mangled form. Passwords are therefore portable
-  between `fcc` clients but not interchangeable with passwords set by the
-  official client on the same account. Use one client to manage passwords until
-  the mangling algorithm is implemented. This is the remaining known functional
-  gap; see [`docs/agent-status.md`](../docs/agent-status.md) for the current
-  reverse-engineering notes.
+- **Password encoding.** `fcc` mangles passwords the same way as the official
+  `p4` client, using the `mangle` seed the server sends in its password prompt,
+  so passwords set with `fcc passwd` work with `p4 login` and vice versa. The
+  derived algorithm and its verification are documented in
+  [`MANGLE.md`](MANGLE.md). One prompt variant remains unimplemented: if a
+  server asks for a `digest`-style prompt instead of `mangle`, `fcc` falls back
+  to sending the password as typed. No server exercised here uses it.
 - **Diff direction.** `fcc diff` compares the depot revision (old) with the
   workspace file (new), matching the server's `--- depot` / `+++ workspace`
   header. A large file falls back to a linear diff rather than allocating an

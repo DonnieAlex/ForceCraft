@@ -5,6 +5,7 @@
 //! workspace and administration commands implemented by the ForceCraft server.
 
 mod config;
+mod mangle;
 mod net;
 mod protocol;
 mod session;
@@ -131,6 +132,9 @@ fn real_main() -> Result<u8, String> {
         if !spec.ends_with('\n') {
             println!();
         }
+        // p4 terminates every printed specification form with a blank line.
+        // This applies to spec output only, never to file content.
+        println!();
     }
     Ok(if outcome.error { 1 } else { 0 })
 }

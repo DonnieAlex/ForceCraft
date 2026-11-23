@@ -200,14 +200,25 @@ impl<'a> Session<'a> {
         if fmt.is_empty() {
             return;
         }
+        // p4 classifies server records by their message id: warnings (5...) and
+        // errors (8...) go to stderr, informational records (2..., 3..., 4...)
+        // go to stdout. The exit status still follows the error flag only.
+        let warning_or_error = code.starts_with('5') || code.starts_with('8');
         if code.starts_with('8') {
             self.error = true;
         }
         // p4 indents history/file continuation records with "... ".
-        if matches!(code, "402725097" | "318839001") {
-            print!("... ");
+        let prefix = if matches!(code, "402725097" | "318839001") {
+            "... "
+        } else {
+            ""
+        };
+        let line = format!("{prefix}{}", render(fmt, msg));
+        if warning_or_error {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
         }
-        println!("{}", render(fmt, msg));
     }
 
     fn show_fstat(&self, msg: &Message) {
@@ -234,9 +245,27 @@ impl<'a> Session<'a> {
             Some(p) => p.clone(),
             None => rpassword::prompt_password(prompt).map_err(|e| format!("read password: {e}"))?,
         };
+
+        // The server may ask for a mangled password. Its `mangle` field is the
+        // seed, and `user` names the account whose key is used (a superuser
+        // setting someone else's password gets that other user here).
+        let data = match msg.get_str("mangle") {
+            Some(seed) => {
+                let user = msg.get_str("user").unwrap_or(&self.cfg.user);
+                let bytes = password.as_bytes();
+                let bytes = if msg.get(b"truncate").is_some() && bytes.len() > 16 {
+                    &bytes[..16]
+                } else {
+                    bytes
+                };
+                crate::mangle::mangle_bytes(bytes, user, seed)
+            }
+            None => password.clone(),
+        };
+
         let mut reply = Message::new();
         reply
-            .put("data", password.as_str())
+            .put("data", data.as_str())
             .put("user", self.cfg.user.as_str())
             .put("client", self.cfg.client.as_str())
             .put("cwd", self.cfg.cwd.as_str())
