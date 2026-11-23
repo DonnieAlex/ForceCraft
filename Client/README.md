@@ -193,9 +193,10 @@ fcc login -s                       # ticket status
 fcc logout
 ```
 
-At `security=2` and above every command is challenged for a valid ticket. The
-client answers the challenge from the stored ticket; a missing or forged
-ticket produces `Your session has expired, please login again.`
+At `security=1` and above commands require authentication; from `security=2`
+on, every command is challenged for a valid ticket. The client answers the
+challenge from the stored ticket; a missing or forged ticket produces
+`Your session has expired, please login again.`
 
 ## File transfer
 
@@ -220,7 +221,9 @@ Server-supplied paths are checked before writing: relative paths and paths with
 - **Diff direction.** `fcc diff` compares the depot revision (old) with the
   workspace file (new), matching the server's `--- depot` / `+++ workspace`
   header. A large file falls back to a linear diff rather than allocating an
-  unbounded LCS table.
+  unbounded LCS table. Non-text files are still compared as text, so bytes
+  that are not valid UTF-8 appear as replacement characters; `p4 diff` skips
+  them unless `-t` is given.
 - **Reconcile scan.** Hidden files and symbolic links are skipped; there is no
   `.p4ignore` pattern support yet, so build artifacts under visible directories
   are reported as untracked.
