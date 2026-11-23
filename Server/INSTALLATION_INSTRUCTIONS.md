@@ -311,7 +311,9 @@ p4 -p ssl:p4.example.com:1666 -u alice passwd
 ```
 
 > Set every user's password **before** increasing `security` above 0.
-> Otherwise a user without a password cannot log in and cannot set one.
+> ForceCraft allows a user without a password to set their initial password
+> even when `security` is raised (so a locked-down server can bootstrap), but
+> until then anyone can claim that unset account, including the super user.
 
 Verify:
 
@@ -389,7 +391,10 @@ once every user has a password and protections are in place:
 p4 -p ssl:p4.example.com:1666 -u admin configure set security=2
 ```
 
-`security=2..4` make ForceCraft challenge every command for a valid ticket.
+`security=1` requires authentication for commands; `security=2` and above
+challenge every command for a valid ticket. Only `super` may change
+protections, triggers, configuration, or server specs; `admin` covers metadata
+administration but is not `super`.
 Confirm the super user still works:
 
 ```sh
