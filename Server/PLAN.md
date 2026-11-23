@@ -172,6 +172,18 @@ be validated independently of ForceCraft.
 
 **7.0 — Relay foundation**
 
+> **Status (2026-11-23):** the core proxy is implemented in `Server/src/proxy.rs`,
+> `cache.rs`, and `relay.rs`, documented in [SERVER_PROXY.md](SERVER_PROXY.md),
+> and verified against official `p4d` 2025.2. Implemented: relay, flags and
+> `P4*`/`FCC*` environment, raw-DEFLATE client compression, opt-in upstream
+> recompression, digest cache with size eviction and server-size validation,
+> single-flight faults, `lbr.proxy.case`, purge, cache-on-submit for raw
+> representations, monitor queries, TLS, `-Gc`/`-Gf`, and serverID
+> display/set. Remaining: upstream compression is opt-in until the server
+> speaks `compress1`; cache-on-submit cannot synthesize `p4d`'s framed
+> representation; monitor snapshots are not an official `pdb.monitor`
+> database.
+
 - [ ] Accept `p4` client connections on `-p` / `$P4PORT` and connect upstream to `-t` / `$P4TARGET` (default `perforce:1666`)
 - [ ] Opaque frame relay for handshake, commands, progress, file content, and `release`; preserve message boundaries and ordering
 - [ ] Correct half-close/error propagation: client abort, upstream close, `Connect to server failed; check $P4PORT.`
