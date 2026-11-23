@@ -1396,7 +1396,16 @@ fn handle_client<S: ClientIo + Send>(
         // Register the user and client the first time they speak.
         if !user.is_empty() {
             let mut st = state.lock().unwrap();
-            st.users.entry(user.clone()).or_insert_with(|| format!("{}@{}", user, client));
+            let env_super_name = std::env::var("FORCECRAFT_SUPERUSER").ok();
+            let security_now = configured_security(&st);
+            let known_user = st.users.contains_key(&user)
+                || st.user_specs.contains_key(&user)
+                || env_super_name.as_deref() == Some(user.as_str());
+            if security_now == 0 || known_user {
+                st.users
+                    .entry(user.clone())
+                    .or_insert_with(|| format!("{}@{}", user, client));
+            }
             if !st.protects_seeded {
                 let env_super = std::env::var("FORCECRAFT_SUPERUSER")
                     .ok()
