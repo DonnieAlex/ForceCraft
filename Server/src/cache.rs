@@ -91,13 +91,34 @@ pub struct GateGuard<'a> {
 impl Gate {
     /// Wait until no other transfer owns `digest`, then take ownership.
     pub fn acquire(&self, digest: &str) -> GateGuard<'_> {
+        self.acquire_timeout(digest, Duration::from_secs(86_400))
+            .expect("unbounded gate wait cannot time out")
+    }
+
+    /// Wait up to `timeout` for ownership. Returns `None` when another transfer
+    /// still owns the digest; the caller then fetches without coordination
+    /// rather than blocking the connection (and the gate) forever.
+    pub fn acquire_timeout(
+        &self,
+        digest: &str,
+        timeout: Duration,
+    ) -> Option<GateGuard<'_>> {
         let digest = digest.to_ascii_lowercase();
+        let deadline = std::time::Instant::now() + timeout;
         let mut in_flight = self.in_flight.lock().unwrap();
         while in_flight.contains(&digest) {
-            in_flight = self.ready.wait(in_flight).unwrap();
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, _) = self
+                .ready
+                .wait_timeout(in_flight, remaining)
+                .unwrap();
+            in_flight = guard;
         }
         in_flight.insert(digest.clone());
-        GateGuard { gate: self, digest }
+        Some(GateGuard { gate: self, digest })
     }
 }
 
@@ -219,6 +240,20 @@ impl Cache {
         self.gate.acquire(digest)
     }
 
+    pub fn acquire_timeout(
+        &self,
+        digest: &str,
+        timeout: Duration,
+    ) -> Option<GateGuard<'_>> {
+        self.gate.acquire_timeout(digest, timeout)
+    }
+
+    /// Size of a cached object without reading its contents.
+    pub fn object_size(&self, digest: &str) -> Option<u64> {
+        let path = self.object_path(digest)?;
+        fs::metadata(path).ok().map(|meta| meta.len())
+    }
+
     pub fn get(&self, digest: &str) -> io::Result<Option<Vec<u8>>> {
         let Some(path) = self.object_path(digest) else {
             return Ok(None);
@@ -241,6 +276,7 @@ impl Cache {
             return Ok(false);
         };
         fs::create_dir_all(parent)?;
+        let previous = fs::metadata(&path).ok().map(|meta| meta.len());
         let tmp = parent.join(format!(
             ".{}.{}.{}.tmp",
             digest_for_name(digest),
@@ -276,7 +312,18 @@ impl Cache {
             .bytes_stored
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         self.stats.files_stored.fetch_add(1, Ordering::Relaxed);
-        self.note_stored(data.len() as u64);
+        if let Some(previous) = previous {
+            // Replacing an object must not double-count its bytes or files.
+            let on_disk = self.stats.bytes_on_disk.load(Ordering::Relaxed);
+            self.stats
+                .bytes_on_disk
+                .store(on_disk.saturating_sub(previous), Ordering::Relaxed);
+        } else {
+            self.stats.files_on_disk.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stats
+            .bytes_on_disk
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         if let Err(error) = self.evict(Some(&path)) {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             let _ = error;
@@ -451,14 +498,6 @@ impl Cache {
         Ok(())
     }
 
-    /// Keep the on-disk counters in sync after a store.
-    fn note_stored(&self, bytes: u64) {
-        self.stats
-            .bytes_on_disk
-            .fetch_add(bytes, Ordering::Relaxed);
-        self.stats.files_on_disk.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Keep the on-disk counters in sync after a removal.
     fn note_removed(&self, bytes: u64) {
         let on_disk = self.stats.bytes_on_disk.load(Ordering::Relaxed);
@@ -549,6 +588,33 @@ mod tests {
         assert_eq!(cache.get(digest).unwrap().unwrap(), b"hello");
         assert_eq!(cache.stats().snapshot().bytes_on_disk, 5);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replacing_an_object_keeps_accounting_stable() {
+        let root = temp_root("replace");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let digest = "abcdefabcdefabcdefabcdefabcdef12";
+        assert!(cache.put(digest, b"hello").unwrap());
+        assert!(cache.put(digest, b"hello world").unwrap());
+        let snapshot = cache.stats().snapshot();
+        assert_eq!(snapshot.files_on_disk, 1);
+        assert_eq!(snapshot.bytes_on_disk, 11);
+        assert_eq!(cache.get(digest).unwrap().unwrap(), b"hello world");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn gate_wait_times_out_instead_of_wedging() {
+        let gate = Gate::default();
+        let held = gate.acquire("abc");
+        assert!(gate
+            .acquire_timeout("abc", Duration::from_millis(30))
+            .is_none());
+        drop(held);
+        assert!(gate
+            .acquire_timeout("abc", Duration::from_millis(30))
+            .is_some());
     }
 
     #[test]

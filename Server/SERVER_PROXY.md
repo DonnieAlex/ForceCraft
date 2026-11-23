@@ -130,7 +130,10 @@ wins when both are set.
 - **Validation:** before serving, the stored length is compared with the
   `serverSize` advertised by the server. A mismatch is treated as a corrupt or
   representation-mismatched entry: it is deleted and the file is fetched again.
-  Partial writes never reach the object path.
+  Partial writes never reach the object path. Cache-on-submit additionally
+  verifies `MD5(body) == digest` before storing, so a client cannot substitute
+  content under another revision's digest. Hits trust the upstream metadata and
+  stored size; they do not re-hash the object.
 - **Miss:** the proxy forwards the body while assembling it, and stores it when
   `client-CloseFile` arrives. Interrupted transfers are never committed.
 - **Size policy:** files below `-e`/`P4PFSIZE` are not stored. The optional
@@ -157,17 +160,26 @@ wins when both are set.
   entries may no longer resolve. The official documentation also requires
   clearing the cache after changing `lbr.proxy.case`.
 - **Cache-on-submit:** the relay recognizes a submitted file body
-  (`lbr-WriteFile` on handle `submit`) and stores the raw content under the
-  digest the client reports. It is served only when the server later advertises
-  a transfer representation of exactly that size. That is safe for upstreams
-  that transfer the raw file; the reference server's binary representation is
-  normally gzip-compressed and includes framing, so the size check rejects the
-  raw entry rather than risking a corrupt client download. Synthesizing that
-  vendor representation is intentionally not attempted.
+  (`lbr-WriteFile` on handle `submit`) and stores the raw content only after the
+  body matches the digest the client reports. It is served only when the server
+  later advertises a transfer representation of exactly that size. That is safe
+  for upstreams that transfer the raw file; the reference server's binary
+  representation is normally gzip-compressed and includes framing, so the size
+  check rejects the raw entry rather than risking a corrupt client download.
+  Synthesizing that vendor representation is intentionally not attempted.
 
 Cache statistics (`hits`, `misses`, `stored`, `served`, `errors`, on-disk
-bytes/files, evictions) are logged at debug level and are visible through the
+bytes/files, evictions) are logged at debug level; they are not part of the
 monitor snapshot.
+
+Memory and coordination bounds: submit bodies are buffered only up to
+`proxy.maxfilesize` (64 MiB when unset); bodies above that are relayed without
+caching. Cache misses larger than `proxy.maxfilesize` (1 GiB when unset) are
+relayed without being stored, and cached objects above that size are discarded.
+Concurrent misses wait at most 10 seconds for the digest owner and then proceed
+uncoordinated; a second OpenFile for a digest already pending on the same
+connection never waits on itself. Monitor snapshots are written `0600` inside a
+`0700` database root.
 
 ## Transport compression
 
@@ -334,6 +346,13 @@ WantedBy=multi-user.target
   a `sync` without the upstream metadata exchange. It removes the file-body
   transfer, not the metadata round trip.
 - `-Gc` requires the `openssl` command-line tool.
+- `-i` (inetd/stdio) is accepted but not reliable: stdio cannot be polled
+  non-blockingly, so the relay can stop before the upstream response is read.
+  Use a TCP listener.
+- A client `shutdown(SHUT_WR)` ends the session; the proxy does not half-close
+  the upstream side and keep reading its response.
+- Inbound TLS is TLS 1.2 only, matching the `p4` client compatibility target;
+  TLS 1.3 clients are refused.
 
 ## Reference confirmation
 

@@ -9,6 +9,7 @@ license = "Apache-2.0"
 # for TLS `ssl:` connections without native OpenSSL linking.
 
 [dependencies]
+libc = "0.2"
 md5 = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

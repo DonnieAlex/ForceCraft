@@ -1291,6 +1291,15 @@ pub fn daemonized() -> bool {
     std::env::var("FORCECRAFT_DAEMONIZED").is_ok()
 }
 
+/// Restore the default SIGPIPE disposition so query output piped to `head`
+/// exits quietly instead of panicking on a broken stdout.
+pub fn reset_sigpipe() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 /// Resolve an environment variable that follows the p4 `P4...` naming.
 ///
 /// The clean-room `FCC...` spelling takes precedence, so `env_p4("P4PORT")`

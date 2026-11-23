@@ -407,7 +407,7 @@ impl ProxyConfig {
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     // Long options are handled above. For short options such as -p1666,
     // -vproxy.monitor.level=1, and -m3, split the flag from its attached value.
-    if arg.starts_with("--") || arg.len() <= 2 {
+    if arg.starts_with("--") || arg.len() <= 2 || !arg.is_ascii() {
         return (arg, None);
     }
     let flag = &arg[..2];
@@ -600,9 +600,10 @@ impl Monitor {
         if self.level < 2 {
             return;
         }
+        let func = sanitize_field(func);
         if let Ok(mut state) = self.state.lock() {
             if let Some(record) = state.connections.iter_mut().find(|record| record.id == id) {
-                record.func = command_name(func).to_string();
+                record.func = command_name(&func).to_string();
             }
         }
     }
@@ -647,10 +648,17 @@ impl Monitor {
         }
     }
 
-    fn transfer_start(&self, record: TransferRecord) {
+    fn transfer_start(&self, mut record: TransferRecord) {
         if self.level < 1 {
             return;
         }
+        record.file = sanitize_field(&record.file);
+        record.rev = sanitize_field(&record.rev);
+        record.type_name = sanitize_field(&record.type_name);
+        record.state = sanitize_field(&record.state);
+        record.process = sanitize_field(&record.process);
+        record.digest = sanitize_field(&record.digest);
+        record.handle = sanitize_field(&record.handle);
         if let Ok(mut state) = self.state.lock() {
             if let Some(conn) = state
                 .connections
@@ -724,16 +732,26 @@ impl Monitor {
         let Some(parent) = self.path.parent() else {
             return;
         };
-        if fs::create_dir_all(parent).is_err() {
+        if crate::relay::ensure_private_dir(parent).is_err() {
             return;
         }
-        let tmp = parent.join(format!(".monitor.{}.tmp", std::process::id()));
+        let tmp = parent.join(format!(
+            ".monitor.{}.{}.tmp",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
         let write = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
             file.write_all(&json)?;
             file.flush()?;
             fs::rename(&tmp, &self.path)
@@ -754,6 +772,14 @@ fn read_monitor(root: &Path) -> MonitorFile {
 
 fn command_name(func: &str) -> &str {
     func.strip_prefix("user-").unwrap_or(func)
+}
+
+/// Replace control characters before they reach monitor output or logs.
+fn sanitize_field(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
 }
 
 fn print_monitor_transfers(state: &MonitorFile, summary: bool) {
@@ -909,6 +935,7 @@ impl Drop for ActiveGuard<'_> {
 
 /// Proxy entry point used by the `forcecraft-p4p` binary.
 pub fn main() -> i32 {
+    crate::relay::reset_sigpipe();
     match run() {
         Ok(()) => 0,
         Err(error) => {
@@ -1028,13 +1055,18 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         .map_err(|e| format!("open cache {}: {e}", cache_root.display()))?,
     );
     let log = match &config.log {
-        Some(path) => Some(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
+        Some(path) => Some({
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
                 .open(path)
-                .map_err(|e| format!("open log {path}: {e}"))?,
-        ),
+                .map_err(|e| format!("open log {path}: {e}"))?
+        }),
         None => None,
     };
     let monitor = if config.monitor_level > 0 {
@@ -1302,7 +1334,15 @@ fn handle_connection(
                         monitor.set_func(conn_id, &func);
                     }
                 }
-                if let Some((digest, size, data)) = observe_submit(&frame, &mut submit_body) {
+                let submit_limit = relay
+                    .config
+                    .max_size
+                    .map(|size| size as usize)
+                    .unwrap_or(64 * 1024 * 1024)
+                    .min(crate::protocol::MAX_FRAME_SIZE);
+                if let Some((digest, size, data)) =
+                    observe_submit(&frame, &mut submit_body, submit_limit)
+                {
                     finish_submit(&digest, size, &data, relay.cache, relay.stats);
                 }
                 upstream
@@ -1405,7 +1445,22 @@ impl Default for SubmitBody {
 
 /// Observe one client->server frame. When the client closes a submitted file
 /// (`digest` + `fileSize`), return the raw content so it can be cached.
-fn observe_submit(frame: &Message, submit: &mut SubmitBody) -> Option<(String, u64, Vec<u8>)> {
+fn md5_hex(data: &[u8]) -> String {
+    md5::compute(data)
+        .0
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Observe one client->server frame. When the client closes a submitted file
+/// (`digest` + `fileSize`), return the raw content only when it matches the
+/// advertised digest; otherwise the proxy must not cache it.
+fn observe_submit(
+    frame: &Message,
+    submit: &mut SubmitBody,
+    limit: usize,
+) -> Option<(String, u64, Vec<u8>)> {
     let func = frame.func().unwrap_or("");
     if func == "user-submit" {
         submit.data.clear();
@@ -1418,7 +1473,8 @@ fn observe_submit(frame: &Message, submit: &mut SubmitBody) -> Option<(String, u
             return None;
         }
         if let Some(chunk) = frame.get(b"data") {
-            if submit.data.len() + chunk.len() <= crate::protocol::MAX_FRAME_SIZE {
+            let cap = limit.min(crate::protocol::MAX_FRAME_SIZE);
+            if submit.data.len() + chunk.len() <= cap {
                 submit.data.extend_from_slice(chunk);
             } else {
                 submit.data.clear();
@@ -1427,11 +1483,15 @@ fn observe_submit(frame: &Message, submit: &mut SubmitBody) -> Option<(String, u
         }
         return None;
     }
-    let digest = frame.get_str("digest")?.to_string();
+    let digest = frame.get_str("digest")?.to_ascii_lowercase();
     let file_size = frame.get_str("fileSize")?.parse::<u64>().ok()?;
     let data = std::mem::take(&mut submit.data);
     submit.overflow = false;
-    if data.len() as u64 == file_size {
+    if digest.len() == 32
+        && digest.chars().all(|c| c.is_ascii_hexdigit())
+        && data.len() as u64 == file_size
+        && md5_hex(&data) == digest
+    {
         Some((digest, file_size, data))
     } else {
         None
@@ -1549,11 +1609,24 @@ fn handle_server_frame<'a>(
         let publish = relay.fault_remaining.map_or(true, |remaining| {
             remaining >= size || size == 0
         });
-        let gate = if relay.config.disable_coordination || !publish {
+        // Never wait on ourselves: a second OpenFile for the same digest on
+        // this connection would block the CloseFile that releases the gate.
+        let same_connection = pending.values().any(|entry| {
+            matches!(&entry.kind, PendingKind::Miss { digest: other, .. } if other == &digest)
+        });
+        let gate = if relay.config.disable_coordination || !publish || same_connection {
             None
         } else {
-            Some(relay.cache.acquire(&digest))
+            // A stalled fetch must not wedge this connection (or every other
+            // client waiting on the digest) forever.
+            relay
+                .cache
+                .acquire_timeout(&digest, std::time::Duration::from_secs(10))
         };
+        let max_object = relay.config.max_size.unwrap_or(1 << 30);
+        if relay.cache.object_size(&digest).map_or(false, |size| size > max_object) {
+            let _ = relay.cache.discard(&digest);
+        }
         if let Some(again) = relay
             .cache
             .get(&digest)
@@ -1613,14 +1686,19 @@ fn handle_server_frame<'a>(
         }
 
         write_to_client(client, &frame)?;
+        let kind = if size > 0 && size > max_object {
+            PendingKind::Ignore
+        } else {
+            PendingKind::Miss {
+                digest,
+                data: Vec::new(),
+                size,
+            }
+        };
         pending.insert(
             handle,
             Pending {
-                kind: PendingKind::Miss {
-                    digest,
-                    data: Vec::new(),
-                    size,
-                },
+                kind,
                 _gate: gate,
             },
         );
@@ -2042,7 +2120,7 @@ mod tests {
         let mut submit = SubmitBody::default();
         let mut start = Message::new();
         start.put("func", "user-submit");
-        assert!(observe_submit(&start, &mut submit).is_none());
+        assert!(observe_submit(&start, &mut submit, usize::MAX).is_none());
 
         for chunk in [b"hello ".as_slice(), b"world".as_slice()] {
             let mut write = Message::new();
@@ -2050,18 +2128,48 @@ mod tests {
                 .put("func", "lbr-WriteFile")
                 .put("handle", "submit")
                 .put("data", chunk);
-            assert!(observe_submit(&write, &mut submit).is_none());
+            assert!(observe_submit(&write, &mut submit, usize::MAX).is_none());
         }
 
         let mut close = Message::new();
         close
-            .put("digest", "ABCDEF0123456789ABCDEF0123456789")
+            // md5("hello world")
+            .put("digest", "5EB63BBBE01EEED093CB22BB8F5ACDC3")
             .put("fileSize", "11")
             .put("path", "/tmp/file");
-        let (digest, size, data) = observe_submit(&close, &mut submit).unwrap();
-        assert_eq!(digest, "ABCDEF0123456789ABCDEF0123456789");
+        let (digest, size, data) = observe_submit(&close, &mut submit, usize::MAX).unwrap();
+        assert_eq!(digest, "5eb63bbbe01eeed093cb22bb8f5acdc3");
         assert_eq!(size, 11);
         assert_eq!(data, b"hello world");
+        assert!(submit.data.is_empty());
+    }
+
+    #[test]
+    fn rejects_a_submitted_body_that_does_not_match_its_digest() {
+        let mut submit = SubmitBody::default();
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", b"poisoned".as_slice());
+        observe_submit(&write, &mut submit, usize::MAX);
+        let mut close = Message::new();
+        close
+            .put("digest", "5EB63BBBE01EEED093CB22BB8F5ACDC3")
+            .put("fileSize", "8");
+        assert!(observe_submit(&close, &mut submit, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn submitted_body_over_the_limit_is_not_buffered() {
+        let mut submit = SubmitBody::default();
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", b"0123456789".as_slice());
+        observe_submit(&write, &mut submit, 4);
+        assert!(submit.overflow);
         assert!(submit.data.is_empty());
     }
 
