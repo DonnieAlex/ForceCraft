@@ -35,6 +35,10 @@ usual Wayland/X11 client libraries.
 - Tree context menus: Mark for Add (untracked files only), Mark for Delete
   (tracked files only), Check Out (tracked files only), and Delete Local File
   (untracked files only), plus **Show In > Depot / Workspace / File Browser**.
+- Multi-select changelist files with Ctrl/Cmd-click (`Shift` range selection is
+  not yet implemented). Right-click **Revert Files** or **Revert Unchanged
+  Files** reverts only the selected file rows; the same action on a changelist
+  row reverts all files in that changelist.
 - Workspace and depot file icons, Files-table rows and expanded pending
   changelist files show overlays: green check (current), amber triangle (not
   latest), red check (checked out), red plus (marked for add), and red minus

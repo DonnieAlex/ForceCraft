@@ -400,6 +400,8 @@ enum Action {
     CtxMarkDelete,
     CtxCheckout,
     CtxDeleteLocal,
+    CtxRevertSelected,
+    CtxRevertUnchangedSelected,
     ShowIn(LeftTab),
     ShowInBrowser,
 }
@@ -1199,6 +1201,7 @@ struct TableRow {
     change: Option<u32>,
     status: Option<FileStatus>,
     stale: bool,
+    path: Option<String>,
 }
 
 impl TableRow {
@@ -1214,6 +1217,7 @@ impl TableRow {
             change: None,
             status: None,
             stale: false,
+            path: None,
         }
     }
 
@@ -1251,6 +1255,11 @@ impl TableRow {
     fn with_status(mut self, status: FileStatus, stale: bool) -> Self {
         self.status = Some(status);
         self.stale = stale;
+        self
+    }
+
+    fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
         self
     }
 }
@@ -1398,6 +1407,7 @@ struct App {
     streams: Vec<StreamEntry>,
 
     selected_row: [Option<usize>; 10],
+    selected_rows: [BTreeSet<usize>; 10],
     selected_change: Option<u32>,
     selected_change_row: Option<usize>,
     selected_tree: Option<TreeSelection>,
@@ -1525,6 +1535,7 @@ struct CtxMenu {
     workspace_path: String,
     depot_path: String,
     tracked: bool,
+    paths: Vec<String>,
     submenu: Vec<usize>,
 }
 
@@ -1534,6 +1545,7 @@ enum CtxKind {
     TreeFile,
     FileRow,
     PendingRow,
+    PendingFile,
     StreamRow,
     Tab,
     RevisionCell,
@@ -1614,6 +1626,7 @@ impl App {
             workspaces: Vec::new(),
             streams: Vec::new(),
             selected_row: [None; 10],
+            selected_rows: std::array::from_fn(|_| BTreeSet::new()),
             selected_change: None,
             selected_change_row: None,
             selected_tree: None,
@@ -1860,23 +1873,32 @@ impl App {
             Job::Files => {
                 self.files.clear();
                 self.selected_row[MainTab::Files.index()] = None;
+                self.selected_rows[MainTab::Files.index()].clear();
             }
             Job::Opened => {
                 self.pending.clear();
                 self.selected_change = None;
+                self.selected_rows[MainTab::Pending.index()].clear();
+                self.selected_row[MainTab::Pending.index()] = None;
             }
             Job::Have => self.have.clear(),
             Job::Changes => {
                 self.changes.clear();
                 self.selected_change_row = None;
+                self.selected_rows[MainTab::History.index()].clear();
+                self.selected_rows[MainTab::Submitted.index()].clear();
+                self.selected_row[MainTab::History.index()] = None;
+                self.selected_row[MainTab::Submitted.index()] = None;
             }
             Job::Clients => {
                 self.workspaces.clear();
                 self.selected_row[MainTab::Workspaces.index()] = None;
+                self.selected_rows[MainTab::Workspaces.index()].clear();
             }
             Job::Streams => {
                 self.streams.clear();
                 self.selected_row[MainTab::Streams.index()] = None;
+                self.selected_rows[MainTab::Streams.index()].clear();
             }
             Job::GetClientSpec => self.spec_text.clear(),
             _ => {}
@@ -2301,7 +2323,9 @@ impl App {
             | Action::CtxMarkAdd
             | Action::CtxMarkDelete
             | Action::CtxCheckout
-            | Action::CtxDeleteLocal => {}
+            | Action::CtxDeleteLocal
+            | Action::CtxRevertSelected
+            | Action::CtxRevertUnchangedSelected => {}
             Action::ShowIn(tab) => {
                 if let Some(selection) = self.selected_tree.clone() {
                     let target = if tab == LeftTab::Depot {
@@ -3664,6 +3688,7 @@ impl App {
                                 .depot
                                 .starts_with(&format!("{}/", node.depot_path.trim_end_matches('/'))))
                 }),
+                paths: Vec::new(),
                 submenu: Vec::new(),
             });
         }
@@ -4003,6 +4028,8 @@ impl App {
                 workspace_path: String::new(),
                 depot_path: String::new(),
                 tracked: false,
+
+                paths: Vec::new(),
                 submenu: Vec::new(),
             });
         }
@@ -4816,7 +4843,9 @@ impl App {
         };
         let row_height = if file_history { 21.0 } else { tab.row_height() };
         let selected_row = self.selected_row[tab.index()];
+        let selected_set = self.selected_rows[tab.index()].clone();
         let mut clicked = None;
+        let mut clicked_additive = false;
         let mut secondary = None;
         let mut toggled = None;
         let child = ui.allocate_new_ui(
@@ -4837,7 +4866,8 @@ impl App {
                             if row.toggle == RowToggle::HistoryRoot {
                                 ui.painter().rect_filled(row_rect, 0.0, BG_ALT);
                             }
-                            let selected = selected_row == Some(index)
+                            let selected = (selected_row == Some(index)
+                                || selected_set.contains(&index))
                                 && !(row.span_all && row.toggle == RowToggle::HistoryRoot);
                             if selected {
                                 let fill = if response.has_focus() {
@@ -4958,6 +4988,9 @@ impl App {
                             } else if response.clicked() {
                                 response.request_focus();
                                 clicked = Some(index);
+                                clicked_additive = ui.input(|input| {
+                                    input.modifiers.command || input.modifiers.ctrl
+                                });
                             }
                             if response.secondary_clicked() {
                                 secondary = Some((index, row_rect));
@@ -4985,6 +5018,15 @@ impl App {
             if let Some(row) = rows.get(index) {
                 self.on_row_selected(tab, index, row);
             }
+            let selections = &mut self.selected_rows[tab.index()];
+            if clicked_additive {
+                if !selections.remove(&index) {
+                    selections.insert(index);
+                }
+            } else {
+                selections.clear();
+                selections.insert(index);
+            }
         }
         if let Some((index, row_rect)) = secondary {
             let row = rows.get(index).cloned();
@@ -5007,19 +5049,61 @@ impl App {
             } else {
                 match tab {
                     MainTab::Files => CtxKind::FileRow,
-                    MainTab::Pending => CtxKind::PendingRow,
+                    MainTab::Pending => {
+                        if row
+                            .as_ref()
+                            .map(|row| row.span_all && row.path.is_some())
+                            .unwrap_or(false)
+                        {
+                            CtxKind::PendingFile
+                        } else {
+                            CtxKind::PendingRow
+                        }
+                    }
                     MainTab::Streams => CtxKind::StreamRow,
                     _ => CtxKind::TableHeader,
                 }
             };
+            if !self.selected_rows[tab.index()].contains(&index) {
+                self.selected_rows[tab.index()].clear();
+                self.selected_rows[tab.index()].insert(index);
+                self.selected_row[tab.index()] = Some(index);
+            }
+            let mut paths: Vec<String> = self.selected_rows[tab.index()]
+                .iter()
+                .filter_map(|selected| rows.get(*selected))
+                .filter_map(|selected| selected.path.clone())
+                .collect();
+            if paths.is_empty() {
+                if let Some(path) = row.as_ref().and_then(|row| row.path.clone()) {
+                    paths.push(path);
+                }
+            }
+            if matches!(kind, CtxKind::PendingRow) {
+                if let Some(change) = row.as_ref().and_then(|row| row.change) {
+                    paths = self
+                        .pending
+                        .iter()
+                        .filter(|file| file.change == change)
+                        .map(|file| file.depot.clone())
+                        .collect();
+                }
+            }
             self.context = Some(CtxMenu {
                 pos: pointer,
                 kind,
                 target: name.clone(),
                 name,
-                workspace_path: String::new(),
-                depot_path: String::new(),
-                tracked: false,
+                workspace_path: row
+                    .as_ref()
+                    .and_then(|row| row.path.clone())
+                    .unwrap_or_default(),
+                depot_path: row
+                    .as_ref()
+                    .and_then(|row| row.path.clone())
+                    .unwrap_or_default(),
+                tracked: tab == MainTab::Files || tab == MainTab::Pending,
+                paths,
                 submenu: Vec::new(),
             });
         }
@@ -5168,6 +5252,8 @@ impl App {
                     workspace_path: String::new(),
                     depot_path: String::new(),
                     tracked: false,
+
+                    paths: Vec::new(),
                     submenu: Vec::new(),
                 });
             }
@@ -5334,6 +5420,7 @@ impl App {
                         Some(file_icon(&name)),
                     )
                     .with_status(status, stale)
+                    .with_path(entry.depot.clone())
                 })
                 .collect(),
             MainTab::Pending => Vec::new(),
@@ -5548,6 +5635,7 @@ impl App {
                         .span_all()
                         .with_change(change)
                         .with_status(status, stale)
+                        .with_path(entry.depot.clone())
                         .indent(1, Some(change)),
                     );
                 }
@@ -6819,6 +6907,8 @@ impl App {
                             workspace_path: String::new(),
                             depot_path: String::new(),
                             tracked: false,
+
+                            paths: Vec::new(),
                             submenu: Vec::new(),
                         });
                     }
@@ -6949,6 +7039,8 @@ impl App {
                 workspace_path: String::new(),
                 depot_path: String::new(),
                 tracked: false,
+
+                paths: Vec::new(),
                 submenu: Vec::new(),
             });
         }
@@ -7169,6 +7261,7 @@ impl App {
             CtxKind::TreeFile => 300.0,
             CtxKind::FileRow => 300.0,
             CtxKind::PendingRow => 340.0,
+            CtxKind::PendingFile => 300.0,
             CtxKind::StreamRow => 362.0,
             CtxKind::Tab => 160.0,
             CtxKind::RevisionCell => 360.0,
@@ -7299,6 +7392,8 @@ impl App {
                 item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
                 item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
                 item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
+                item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
+                item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item("Bookmark...", Action::Noop),
                 submenu_w(
@@ -7324,8 +7419,8 @@ impl App {
                 item(format!("View Pending Changelist '{}'", menu.name), Action::Noop),
                 item("Copy Pending Changelist Number", Action::Noop),
                 separator(),
-                item("Revert Unchanged Files", Action::RevertAll),
-                item_sc("Revert Files", "Ctrl+R", Action::Revert),
+                item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
+                item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
                 separator(),
                 item("Re-resolve Previously Resolved Files...", Action::Noop),
                 item("Move All Files to Another Changelist...", Action::Noop),
@@ -7344,6 +7439,25 @@ impl App {
                 ),
                 separator(),
                 item("SetEnvironment", Action::Noop),
+            ],
+            CtxKind::PendingFile => vec![
+                item("Open", Action::CtxOpen),
+                separator(),
+                item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
+                item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
+                separator(),
+                item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
+                submenu_w(
+                    "Show In",
+                    180.0,
+                    vec![
+                        item("Depot", Action::ShowIn(LeftTab::Depot)),
+                        item("Workspace", Action::ShowIn(LeftTab::Workspace)),
+                        item("File Browser", Action::ShowInBrowser),
+                    ],
+                ),
+                separator(),
+                item("Refresh", Action::Refresh),
             ],
             CtxKind::StreamRow => vec![
                 item(format!("View Stream '{}'", menu.name), Action::Noop),
@@ -7493,6 +7607,18 @@ impl App {
                         Ok(()) => self.status = format!("Deleted local file {path}"),
                         Err(error) => self.status = format!("Could not delete {path}: {error}"),
                     }
+                }
+            }
+            Action::CtxRevertSelected | Action::CtxRevertUnchangedSelected => {
+                let mut args = Vec::new();
+                if matches!(action, Action::CtxRevertUnchangedSelected) {
+                    args.push("-a".to_string());
+                }
+                args.extend(menu.paths.iter().cloned());
+                if args.is_empty() {
+                    self.status = "No files selected".to_string();
+                } else {
+                    self.start(Job::Revert, "user-revert", args);
                 }
             }
             Action::ShowIn(tab) => {
@@ -9158,6 +9284,8 @@ impl eframe::App for App {
                     workspace_path: String::new(),
                     depot_path: String::new(),
                     tracked: false,
+
+                    paths: Vec::new(),
                     submenu: Vec::new(),
                 });
             }
