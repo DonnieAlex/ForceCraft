@@ -602,6 +602,32 @@ fn icon_image(name: &str, size: f32) -> egui::Image<'static> {
         .fit_to_exact_size(egui::vec2(size, size))
 }
 
+fn paint_status_overlay(
+    ui: &egui::Ui,
+    icon_center: Pos2,
+    status: Option<FileStatus>,
+    stale: bool,
+) {
+    if let Some(status) = status {
+        if let Some(overlay) = overlay_icon(status) {
+            let offset = match status {
+                FileStatus::CheckedOut | FileStatus::MarkedAdd => Vec2::new(6.0, -6.0),
+                _ => Vec2::new(6.0, 6.0),
+            };
+            icon_image(overlay, 18.0).paint_at(
+                ui,
+                Rect::from_center_size(icon_center + offset, Vec2::splat(18.0)),
+            );
+        }
+    }
+    if stale {
+        icon_image("status_not_latest", 18.0).paint_at(
+            ui,
+            Rect::from_center_size(icon_center + Vec2::new(6.0, 6.0), Vec2::splat(18.0)),
+        );
+    }
+}
+
 fn trust_server(cfg: &Config) -> Result<String, String> {
     if !cfg.addr.tls {
         return Err("the server is not using TLS".to_string());
@@ -1171,6 +1197,8 @@ struct TableRow {
     span_all: bool,
     toggle: RowToggle,
     change: Option<u32>,
+    status: Option<FileStatus>,
+    stale: bool,
 }
 
 impl TableRow {
@@ -1184,6 +1212,8 @@ impl TableRow {
             span_all: false,
             toggle: RowToggle::None,
             change: None,
+            status: None,
+            stale: false,
         }
     }
 
@@ -1215,6 +1245,12 @@ impl TableRow {
 
     fn with_change(mut self, change: u32) -> Self {
         self.change = Some(change);
+        self
+    }
+
+    fn with_status(mut self, status: FileStatus, stale: bool) -> Self {
+        self.status = Some(status);
+        self.stale = stale;
         self
     }
 }
@@ -3543,29 +3579,7 @@ impl App {
                         ui,
                         Rect::from_center_size(icon_center, Vec2::splat(16.0)),
                     );
-                    if let Some(status) = node.status {
-                        if let Some(overlay) = overlay_icon(status) {
-                            let offset = match status {
-                                FileStatus::CheckedOut | FileStatus::MarkedAdd => {
-                                    Vec2::new(6.0, -6.0)
-                                }
-                                _ => Vec2::new(6.0, 6.0),
-                            };
-                            icon_image(overlay, 18.0).paint_at(
-                                ui,
-                                Rect::from_center_size(icon_center + offset, Vec2::splat(18.0)),
-                            );
-                        }
-                    }
-                    if node.stale {
-                        icon_image("status_not_latest", 18.0).paint_at(
-                            ui,
-                            Rect::from_center_size(
-                                icon_center + Vec2::new(6.0, 6.0),
-                                Vec2::splat(18.0),
-                            ),
-                        );
-                    }
+                    paint_status_overlay(ui, icon_center, node.status, node.stale);
                     let name_color = if selected { TEXT } else { TEXT_SOFT };
                     let name_x = base_x + 20.0;
                     let suffix_width = if node.suffix.is_empty() {
@@ -4848,13 +4862,12 @@ impl App {
                                     text_x += 16.0;
                                 }
                                 if let Some(icon) = row.icon {
+                                    let center = Pos2::new(text_x + 8.0, row_rect.center().y);
                                     icon_image(icon, 16.0).paint_at(
                                         ui,
-                                        Rect::from_center_size(
-                                            Pos2::new(text_x + 8.0, row_rect.center().y),
-                                            Vec2::splat(16.0),
-                                        ),
+                                        Rect::from_center_size(center, Vec2::splat(16.0)),
                                     );
+                                    paint_status_overlay(ui, center, row.status, row.stale);
                                     text_x += 22.0;
                                 }
                                 if let Some(cell) = row.cells.first() {
@@ -4899,16 +4912,15 @@ impl App {
                                                 text_x += 14.0;
                                             }
                                             if let Some(icon) = row.icon {
+                                                let center = Pos2::new(
+                                                    text_x + 8.0,
+                                                    cell_rect.center().y,
+                                                );
                                                 icon_image(icon, 16.0).paint_at(
                                                     ui,
-                                                    Rect::from_center_size(
-                                                        Pos2::new(
-                                                            text_x + 8.0,
-                                                            cell_rect.center().y,
-                                                        ),
-                                                        Vec2::splat(16.0),
-                                                    ),
+                                                    Rect::from_center_size(center, Vec2::splat(16.0)),
                                                 );
+                                                paint_status_overlay(ui, center, row.status, row.stale);
                                                 text_x += 20.0;
                                             }
                                         }
@@ -5309,6 +5321,7 @@ impl App {
                         .next()
                         .unwrap_or(&entry.depot)
                         .to_string();
+                    let (status, stale) = self.file_status(entry);
                     TableRow::new(
                         vec![
                             cell(name.clone()),
@@ -5320,6 +5333,7 @@ impl App {
                         ],
                         Some(file_icon(&name)),
                     )
+                    .with_status(status, stale)
                 })
                 .collect(),
             MainTab::Pending => Vec::new(),
@@ -5412,6 +5426,29 @@ impl App {
 
     // Sample tables ------------------------------------------------------
 
+    fn file_status(&self, entry: &FileEntry) -> (FileStatus, bool) {
+        let head_rev = self
+            .files
+            .iter()
+            .find(|file| file.depot == entry.depot)
+            .map_or(entry.rev, |file| file.rev);
+        let synced = self.have.get(&entry.depot).copied().unwrap_or(head_rev);
+        let pending = self
+            .pending
+            .iter()
+            .find(|opened| opened.depot == entry.depot);
+        let stale = synced < head_rev
+            || pending.is_some_and(|opened| opened.rev < head_rev);
+        (
+            combine(
+                Some(FileStatus::Current),
+                pending.map(|opened| opened.action.as_str()),
+                !stale,
+            ),
+            stale,
+        )
+    }
+
     fn pending_rows(&self) -> Vec<TableRow> {
         let mut rows = Vec::new();
         if self.demo_mode() {
@@ -5497,6 +5534,7 @@ impl App {
             );
             if expanded {
                 for entry in files {
+                    let (status, stale) = self.file_status(entry);
                     rows.push(
                         TableRow::new(
                             vec![cell(format!(
@@ -5509,6 +5547,7 @@ impl App {
                         )
                         .span_all()
                         .with_change(change)
+                        .with_status(status, stale)
                         .indent(1, Some(change)),
                     );
                 }

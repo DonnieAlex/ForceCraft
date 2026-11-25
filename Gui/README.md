@@ -35,10 +35,12 @@ usual Wayland/X11 client libraries.
 - Tree context menus: Mark for Add (untracked files only), Mark for Delete
   (tracked files only), Check Out (tracked files only), and Delete Local File
   (untracked files only), plus **Show In > Depot / Workspace / File Browser**.
-- Workspace and depot file icons show overlays: green check (current), amber
-  triangle (not latest), red check (checked out), red plus (marked for add), and
-  red minus (marked for delete). Checked-out files that are no longer at head
-  show both the red check and amber triangle.
+- Workspace and depot file icons, Files-table rows and expanded pending
+  changelist files show overlays: green check (current), amber triangle (not
+  latest), red check (checked out), red plus (marked for add), and red minus
+  (marked for delete). Checked-out files that are no longer at head show both
+  the red check and amber triangle. These overlays come from the server's
+  `files`, `opened`, and `have` records, not from static decoration.
 - Dialogs: Preferences, Open Connection, New Workspace, New Pending Changelist,
   About and Unloaded Streams. The connection, workspace, add, submit and client
   spec dialogs are live; secondary pages are marked as stubs.
