@@ -3615,10 +3615,14 @@ impl App {
                 name: node.name.clone(),
                 workspace_path: node.workspace_path.clone(),
                 depot_path: node.depot_path.clone(),
-                tracked: self
-                    .files
-                    .iter()
-                    .any(|entry| entry.depot == node.depot_path),
+                tracked: self.files.iter().any(|entry| {
+                    entry.depot == node.depot_path
+                        || (!node.is_file
+                            && !node.depot_path.is_empty()
+                            && entry
+                                .depot
+                                .starts_with(&format!("{}/", node.depot_path.trim_end_matches('/'))))
+                }),
                 submenu: Vec::new(),
             });
         }
@@ -7144,9 +7148,9 @@ impl App {
                 item_disabled("Remove from Workspace", ""),
                 item_sc_state("Delete Local File", "", false, Action::CtxDeleteLocal),
                 separator(),
-                item_sc("Check Out...", "Ctrl+E", Action::CtxCheckout),
-                item("Mark for Add...", Action::CtxMarkAdd),
-                item("Mark for Delete...", Action::CtxMarkDelete),
+                item_sc_state("Check Out...", "Ctrl+E", menu.tracked, Action::CtxCheckout),
+                item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
+                item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
                 separator(),
                 item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
                 item("Revert Unchanged Files", Action::RevertAll),
@@ -7196,9 +7200,9 @@ impl App {
             CtxKind::TreeFile => vec![
                 item("Open", Action::CtxOpen),
                 submenu_disabled("Open With"),
-                item_sc("Check Out...", "Ctrl+E", Action::CtxCheckout),
-                item("Mark for Add...", Action::CtxMarkAdd),
-                item("Mark for Delete...", Action::CtxMarkDelete),
+                item_sc_state("Check Out...", "Ctrl+E", menu.tracked, Action::CtxCheckout),
+                item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
+                item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
                 item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item("Bookmark...", Action::Noop),
@@ -7223,9 +7227,9 @@ impl App {
             CtxKind::FileRow => vec![
                 item("Open", Action::CtxOpen),
                 submenu_disabled("Open With"),
-                item_sc("Check Out...", "Ctrl+E", Action::CtxCheckout),
-                item("Mark for Add...", Action::CtxMarkAdd),
-                item("Mark for Delete...", Action::CtxMarkDelete),
+                item_sc_state("Check Out...", "Ctrl+E", menu.tracked, Action::CtxCheckout),
+                item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
+                item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
                 item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item("Bookmark...", Action::Noop),

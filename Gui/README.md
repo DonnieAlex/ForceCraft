@@ -32,9 +32,9 @@ usual Wayland/X11 client libraries.
   collapsible details strip and a Log/Dashboard bottom pane.
 - Tree navigation: click a folder's side triangle to expand or collapse it;
   double-click a file to open it in the system-defined editor.
-- Tree context menus: Mark for Add, Mark for Delete, Check Out, and Delete
-  Local File for untracked files, plus **Show In > Depot / Workspace / File
-  Browser**.
+- Tree context menus: Mark for Add (untracked files only), Mark for Delete
+  (tracked files only), Check Out (tracked files only), and Delete Local File
+  (untracked files only), plus **Show In > Depot / Workspace / File Browser**.
 - Workspace and depot file icons show overlays: green check (current), amber
   triangle (not latest), red check (checked out), red plus (marked for add), and
   red minus (marked for delete). Checked-out files that are no longer at head
