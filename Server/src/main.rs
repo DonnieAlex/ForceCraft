@@ -3601,10 +3601,14 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 let preview = args.iter().any(|a| *a == b"-n".as_slice());
                 let keep = args.iter().any(|a| *a == b"-k".as_slice());
-                let revert_all = args.iter().any(|a| {
-                    let s = String::from_utf8_lossy(a);
-                    s == "-a" || s.contains("...")
-                }) || args.iter().all(|a| String::from_utf8_lossy(a).starts_with('-'));
+                let unchanged_only = args.iter().any(|a| *a == b"-a".as_slice());
+                let explicit: Vec<String> = args
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .filter(|a| !a.starts_with('-'))
+                    .collect();
+                let revert_all = explicit.is_empty()
+                    || explicit.iter().any(|path| path.contains("..."));
                 let mut targets: Vec<String> = if revert_all {
                     state
                         .lock()
@@ -3615,10 +3619,7 @@ fn handle_client<S: ClientIo + Send>(
                         .map(|o| o.local_file.clone())
                         .collect()
                 } else {
-                    args.iter()
-                        .map(|a| String::from_utf8_lossy(a).into_owned())
-                        .filter(|a| !a.starts_with('-'))
-                        .collect()
+                    explicit
                 };
                 if targets.is_empty() && !revert_all {
                     targets = state
@@ -3646,6 +3647,27 @@ fn handle_client<S: ClientIo + Send>(
                     };
                     let rec = { state.lock().unwrap().files.get(&depot).cloned() };
                     let rev = rec.as_ref().map(|r| format!("#{}", r.head_rev)).unwrap_or_else(|| "#none".to_string());
+                    if unchanged_only {
+                        // `revert -a` leaves files whose workspace content differs
+                        // from the depot revision open.
+                        let local_path = std::path::Path::new(&local);
+                        let changed = if !local_path.is_file() {
+                            true
+                        } else if action == "add" || action == "branch" || action == "move/add" || action == "delete" {
+                            true
+                        } else {
+                            rec.as_ref()
+                                .map(|revision| {
+                                    std::fs::read(local_path)
+                                        .map(|data| data != revision.content)
+                                        .unwrap_or(true)
+                                })
+                                .unwrap_or(true)
+                        };
+                        if changed {
+                            continue;
+                        }
+                    }
                     if !preview {
                         state.lock().unwrap().opened.remove(&local);
                     }
