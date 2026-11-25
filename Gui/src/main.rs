@@ -7227,6 +7227,7 @@ impl App {
             CtxKind::TreeFile => vec![
                 item("Open", Action::CtxOpen),
                 submenu_disabled("Open With"),
+                item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
                 item_sc_state("Check Out...", "Ctrl+E", menu.tracked, Action::CtxCheckout),
                 item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
                 item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
@@ -7254,6 +7255,7 @@ impl App {
             CtxKind::FileRow => vec![
                 item("Open", Action::CtxOpen),
                 submenu_disabled("Open With"),
+                item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
                 item_sc_state("Check Out...", "Ctrl+E", menu.tracked, Action::CtxCheckout),
                 item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
                 item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
