@@ -669,3 +669,65 @@ derivation used `objdump`/`gdb` directly on the same binary.
   discarded before reading; downloads are cached only with matching size and
   (for raw representations) digest; debug output and log permissions are
   sanitized.
+
+## 2026-11-23 — GUI parity pass (`Gui/`)
+
+The egui client was rebuilt around the captured P4V specification in
+`docs/ui-spec/` while retaining the existing worker, connection, trust, ticket,
+settings and log architecture.
+
+- Implemented the measured region stack (menu 24, toolbar 66, address 39,
+  navigation 789 + splitter, details strip 33, log 273, status 24), the nine
+  complete menu trees with custom popup rendering (shortcuts, checks, disabled
+  states, nested submenus and dynamic labels), the 11-button toolbar, address
+  bar and status bar.
+- Added the Depot/Workspace navigation tabs, workspace selector, sort/filter
+  buttons and a 23 px tree with inline revision/filetype suffixes, selection
+  syncing and context menus.
+- Rebuilt the six main tabs with their filter bars, condition rows, summaries,
+  match counts, measured columns, resizable dividers, sorting, sample content
+  from the spec, and the per-view details tab sets and forms (including the
+  Pending empty state and Diff Summary controls).
+- Added custom context menus for tree nodes, table rows, tabs, headers, the log
+  area, the collapsible details pane, activity popup and add-tab/view-mode
+  menus. Palette, metrics, fonts and original SVG icons follow doc 08.
+- `cargo build -p forcecraft-gui` is clean (no warnings). Sample rows are used
+  until the first successful data command, then replaced by live data.
+
+## 2026-11-23 — Secondary views and dashboard pass (`Gui/`)
+
+- Added the secondary main views Branch Mappings (tab `Branches`), Labels, Jobs
+  and Stream Graph, including their icons, filter chrome, empty-state rows,
+  measured columns and details tab sets (Labels exposes `Files (n)`).
+- The tab-strip `+` now opens a real 220/178 px menu listing only unopened
+  secondary views with icons and shortcuts; it disappears when all are open and
+  closing a view returns it to the menu.
+- Stream Graph implements the Picker view-mode label, its internal
+  Copy/Merge Hints / Label / Width / zoom toolbar, depot and mainline selectors,
+  checked stream list, Apply control, stream path and no details strip.
+- Dashboard is implemented as a bottom-pane tab next to Log (View > Dashboard),
+  with workspace path, update timestamp/link, status line, change table and
+  close button. Log remains a functional tab.
+- History now has the file variant: `History of File`, six columns, expandable
+  depot-path root row, revision rows, file details form and Details /
+  Integrations / Labels / Preview / Diff Summary tabs.
+- Pending changelists expand to file rows plus `Shelved Items (n)`; sample
+  changelist 233 shows the full details form. Details collapse state is per
+  view. All additions keep the build warning-free.
+
+## 2026-11-24 — cross-check corrections and dialogs (`Gui/`)
+
+- Applied the REBUILD cross-check delta: fresh navigation pane starts at 789 px
+  with a custom 8 px splitter; permanent splitter bands/grips; 38 px details
+  strip with 35 px tabs; 39 px bottom tab strip; corrected row heights; 2 px
+  toolbar border and 2×6 drag handle; content-sized view control; corrected
+  palette, gradient table headers, selection and underline colours; single
+  column Files details with `#5 of 5`; `text+ClS5`; column-chooser versus
+  revision-cell context routing; content-sized filter controls; 31 px activity
+  rows; and the menu/context label corrections.
+- Added the dialog milestone: Open Connection, Preferences (Connections,
+  Display, Fonts + stubbed pages), New Workspace, New Pending Changelist, About
+  P4V and Unloaded Streams, all wired from the corresponding menu entries.
+  OK/Apply are non-mutating stubs; explicit connection commands remain in the
+  Connections dropdown.
+- Build remains warning-free.

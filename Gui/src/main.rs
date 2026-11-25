@@ -3,36 +3,394 @@
 //! A thin egui front end over the clean-room `forcecraft-client` core: the same
 //! framing, TLS trust, tickets, password mangling, and transfer code as `fcc`.
 //! Commands run on a worker thread and stream output events back to the UI.
+//!
+//! The window chrome, palette and per-tab layouts follow a classic multi-pane VCS client layout
+//! specification in `docs/ui-spec/` (black-box observations; no vendor assets).
 
-use eframe::egui;
+use eframe::egui::{
+    self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Layout, Pos2, Rect, RichText,
+    Sense, Stroke, Vec2,
+};
 use forcecraft_client::net;
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
+
+// ---------------------------------------------------------------------------
+// Palette (docs/ui-spec/08-visual-tokens.md)
+// ---------------------------------------------------------------------------
+
+const BG: Color32 = Color32::from_rgb(0x33, 0x33, 0x34);
+const BG_ALT: Color32 = Color32::from_rgb(0x36, 0x36, 0x37);
+const BG_RAISED: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3B);
+const BG_POPUP: Color32 = Color32::from_rgb(0x33, 0x33, 0x34);
+const BG_PRESSED: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+const BG_FILTER: Color32 = Color32::from_rgb(0x2E, 0x2E, 0x2F);
+const HAIRLINE: Color32 = Color32::from_rgb(0x44, 0x44, 0x44);
+const HAIRLINE_DARK: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+const DIVIDER: Color32 = Color32::from_rgb(0x44, 0x44, 0x44);
+const HEADER_BG: Color32 = Color32::from_rgb(0x71, 0x72, 0x75);
+const HEADER_TOP: Color32 = Color32::from_rgb(0x87, 0x88, 0x8B);
+const HEADER_MID: Color32 = Color32::from_rgb(0x71, 0x72, 0x75);
+const HEADER_BOTTOM: Color32 = Color32::from_rgb(0x6D, 0x6E, 0x70);
+const HEADER_LINE_TOP: Color32 = Color32::from_rgb(0x3D, 0x3C, 0x3C);
+const HEADER_LINE_BOTTOM: Color32 = Color32::from_rgb(0x47, 0x48, 0x4A);
+const HEADER_TEXT: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+const TEXT: Color32 = Color32::from_rgb(0xD1, 0xD3, 0xD6);
+const TEXT_SOFT: Color32 = Color32::from_rgb(0xCE, 0xCC, 0xCC);
+const TEXT_DIM: Color32 = Color32::from_rgb(0xAA, 0xAA, 0xAA);
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
+const TEXT_DISABLED: Color32 = Color32::from_rgb(0x64, 0x65, 0x66);
+const ACCENT: Color32 = Color32::from_rgb(0x00, 0x88, 0xCC);
+const RED: Color32 = Color32::from_rgb(0xD4, 0x39, 0x35);
+const SELECTION: Color32 = Color32::from_rgb(0x20, 0x68, 0x83);
+const SELECTION_UNFOCUSED: Color32 = Color32::from_rgb(0x64, 0x65, 0x66);
+const SELECTION_LINE: Color32 = Color32::from_rgb(0x45, 0x49, 0x4C);
+const HOVER: Color32 = Color32::from_rgb(0x3D, 0x3D, 0x3E);
+const LOG_TEXT: Color32 = Color32::from_rgb(0x88, 0x88, 0x88);
+const TOOLTIP_BG: Color32 = Color32::from_rgb(0x4C, 0x4C, 0x4C);
+const ACTIVITY_BG: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
+const FIELD_BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
+const FIELD_BORDER: Color32 = Color32::from_rgb(0x4A, 0x4B, 0x4D);
+
+// Demo/sample content used until a server reply populates the tables. The
+// strings mirror the observations recorded in docs/ui-spec so the shell can be
+// compared with the reference captures.
+const DEMO_USER: &str = "demo.user";
+const DEMO_HOST: &str = "demo-host";
+const DEMO_ROOT: &str = "/work/project";
+const DEMO_DEPOT_CONFIG: &str =
+    "//depot/main/src/configuration/";
+
+const DEPOT_TYPES: [&str; 6] = [
+    "Entire Depot Tree",
+    "Local",
+    "Stream",
+    "Spec",
+    "Remote",
+    "Graph",
+];
+
+
+// ---------------------------------------------------------------------------
+// Commands / worker plumbing (unchanged architecture)
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Job {
     Info,
-    Depots,
     Files,
     Opened,
     Changes,
     Sync,
     Login,
     Logout,
-    Print,
-    Diff,
     Trust,
+    Diff,
     GetClientSpec,
     SaveClientSpec,
     Edit,
     Revert,
     Submit,
-    SyncAll,
-    Describe,
     RevertAll,
     Clients,
     Streams,
+    Add,
+    Delete,
+    Lock,
+    Unlock,
+    ReconcilePreview,
+    Reconcile,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MainTab {
+    Files,
+    Pending,
+    History,
+    Workspaces,
+    Submitted,
+    Streams,
+    Branches,
+    Labels,
+    Jobs,
+    StreamGraph,
+}
+
+impl MainTab {
+    const ALL: [MainTab; 6] = [
+        MainTab::Files,
+        MainTab::Pending,
+        MainTab::History,
+        MainTab::Workspaces,
+        MainTab::Submitted,
+        MainTab::Streams,
+    ];
+    const SECONDARY: [MainTab; 4] = [
+        MainTab::Branches,
+        MainTab::Labels,
+        MainTab::Jobs,
+        MainTab::StreamGraph,
+    ];
+    const ALL_TABS: [MainTab; 10] = [
+        MainTab::Files,
+        MainTab::Pending,
+        MainTab::History,
+        MainTab::Workspaces,
+        MainTab::Submitted,
+        MainTab::Streams,
+        MainTab::Branches,
+        MainTab::Labels,
+        MainTab::Jobs,
+        MainTab::StreamGraph,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            MainTab::Files => 0,
+            MainTab::Pending => 1,
+            MainTab::History => 2,
+            MainTab::Workspaces => 3,
+            MainTab::Submitted => 4,
+            MainTab::Streams => 5,
+            MainTab::Branches => 6,
+            MainTab::Labels => 7,
+            MainTab::Jobs => 8,
+            MainTab::StreamGraph => 9,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            MainTab::Files => "Files",
+            MainTab::Pending => "Pending",
+            MainTab::History => "History",
+            MainTab::Workspaces => "Workspaces",
+            MainTab::Submitted => "Submitted",
+            MainTab::Streams => "Streams",
+            MainTab::Branches => "Branches",
+            MainTab::Labels => "Labels",
+            MainTab::Jobs => "Jobs",
+            MainTab::StreamGraph => "Stream Graph",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            MainTab::Files => "files",
+            MainTab::Pending => "pending",
+            MainTab::History => "history",
+            MainTab::Workspaces => "workspaces",
+            MainTab::Submitted => "submitted",
+            MainTab::Streams => "streams",
+            MainTab::Branches => "branch",
+            MainTab::Labels => "label",
+            MainTab::Jobs => "job",
+            MainTab::StreamGraph => "streamgraph",
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            MainTab::Files => 79.0,
+            MainTab::Pending => 101.0,
+            MainTab::History => 96.0,
+            MainTab::Workspaces => 124.0,
+            MainTab::Submitted => 115.0,
+            MainTab::Streams => 102.0,
+            MainTab::Branches => 107.0,
+            MainTab::Labels => 90.0,
+            MainTab::Jobs => 80.0,
+            MainTab::StreamGraph => 135.0,
+        }
+    }
+
+    fn row_height(self) -> f32 {
+        match self {
+            MainTab::Workspaces
+            | MainTab::Streams
+            | MainTab::Branches
+            | MainTab::Labels
+            | MainTab::Jobs => 21.0,
+            _ => 23.0,
+        }
+    }
+
+    fn columns(self) -> Vec<Column> {
+        match self {
+            MainTab::Files => vec![
+                Column::new("File", 343.0),
+                Column::new("Revision", 100.0),
+                Column::new("Date Modified", 100.0),
+                Column::new("Size", 100.0),
+                Column::new("Ext.", 100.0),
+                Column::flex("FileType", 200.0),
+            ],
+            MainTab::Pending => vec![
+                Column::new("Change", 100.0),
+                Column::new("User", 100.0),
+                Column::flex("Description", 1559.0),
+            ],
+            MainTab::History => vec![
+                Column::new("Revision (Changelist)", 100.0),
+                Column::new("Date Submitted", 201.0),
+                Column::new("Submitted By", 100.0),
+                Column::flex("Description", 1358.0),
+            ],
+            MainTab::Workspaces => vec![
+                Column::new("Workspace", 429.0),
+                Column::new("Date accessed", 100.0),
+                Column::new("Owner", 221.0),
+                Column::flex("Host", 1009.0),
+            ],
+            MainTab::Submitted => vec![
+                Column::new("Change", 100.0),
+                Column::new("Date Submitted", 100.0),
+                Column::new("Submitted By", 100.0),
+                Column::flex("Description", 1445.0),
+            ],
+            MainTab::Streams => vec![
+                Column::new("Stream", 203.0),
+                Column::new("Stream Root", 125.0),
+                Column::new("Parent", 100.0),
+                Column::new("Type", 100.0),
+                Column::flex("Description", 1231.0),
+            ],
+            MainTab::Branches => vec![
+                Column::new("Branch Mapping", 100.0),
+                Column::new("Date accessed", 100.0),
+                Column::flex("Owner", 1559.0),
+            ],
+            MainTab::Labels => vec![
+                Column::new("Label", 100.0),
+                Column::new("Date accessed", 100.0),
+                Column::flex("Owner", 1559.0),
+            ],
+            MainTab::Jobs => vec![
+                Column::new("Job", 100.0),
+                Column::new("Status", 100.0),
+                Column::flex("Description", 1559.0),
+            ],
+            MainTab::StreamGraph => Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Column {
+    title: &'static str,
+    width: f32,
+    flexible: bool,
+}
+
+fn tab_shortcut(tab: MainTab) -> &'static str {
+    match tab {
+        MainTab::Branches => "Ctrl+3",
+        MainTab::Labels => "Ctrl+4",
+        MainTab::Jobs => "Ctrl+6",
+        MainTab::StreamGraph => "Alt+7",
+        _ => "",
+    }
+}
+
+fn history_file_columns() -> Vec<Column> {
+    vec![
+        Column::new("Revision", 100.0),
+        Column::new("Changelist", 100.0),
+        Column::new("Date Submitted", 100.0),
+        Column::new("Submitted By", 100.0),
+        Column::new("FileType", 100.0),
+        Column::flex("Description", 1363.0),
+    ]
+}
+
+impl Column {
+    const fn new(title: &'static str, width: f32) -> Self {
+        Self {
+            title,
+            width,
+            flexible: false,
+        }
+    }
+
+    const fn flex(title: &'static str, width: f32) -> Self {
+        Self {
+            title,
+            width,
+            flexible: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LeftTab {
+    Depot,
+    Workspace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BottomTab {
+    Log,
+    Dashboard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Action {
+    Noop,
+    Exit,
+    OpenConnection,
+    Preferences,
+    Search,
+    FindFile,
+    About,
+    Info,
+    Refresh,
+    RefreshAll,
+    GetLatest,
+    SubmitDialog,
+    Checkout,
+    Add,
+    Delete,
+    Revert,
+    Diff,
+    Lock,
+    Unlock,
+    ReconcileDialog,
+    RevertAll,
+    Logout,
+    EditClientSpec,
+    SelectTab(MainTab),
+    SelectLeft(LeftTab),
+    CloseTab(MainTab),
+    AddTab(MainTab),
+    CloseLog,
+    ToggleLog,
+    ToggleToolbar,
+    ToggleAddress,
+    ToggleLeft,
+    ToggleDetailsPane,
+    ToggleTabs,
+    ToggleTearOff,
+    ToggleShowShelved,
+    ToggleShowStreamCheck,
+    ToggleWorkspaceOnly,
+    ToggleMatchCase,
+    ToggleShowDeletedStreams,
+    FileViewList,
+    StreamViewList,
+    StreamViewTree,
+    ClearFilter,
+    RefreshFilter,
+    ClearLog,
+    CopyLog,
+    LogFilterDialog,
+    WorkspaceChoice(usize),
+    DepotType(usize),
+    ShowDashboard,
+    NewWorkspace,
+    ShowUnloadedStreams,
+    NewChange,
 }
 
 enum UiEvent {
@@ -65,7 +423,7 @@ impl Ui for ChannelUi {
     }
 
     fn password(&mut self, _prompt: &str) -> Result<String, String> {
-        Err("enter the password in the connection panel".to_string())
+        Err("enter the password in the Connection dialog".to_string())
     }
 }
 
@@ -74,58 +432,38 @@ struct LogLine {
     error: bool,
 }
 
-#[derive(Default)]
-struct FileTree {
-    dirs: std::collections::BTreeMap<String, FileTree>,
-    files: Vec<(String, usize)>,
+#[derive(Clone, Default)]
+struct FileEntry {
+    depot: String,
+    rev: u32,
+    change: u32,
+    kind: String,
 }
 
-fn build_file_tree(files: &[String]) -> FileTree {
-    let mut root = FileTree::default();
-    for (index, line) in files.iter().enumerate() {
-        let path = line.split('#').next().unwrap_or(line);
-        let mut parts = path.trim_start_matches("//").split('/');
-        let _depot = parts.next();
-        let mut node = &mut root;
-        let components: Vec<&str> = parts.collect();
-        for component in &components[..components.len().saturating_sub(1)] {
-            node = node.dirs.entry((*component).to_string()).or_default();
-        }
-        if let Some(name) = components.last() {
-            node.files.push(((*name).to_string(), index));
-        }
-    }
-    root
+#[derive(Clone, Default)]
+struct ChangeEntry {
+    number: u32,
+    date: String,
+    user: String,
+    description: String,
 }
 
-fn file_tree_ui(
-    ui: &mut egui::Ui,
-    node: &FileTree,
-    selected: Option<usize>,
-    clicked: &mut Option<usize>,
-    prefix: &str,
-) {
-    for (name, child) in &node.dirs {
-        let path = format!("{prefix}/{name}");
-        let id = ui.make_persistent_id(("fc-tree-dir", &path));
-        let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
-        state
-            .show_header(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(icon_image("folder"));
-                    ui.label(name);
-                });
-            })
-            .body(|ui| file_tree_ui(ui, child, selected, clicked, &path));
-    }
-    for (name, index) in &node.files {
-        ui.horizontal(|ui| {
-            ui.add(icon_image("file"));
-            if ui.selectable_label(selected == Some(*index), name).clicked() {
-                *clicked = Some(*index);
-            }
-        });
-    }
+#[derive(Clone, Default)]
+struct WorkspaceEntry {
+    name: String,
+    accessed: String,
+    owner: String,
+    host: String,
+    root: String,
+}
+
+#[derive(Clone, Default)]
+struct StreamEntry {
+    name: String,
+    root: String,
+    parent: String,
+    kind: String,
+    description: String,
 }
 
 fn settings_path() -> std::path::PathBuf {
@@ -171,23 +509,80 @@ fn save_settings(values: &[(&str, &str)]) -> Result<(), String> {
     Ok(())
 }
 
-fn icon_uri(name: &str) -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../assets/icons")
-        .join(format!("{name}.svg"));
-    format!("file://{}", path.display())
-}
-
-fn icon_image(name: &str) -> egui::Image<'static> {
-    egui::Image::new(icon_uri(name)).fit_to_exact_size(egui::vec2(20.0, 20.0))
-}
-
-fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> bool {
-    ui.add_enabled(
-        enabled,
-        egui::Button::image_and_text(icon_image(icon), label),
-    )
-    .clicked()
+fn icon_image(name: &str, size: f32) -> egui::Image<'static> {
+    let (uri, bytes) = match name {
+        "activity" => ("activity.svg", &include_bytes!("../../assets/icons/activity.svg")[..]),
+        "add" => ("add.svg", &include_bytes!("../../assets/icons/add.svg")[..]),
+        "bookmark" => ("bookmark.svg", &include_bytes!("../../assets/icons/bookmark.svg")[..]),
+        "branch" => ("branch.svg", &include_bytes!("../../assets/icons/branch.svg")[..]),
+        "cancel" => ("cancel.svg", &include_bytes!("../../assets/icons/cancel.svg")[..]),
+        "change" => ("change.svg", &include_bytes!("../../assets/icons/change.svg")[..]),
+        "changeset" => ("changeset.svg", &include_bytes!("../../assets/icons/changeset.svg")[..]),
+        "checkout" => ("checkout.svg", &include_bytes!("../../assets/icons/checkout.svg")[..]),
+        "chevron_down" => ("chevron_down.svg", &include_bytes!("../../assets/icons/chevron_down.svg")[..]),
+        "chevron_up" => ("chevron_up.svg", &include_bytes!("../../assets/icons/chevron_up.svg")[..]),
+        "clear" => ("clear.svg", &include_bytes!("../../assets/icons/clear.svg")[..]),
+        "connection" => ("connection.svg", &include_bytes!("../../assets/icons/connection.svg")[..]),
+        "copy" => ("copy.svg", &include_bytes!("../../assets/icons/copy.svg")[..]),
+        "dashboard" => ("dashboard.svg", &include_bytes!("../../assets/icons/dashboard.svg")[..]),
+        "delete" => ("delete.svg", &include_bytes!("../../assets/icons/delete.svg")[..]),
+        "depot" => ("depot.svg", &include_bytes!("../../assets/icons/depot.svg")[..]),
+        "depot_db" => ("depot_db.svg", &include_bytes!("../../assets/icons/depot_db.svg")[..]),
+        "depot_tab" => ("depot_tab.svg", &include_bytes!("../../assets/icons/depot_tab.svg")[..]),
+        "describe" => ("describe.svg", &include_bytes!("../../assets/icons/describe.svg")[..]),
+        "diff" => ("diff.svg", &include_bytes!("../../assets/icons/diff.svg")[..]),
+        "edit" => ("edit.svg", &include_bytes!("../../assets/icons/edit.svg")[..]),
+        "file" => ("file.svg", &include_bytes!("../../assets/icons/file.svg")[..]),
+        "file_json" => ("file_json.svg", &include_bytes!("../../assets/icons/file_json.svg")[..]),
+        "file_python" => ("file_python.svg", &include_bytes!("../../assets/icons/file_python.svg")[..]),
+        "file_text" => ("file_text.svg", &include_bytes!("../../assets/icons/file_text.svg")[..]),
+        "files" => ("files.svg", &include_bytes!("../../assets/icons/files.svg")[..]),
+        "filter" => ("filter.svg", &include_bytes!("../../assets/icons/filter.svg")[..]),
+        "filter_apply" => ("filter_apply.svg", &include_bytes!("../../assets/icons/filter_apply.svg")[..]),
+        "filter_clear" => ("filter_clear.svg", &include_bytes!("../../assets/icons/filter_clear.svg")[..]),
+        "filter_funnel" => ("filter_funnel.svg", &include_bytes!("../../assets/icons/filter_funnel.svg")[..]),
+        "filter_refresh" => ("filter_refresh.svg", &include_bytes!("../../assets/icons/filter_refresh.svg")[..]),
+        "folder" => ("folder.svg", &include_bytes!("../../assets/icons/folder.svg")[..]),
+        "folder_open" => ("folder_open.svg", &include_bytes!("../../assets/icons/folder_open.svg")[..]),
+        "get_latest" => ("get_latest.svg", &include_bytes!("../../assets/icons/get_latest.svg")[..]),
+        "help" => ("help.svg", &include_bytes!("../../assets/icons/help.svg")[..]),
+        "history" => ("history.svg", &include_bytes!("../../assets/icons/history.svg")[..]),
+        "job" => ("job.svg", &include_bytes!("../../assets/icons/job.svg")[..]),
+        "label" => ("label.svg", &include_bytes!("../../assets/icons/label.svg")[..]),
+        "log" => ("log.svg", &include_bytes!("../../assets/icons/log.svg")[..]),
+        "login" => ("login.svg", &include_bytes!("../../assets/icons/login.svg")[..]),
+        "logout" => ("logout.svg", &include_bytes!("../../assets/icons/logout.svg")[..]),
+        "markdown" => ("markdown.svg", &include_bytes!("../../assets/icons/markdown.svg")[..]),
+        "pending" => ("pending.svg", &include_bytes!("../../assets/icons/pending.svg")[..]),
+        "print" => ("print.svg", &include_bytes!("../../assets/icons/print.svg")[..]),
+        "refresh" => ("refresh.svg", &include_bytes!("../../assets/icons/refresh.svg")[..]),
+        "revert" => ("revert.svg", &include_bytes!("../../assets/icons/revert.svg")[..]),
+        "revgraph" => ("revgraph.svg", &include_bytes!("../../assets/icons/revgraph.svg")[..]),
+        "revmark" => ("revmark.svg", &include_bytes!("../../assets/icons/revmark.svg")[..]),
+        "save" => ("save.svg", &include_bytes!("../../assets/icons/save.svg")[..]),
+        "search" => ("search.svg", &include_bytes!("../../assets/icons/search.svg")[..]),
+        "settings" => ("settings.svg", &include_bytes!("../../assets/icons/settings.svg")[..]),
+        "sort" => ("sort.svg", &include_bytes!("../../assets/icons/sort.svg")[..]),
+        "stream" => ("stream.svg", &include_bytes!("../../assets/icons/stream.svg")[..]),
+        "streamgraph" => ("streamgraph.svg", &include_bytes!("../../assets/icons/streamgraph.svg")[..]),
+        "streams" => ("streams.svg", &include_bytes!("../../assets/icons/streams.svg")[..]),
+        "submit" => ("submit.svg", &include_bytes!("../../assets/icons/submit.svg")[..]),
+        "submitted" => ("submitted.svg", &include_bytes!("../../assets/icons/submitted.svg")[..]),
+        "sync" => ("sync.svg", &include_bytes!("../../assets/icons/sync.svg")[..]),
+        "tearoff" => ("tearoff.svg", &include_bytes!("../../assets/icons/tearoff.svg")[..]),
+        "timelapse" => ("timelapse.svg", &include_bytes!("../../assets/icons/timelapse.svg")[..]),
+        "trust" => ("trust.svg", &include_bytes!("../../assets/icons/trust.svg")[..]),
+        "update" => ("update.svg", &include_bytes!("../../assets/icons/update.svg")[..]),
+        "view_list" => ("view_list.svg", &include_bytes!("../../assets/icons/view_list.svg")[..]),
+        "view_tree" => ("view_tree.svg", &include_bytes!("../../assets/icons/view_tree.svg")[..]),
+        "workspace" => ("workspace.svg", &include_bytes!("../../assets/icons/workspace.svg")[..]),
+        "workspace_root" => ("workspace_root.svg", &include_bytes!("../../assets/icons/workspace_root.svg")[..]),
+        "workspace_tab" => ("workspace_tab.svg", &include_bytes!("../../assets/icons/workspace_tab.svg")[..]),
+        "workspaces" => ("workspaces.svg", &include_bytes!("../../assets/icons/workspaces.svg")[..]),
+        _ => ("file.svg", &include_bytes!("../../assets/icons/file.svg")[..]),
+    };
+    egui::Image::from_bytes(format!("bytes://{uri}"), bytes)
+        .fit_to_exact_size(egui::vec2(size, size))
 }
 
 fn trust_server(cfg: &Config) -> Result<String, String> {
@@ -201,12 +596,724 @@ fn trust_server(cfg: &Config) -> Result<String, String> {
     let fingerprint = net::fingerprint(&cert);
     let mut store = net::TrustStore::load_from(&cfg.trust);
     store.set(&cfg.addr.key(), &fingerprint);
-    Ok(format!(
-        "Pinned {} for {}",
-        fingerprint,
-        cfg.addr.key()
-    ))
+    Ok(format!("Pinned {} for {}", fingerprint, cfg.addr.key()))
 }
+
+fn parse_file_entry(line: &str) -> Option<FileEntry> {
+    let raw = line.trim();
+    if !raw.starts_with("//") {
+        return None;
+    }
+    let (depot, tail) = raw.split_once('#')?;
+    let (rev, tail) = tail.split_once(' ')?;
+    let rev = rev.parse::<u32>().ok()?;
+    let tail = tail.strip_prefix("- ")?;
+    let (_action, tail) = tail.split_once(' ')?;
+    let kind = tail
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .unwrap_or("")
+        .to_string();
+    let change = tail
+        .split_once("change ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some(FileEntry {
+        depot: depot.to_string(),
+        rev,
+        change,
+        kind,
+    })
+}
+
+fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
+    let rest = line.trim().strip_prefix("Change ")?;
+    let (number, rest) = rest.split_once(' ')?;
+    let number = number.parse::<u32>().ok()?;
+    let rest = rest.strip_prefix("on ").unwrap_or(rest);
+    let (date, rest) = if let Some((date, after)) = rest.split_once(" by ") {
+        (date.to_string(), after.to_string())
+    } else {
+        (String::new(), rest.to_string())
+    };
+    let (who, description) = rest
+        .split_once(" '")
+        .map(|(who, desc)| (who, desc.trim_end_matches('\'')))
+        .unwrap_or((rest.as_str(), ""));
+    let (user, _client) = who.split_once('@').unwrap_or((who, ""));
+    Some(ChangeEntry {
+        number,
+        date,
+        user: user.to_string(),
+        description: description.to_string(),
+    })
+}
+
+fn parse_workspace_entry(line: &str) -> Option<WorkspaceEntry> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "Client" {
+        return None;
+    }
+    let name = parts.next()?.to_string();
+    let accessed = parts.next().unwrap_or("").to_string();
+    let root = if parts.next() == Some("root") {
+        parts.next().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+    Some(WorkspaceEntry {
+        name,
+        accessed,
+        root,
+        ..Default::default()
+    })
+}
+
+fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("//") && !trimmed.starts_with("Stream ") {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next()?;
+    let name = if first == "Stream" {
+        parts.next()?.to_string()
+    } else {
+        first.to_string()
+    };
+    let rest: Vec<&str> = parts.collect();
+    let root = rest
+        .iter()
+        .find(|value| value.starts_with("//"))
+        .copied()
+        .unwrap_or("")
+        .to_string();
+    Some(StreamEntry {
+        name,
+        root,
+        parent: rest.get(1).copied().unwrap_or("").to_string(),
+        kind: rest.get(2).copied().unwrap_or("").to_string(),
+        description: rest.join(" "),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Menus
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum MenuNode {
+    Item {
+        label: String,
+        shortcut: &'static str,
+        enabled: bool,
+        checked: bool,
+        icon: Option<&'static str>,
+        action: Action,
+    },
+    Submenu {
+        label: String,
+        enabled: bool,
+        children: Vec<MenuNode>,
+        width: Option<f32>,
+    },
+    Separator,
+}
+
+fn item(label: impl Into<String>, action: Action) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut: "",
+        enabled: true,
+        checked: false,
+        icon: None,
+        action,
+    }
+}
+
+fn item_sc(label: impl Into<String>, shortcut: &'static str, action: Action) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut,
+        enabled: true,
+        checked: false,
+        icon: None,
+        action,
+    }
+}
+
+fn item_sc_state(
+    label: impl Into<String>,
+    shortcut: &'static str,
+    enabled: bool,
+    action: Action,
+) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut,
+        enabled,
+        checked: false,
+        icon: None,
+        action,
+    }
+}
+
+fn item_icon(label: impl Into<String>, icon: &'static str, action: Action) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut: "",
+        enabled: true,
+        checked: false,
+        icon: Some(icon),
+        action,
+    }
+}
+
+fn item_icon_state(
+    label: impl Into<String>,
+    icon: &'static str,
+    enabled: bool,
+    action: Action,
+) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut: "",
+        enabled,
+        checked: false,
+        icon: Some(icon),
+        action,
+    }
+}
+
+fn item_disabled(label: impl Into<String>, shortcut: &'static str) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut,
+        enabled: false,
+        checked: false,
+        icon: None,
+        action: Action::Noop,
+    }
+}
+
+fn item_check(label: impl Into<String>, checked: bool, action: Action) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut: "",
+        enabled: true,
+        checked,
+        icon: None,
+        action,
+    }
+}
+
+fn submenu(label: impl Into<String>, children: Vec<MenuNode>) -> MenuNode {
+    MenuNode::Submenu {
+        label: label.into(),
+        enabled: true,
+        children,
+        width: None,
+    }
+}
+
+fn submenu_w(label: impl Into<String>, width: f32, children: Vec<MenuNode>) -> MenuNode {
+    MenuNode::Submenu {
+        label: label.into(),
+        enabled: true,
+        children,
+        width: Some(width),
+    }
+}
+
+fn submenu_disabled(label: impl Into<String>) -> MenuNode {
+    MenuNode::Submenu {
+        label: label.into(),
+        enabled: false,
+        children: Vec::new(),
+        width: None,
+    }
+}
+
+fn submenu_disabled_with(
+    label: impl Into<String>,
+    width: f32,
+    children: Vec<MenuNode>,
+) -> MenuNode {
+    MenuNode::Submenu {
+        label: label.into(),
+        enabled: false,
+        children,
+        width: Some(width),
+    }
+}
+
+fn separator() -> MenuNode {
+    MenuNode::Separator
+}
+
+fn node_height(node: &MenuNode) -> f32 {
+    match node {
+        MenuNode::Separator => 1.0,
+        _ => 27.0,
+    }
+}
+
+fn menu_height(entries: &[MenuNode]) -> f32 {
+    14.0 + entries.iter().map(node_height).sum::<f32>()
+}
+
+fn menu_width(ctx: &egui::Context, entries: &[MenuNode]) -> f32 {
+    let mut widest = 0.0f32;
+    for entry in entries {
+        match entry {
+            MenuNode::Item {
+                label, shortcut, ..
+            } => {
+                let mut width = text_width(ctx, label, 13.0);
+                if !shortcut.is_empty() {
+                    width += text_width(ctx, shortcut, 13.0) + 40.0;
+                }
+                widest = widest.max(width);
+            }
+            MenuNode::Submenu { label, .. } => {
+                widest = widest.max(text_width(ctx, label, 13.0) + 24.0);
+            }
+            MenuNode::Separator => {}
+        }
+    }
+    (widest + 32.0 + 40.0).max(170.0)
+}
+
+fn text_width(ctx: &egui::Context, text: &str, size: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    ctx.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(
+                text.to_owned(),
+                FontId::proportional(size),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+    })
+}
+
+fn truncate_text(ctx: &egui::Context, text: &str, size: f32, max_width: f32) -> String {
+    if text_width(ctx, text, size) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_width = text_width(ctx, ellipsis, size);
+    let mut result = String::new();
+    for ch in text.chars() {
+        let mut candidate = result.clone();
+        candidate.push(ch);
+        if text_width(ctx, &candidate, size) + ellipsis_width > max_width {
+            break;
+        }
+        result = candidate;
+    }
+    result.push_str(ellipsis);
+    result
+}
+
+/// Paints one popup (recursively for submenus). Returns the selected action and
+/// pushes every popup rectangle into `popup_rects` for click-outside handling.
+fn paint_menu_popup(
+    ctx: &egui::Context,
+    key: &str,
+    entries: &[MenuNode],
+    pos: Pos2,
+    width_override: Option<f32>,
+    submenu: &mut Vec<usize>,
+    depth: usize,
+    popup_rects: &mut Vec<Rect>,
+) -> Option<Action> {
+    let width = width_override.unwrap_or_else(|| menu_width(ctx, entries));
+    let height = menu_height(entries);
+    let mut action = None;
+    let mut rect = Rect::ZERO;
+    let mut hovered_child = None;
+
+    egui::Area::new(Id::new(("fc-popup", key, depth)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .constrain(true)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+            rect = r;
+            let painter = ui.painter();
+            painter.rect_filled(r, 0.0, BG_POPUP);
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+
+            let mut y = r.top() + 7.0;
+            for (index, node) in entries.iter().enumerate() {
+                match node {
+                    MenuNode::Separator => {
+                        painter.line_segment(
+                            [
+                                Pos2::new(r.left() + 7.0, y + 0.5),
+                                Pos2::new(r.right() - 7.0, y + 0.5),
+                            ],
+                            Stroke::new(1.0_f32, BG_RAISED),
+                        );
+                        y += 1.0;
+                    }
+                    MenuNode::Item {
+                        label,
+                        shortcut,
+                        enabled,
+                        checked,
+                        icon,
+                        action: node_action,
+                    } => {
+                        let row = Rect::from_min_size(
+                            Pos2::new(r.left() + 1.0, y),
+                            Vec2::new(width - 2.0, 27.0),
+                        );
+                        let response = ui.interact(
+                            row,
+                            ui.make_persistent_id(("popup-item", key, depth, index)),
+                            Sense::click(),
+                        );
+                        if response.hovered() && *enabled {
+                            painter.rect_filled(
+                                row.shrink2(Vec2::new(2.0, 1.0)),
+                                0.0,
+                                HOVER,
+                            );
+                        }
+                        if *checked {
+                            painter.text(
+                                Pos2::new(row.left() + 16.0, row.center().y),
+                                Align2::CENTER_CENTER,
+                                "✓",
+                                FontId::proportional(13.0),
+                                if *enabled { TEXT } else { TEXT_DISABLED },
+                            );
+                        } else if let Some(icon_name) = icon {
+                            let icon_rect = Rect::from_center_size(
+                                Pos2::new(row.left() + 16.0, row.center().y),
+                                Vec2::splat(16.0),
+                            );
+                            icon_image(icon_name, 16.0)
+                                .tint(if *enabled {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_white_alpha(110)
+                                })
+                                .paint_at(ui, icon_rect);
+                        }
+                        let color = if *enabled { TEXT } else { TEXT_DISABLED };
+                        let label_rect = Rect::from_min_max(
+                            Pos2::new(row.left() + 32.0, row.top()),
+                            Pos2::new(row.right() - 24.0, row.bottom()),
+                        );
+                        let label = truncate_text(ctx, label, 13.0, label_rect.width());
+                        painter.text(
+                            Pos2::new(label_rect.left(), row.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(13.0),
+                            color,
+                        );
+                        if !shortcut.is_empty() {
+                            painter.text(
+                                Pos2::new(row.right() - 24.0, row.center().y),
+                                Align2::RIGHT_CENTER,
+                                *shortcut,
+                                FontId::proportional(13.0),
+                                if *enabled { TEXT_DIM } else { TEXT_DISABLED },
+                            );
+                        }
+                        if response.clicked() && *enabled {
+                            action = Some(*node_action);
+                        }
+                        y += 27.0;
+                    }
+                    MenuNode::Submenu {
+                        label,
+                        enabled,
+                        children,
+                        width: _,
+                    } => {
+                        let row = Rect::from_min_size(
+                            Pos2::new(r.left() + 1.0, y),
+                            Vec2::new(width - 2.0, 27.0),
+                        );
+                        let response = ui.interact(
+                            row,
+                            ui.make_persistent_id(("popup-submenu", key, depth, index)),
+                            Sense::click(),
+                        );
+                        if response.hovered() && *enabled {
+                            painter.rect_filled(
+                                row.shrink2(Vec2::new(2.0, 1.0)),
+                                0.0,
+                                HOVER,
+                            );
+                            if !children.is_empty() {
+                                hovered_child = Some(index);
+                            }
+                        }
+                        painter.text(
+                            Pos2::new(row.left() + 16.0, row.center().y),
+                            Align2::LEFT_CENTER,
+                            truncate_text(ctx, label, 13.0, width - 60.0),
+                            FontId::proportional(13.0),
+                            if *enabled { TEXT } else { TEXT_DISABLED },
+                        );
+                        let arrow_color = if *enabled { TEXT_DIM } else { TEXT_DISABLED };
+                        let arrow = [
+                            Pos2::new(row.right() - 17.0, row.center().y - 4.0),
+                            Pos2::new(row.right() - 12.0, row.center().y),
+                            Pos2::new(row.right() - 17.0, row.center().y + 4.0),
+                        ];
+                        painter.add(egui::Shape::convex_polygon(
+                            arrow.to_vec(),
+                            arrow_color,
+                            Stroke::NONE,
+                        ));
+                        y += 27.0;
+                    }
+                }
+            }
+        });
+
+    popup_rects.push(rect);
+    if let Some(index) = hovered_child {
+        submenu.truncate(depth);
+        submenu.push(index);
+    }
+    if let Some(&index) = submenu.get(depth) {
+        if let Some(MenuNode::Submenu { children, width, .. }) = entries.get(index) {
+            if !children.is_empty() {
+                let child_width = *width;
+                let mut child_top = rect.top() + 7.0;
+                for node in &entries[..index] {
+                    child_top += node_height(node);
+                }
+                let child_pos = Pos2::new(rect.right() - 2.0, child_top - 7.0);
+                if let Some(child_action) = paint_menu_popup(
+                    ctx,
+                    key,
+                    children,
+                    child_pos,
+                    child_width,
+                    submenu,
+                    depth + 1,
+                    popup_rects,
+                ) {
+                    action = Some(child_action);
+                }
+            }
+        }
+    }
+    action
+}
+
+// ---------------------------------------------------------------------------
+// Table / tree data
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Cell {
+    text: String,
+    color: Color32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowToggle {
+    None,
+    Change(u32),
+    HistoryRoot,
+}
+
+#[derive(Clone)]
+struct TableRow {
+    cells: Vec<Cell>,
+    icon: Option<&'static str>,
+    depth: usize,
+    expandable: bool,
+    expanded: bool,
+    span_all: bool,
+    toggle: RowToggle,
+    change: Option<u32>,
+}
+
+impl TableRow {
+    fn new(cells: Vec<Cell>, icon: Option<&'static str>) -> Self {
+        Self {
+            cells,
+            icon,
+            depth: 0,
+            expandable: false,
+            expanded: false,
+            span_all: false,
+            toggle: RowToggle::None,
+            change: None,
+        }
+    }
+
+    fn tree(
+        mut self,
+        depth: usize,
+        expanded: bool,
+        toggle: RowToggle,
+        change: Option<u32>,
+    ) -> Self {
+        self.depth = depth;
+        self.expandable = true;
+        self.expanded = expanded;
+        self.toggle = toggle;
+        self.change = change;
+        self
+    }
+
+    fn indent(mut self, depth: usize, change: Option<u32>) -> Self {
+        self.depth = depth;
+        self.change = change;
+        self
+    }
+
+    fn span_all(mut self) -> Self {
+        self.span_all = true;
+        self
+    }
+
+    fn with_change(mut self, change: u32) -> Self {
+        self.change = Some(change);
+        self
+    }
+}
+
+fn empty_items_row(columns: usize) -> Vec<TableRow> {
+    let mut cells = vec![cell_colored("No Items Available", TEXT_DIM)];
+    for _ in 1..columns.max(1) {
+        cells.push(cell(""));
+    }
+    vec![TableRow::new(cells, None)]
+}
+
+fn cell(text: impl Into<String>) -> Cell {
+    Cell {
+        text: text.into(),
+        color: TEXT_SOFT,
+    }
+}
+
+fn cell_colored(text: impl Into<String>, color: Color32) -> Cell {
+    Cell {
+        text: text.into(),
+        color,
+    }
+}
+
+#[derive(Clone)]
+struct TreeNode {
+    id: String,
+    name: String,
+    suffix: String,
+    icon: &'static str,
+    workspace_path: String,
+    depot_path: String,
+    is_file: bool,
+    children: Vec<TreeNode>,
+}
+
+#[derive(Clone)]
+struct TreeSelection {
+    id: String,
+    name: String,
+    workspace_path: String,
+    depot_path: String,
+    is_file: bool,
+}
+
+#[derive(Clone)]
+struct FilterRow {
+    field: usize,
+    op: usize,
+    value: String,
+}
+
+#[derive(Clone)]
+struct FilterState {
+    expanded: bool,
+    rows: Vec<FilterRow>,
+    show_shelved: bool,
+    show_stream_check: bool,
+    stream_contains: bool,
+    workspace_only: bool,
+    match_case: bool,
+    show_deleted: bool,
+    whitespace: usize,
+    context_lines: usize,
+}
+
+impl FilterState {
+    fn new(tab: MainTab) -> Self {
+        let rows = match tab {
+            MainTab::Pending => vec![
+                FilterRow {
+                    field: 0,
+                    op: 0,
+                    value: String::new(),
+                },
+                FilterRow {
+                    field: 1,
+                    op: 0,
+                    value: String::new(),
+                },
+            ],
+            MainTab::Workspaces | MainTab::Branches | MainTab::Labels => vec![FilterRow {
+                field: 0,
+                op: 0,
+                value: String::new(),
+            }],
+            MainTab::Submitted => vec![
+                FilterRow {
+                    field: 0,
+                    op: 0,
+                    value: String::new(),
+                },
+                FilterRow {
+                    field: 1,
+                    op: 0,
+                    value: String::new(),
+                },
+            ],
+            MainTab::Streams => vec![FilterRow {
+                field: 0,
+                op: 0,
+                value: String::new(),
+            }],
+            MainTab::Files
+            | MainTab::History
+            | MainTab::Jobs
+            | MainTab::StreamGraph => Vec::new(),
+        };
+        Self {
+            expanded: true,
+            rows,
+            show_shelved: false,
+            show_stream_check: false,
+            stream_contains: true,
+            workspace_only: false,
+            match_case: false,
+            show_deleted: false,
+            whitespace: 1,
+            context_lines: 1,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App
+// ---------------------------------------------------------------------------
 
 struct App {
     server: String,
@@ -215,26 +1322,192 @@ struct App {
     cwd: String,
     password: String,
     insecure: bool,
-    files: Vec<String>,
-    selected: Option<usize>,
+
+    files: Vec<FileEntry>,
+    pending: Vec<FileEntry>,
+    changes: Vec<ChangeEntry>,
+    workspaces: Vec<WorkspaceEntry>,
+    streams: Vec<StreamEntry>,
+
+    selected_row: [Option<usize>; 10],
+    selected_change: Option<u32>,
+    selected_change_row: Option<usize>,
+    selected_tree: Option<TreeSelection>,
+
+    active_tab: MainTab,
+    open_tabs: Vec<MainTab>,
+    left_tab: LeftTab,
+    detail_tab: usize,
+    details_expanded: [bool; 10],
+
+    address: String,
+    log_filter: String,
+    file_view_list: bool,
+    stream_view_tree: bool,
+    workspace_choice: String,
+    depot_type: usize,
+    expanded_changes: BTreeSet<u32>,
+    history_root_expanded: bool,
+    dashboard_open: bool,
+    bottom_tab: BottomTab,
+    jobs_keyword: String,
+    jobs_paths: String,
+    stream_graph_checked: bool,
+
+    filters: [FilterState; 10],
+    expanded: BTreeSet<String>,
+    col_widths: [Vec<f32>; 10],
+    history_file_widths: Vec<f32>,
+    sort_col: [usize; 10],
+    sort_asc: [bool; 10],
+
+    description: String,
+    spec_text: String,
+
+    submit_open: bool,
+    add_open: bool,
+    add_path: String,
+    connection_open: bool,
+    preferences_open: bool,
+    search_open: bool,
+    search_text: String,
+    reconcile_open: bool,
+    reconcile_preview: bool,
+    client_spec_open: bool,
+    about_open: bool,
+    log_filter_open: bool,
+    preferences_page: usize,
+    pref_launch: u8,
+    pref_ip_tickets: bool,
+    pref_logoff_close: bool,
+    pref_no_expand: bool,
+    pref_auto_updates: bool,
+    pref_usage_data: bool,
+    pref_autoreconnect: bool,
+    pref_reconnect_secs: String,
+    pref_dates: usize,
+    pref_time: usize,
+    pref_icon_mode: u8,
+    pref_icon_scale: f32,
+    pref_scheme: usize,
+    pref_language: usize,
+    pref_encoding: bool,
+    pref_encoding_value: usize,
+    pref_merge_encoding: bool,
+    pref_show_fixed_fonts: bool,
+    pref_show_item_count: bool,
+    new_workspace_open: bool,
+    nw_name: String,
+    nw_root: String,
+    nw_switch: bool,
+    new_change_open: bool,
+    new_change_description: String,
+    new_change_job: String,
+    nc_description_open: bool,
+    nc_files_open: bool,
+    nc_jobs_open: bool,
+    unloaded_open: bool,
+
+    show_toolbar: bool,
+    show_address: bool,
+    show_left: bool,
+    show_details: bool,
+    show_tabs: bool,
+    show_log: bool,
+    left_width: f32,
+    bottom_height: f32,
+    exit_requested: bool,
+    started: bool,
+    startup_tab: Option<MainTab>,
+    configured: bool,
+    workspace_check: bool,
+    live_data: bool,
+    connected: bool,
+    tear_off: bool,
+
+    open_menu: Option<usize>,
+    menu_submenu: Vec<usize>,
+    menu_title_rects: Vec<Rect>,
+    context: Option<CtxMenu>,
+    nav_popup: Option<NavPopup>,
+    workspace_combo_open: bool,
+    address_combo_open: bool,
+    add_tab_open: bool,
+    view_mode_open: bool,
+    activity_open: bool,
+    last_title: String,
+    workspace_combo_rect: Rect,
+    address_field_rect: Rect,
+    add_tab_rect: Rect,
+    view_mode_rect: Rect,
+
     log: Vec<LogLine>,
     busy: Option<Job>,
     rx: Option<Receiver<UiEvent>>,
     status: String,
-    spec_text: String,
-    description: String,
-    changes: Vec<u32>,
-    selected_change: u32,
     ctx: egui::Context,
+}
+
+#[derive(Clone)]
+struct CtxMenu {
+    pos: Pos2,
+    kind: CtxKind,
+    target: String,
+    name: String,
+    submenu: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtxKind {
+    TreeFolder,
+    TreeFile,
+    FileRow,
+    PendingRow,
+    StreamRow,
+    Tab,
+    RevisionCell,
+    LogTab,
+    TableHeader,
+    LogArea,
+}
+
+#[derive(Clone)]
+struct NavPopup {
+    pos: Pos2,
+    entries: Vec<MenuNode>,
 }
 
 impl App {
     fn new(ctx: egui::Context) -> Self {
+        install_fonts(&ctx);
+        configure_style(&ctx);
         egui_extras::install_image_loaders(&ctx);
         let settings = load_settings();
-        let setting = |key: &str, default: String| {
-            settings.get(key).cloned().unwrap_or(default)
-        };
+        let configured = !settings.is_empty();
+        let setting = |key: &str, default: String| settings.get(key).cloned().unwrap_or(default);
+        let filters: [FilterState; 10] = std::array::from_fn(|index| {
+            FilterState::new(MainTab::ALL_TABS[index])
+        });
+        let mut col_widths: [Vec<f32>; 10] = Default::default();
+        for tab in MainTab::ALL_TABS {
+            col_widths[tab.index()] =
+                tab.columns().iter().map(|column| column.width).collect();
+        }
+        let history_file_widths = history_file_columns()
+            .iter()
+            .map(|column| column.width)
+            .collect();
+        let mut expanded = BTreeSet::new();
+        expanded.insert("depot:".to_string());
+        expanded.insert("ws:".to_string());
+        let initial = initial_tab();
+        let dashboard_requested = std::env::var("FORCECRAFT_GUI_TAB")
+            .map(|value| value.eq_ignore_ascii_case("dashboard"))
+            .unwrap_or(false);
+        let mut open_tabs = MainTab::ALL.to_vec();
+        if !open_tabs.contains(&initial) {
+            open_tabs.push(initial);
+        }
         Self {
             server: setting(
                 "server",
@@ -264,17 +1537,138 @@ impl App {
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             files: Vec::new(),
-            selected: None,
+            pending: Vec::new(),
+            changes: Vec::new(),
+            workspaces: Vec::new(),
+            streams: Vec::new(),
+            selected_row: [None; 10],
+            selected_change: None,
+            selected_change_row: None,
+            selected_tree: None,
+            active_tab: initial,
+            open_tabs,
+            left_tab: LeftTab::Depot,
+            detail_tab: 0,
+            details_expanded: [false; 10],
+            address: String::new(),
+            log_filter: String::new(),
+            file_view_list: true,
+            stream_view_tree: true,
+            workspace_choice: String::new(),
+            depot_type: 0,
+            expanded_changes: BTreeSet::new(),
+            history_root_expanded: true,
+            dashboard_open: dashboard_requested,
+            bottom_tab: if dashboard_requested {
+                BottomTab::Dashboard
+            } else {
+                BottomTab::Log
+            },
+            jobs_keyword: String::new(),
+            jobs_paths: String::new(),
+            stream_graph_checked: true,
+            filters,
+            expanded,
+            col_widths,
+            history_file_widths,
+            sort_col: [0; 10],
+            sort_asc: [
+                true, true, false, true, false, true, true, true, true, true,
+            ],
+            description: String::new(),
+            spec_text: String::new(),
+            submit_open: false,
+            add_open: false,
+            add_path: String::new(),
+            connection_open: !configured,
+            preferences_open: false,
+            search_open: false,
+            search_text: String::new(),
+            reconcile_open: false,
+            reconcile_preview: false,
+            client_spec_open: false,
+            about_open: false,
+            log_filter_open: false,
+            preferences_page: 0,
+            pref_launch: 2,
+            pref_ip_tickets: false,
+            pref_logoff_close: false,
+            pref_no_expand: false,
+            pref_auto_updates: true,
+            pref_usage_data: false,
+            pref_autoreconnect: true,
+            pref_reconnect_secs: "30".to_string(),
+            pref_dates: 0,
+            pref_time: 0,
+            pref_icon_mode: 0,
+            pref_icon_scale: 0.5,
+            pref_scheme: 1,
+            pref_language: 0,
+            pref_encoding: false,
+            pref_encoding_value: 0,
+            pref_merge_encoding: false,
+            pref_show_fixed_fonts: true,
+            pref_show_item_count: true,
+            new_workspace_open: false,
+            nw_name: String::new(),
+            nw_root: String::new(),
+            nw_switch: true,
+            new_change_open: false,
+            new_change_description: String::new(),
+            new_change_job: String::new(),
+            nc_description_open: true,
+            nc_files_open: true,
+            nc_jobs_open: true,
+            unloaded_open: false,
+            show_toolbar: true,
+            show_address: true,
+            show_left: true,
+            show_details: true,
+            show_tabs: true,
+            show_log: true,
+            left_width: 789.0,
+            bottom_height: 273.0,
+            exit_requested: false,
+            started: false,
+            startup_tab: None,
+            configured,
+            workspace_check: false,
+            live_data: true,
+            connected: false,
+            tear_off: true,
+            open_menu: None,
+            menu_submenu: Vec::new(),
+            menu_title_rects: Vec::new(),
+            context: None,
+            nav_popup: None,
+            workspace_combo_open: false,
+            address_combo_open: false,
+            add_tab_open: false,
+            view_mode_open: false,
+            activity_open: false,
+            last_title: String::new(),
+            workspace_combo_rect: Rect::NOTHING,
+            address_field_rect: Rect::NOTHING,
+            add_tab_rect: Rect::NOTHING,
+            view_mode_rect: Rect::NOTHING,
             log: Vec::new(),
             busy: None,
             rx: None,
             status: "Ready".to_string(),
-            spec_text: String::new(),
-            description: String::new(),
-            changes: Vec::new(),
-            selected_change: 0,
             ctx,
         }
+    }
+
+    fn demo_mode(&self) -> bool {
+        false
+    }
+
+    fn demo_user(&self) -> &str {
+        &self.user
+    }
+
+    fn demo_workspace(&self) -> &str {
+        &self.client
     }
 
     fn config(&self, input_spec: Option<String>) -> Result<Config, String> {
@@ -296,6 +1690,19 @@ impl App {
             tickets: net::tickets_path(),
             trust: net::trust_path(),
         })
+    }
+
+    fn persist_settings(&mut self) {
+        match save_settings(&[
+            ("server", &self.server),
+            ("user", &self.user),
+            ("client", &self.client),
+            ("cwd", &self.cwd),
+            ("insecure", if self.insecure { "1" } else { "0" }),
+        ]) {
+            Ok(()) => self.status = "Settings saved".to_string(),
+            Err(error) => self.push(format!("fcc: {error}"), true),
+        }
     }
 
     fn start(&mut self, job: Job, func: &str, args: Vec<String>) {
@@ -345,14 +1752,12 @@ impl App {
         }
         self.status = match job {
             Job::Info => "Reading server info…",
-            Job::Depots => "Listing depots…",
             Job::Files => "Listing files…",
-            Job::Opened => "Listing opened files…",
-            Job::Changes => "Listing changes…",
+            Job::Opened => "Listing pending changelists…",
+            Job::Changes => "Listing changelists…",
             Job::Sync => "Synchronizing…",
             Job::Login => "Logging in…",
             Job::Logout => "Logging out…",
-            Job::Print => "Reading file…",
             Job::Diff => "Comparing file…",
             Job::Trust => "Pinning server certificate…",
             Job::GetClientSpec => "Loading client spec…",
@@ -360,26 +1765,47 @@ impl App {
             Job::Edit => "Opening file for edit…",
             Job::Revert => "Reverting file…",
             Job::Submit => "Submitting…",
-            Job::SyncAll => "Synchronizing workspace…",
-            Job::Describe => "Describing change…",
             Job::RevertAll => "Reverting opened files…",
             Job::Clients => "Listing workspaces…",
             Job::Streams => "Listing streams…",
+            Job::Add => "Marking for add…",
+            Job::Delete => "Marking for delete…",
+            Job::Lock => "Locking file…",
+            Job::Unlock => "Unlocking file…",
+            Job::ReconcilePreview => "Previewing reconcile…",
+            Job::Reconcile => "Reconciling…",
         }
         .to_string();
-        if job == Job::Files {
-            self.files.clear();
-            self.selected = None;
-        }
-        if job == Job::Opened {
-            self.changes.clear();
-            self.selected_change = 0;
+        match job {
+            Job::Files => {
+                self.files.clear();
+                self.selected_row[MainTab::Files.index()] = None;
+            }
+            Job::Opened => {
+                self.pending.clear();
+                self.selected_change = None;
+            }
+            Job::Changes => {
+                self.changes.clear();
+                self.selected_change_row = None;
+            }
+            Job::Clients => {
+                self.workspaces.clear();
+                self.selected_row[MainTab::Workspaces.index()] = None;
+            }
+            Job::Streams => {
+                self.streams.clear();
+                self.selected_row[MainTab::Streams.index()] = None;
+            }
+            Job::GetClientSpec => self.spec_text.clear(),
+            _ => {}
         }
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let tx_events = tx.clone();
             let mut ui = ChannelUi { tx: tx_events };
-            let outcome = Session::open(&cfg, &mut ui).and_then(|session| session.run(func.as_str(), &args));
+            let outcome = Session::open(&cfg, &mut ui)
+                .and_then(|session| session.run(func.as_str(), &args));
             let error = match outcome {
                 Ok(outcome) => {
                     if let Some(spec) = outcome.spec {
@@ -415,31 +1841,50 @@ impl App {
         for event in events {
             match event {
                 UiEvent::Line { text, error } => {
-                    if self.busy == Some(Job::Files) && text.starts_with("//") {
-                        self.files.push(text.clone());
-                    }
-                    if self.busy == Some(Job::Opened) && text.starts_with("//") {
-                        if let Some(rest) = text.split("change ").nth(1) {
-                            if let Some(number) = rest
-                                .split_whitespace()
-                                .next()
-                                .and_then(|value| value.parse::<u32>().ok())
-                            {
-                                if number > 0 && !self.changes.contains(&number) {
-                                    self.changes.push(number);
-                                    self.changes.sort_unstable();
-                                }
+                    match self.busy {
+                        Some(Job::Files) => {
+                            if let Some(entry) = parse_file_entry(&text) {
+                                self.files.push(entry);
                             }
                         }
+                        Some(Job::Opened) => {
+                            if let Some(entry) = parse_file_entry(&text) {
+                                if self.selected_change.is_none() && entry.change > 0 {
+                                    self.selected_change = Some(entry.change);
+                                }
+                                self.pending.push(entry);
+                            }
+                        }
+                        Some(Job::Changes) => {
+                            if let Some(entry) = parse_change_entry(&text) {
+                                self.changes.push(entry);
+                            }
+                        }
+                        Some(Job::Clients) => {
+                            if let Some(mut entry) = parse_workspace_entry(&text) {
+                                if entry.owner.is_empty() {
+                                    entry.owner = self.user.clone();
+                                }
+                                if entry.host.is_empty() {
+                                    entry.host = net::hostname();
+                                }
+                                self.workspaces.push(entry);
+                            }
+                        }
+                        Some(Job::Streams) => {
+                            if let Some(entry) = parse_stream_entry(&text) {
+                                self.streams.push(entry);
+                            }
+                        }
+                        _ => {}
                     }
                     self.push(text, error);
                 }
                 UiEvent::Text(data) => {
-                    let text = String::from_utf8_lossy(&data).into_owned();
                     if self.busy == Some(Job::GetClientSpec) {
-                        self.spec_text = text;
+                        self.spec_text = String::from_utf8_lossy(&data).into_owned();
                     } else {
-                        self.push(text, false);
+                        self.push(String::from_utf8_lossy(&data).into_owned(), false);
                     }
                 }
                 UiEvent::Finished { job, error } => finished = Some((job, error)),
@@ -448,241 +1893,6261 @@ impl App {
         if let Some((job, error)) = finished {
             self.busy = None;
             self.rx = None;
-            self.status = if error {
-                format!("{job:?} failed")
+            if error {
+                self.status = format!("{job:?} failed");
             } else {
-                format!("{job:?} complete")
-            };
-        }
-    }
-
-    fn action_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        icon: &str,
-        label: &str,
-        job: Job,
-        func: &str,
-        args: Vec<String>,
-    ) {
-        if icon_button(ui, icon, label, self.busy.is_none()) {
-            self.start(job, func, args);
-        }
-    }
-}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll();
-
-        egui::TopBottomPanel::top("connection").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Server");
-                ui.add(egui::TextEdit::singleline(&mut self.server).desired_width(150.0));
-                ui.label("User");
-                ui.add(egui::TextEdit::singleline(&mut self.user).desired_width(110.0));
-                ui.label("Client");
-                ui.add(egui::TextEdit::singleline(&mut self.client).desired_width(110.0));
-                ui.label("Password");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.password)
-                        .password(true)
-                        .desired_width(110.0),
-                );
-                ui.checkbox(&mut self.insecure, "insecure TLS");
-                if icon_button(ui, "settings", "Save settings", true) {
-                    match save_settings(&[
-                        ("server", &self.server),
-                        ("user", &self.user),
-                        ("client", &self.client),
-                        ("cwd", &self.cwd),
-                        ("insecure", if self.insecure { "1" } else { "0" }),
-                    ]) {
-                        Ok(()) => self.status = "Settings saved".to_string(),
-                        Err(error) => self.push(format!("fcc: {error}"), true),
-                    }
+                self.status = format!("{job:?} complete");
+                self.connected = true;
+                if matches!(
+                    job,
+                    Job::Files
+                        | Job::Opened
+                        | Job::Changes
+                        | Job::Clients
+                        | Job::Streams
+                ) {
+                    self.live_data = true;
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Workspace");
-                ui.add(egui::TextEdit::singleline(&mut self.cwd).desired_width(420.0));
-                self.action_button(ui, "describe", "Info", Job::Info, "user-info", vec![]);
-                self.action_button(ui, "login", "Login", Job::Login, "user-login", vec![]);
-                self.action_button(ui, "logout", "Logout", Job::Logout, "user-logout", vec![]);
-                self.action_button(ui, "trust", "Trust server", Job::Trust, "", vec![]);
-                self.action_button(ui, "depot", "Depots", Job::Depots, "user-depots", vec![]);
-                self.action_button(ui, "files", "Files", Job::Files, "user-files", vec!["//...".into()]);
-                self.action_button(ui, "file", "Opened", Job::Opened, "user-opened", vec![]);
-                self.action_button(ui, "history", "Changes", Job::Changes, "user-changes", vec![]);
-                let target = self
-                    .selected
-                    .and_then(|index| self.files.get(index))
-                    .and_then(|line| line.split('#').next())
-                    .map(str::to_string);
-                if icon_button(ui, "get_latest", "Sync selected", self.busy.is_none() && target.is_some())
-                {
-                    if let Some(path) = target.clone() {
-                        self.start(Job::Sync, "user-sync", vec!["-f".into(), path]);
-                    }
-                }
-                if icon_button(ui, "print", "Print selected", self.busy.is_none() && target.is_some())
-                {
-                    if let Some(path) = target.clone() {
-                        self.start(Job::Print, "user-print", vec![path]);
-                    }
-                }
-                if icon_button(ui, "diff", "Diff selected", self.busy.is_none() && target.is_some())
-                {
-                    if let Some(path) = target.clone() {
-                        self.start(Job::Diff, "user-diff", vec![path]);
-                    }
-                }
-                if icon_button(ui, "edit", "Edit selected", self.busy.is_none() && target.is_some())
-                {
-                    if let Some(path) = target.clone() {
-                        self.start(Job::Edit, "user-edit", vec![path]);
-                    }
-                }
-                if icon_button(ui, "revert", "Revert selected", self.busy.is_none() && target.is_some())
-                {
-                    if let Some(path) = target.clone() {
-                        self.start(Job::Revert, "user-revert", vec![path]);
-                    }
-                }
-                self.action_button(
-                    ui,
-                    "get_latest",
-                    "Sync all",
-                    Job::SyncAll,
-                    "user-sync",
-                    vec!["-f".into(), "//...".into()],
-                );
-                if !self.changes.is_empty() {
-                    egui::ComboBox::from_label("Change")
-                        .selected_text(if self.selected_change == 0 {
-                            "default".to_string()
-                        } else {
-                            self.selected_change.to_string()
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.selected_change, 0, "default");
-                            for number in self.changes.clone() {
-                                ui.selectable_value(
-                                    &mut self.selected_change,
-                                    number,
-                                    number.to_string(),
-                                );
-                            }
-                        });
-                }
-                ui.label("Changelist description");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.description)
-                        .desired_width(240.0)
-                        .hint_text("required for submit"),
-                );
-                if icon_button(
-                    ui,
-                    "submit",
-                    "Submit opened",
-                    self.busy.is_none() && !self.description.trim().is_empty(),
-                )
-                {
-                    let mut args = Vec::new();
-                    if self.selected_change > 0 {
-                        args.push("-c".to_string());
-                        args.push(self.selected_change.to_string());
-                    }
-                    args.push("-d".to_string());
-                    args.push(self.description.trim().to_string());
-                    self.start(Job::Submit, "user-submit", args);
-                }
-                if icon_button(
-                    ui,
-                    "describe",
-                    "Describe change",
-                    self.busy.is_none() && self.selected_change > 0,
-                )
-                {
-                    self.start(
-                        Job::Describe,
-                        "user-describe",
-                        vec!["-s".into(), self.selected_change.to_string()],
+            }
+            if job == Job::Clients && self.workspace_check {
+                self.workspace_check = false;
+                if self.workspaces.iter().any(|workspace| workspace.name == self.client) {
+                    self.refresh_active();
+                } else {
+                    self.active_tab = MainTab::Files;
+                    self.new_workspace_open = true;
+                    self.status = format!(
+                        "Workspace '{}' does not exist on this server; create it first.",
+                        self.client
                     );
                 }
-                if icon_button(ui, "revert", "Revert all", self.busy.is_none())
-                {
-                    self.start(Job::RevertAll, "user-revert", vec!["-a".into()]);
+            }
+            if job == Job::Files {
+                if let Some(tab) = self.startup_tab.take() {
+                    self.active_tab = tab;
+                    self.refresh_active();
                 }
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if icon_button(ui, "depot", "Depot", self.busy.is_none()) {
-                    self.start(Job::Depots, "user-depots", vec![]);
-                }
-                if icon_button(ui, "workspace", "Workspace", self.busy.is_none()) {
-                    self.start(Job::GetClientSpec, "user-client", vec!["-o".into()]);
-                }
-                if icon_button(ui, "files", "Files", self.busy.is_none()) {
-                    self.start(Job::Files, "user-files", vec!["//...".into()]);
-                }
-                if icon_button(ui, "pending", "Pending", self.busy.is_none()) {
-                    self.start(Job::Opened, "user-opened", vec![]);
-                }
-                if icon_button(ui, "history", "History", self.busy.is_none()) {
-                    self.start(Job::Changes, "user-changes", vec![]);
-                }
-                if icon_button(ui, "workspaces", "Workspaces", self.busy.is_none()) {
-                    self.start(Job::Clients, "user-clients", vec![]);
-                }
-                if icon_button(ui, "submitted", "Submitted", self.busy.is_none()) {
-                    self.start(Job::Changes, "user-changes", vec![]);
-                }
-                if icon_button(ui, "streams", "Streams", self.busy.is_none()) {
-                    self.start(Job::Streams, "user-streams", vec![]);
-                }
-            });
-            ui.horizontal(|ui| {
-                if self.busy.is_some() {
-                    ui.spinner();
-                }
-                ui.label(format!("Status: {}", self.status));
-            });
-        });
+            }
+            if job == Job::SaveClientSpec && !error {
+                self.persist_settings();
+                self.active_tab = MainTab::Files;
+                self.refresh_active();
+            }
+            if matches!(job, Job::Add | Job::Delete | Job::Edit | Job::Revert | Job::Submit)
+                && !error
+            {
+                self.active_tab = MainTab::Pending;
+                self.refresh_active();
+            }
+        }
+    }
 
-        egui::SidePanel::left("files")
-            .resizable(true)
-            .default_width(430.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(icon_image("folder"));
-                    ui.heading("Depot files");
-                });
-                let tree = build_file_tree(&self.files);
-                let list_height = (ui.available_height() - 190.0).max(120.0);
-                let mut clicked = None;
-                egui::ScrollArea::vertical()
-                    .max_height(list_height)
-                    .show(ui, |ui| {
-                        file_tree_ui(ui, &tree, self.selected, &mut clicked, "");
-                    });
-                if clicked.is_some() {
-                    self.selected = clicked;
+    fn refresh_active(&mut self) {
+        if !self.address.trim().starts_with("//") {
+            self.address = self.depot_target();
+        }
+        let address = self.address.trim().to_string();
+        match self.active_tab {
+            MainTab::Files => self.start(Job::Files, "user-files", vec![address]),
+            MainTab::Pending => self.start(Job::Opened, "user-opened", vec![]),
+            MainTab::History | MainTab::Submitted => {
+                self.start(Job::Changes, "user-changes", vec![])
+            }
+            MainTab::Workspaces => self.start(Job::Clients, "user-clients", vec![]),
+            MainTab::Streams => self.start(Job::Streams, "user-streams", vec![]),
+            MainTab::Branches
+            | MainTab::Labels
+            | MainTab::Jobs
+            | MainTab::StreamGraph => {}
+        }
+    }
+
+    fn begin_initial_load(&mut self) {
+        self.startup_tab = if self.active_tab != MainTab::Files {
+            Some(self.active_tab)
+        } else {
+            None
+        };
+        self.workspace_check = true;
+        self.active_tab = MainTab::Files;
+        self.start(Job::Clients, "user-clients", vec![]);
+    }
+
+    fn depot_target(&self) -> String {
+        if let Some(selection) = &self.selected_tree {
+            if !selection.depot_path.is_empty() {
+                return selection.depot_path.clone();
+            }
+        }
+        "//...".to_string()
+    }
+
+    fn select_tab(&mut self, tab: MainTab) {
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab);
+        }
+        self.active_tab = tab;
+        self.detail_tab = 0;
+        if self.demo_mode()
+            && tab != MainTab::Files
+            && self.selected_row[tab.index()].is_none()
+        {
+            self.selected_row[tab.index()] = Some(0);
+        }
+        if self.configured {
+            self.refresh_active();
+        }
+    }
+
+    fn has_selection(&self) -> bool {
+        self.selected_tree.is_some() || self.selected_row[self.active_tab.index()].is_some()
+    }
+
+    fn selected_tree_is_file(&self) -> bool {
+        self.selected_tree
+            .as_ref()
+            .map(|selection| selection.is_file)
+            .unwrap_or(false)
+    }
+
+    fn history_is_file(&self) -> bool {
+        self.selected_tree_is_file()
+            || self.selected_row[MainTab::Files.index()].is_some()
+    }
+
+    fn history_file_path(&self) -> String {
+        if let Some(selection) = &self.selected_tree {
+            if selection.is_file {
+                return selection.workspace_path.clone();
+            }
+        }
+        if let Some(index) = self.selected_row[MainTab::Files.index()] {
+            let rows = self.table_rows(MainTab::Files);
+            if let Some(row) = rows.get(index) {
+                if let Some(name) = row.cells.first() {
+                    return format!(
+                        "{}/{}",
+                        self.address.trim_end_matches('/'),
+                        name.text
+                    );
                 }
+            }
+        }
+        self.address.clone()
+    }
+
+    fn history_depot_path(&self) -> String {
+        if let Some(selection) = &self.selected_tree {
+            if selection.is_file {
+                return selection.depot_path.clone();
+            }
+        }
+        self.history_file_path()
+    }
+
+    fn active_row(&self) -> Option<usize> {
+        self.selected_row[self.active_tab.index()]
+    }
+
+    fn selection_path(&self) -> String {
+        if let Some(selection) = &self.selected_tree {
+            let path = if self.left_tab == LeftTab::Depot {
+                &selection.depot_path
+            } else {
+                &selection.workspace_path
+            };
+            return path.trim_end_matches('/').to_string();
+        }
+        if let Some(row) = self.active_row() {
+            let rows = self.table_rows(self.active_tab);
+            if let Some(entry) = rows.get(row) {
+                if let Some(first) = entry.cells.first() {
+                    return match self.active_tab {
+                        MainTab::Files => format!(
+                            "{}{}",
+                            self.address.trim_end_matches('/'),
+                            format!("/{}", first.text)
+                        ),
+                        MainTab::Streams => format!(
+                            "{}{}",
+                            self.address.trim_end_matches('/'),
+                            format!("/{}", first.text)
+                        ),
+                        _ => self.address.trim_end_matches('/').to_string(),
+                    };
+                }
+            }
+        }
+        String::new()
+    }
+
+    fn target_path(&self) -> Option<String> {
+        let path = self.selection_path();
+        if path.is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
+
+    fn handle_action(&mut self, action: Action) {
+        match action {
+            Action::Noop => {}
+            Action::Exit => self.exit_requested = true,
+            Action::OpenConnection => self.connection_open = true,
+            Action::Preferences => self.preferences_open = true,
+            Action::Search | Action::FindFile => self.search_open = true,
+            Action::About => self.about_open = true,
+            Action::Info => self.start(Job::Info, "user-info", vec![]),
+            Action::Refresh => self.refresh_active(),
+            Action::RefreshAll => self.refresh_active(),
+            Action::SelectTab(tab) => self.select_tab(tab),
+            Action::SelectLeft(tab) => {
+                self.left_tab = tab;
+                if let Some(selection) = &self.selected_tree {
+                    self.address = if tab == LeftTab::Depot {
+                        selection.depot_path.clone()
+                    } else {
+                        selection.workspace_path.clone()
+                    };
+                }
+            }
+            Action::CloseTab(tab) => {
+                self.open_tabs.retain(|candidate| *candidate != tab);
+                if self.active_tab == tab {
+                    if let Some(next) = self.open_tabs.first().copied() {
+                        self.active_tab = next;
+                        self.detail_tab = 0;
+                    }
+                }
+            }
+            Action::AddTab(tab) => self.select_tab(tab),
+            Action::CloseLog => {
+                self.show_log = false;
+                if self.dashboard_open {
+                    self.bottom_tab = BottomTab::Dashboard;
+                }
+            }
+            Action::ToggleLog => {
+                self.show_log = !self.show_log;
+                if self.show_log {
+                    self.bottom_tab = BottomTab::Log;
+                } else if self.dashboard_open {
+                    self.bottom_tab = BottomTab::Dashboard;
+                }
+            }
+            Action::ToggleToolbar => self.show_toolbar = !self.show_toolbar,
+            Action::ToggleAddress => self.show_address = !self.show_address,
+            Action::ToggleLeft => self.show_left = !self.show_left,
+            Action::ToggleDetailsPane => self.show_details = !self.show_details,
+            Action::ToggleTabs => self.show_tabs = !self.show_tabs,
+            Action::ToggleTearOff => self.tear_off = !self.tear_off,
+            Action::ToggleShowShelved => {
+                self.filters[MainTab::Pending.index()].show_shelved =
+                    !self.filters[MainTab::Pending.index()].show_shelved
+            }
+            Action::ToggleShowStreamCheck => {
+                let index = self.active_tab.index();
+                self.filters[index].show_stream_check = !self.filters[index].show_stream_check;
+            }
+            Action::ToggleWorkspaceOnly => {
+                self.filters[MainTab::Workspaces.index()].workspace_only =
+                    !self.filters[MainTab::Workspaces.index()].workspace_only
+            }
+            Action::ToggleMatchCase => {
+                let index = self.active_tab.index();
+                self.filters[index].match_case = !self.filters[index].match_case;
+            }
+            Action::ToggleShowDeletedStreams => {
+                self.filters[MainTab::Streams.index()].show_deleted =
+                    !self.filters[MainTab::Streams.index()].show_deleted
+            }
+            Action::FileViewList => self.file_view_list = true,
+            Action::StreamViewList => self.stream_view_tree = false,
+            Action::StreamViewTree => self.stream_view_tree = true,
+            Action::ClearFilter => {
+                let index = self.active_tab.index();
+                for row in &mut self.filters[index].rows {
+                    row.value.clear();
+                }
+            }
+            Action::RefreshFilter => self.refresh_active(),
+            Action::ClearLog => self.log.clear(),
+            Action::CopyLog => {
+                let text = self
+                    .log
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.ctx.copy_text(text);
+            }
+            Action::LogFilterDialog => self.log_filter_open = true,
+            Action::WorkspaceChoice(index) => {
+                if let Some(workspace) = self.workspaces.get(index) {
+                    self.workspace_choice = workspace.name.clone();
+                    self.client = workspace.name.clone();
+                    self.persist_settings();
+                    self.refresh_active();
+                }
+            }
+            Action::DepotType(index) => self.depot_type = index.min(5),
+            Action::ShowDashboard => {
+                self.dashboard_open = true;
+                self.bottom_tab = BottomTab::Dashboard;
+            }
+            Action::GetLatest => {
+                if let Some(path) = self.target_path() {
+                    self.start(Job::Sync, "user-sync", vec!["-f".into(), path]);
+                }
+            }
+            Action::SubmitDialog => self.submit_open = true,
+            Action::NewChange => self.new_change_open = true,
+            Action::NewWorkspace => {
+                self.new_workspace_open = true;
+                if self.nw_root.trim().is_empty() {
+                    self.nw_root = self.cwd.clone();
+                }
+            }
+            Action::ShowUnloadedStreams => self.unloaded_open = true,
+            Action::Checkout => {
+                if let Some(path) = self.target_path() {
+                    self.start(Job::Edit, "user-edit", vec![path]);
+                }
+            }
+            Action::Add => {
+                self.add_open = true;
+                self.add_path = self
+                    .selected_tree
+                    .as_ref()
+                    .filter(|selection| selection.is_file)
+                    .map(|selection| selection.workspace_path.clone())
+                    .unwrap_or_default();
+            }
+            Action::Delete => {
+                if let Some(path) = self.target_path() {
+                    self.start(Job::Delete, "user-delete", vec![path]);
+                }
+            }
+            Action::Revert => {
+                if let Some(path) = self.target_path() {
+                    self.start(Job::Revert, "user-revert", vec![path]);
+                }
+            }
+            Action::Diff => {
+                if let Some(path) = self.target_path() {
+                    self.start(Job::Diff, "user-diff", vec![path]);
+                }
+            }
+            Action::Lock => {
+                if let Some(path) = self.target_path() {
+                    self.start(Job::Lock, "user-lock", vec![path]);
+                }
+            }
+            Action::Unlock => {
+                if let Some(path) = self.target_path() {
+                    self.start(Job::Unlock, "user-unlock", vec![path]);
+                }
+            }
+            Action::ReconcileDialog => self.reconcile_open = true,
+            Action::RevertAll => self.start(Job::RevertAll, "user-revert", vec!["-a".into()]),
+            Action::Logout => self.start(Job::Logout, "user-logout", vec![]),
+            Action::EditClientSpec => {
+                self.client_spec_open = true;
+                self.start(Job::GetClientSpec, "user-client", vec!["-o".into()]);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Menu definitions
+    // -----------------------------------------------------------------------
+
+    fn menu_defs(&self) -> Vec<(&'static str, Vec<MenuNode>)> {
+        let dynamic_edit = self
+            .selected_stream_name()
+            .map(|name| format!("Edit Stream '{name}'"))
+            .unwrap_or_else(|| "Edit".to_string());
+        let dynamic_delete = self
+            .selected_stream_name()
+            .map(|name| format!("Delete Stream '{name}'…"))
+            .unwrap_or_else(|| "Delete…".to_string());
+        let stream_name = self.selected_stream_name().unwrap_or_default();
+        let refresh_name = self
+            .selected_tree
+            .as_ref()
+            .map(|selection| selection.name.clone())
+            .unwrap_or_else(|| "configuration".to_string());
+
+        let file = vec![
+            submenu_w(
+                "New",
+                190.0,
+                vec![
+                    item("Folder...", Action::Noop),
+                    separator(),
+                    item_icon("Pending Changelist...", "pending", Action::NewChange),
+                    item_icon("Branch Mapping...", "branch", Action::Noop),
+                    item_icon("Label...", "label", Action::Noop),
+                    item_icon("Job...", "job", Action::Noop),
+                    item_icon("Stream...", "streams", Action::Noop),
+                ],
+            ),
+            item_disabled("Open", ""),
+            submenu_disabled("Open With"),
+            separator(),
+            submenu_w(
+                "Show In",
+                287.0,
+                vec![
+                    item_sc_state(
+                        "Show in File Browser",
+                        "Ctrl+Shift+S",
+                        true,
+                        Action::Noop,
+                    ),
+                    item_sc_state(
+                        "Depot Tree",
+                        "",
+                        self.left_tab != LeftTab::Depot,
+                        Action::SelectLeft(LeftTab::Depot),
+                    ),
+                    item_sc_state(
+                        "Workspace Tree",
+                        "",
+                        self.left_tab != LeftTab::Workspace,
+                        Action::SelectLeft(LeftTab::Workspace),
+                    ),
+                    item_disabled("Code Review", ""),
+                    item_disabled("Copy Code Review URL", ""),
+                    item_disabled("Pending Changelist", ""),
+                ],
+            ),
+            item_disabled("Export to...", ""),
+            item("Open Terminal Window Here", Action::Noop),
+            separator(),
+            item_disabled("Print Preview...", ""),
+            item_disabled("Print...", "Ctrl+P"),
+            separator(),
+            item_icon_state("Cancel Operation", "cancel", false, Action::Noop),
+            item("Exit", Action::Exit),
+        ];
+        let edit = vec![
+            item_disabled("Undo", "Ctrl+Z"),
+            item_disabled("Redo", "Ctrl+Y"),
+            separator(),
+            item("Cut", Action::Noop),
+            item("Copy", Action::Noop),
+            item("Paste", Action::Noop),
+            separator(),
+            item("Select All", Action::Noop),
+            separator(),
+            item_disabled("Create from Template...", ""),
+            MenuNode::Item {
+                label: dynamic_edit,
+                shortcut: "",
+                enabled: self.selected_stream_name().is_some(),
+                checked: false,
+                icon: None,
+                action: Action::Noop,
+            },
+            MenuNode::Item {
+                label: dynamic_delete,
+                shortcut: "",
+                enabled: self.selected_stream_name().is_some(),
+                checked: false,
+                icon: None,
+                action: Action::Delete,
+            },
+            separator(),
+            item("Preferences...", Action::Preferences),
+        ];
+        let search = vec![
+            item_sc("Find...", "Ctrl+F", Action::Search),
+            item_sc("Find File...", "Ctrl+Shift+F", Action::FindFile),
+            item_sc("Find in Streams...", "Ctrl+Shift+X", Action::Noop),
+            item_sc("Go To...", "Ctrl+G", Action::Noop),
+            separator(),
+            submenu_w(
+                "Filter Depot",
+                369.0,
+                vec![
+                    item("Show Deleted Depot Files", Action::Noop),
+                    item_check("Hide Deleted Depot Files", true, Action::Noop),
+                    separator(),
+                    item("Tree Restricted to Workspace View", Action::Noop),
+                    submenu_w(
+                        format!(
+                            "Tree Restricted to Depot Type ({})",
+                            DEPOT_TYPES[self.depot_type.min(DEPOT_TYPES.len() - 1)]
+                        ),
+                        159.0,
+                        DEPOT_TYPES
+                            .iter()
+                            .enumerate()
+                            .map(|(index, label)| {
+                                item_check(
+                                    *label,
+                                    index == self.depot_type,
+                                    Action::DepotType(index),
+                                )
+                            })
+                            .collect(),
+                    ),
+                    submenu_w(
+                        "Tree Restricted to Stream Type",
+                        133.0,
+                        vec![
+                            item_check("No Filter", true, Action::Noop),
+                            item("All Types", Action::Noop),
+                            item("Mainline", Action::Noop),
+                            item("Development", Action::Noop),
+                            item("Dev Sparse", Action::Noop),
+                            item("Release", Action::Noop),
+                            item("Rel Sparse", Action::Noop),
+                            item("Task", Action::Noop),
+                        ],
+                    ),
+                    separator(),
+                    item_check("No Bookmark Folder Filter", true, Action::Noop),
+                ],
+            ),
+            submenu_w(
+                "Filter Workspace",
+                230.0,
+                vec![
+                    item_check("Show Files Not in Depot", true, Action::Noop),
+                    item("Hide Files Not in Depot", Action::Noop),
+                    item("Show Only Files Not in Depot", Action::Noop),
+                    separator(),
+                    item_check("Show Hidden Files", true, Action::Noop),
+                    item("Do Not Show Hidden Files", Action::Noop),
+                    separator(),
+                    item("Entire Computer", Action::Noop),
+                    item_check("Workspace Root", true, Action::Noop),
+                ],
+            ),
+            item_disabled("Save Filter...", ""),
+            item("Manage Filters...", Action::Noop),
+            item_disabled("Clear Filter", ""),
+            item_disabled("Refresh Filter", ""),
+            separator(),
+            submenu("File Searches", Vec::new()),
+            submenu("Pending Changelist Filters", Vec::new()),
+            submenu("Submitted Changelist Filters", Vec::new()),
+            submenu("Branch Mapping Filters", Vec::new()),
+            submenu("Label Filters", Vec::new()),
+            submenu("Workspace Filters", Vec::new()),
+            submenu("Job Filters", Vec::new()),
+            submenu("Stream Filters", Vec::new()),
+            submenu("Stream Graph Filters", Vec::new()),
+        ];
+        let sort_by = if self.active_tab == MainTab::StreamGraph {
+            vec![
+                item_check("Stream", true, Action::Noop),
+                separator(),
+                item_check("Ascending Order", true, Action::Noop),
+                item("Descending Order", Action::Noop),
+            ]
+        } else {
+            let mut entries = Vec::new();
+            for (index, column) in self.columns_for(self.active_tab).iter().enumerate() {
+                entries.push(item_check(
+                    column.title,
+                    self.sort_col[self.active_tab.index()] == index,
+                    Action::Noop,
+                ));
+            }
+            entries
+        };
+        let sort_menu = if self.active_tab == MainTab::StreamGraph {
+            submenu_w("Sort By", 200.0, sort_by)
+        } else {
+            submenu_disabled_with("Sort By", 200.0, sort_by)
+        };
+        let view = vec![
+            item_sc("Depot Tree", "Ctrl+9", Action::SelectLeft(LeftTab::Depot)),
+            item_sc(
+                "Workspace Tree",
+                "Ctrl+0",
+                Action::SelectLeft(LeftTab::Workspace),
+            ),
+            separator(),
+            item("Files in Folder", Action::SelectTab(MainTab::Files)),
+            item("History", Action::SelectTab(MainTab::History)),
+            item_sc(
+                "Pending Changelists",
+                "Ctrl+1",
+                Action::SelectTab(MainTab::Pending),
+            ),
+            item_sc(
+                "Submitted Changelists",
+                "Ctrl+2",
+                Action::SelectTab(MainTab::Submitted),
+            ),
+            item_sc("Branch Mappings", "Ctrl+3", Action::SelectTab(MainTab::Branches)),
+            item_sc("Labels", "Ctrl+4", Action::SelectTab(MainTab::Labels)),
+            item_sc(
+                "Workspaces",
+                "Ctrl+5",
+                Action::SelectTab(MainTab::Workspaces),
+            ),
+            item_sc("Jobs", "Ctrl+6", Action::SelectTab(MainTab::Jobs)),
+            item_sc("Streams", "Ctrl+7", Action::SelectTab(MainTab::Streams)),
+            item_sc("Stream Graph", "Alt+7", Action::SelectTab(MainTab::StreamGraph)),
+            submenu(
+                "Unloaded",
+                vec![
+                    item("Task Streams", Action::ShowUnloadedStreams),
+                    item("Labels", Action::Noop),
+                    item("Workspaces", Action::Noop),
+                ],
+            ),
+            separator(),
+            item("Dashboard", Action::ShowDashboard),
+            item("Log", Action::ToggleLog),
+            separator(),
+            sort_menu,
+            submenu_w(
+                "Show Files As",
+                233.0,
+                vec![
+                    item_check("List", self.file_view_list, Action::FileViewList),
+                    item("Large Thumbnail (160x160)", Action::Noop),
+                    item("Medium Thumbnail (120x120)", Action::Noop),
+                    item("Small Thumbnail (80x80)", Action::Noop),
+                ],
+            ),
+            submenu_w(
+                "Show Streams As",
+                120.0,
+                vec![
+                    item_check("List", !self.stream_view_tree, Action::StreamViewList),
+                    item_check("Tree", self.stream_view_tree, Action::StreamViewTree),
+                ],
+            ),
+            submenu_w(
+                "Show Stream Graph As",
+                120.0,
+                vec![
+                    item_check("Picker", true, Action::Noop),
+                    item("Filter", Action::Noop),
+                ],
+            ),
+            submenu_w(
+                "Show/Hide",
+                238.0,
+                vec![
+                    item_check("Toolbar", self.show_toolbar, Action::ToggleToolbar),
+                    item_check("Address Bar", self.show_address, Action::ToggleAddress),
+                    item_check("Details Pane", self.show_details, Action::ToggleDetailsPane),
+                    item_check("Tab Bars", self.show_tabs, Action::ToggleTabs),
+                    item_check("Tooltips", true, Action::Noop),
+                    item_check(
+                        "Files in Workspace/Depot Tree",
+                        self.show_left,
+                        Action::ToggleLeft,
+                    ),
+                ],
+            ),
+            separator(),
+            item_sc("Jump to Address Bar", "Alt+L", Action::Noop),
+            item(
+                format!("Refresh '{refresh_name}'"),
+                Action::Refresh,
+            ),
+            item_sc("Refresh All", "F5", Action::RefreshAll),
+        ];
+        let actions = vec![
+            item_sc(
+                "Get Latest Revision",
+                "Ctrl+Shift+G",
+                Action::GetLatest,
+            ),
+            item("Get Revision...", Action::Noop),
+            item_disabled("Remove from Workspace", ""),
+            item_disabled("Delete Local File", ""),
+            separator(),
+            item_sc("Check Out...", "Ctrl+E", Action::Checkout),
+            item_disabled("Check Out and Open...", ""),
+            item_disabled("Mark for Add...", ""),
+            item_disabled("Mark for Delete...", ""),
+            separator(),
+            item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
+            item("Revert Unchanged Files", Action::RevertAll),
+            item_sc("Revert Files", "Ctrl+R", Action::Revert),
+            item_disabled("Move to Another Changelist...", ""),
+            submenu_w(
+                "Resolving",
+                290.0,
+                vec![
+                    item("Resolve...", Action::Noop),
+                    item_disabled("Re-resolve Previously Resolved Files...", ""),
+                ],
+            ),
+            item("Reconcile Offline Work...", Action::ReconcileDialog),
+            submenu_w(
+                "Shelving",
+                165.0,
+                vec![
+                    item("Shelve Files...", Action::Noop),
+                    item_disabled("Unshelve...", ""),
+                    item_disabled("Delete Shelved...", ""),
+                    item_disabled("Make Shelf Global", ""),
+                ],
+            ),
+            item_disabled("Change Filetype...", ""),
+            item_sc("Lock", "Ctrl+L", Action::Lock),
+            item_sc("Unlock", "Ctrl+U", Action::Unlock),
+            separator(),
+            item(
+                format!("Merge/Integrate Files to '{stream_name}'..."),
+                Action::Noop,
+            ),
+            item(format!("Copy Files to '{stream_name}'..."), Action::Noop),
+            item_disabled("Branch Files...", ""),
+            separator(),
+            item_sc("Rename/Move...", "F2", Action::Noop),
+            item_disabled("Undo Changes...", ""),
+            item("Clean...", Action::Noop),
+            separator(),
+            item("Tag with Label...", Action::Noop),
+        ];
+        let connection = vec![
+            item_sc("Open Connection...", "Ctrl+O", Action::OpenConnection),
+            submenu("Open Recent", Vec::new()),
+            submenu(
+                "Favorite Connections",
+                vec![
+                    item("Add Favorite Connection...", Action::Noop),
+                    item("Manage Favorites...", Action::Noop),
+                ],
+            ),
+            item("Set Up Connection...", Action::OpenConnection),
+            item("Close Connection", Action::Noop),
+            item("Log Off", Action::Logout),
+            item_disabled("Reconnect", ""),
+            item_disabled("Choose Character Encoding...", ""),
+            separator(),
+            item("Switch to Workspace...", Action::EditClientSpec),
+            item("Edit Current Workspace...", Action::EditClientSpec),
+            item("New Workspace...", Action::NewWorkspace),
+            separator(),
+            item("Edit Current User...", Action::Noop),
+            item("Change Password...", Action::Noop),
+        ];
+        let tools = vec![
+            item_sc("Administration", "Ctrl+Shift+A", Action::Noop),
+            separator(),
+            item_sc(
+                "Diff Files Against...",
+                "Ctrl+Shift+D",
+                Action::Diff,
+            ),
+            separator(),
+            item_sc("Revision Graph", "Ctrl+Shift+R", Action::Noop),
+            item_disabled("Time-lapse View", "Ctrl+Shift+T"),
+            separator(),
+            submenu_w(
+                "Bookmarks",
+                186.0,
+                vec![
+                    item_icon("Add Bookmark...", "bookmark", Action::Noop),
+                    item("Manage Bookmarks...", Action::Noop),
+                ],
+            ),
+            submenu_w(
+                "Manage Tools",
+                159.0,
+                vec![
+                    item("Custom Tools...", Action::Noop),
+                    item("HTML Windows...", Action::Noop),
+                    item("HTML Tabs...", Action::Noop),
+                    item("HTML Actions...", Action::Noop),
+                ],
+            ),
+            item("SetEnvironment", Action::Noop),
+        ];
+        let window = vec![
+            submenu_disabled("Dock Window"),
+            item_disabled("Undock Tab", ""),
+            item("Close Tab", Action::CloseTab(self.active_tab)),
+            separator(),
+            item_check("Tear Off", self.tear_off, Action::ToggleTearOff),
+            separator(),
+            item_check(self.connection_title(), true, Action::Noop),
+        ];
+        let help = vec![
+            item_sc("ForceCraft Help", "F1", Action::Noop),
+            item_sc("System Info", "Ctrl+I", Action::Info),
+            item("What's New", Action::Noop),
+            item("Show Message of the Day", Action::Noop),
+            separator(),
+            item("Check for Updates", Action::Noop),
+            separator(),
+            item("About ForceCraft", Action::About),
+        ];
+        vec![
+            ("File", file),
+            ("Edit", edit),
+            ("Search", search),
+            ("View", view),
+            ("Actions", actions),
+            ("Connection", connection),
+            ("Tools", tools),
+            ("Window", window),
+            ("Help", help),
+        ]
+    }
+
+    fn connection_title(&self) -> String {
+        format!(
+            "{},  {},  {} - ForceCraft",
+            self.demo_workspace(),
+            self.server,
+            self.demo_user()
+        )
+    }
+
+    fn window_title(&self) -> String {
+        if self.connected || self.configured {
+            self.connection_title()
+        } else {
+            "ForceCraft".to_string()
+        }
+    }
+
+    fn selected_stream_name(&self) -> Option<String> {
+        if self.active_tab != MainTab::Streams {
+            return None;
+        }
+        let row = self.selected_row[MainTab::Streams.index()]?;
+        let rows = self.table_rows(MainTab::Streams);
+        rows.get(row)
+            .and_then(|entry| entry.cells.first())
+            .map(|cell| cell.text.clone())
+    }
+
+    // -----------------------------------------------------------------------
+    // Menu bar + popups
+    // -----------------------------------------------------------------------
+
+    fn menu_bar(&mut self, ctx: &egui::Context) {
+        let labels = [
+            "File", "Edit", "Search", "View", "Actions", "Connection", "Tools", "Window", "Help",
+        ];
+        let mut rects = Vec::new();
+        egui::TopBottomPanel::top("menu_bar")
+            .exact_height(24.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let top = ui.max_rect().top();
+                let mut x = 6.0;
+                for (index, label) in labels.iter().enumerate() {
+                    let width = text_width(ctx, label, 13.0) + 10.0;
+                    let rect = Rect::from_min_size(
+                        Pos2::new(x, top),
+                        Vec2::new(width, 24.0),
+                    );
+                    let response = ui.interact(
+                        rect,
+                        Id::new(("menu-title", index)),
+                        Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, BG_ALT);
+                    }
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        *label,
+                        FontId::proportional(13.0),
+                        if self.open_menu == Some(index) {
+                            TEXT
+                        } else {
+                            TEXT_SOFT
+                        },
+                    );
+                    if response.clicked() {
+                        if self.open_menu == Some(index) {
+                            self.open_menu = None;
+                            self.menu_submenu.clear();
+                        } else {
+                            self.open_menu = Some(index);
+                            self.menu_submenu.clear();
+                        }
+                    } else if response.hovered()
+                        && self.open_menu.is_some()
+                        && self.open_menu != Some(index)
+                    {
+                        self.open_menu = Some(index);
+                        self.menu_submenu.clear();
+                    }
+                    rects.push(rect);
+                    x += width + 6.0;
+                }
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(ui.max_rect().left(), ui.max_rect().bottom() - 1.0),
+                        Vec2::new(ui.max_rect().width(), 1.0),
+                    ),
+                    0.0,
+                    HAIRLINE,
+                );
+            });
+        self.menu_title_rects = rects;
+    }
+
+    fn draw_main_menu(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.open_menu else {
+            return;
+        };
+        if index >= self.menu_title_rects.len() {
+            return;
+        }
+        let menus = self.menu_defs();
+        let Some((_, entries)) = menus.get(index) else {
+            return;
+        };
+        let pos = Pos2::new(self.menu_title_rects[index].left(), 24.0);
+        let mut rects = Vec::new();
+        let mut submenu = std::mem::take(&mut self.menu_submenu);
+        let width = match index {
+            0 => 275.0,
+            1 => 258.0,
+            2 => 324.0,
+            3 => 276.0,
+            4 => 318.0,
+            5 => 269.0,
+            6 => 300.0,
+            7 => 276.0,
+            _ => 244.0,
+        };
+        let action = paint_menu_popup(
+            ctx,
+            "main-menu",
+            entries,
+            pos,
+            Some(width),
+            &mut submenu,
+            self.open_menu.unwrap_or(0),
+            &mut rects,
+        );
+        self.menu_submenu = submenu;
+        if let Some(action) = action {
+            self.open_menu = None;
+            self.menu_submenu.clear();
+            self.handle_action(action);
+            return;
+        }
+        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let pressed = ctx.input(|input| input.pointer.any_pressed());
+        if escape {
+            self.open_menu = None;
+            self.menu_submenu.clear();
+        } else if pressed {
+            if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                let inside = rects.iter().any(|rect| rect.contains(position))
+                    || self
+                        .menu_title_rects
+                        .iter()
+                        .any(|rect| rect.contains(position));
+                if !inside {
+                    self.open_menu = None;
+                    self.menu_submenu.clear();
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Toolbar / address / status
+    // -----------------------------------------------------------------------
+
+    fn toolbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("toolbar")
+            .exact_height(66.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter();
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.left(), rect.bottom() - 2.0),
+                        Vec2::new(rect.width(), 2.0),
+                    ),
+                    0.0,
+                    DIVIDER,
+                );
+                // Drag handle: 2 x 6 dots.
+                for column in 0..2 {
+                    for row in 0..6 {
+                        let x = rect.left() + 7.0 + column as f32 * 3.0;
+                        let y = rect.center().y - 7.5 + row as f32 * 3.0;
+                        painter.rect_filled(
+                            Rect::from_min_size(Pos2::new(x, y), Vec2::splat(2.0)),
+                            0.0,
+                            DIVIDER,
+                        );
+                    }
+                }
+                let busy = self.busy.is_some();
+                let has = self.has_selection();
+                let is_file = self.selected_tree_is_file()
+                    || (self.active_tab == MainTab::Files
+                        && self.selected_row[MainTab::Files.index()].is_some());
+                let buttons: [(&str, &str, f32, &str, bool, Action); 11] = [
+                    (
+                        "Refresh",
+                        "refresh",
+                        62.0,
+                        "Refresh all (F5)",
+                        !busy,
+                        Action::Refresh,
+                    ),
+                    (
+                        "Get Latest",
+                        "get_latest",
+                        77.0,
+                        "Get latest revision (Ctrl+Shift+G)",
+                        !busy && has,
+                        Action::GetLatest,
+                    ),
+                    (
+                        "Submit",
+                        "submit",
+                        59.0,
+                        "Submit (Ctrl+S)",
+                        !busy,
+                        Action::SubmitDialog,
+                    ),
+                    (
+                        "Checkout",
+                        "checkout",
+                        71.0,
+                        "Check out (Ctrl+E)",
+                        !busy && has,
+                        Action::Checkout,
+                    ),
+                    (
+                        "Add",
+                        "add",
+                        38.0,
+                        "Mark for add",
+                        !busy && is_file,
+                        Action::Add,
+                    ),
+                    (
+                        "Delete",
+                        "delete",
+                        54.0,
+                        "Mark for delete",
+                        !busy && is_file,
+                        Action::Delete,
+                    ),
+                    (
+                        "Revert",
+                        "revert",
+                        55.0,
+                        "Revert if unchanged",
+                        !busy && has,
+                        Action::Revert,
+                    ),
+                    (
+                        "Diff",
+                        "diff",
+                        38.0,
+                        "Diff Files Against (Ctrl+Shift+D)",
+                        !busy && has,
+                        Action::Diff,
+                    ),
+                    (
+                        "Timelapse",
+                        "timelapse",
+                        77.0,
+                        "Time-lapse view (Ctrl+Shift+T)",
+                        !busy && is_file,
+                        Action::Noop,
+                    ),
+                    (
+                        "Revgraph",
+                        "revgraph",
+                        73.0,
+                        "Revision graph (Ctrl+Shift+R)",
+                        !busy && is_file,
+                        Action::Noop,
+                    ),
+                    (
+                        "Cancel",
+                        "cancel",
+                        55.0,
+                        "Cancel operation",
+                        false,
+                        Action::Noop,
+                    ),
+                ];
+                let mut x = rect.left() + 15.0;
+                let y = rect.top() + 6.0;
+                let mut clicks: Vec<Action> = Vec::new();
+                for (index, (label, icon, width, tooltip, enabled, action)) in
+                    buttons.iter().enumerate()
+                {
+                    if matches!(index, 3 | 7 | 10) {
+                        let separator_rect = Rect::from_min_size(
+                            Pos2::new(x, y),
+                            Vec2::new(2.0, 54.0),
+                        );
+                        painter.rect_filled(separator_rect, 0.0, HAIRLINE_DARK);
+                        x += 20.0;
+                    }
+                    let button_rect =
+                        Rect::from_min_size(Pos2::new(x, y), Vec2::new(*width, 54.0));
+                    let response = ui.interact(
+                        button_rect,
+                        Id::new(("toolbar-button", index)),
+                        Sense::click(),
+                    );
+                    if response.hovered() && *enabled {
+                        painter.rect_filled(
+                            button_rect,
+                            0.0,
+                            if response.is_pointer_button_down_on() {
+                                BG_PRESSED
+                            } else {
+                                HOVER
+                            },
+                        );
+                    }
+                    let tint = if *enabled {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_white_alpha(105)
+                    };
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(button_rect.center().x, button_rect.top() + 16.0),
+                        Vec2::splat(20.0),
+                    );
+                    icon_image(icon, 20.0).tint(tint).paint_at(ui, icon_rect);
+                    let color = if *enabled {
+                        TEXT_SOFT
+                    } else {
+                        TEXT_DISABLED
+                    };
+                    painter.text(
+                        Pos2::new(button_rect.center().x, button_rect.top() + 31.0),
+                        Align2::CENTER_TOP,
+                        *label,
+                        FontId::proportional(12.0),
+                        color,
+                    );
+                    let response = response.on_hover_text(*tooltip);
+                    if response.clicked() && *enabled {
+                        clicks.push(*action);
+                    }
+                    x += *width + 18.0;
+                }
+                for action in clicks {
+                    self.handle_action(action);
+                }
+            });
+    }
+
+    fn address_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("address_bar")
+            .exact_height(39.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let field_rect = Rect::from_min_size(
+                    Pos2::new(rect.left() + 15.0, rect.top() + 6.0),
+                    Vec2::new((rect.width() - 55.0).max(120.0), 27.0),
+                );
+                let folder_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - 38.0, rect.top() + 7.0),
+                    Vec2::new(32.0, 25.0),
+                );
+                let painter = ui.painter().clone();
+                painter.rect_filled(field_rect, 0.0, BG_PRESSED);
+                painter.rect_stroke(field_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.left(), rect.bottom() - 0.5),
+                        Pos2::new(rect.right(), rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, HAIRLINE),
+                );
+                self.address_field_rect = field_rect;
+                let text_rect = field_rect.shrink2(Vec2::new(8.0, 2.0));
+                let response = ui.put(
+                    text_rect,
+                    egui::TextEdit::singleline(&mut self.address)
+                        .frame(false)
+                        .font(FontId::proportional(13.0))
+                        .margin(egui::Margin::ZERO)
+                        .text_color(TEXT_SOFT),
+                );
+                if response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    self.handle_action(Action::Refresh);
+                }
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(field_rect.right() - 19.0, field_rect.center().y - 2.0),
+                        Pos2::new(field_rect.right() - 9.0, field_rect.center().y - 2.0),
+                        Pos2::new(field_rect.right() - 14.0, field_rect.center().y + 3.0),
+                    ],
+                    TEXT_DIM,
+                    Stroke::NONE,
+                ));
+                let combo_response = ui.interact(
+                    Rect::from_min_max(
+                        Pos2::new(field_rect.right() - 24.0, field_rect.top()),
+                        field_rect.right_bottom(),
+                    ),
+                    Id::new("address-dropdown"),
+                    Sense::click(),
+                );
+                if combo_response.clicked() {
+                    self.address_combo_open = !self.address_combo_open;
+                }
+                let folder_response = ui.interact(
+                    folder_rect,
+                    Id::new("address-folder"),
+                    Sense::click(),
+                );
+                if folder_response.hovered() {
+                    painter.rect_filled(folder_rect, 0.0, HOVER);
+                }
+                icon_image("folder_open", 18.0).paint_at(
+                    ui,
+                    Rect::from_center_size(folder_rect.center(), Vec2::splat(18.0)),
+                );
+                let folder_response = folder_response.on_hover_text("Select folder to view");
+                if folder_response.clicked() {
+                    self.address_combo_open = !self.address_combo_open;
+                }
+            });
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(24.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter();
+                let path = self.selection_path();
+                painter.text(
+                    Pos2::new(rect.left() + 10.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    truncate_text(ctx, &path, 12.0, rect.width() - 150.0),
+                    FontId::proportional(12.0),
+                    TEXT_DIM,
+                );
+                let activity_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - 69.0, rect.top() + 2.5),
+                    Vec2::new(34.0, 19.0),
+                );
+                let update_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - 29.0, rect.top() + 2.5),
+                    Vec2::new(28.0, 19.0),
+                );
+                let activity = ui.interact(
+                    activity_rect,
+                    Id::new("status-activity"),
+                    Sense::click(),
+                );
+                if activity.hovered() {
+                    painter.rect_filled(activity_rect, 1.0, HOVER);
+                }
+                icon_image("activity", 16.0).paint_at(
+                    ui,
+                    Rect::from_center_size(activity_rect.center(), Vec2::splat(16.0)),
+                );
+                let activity = activity.on_hover_text("Toggles the activity display");
+                if activity.clicked() {
+                    self.activity_open = !self.activity_open;
+                }
+                let update = ui.interact(
+                    update_rect,
+                    Id::new("status-update"),
+                    Sense::click(),
+                );
+                if update.hovered() {
+                    painter.rect_filled(update_rect, 1.0, HOVER);
+                }
+                icon_image("update", 16.0).paint_at(
+                    ui,
+                    Rect::from_center_size(update_rect.center(), Vec2::splat(16.0)),
+                );
+                update.on_hover_text("There is a new version available for ForceCraft");
+            });
+    }
+
+    // -----------------------------------------------------------------------
+    // Navigation pane
+    // -----------------------------------------------------------------------
+
+    fn navigation_panel(&mut self, ctx: &egui::Context) {
+        let left_width = self.left_width.clamp(300.0, 1400.0);
+        egui::SidePanel::left("navigation")
+            .exact_width(left_width + 8.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let content = Rect::from_min_max(
+                    rect.min,
+                    Pos2::new(rect.right() - 8.0, rect.bottom()),
+                );
+                self.draw_nav_tabs(ui, content);
+                let combo_rect = Rect::from_min_size(
+                    Pos2::new(content.left() + 5.0, content.top() + 42.0),
+                    Vec2::new((content.width() - 10.0).max(100.0), 27.0),
+                );
+                self.draw_workspace_combo(ui, combo_rect);
+                let tree_rect = Rect::from_min_max(
+                    Pos2::new(content.left() + 5.0, content.top() + 69.0),
+                    Pos2::new(content.right() - 5.0, content.bottom()),
+                );
+                self.draw_tree(ui, tree_rect);
+                let splitter = Rect::from_min_max(
+                    Pos2::new(content.right(), rect.top()),
+                    Pos2::new(rect.right(), rect.bottom()),
+                );
+                ui.painter().rect_filled(splitter, 0.0, DIVIDER);
+                let center = splitter.center();
+                for index in 0..6 {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(
+                            Pos2::new(center.x, center.y - 10.0 + index as f32 * 4.0),
+                            Vec2::new(3.0, 2.0),
+                        ),
+                        0.0,
+                        Color32::from_rgb(0x80, 0x80, 0x80),
+                    );
+                }
+                let response =
+                    ui.interact(splitter, Id::new("navigation-splitter"), Sense::drag());
+                if response.dragged() {
+                    let delta = ui.input(|input| input.pointer.delta().x);
+                    self.left_width = (self.left_width + delta).clamp(300.0, 1400.0);
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+            });
+    }
+
+    fn draw_nav_tabs(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        let strip = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 37.0));
+        let depot_rect = Rect::from_min_size(strip.min, Vec2::new(87.0, 37.0));
+        let workspace_rect =
+            Rect::from_min_size(Pos2::new(strip.left() + 87.0, strip.top()), Vec2::new(118.0, 37.0));
+        let depot = ui.interact(depot_rect, Id::new("nav-tab-depot"), Sense::click());
+        let workspace =
+            ui.interact(workspace_rect, Id::new("nav-tab-workspace"), Sense::click());
+        if depot.clicked() {
+            self.handle_action(Action::SelectLeft(LeftTab::Depot));
+        }
+        if workspace.clicked() {
+            self.handle_action(Action::SelectLeft(LeftTab::Workspace));
+        }
+        for (active, tab_rect, icon, label) in [
+            (self.left_tab == LeftTab::Depot, depot_rect, "depot_tab", "Depot"),
+            (
+                self.left_tab == LeftTab::Workspace,
+                workspace_rect,
+                "workspace_tab",
+                "Workspace",
+            ),
+        ] {
+            if active {
+                painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
+                        Vec2::new(tab_rect.width(), 2.0),
+                    ),
+                    0.0,
+                    ACCENT,
+                );
+            }
+            icon_image(icon, 16.0).paint_at(
+                ui,
+                Rect::from_center_size(
+                    Pos2::new(tab_rect.left() + 18.0, tab_rect.center().y),
+                    Vec2::splat(16.0),
+                ),
+            );
+            painter.text(
+                Pos2::new(tab_rect.left() + 32.0, tab_rect.center().y - 1.0),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(13.0),
+                if active { TEXT } else { TEXT_DIM },
+            );
+        }
+        painter.line_segment(
+            [
+                Pos2::new(strip.left(), strip.bottom() - 0.5),
+                Pos2::new(strip.right(), strip.bottom() - 0.5),
+            ],
+            Stroke::new(1.0_f32, HAIRLINE),
+        );
+        let sort_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 67.0, rect.top() + 6.0),
+            Vec2::new(32.0, 25.0),
+        );
+        let filter_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 29.0, rect.top() + 7.0),
+            Vec2::new(24.0, 23.0),
+        );
+        let sort = ui.interact(sort_rect, Id::new("nav-sort"), Sense::click());
+        let filter = ui.interact(filter_rect, Id::new("nav-filter"), Sense::click());
+        for (response, button, icon, tooltip) in [
+            (&sort, sort_rect, "sort", "Change the sort order of files"),
+            (&filter, filter_rect, "filter_funnel", "Filter workspace"),
+        ] {
+            if response.hovered() {
+                painter.rect_filled(button, 2.0, HOVER);
+            }
+            icon_image(icon, 18.0).paint_at(
+                ui,
+                Rect::from_center_size(button.center(), Vec2::splat(18.0)),
+            );
+            response.clone().on_hover_text(tooltip);
+        }
+        if sort.clicked() {
+            let entries = vec![
+                item("Name", Action::Noop),
+                item("Size", Action::Noop),
+                item("Date Modified", Action::Noop),
+                item("Filetype", Action::Noop),
+            ];
+            self.nav_popup = Some(NavPopup {
+                pos: sort_rect.left_bottom(),
+                entries,
+            });
+        }
+        if filter.clicked() {
+            let entries = vec![
+                item_check("Show Files Not in Depot", true, Action::Noop),
+                item("Hide Files Not in Depot", Action::Noop),
+                item("Show Only Files Not in Depot", Action::Noop),
+                separator(),
+                item_check("Show Hidden Files", true, Action::Noop),
+                item("Do Not Show Hidden Files", Action::Noop),
+                separator(),
+                item("Entire Computer", Action::Noop),
+                item_check("Workspace Root", true, Action::Noop),
+            ];
+            self.nav_popup = Some(NavPopup {
+                pos: filter_rect.left_bottom(),
+                entries,
+            });
+        }
+    }
+
+    fn draw_workspace_combo(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, BG_ALT);
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        self.workspace_combo_rect = rect;
+        let response = ui.interact(rect, Id::new("workspace-combo"), Sense::click());
+        if response.hovered() {
+            painter.rect_filled(rect, 0.0, HOVER);
+        }
+        icon_image("stream", 16.0).paint_at(
+            ui,
+            Rect::from_center_size(
+                Pos2::new(rect.left() + 14.0, rect.center().y),
+                Vec2::splat(16.0),
+            ),
+        );
+        painter.text(
+            Pos2::new(rect.left() + 26.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            truncate_text(ctx(ui), &self.workspace_choice, 13.0, rect.width() - 60.0),
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(rect.right() - 20.0, rect.center().y - 2.0),
+                Pos2::new(rect.right() - 10.0, rect.center().y - 2.0),
+                Pos2::new(rect.right() - 15.0, rect.center().y + 3.0),
+            ],
+            TEXT_DIM,
+            Stroke::NONE,
+        ));
+        if response.clicked() {
+            self.workspace_combo_open = !self.workspace_combo_open;
+        }
+    }
+
+    fn draw_tree(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let tree = match self.left_tab {
+            LeftTab::Workspace => self.workspace_tree(),
+            LeftTab::Depot => self.depot_tree(),
+        };
+        let mut rows: Vec<(usize, TreeNode)> = Vec::new();
+        flatten_tree(&tree, 0, &self.expanded, &mut rows);
+        let row_height = 23.0;
+        let mut clicked = None;
+        let mut toggled = None;
+        let mut secondary = None;
+        let selected_id = self.selected_tree.as_ref().map(|selection| selection.id.clone());
+        let expanded_set = self.expanded.clone();
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+        ui.set_clip_rect(rect);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(rect.width());
+                for (depth, node) in &rows {
+                    let (row_rect, response) = ui.allocate_exact_size(
+                        Vec2::new(rect.width(), row_height),
+                        Sense::click(),
+                    );
+                    let response = response.interact(Sense::click());
+                    let selected = selected_id.as_deref() == Some(node.id.as_str());
+                    let painter = ui.painter();
+                    if response.hovered() && !selected {
+                        painter.rect_filled(row_rect, 0.0, HOVER);
+                    }
+                    if selected {
+                        let fill = if response.has_focus() {
+                            SELECTION
+                        } else {
+                            SELECTION_UNFOCUSED
+                        };
+                        painter.rect_filled(row_rect, 0.0, fill);
+                    }
+                    let indent = *depth as f32 * 20.0;
+                    let base_x = row_rect.left() + 22.0 + indent;
+                    if !node.children.is_empty() {
+                        let expanded = expanded_set.contains(&node.id);
+                        let triangle_rect = Rect::from_center_size(
+                            Pos2::new(base_x - 9.0, row_rect.center().y),
+                            Vec2::splat(14.0),
+                        );
+                        let triangle = if expanded {
+                            vec![
+                                Pos2::new(triangle_rect.left() + 3.0, triangle_rect.center().y - 2.0),
+                                Pos2::new(triangle_rect.right() - 3.0, triangle_rect.center().y - 2.0),
+                                Pos2::new(triangle_rect.center().x, triangle_rect.center().y + 3.0),
+                            ]
+                        } else {
+                            vec![
+                                Pos2::new(triangle_rect.left() + 4.0, triangle_rect.center().y - 4.0),
+                                Pos2::new(triangle_rect.left() + 4.0, triangle_rect.center().y + 4.0),
+                                Pos2::new(triangle_rect.right() - 3.0, triangle_rect.center().y),
+                            ]
+                        };
+                        painter.add(egui::Shape::convex_polygon(
+                            triangle,
+                            TEXT_DIM,
+                            Stroke::NONE,
+                        ));
+                        if response.double_clicked() {
+                            toggled = Some(node.id.clone());
+                        }
+                    }
+                    icon_image(node.icon, 16.0).paint_at(
+                        ui,
+                        Rect::from_center_size(
+                            Pos2::new(base_x + 8.0, row_rect.center().y),
+                            Vec2::splat(16.0),
+                        ),
+                    );
+                    let name_color = if selected { TEXT } else { TEXT_SOFT };
+                    let name_x = base_x + 20.0;
+                    let suffix_width = if node.suffix.is_empty() {
+                        0.0
+                    } else {
+                        text_width(ctx(ui), &node.suffix, 13.0) + 6.0
+                    };
+                    let name_avail =
+                        (row_rect.right() - name_x - suffix_width - 8.0).max(40.0);
+                    let name_text = truncate_text(ctx(ui), &node.name, 13.0, name_avail);
+                    let name_drawn_width = text_width(ctx(ui), &name_text, 13.0);
+                    painter.text(
+                        Pos2::new(name_x, row_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &name_text,
+                        FontId::proportional(13.0),
+                        name_color,
+                    );
+                    if !node.suffix.is_empty() {
+                        painter.text(
+                            Pos2::new(name_x + name_drawn_width + 6.0, row_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &node.suffix,
+                            FontId::proportional(13.0),
+                            TEXT_MUTED,
+                        );
+                    }
+                    if response.clicked() {
+                        response.request_focus();
+                        clicked = Some(node.clone());
+                    }
+                    if response.secondary_clicked() {
+                        secondary = Some((node.clone(), row_rect));
+                    }
+                }
+            });
+            },
+        );
+        if let Some(id) = toggled {
+            if !self.expanded.remove(&id) {
+                self.expanded.insert(id);
+            }
+        }
+        if let Some((node, row_rect)) = secondary {
+            let pointer = ui.input(|input| input.pointer.interact_pos()).unwrap_or(row_rect.center());
+            self.selected_tree = Some(tree_selection(&node));
+            self.selected_row[MainTab::Files.index()] = None;
+            self.context = Some(CtxMenu {
+                pos: pointer,
+                kind: if node.is_file {
+                    CtxKind::TreeFile
+                } else {
+                    CtxKind::TreeFolder
+                },
+                target: if self.left_tab == LeftTab::Depot {
+                    node.depot_path.clone()
+                } else {
+                    node.workspace_path.clone()
+                },
+                name: node.name.clone(),
+                submenu: Vec::new(),
+            });
+        }
+        if let Some(node) = clicked {
+            self.selected_tree = Some(tree_selection(&node));
+            self.selected_row[MainTab::Files.index()] = None;
+            self.address = if self.left_tab == LeftTab::Depot {
+                node.depot_path.clone()
+            } else {
+                node.workspace_path.clone()
+            };
+            let split = self.address.rfind('/').map(|index| index + 1).unwrap_or(0);
+            let folder = self.address[..split].to_string();
+            if !folder.is_empty() {
+                self.address = folder;
+            }
+        }
+    }
+
+    fn workspace_tree(&self) -> TreeNode {
+        if !self.demo_mode() {
+            return build_live_tree(&self.files, false, &self.cwd);
+        }
+        demo_workspace_tree()
+    }
+
+    fn depot_tree(&self) -> TreeNode {
+        if !self.demo_mode() {
+            return build_live_tree(&self.files, true, &self.cwd);
+        }
+        demo_depot_tree()
+    }
+
+    // -----------------------------------------------------------------------
+    // Right pane
+    // -----------------------------------------------------------------------
+
+    fn right_panel(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let strip_height = if self.show_tabs { 39.0 } else { 0.0 };
+                let details_height = if self.show_details && self.active_tab != MainTab::StreamGraph {
+                    let content_height = if self.active_tab == MainTab::Files {
+                        242.0
+                    } else {
+                        175.0
+                    };
+                    if self.details_expanded[self.active_tab.index()] {
+                        38.0 + content_height
+                    } else {
+                        38.0
+                    }
+                } else {
+                    0.0
+                };
+                let strip_rect =
+                    Rect::from_min_size(rect.min, Vec2::new(rect.width(), strip_height));
+                if self.show_tabs {
+                    self.draw_tab_strip(ui, strip_rect);
+                }
+                let details_rect = Rect::from_min_max(
+                    Pos2::new(rect.left(), rect.bottom() - details_height),
+                    rect.right_bottom(),
+                );
+                let content_rect = Rect::from_min_max(
+                    Pos2::new(rect.left(), rect.top() + strip_height),
+                    Pos2::new(rect.right(), rect.bottom() - details_height),
+                );
+                self.draw_active_view(ui, content_rect);
+                if self.show_details && self.active_tab != MainTab::StreamGraph {
+                    self.draw_details_strip(ui, details_rect);
+                }
+            });
+    }
+
+    fn draw_tab_strip(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, BG);
+        painter.line_segment(
+            [
+                Pos2::new(rect.left(), rect.bottom() - 0.5),
+                Pos2::new(rect.right(), rect.bottom() - 0.5),
+            ],
+            Stroke::new(1.0_f32, HAIRLINE),
+        );
+        let missing: Vec<MainTab> = MainTab::SECONDARY
+            .iter()
+            .copied()
+            .filter(|tab| !self.open_tabs.contains(tab))
+            .collect();
+        if missing.is_empty() {
+            self.add_tab_open = false;
+            self.add_tab_rect = Rect::NOTHING;
+        } else {
+            let add_rect = Rect::from_min_size(
+                Pos2::new(rect.left(), rect.top() + 10.0),
+                Vec2::new(24.0, 23.0),
+            );
+            let add_response = ui.interact(add_rect, Id::new("add-tab"), Sense::click());
+            if add_response.hovered() {
+                painter.rect_filled(add_rect, 2.0, HOVER);
+            }
+            painter.text(
+                Pos2::new(add_rect.center().x - 2.0, add_rect.center().y),
+                Align2::CENTER_CENTER,
+                "+",
+                FontId::proportional(14.0),
+                TEXT_SOFT,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(add_rect.right() - 8.0, add_rect.center().y + 2.0),
+                    Pos2::new(add_rect.right() - 4.0, add_rect.center().y + 2.0),
+                    Pos2::new(add_rect.right() - 6.0, add_rect.center().y + 5.0),
+                ],
+                TEXT_DIM,
+                Stroke::NONE,
+            ));
+            self.add_tab_rect = add_rect;
+            if add_response.clicked() {
+                self.add_tab_open = !self.add_tab_open;
+            }
+        }
+        let mut x = rect.left() + if missing.is_empty() { 0.0 } else { 26.0 };
+        let mut clicked_tab = None;
+        let mut close_tab = None;
+        let mut context_tab = None;
+        let open_tabs = self.open_tabs.clone();
+        for tab in open_tabs {
+            let active = self.active_tab == tab;
+            let tab_width = (tab.width() + if active { 28.0 } else { 0.0 })
+                .max(26.0 + text_width(ctx(ui), tab.label(), 13.0));
+            let tab_rect =
+                Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(tab_width, 39.0));
+            let response = ui.interact(
+                tab_rect,
+                Id::new(("main-tab", tab.index())),
+                Sense::click(),
+            );
+            if active {
+                painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
+                        Vec2::new(tab_rect.width(), 2.0),
+                    ),
+                    0.0,
+                    ACCENT,
+                );
+            }
+            painter.line_segment(
+                [
+                    Pos2::new(tab_rect.right() - 0.5, tab_rect.top() + 6.0),
+                    Pos2::new(tab_rect.right() - 0.5, tab_rect.bottom() - 6.0),
+                ],
+                Stroke::new(1.0_f32, HAIRLINE),
+            );
+            icon_image(tab.icon(), 16.0).paint_at(
+                ui,
+                Rect::from_center_size(
+                    Pos2::new(tab_rect.left() + 18.0, tab_rect.center().y - 1.0),
+                    Vec2::splat(16.0),
+                ),
+            );
+            painter.text(
+                Pos2::new(tab_rect.left() + 32.0, tab_rect.center().y - 1.0),
+                Align2::LEFT_CENTER,
+                tab.label(),
+                FontId::proportional(13.0),
+                if active { TEXT } else { TEXT_DIM },
+            );
+            if active {
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(tab_rect.right() - 16.0, tab_rect.center().y - 1.0),
+                    Vec2::splat(16.0),
+                );
+                painter.circle_filled(close_rect.center(), 7.0, DIVIDER);
+                painter.text(
+                    close_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::proportional(11.0),
+                    TEXT_SOFT,
+                );
+                let close_response = ui.interact(
+                    close_rect,
+                    Id::new(("main-tab-close", tab.index())),
+                    Sense::click(),
+                );
+                if close_response.clicked() {
+                    close_tab = Some(tab);
+                }
+            }
+            if response.clicked() {
+                clicked_tab = Some(tab);
+            }
+            if response.secondary_clicked() {
+                context_tab = Some((tab, tab_rect));
+            }
+            x += tab_width;
+        }
+        if rect.width() > 320.0 {
+            let (icon, label) = if self.active_tab == MainTab::Streams {
+                (
+                    if self.stream_view_tree {
+                        "view_tree"
+                    } else {
+                        "view_list"
+                    },
+                    if self.stream_view_tree { "Tree" } else { "List" },
+                )
+            } else if self.active_tab == MainTab::StreamGraph {
+                ("streamgraph", "Picker")
+            } else {
+                ("view_list", "List")
+            };
+            let main_width = text_width(ctx(ui), label, 13.0) + 45.0;
+            let total_width = main_width + 24.0;
+            let control_rect = Rect::from_min_size(
+                Pos2::new(rect.right() - total_width, rect.top() + 11.0),
+                Vec2::new(total_width, 28.0),
+            );
+            let main_rect = Rect::from_min_max(
+                control_rect.min,
+                Pos2::new(control_rect.right() - 24.0, control_rect.bottom()),
+            );
+            let tear_rect = Rect::from_center_size(
+                Pos2::new(
+                    control_rect.right() - 12.0,
+                    control_rect.center().y,
+                ),
+                Vec2::new(24.0, 23.0),
+            );
+            self.view_mode_rect = control_rect;
+            painter.rect_filled(control_rect, 0.0, BG);
+            painter.rect_stroke(control_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+            painter.line_segment(
+                [
+                    Pos2::new(tear_rect.left() - 0.5, tear_rect.top() - 1.0),
+                    Pos2::new(tear_rect.left() - 0.5, tear_rect.bottom() + 1.0),
+                ],
+                Stroke::new(1.0_f32, FIELD_BORDER),
+            );
+            let main_response =
+                ui.interact(main_rect, Id::new("view-mode"), Sense::click());
+            let tear_response =
+                ui.interact(tear_rect, Id::new("view-tear"), Sense::click());
+            if main_response.hovered() || tear_response.hovered() {
+                painter.rect_filled(control_rect, 0.0, HOVER);
+            }
+            icon_image(icon, 16.0).paint_at(
+                ui,
+                Rect::from_center_size(
+                    Pos2::new(main_rect.left() + 16.0, main_rect.center().y),
+                    Vec2::splat(16.0),
+                ),
+            );
+            painter.text(
+                Pos2::new(main_rect.left() + 28.0, main_rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(13.0),
+                TEXT_SOFT,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(main_rect.right() - 18.0, main_rect.center().y - 2.0),
+                    Pos2::new(main_rect.right() - 10.0, main_rect.center().y - 2.0),
+                    Pos2::new(main_rect.right() - 14.0, main_rect.center().y + 3.0),
+                ],
+                TEXT_DIM,
+                Stroke::NONE,
+            ));
+            icon_image("tearoff", 16.0).paint_at(
+                ui,
+                Rect::from_center_size(tear_rect.center(), Vec2::splat(16.0)),
+            );
+            let tooltip = match self.active_tab {
+                MainTab::Files => "Show files in a list or as thumbnails",
+                MainTab::Streams => "Show streams in list or tree",
+                MainTab::StreamGraph => "Show stream graph with filter or query",
+                _ => "Show items in a list",
+            };
+            let tear_tooltip = match self.active_tab {
+                MainTab::Files => "Tear off this folder view",
+                MainTab::History => "Tear off this revision history",
+                MainTab::Streams => "Tear off this stream view",
+                MainTab::StreamGraph => "Tear off this stream graph view",
+                _ => "Tear off this view",
+            };
+            let main_response = main_response.on_hover_text(tooltip);
+            tear_response.on_hover_text(tear_tooltip);
+            if main_response.clicked() {
+                self.view_mode_open = !self.view_mode_open;
+            }
+        }
+        if let Some(tab) = clicked_tab {
+            self.select_tab(tab);
+        }
+        if let Some(tab) = close_tab {
+            self.handle_action(Action::CloseTab(tab));
+        }
+        if let Some((tab, tab_rect)) = context_tab {
+            let pointer = ui
+                .input(|input| input.pointer.interact_pos())
+                .unwrap_or(tab_rect.center());
+            self.context = Some(CtxMenu {
+                pos: pointer,
+                kind: CtxKind::Tab,
+                target: tab.label().to_string(),
+                name: tab.label().to_string(),
+                submenu: Vec::new(),
+            });
+        }
+    }
+
+    fn draw_active_view(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let tab = self.active_tab;
+        if tab == MainTab::StreamGraph {
+            self.draw_stream_graph(ui, rect);
+            return;
+        }
+        let mut top = rect.top();
+        if tab == MainTab::History {
+            let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 26.0));
+            let painter = ui.painter();
+            painter.rect_filled(header, 0.0, BG);
+            painter.rect_filled(
+                Rect::from_min_size(header.min, Vec2::new(header.width(), 2.0)),
+                0.0,
+                HEADER_LINE_TOP,
+            );
+            let is_file = self.history_is_file();
+            let path = if is_file {
+                self.history_file_path().trim_end_matches('/').to_string()
+            } else {
+                self.address.trim_end_matches('/').to_string()
+            };
+            painter.text(
+                Pos2::new(header.left() + 10.0, header.center().y),
+                Align2::LEFT_CENTER,
+                format!(
+                    "History of {}: {}",
+                    if is_file { "File" } else { "Folder" },
+                    path
+                ),
+                FontId::proportional(13.0),
+                TEXT_SOFT,
+            );
+            top += 26.0;
+        }
+        let filter_height = if matches!(
+            tab,
+            MainTab::Pending
+                | MainTab::Workspaces
+                | MainTab::Submitted
+                | MainTab::Streams
+        ) {
+            150.0
+        } else if matches!(tab, MainTab::Branches | MainTab::Labels | MainTab::Jobs) {
+            161.0
+        } else {
+            0.0
+        };
+        let filter_rect =
+            Rect::from_min_size(Pos2::new(rect.left(), top), Vec2::new(rect.width(), filter_height));
+        if filter_height > 0.0 {
+            self.draw_filter_bar(ui, tab, filter_rect);
+        }
+        let table_rect = Rect::from_min_max(
+            Pos2::new(
+                rect.left(),
+                top + filter_height + if filter_height > 0.0 { 8.0 } else { 0.0 },
+            ),
+            rect.right_bottom(),
+        );
+        self.draw_table(ui, tab, table_rect);
+    }
+
+    fn draw_stream_graph(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter().clone();
+        let toolbar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 38.0));
+        painter.rect_filled(toolbar, 0.0, BG);
+        painter.line_segment(
+            [
+                Pos2::new(toolbar.left(), toolbar.bottom() - 0.5),
+                Pos2::new(toolbar.right(), toolbar.bottom() - 0.5),
+            ],
+            Stroke::new(1.0_f32, HAIRLINE),
+        );
+        let start = (rect.right() - 887.0).max(rect.left());
+        let y = toolbar.top() + 7.0;
+        let label = |text: &str, xx: f32| {
+            painter.text(
+                Pos2::new(xx, toolbar.center().y - 1.0),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(13.0),
+                TEXT_SOFT,
+            );
+        };
+        label("Copy/Merge Hints:", start);
+        self.draw_combo_box(
+            ui,
+            Rect::from_min_size(Pos2::new(start + 150.0, y), Vec2::new(127.0, 24.0)),
+            "Files Only",
+            Id::new("sg-hints"),
+        );
+        label("Label:", start + 320.0);
+        self.draw_combo_box(
+            ui,
+            Rect::from_min_size(Pos2::new(start + 375.0, y), Vec2::new(100.0, 24.0)),
+            "Name",
+            Id::new("sg-label"),
+        );
+        label("Width:", start + 515.0);
+        painter.text(
+            Pos2::new(start + 566.0, toolbar.center().y - 1.0),
+            Align2::LEFT_CENTER,
+            "S",
+            FontId::proportional(12.0),
+            TEXT_DIM,
+        );
+        let slider = Rect::from_min_size(
+            Pos2::new(start + 582.0, toolbar.center().y - 1.0),
+            Vec2::new(62.0, 3.0),
+        );
+        painter.rect_filled(slider, 0.0, DIVIDER);
+        painter.circle_filled(
+            Pos2::new(slider.left() + 20.0, slider.center().y),
+            4.0,
+            TEXT_DIM,
+        );
+        painter.text(
+            Pos2::new(slider.right() + 8.0, toolbar.center().y - 1.0),
+            Align2::LEFT_CENTER,
+            "L",
+            FontId::proportional(12.0),
+            TEXT_DIM,
+        );
+        icon_image("search", 16.0).paint_at(
+            ui,
+            Rect::from_center_size(
+                Pos2::new(start + 698.0, toolbar.center().y),
+                Vec2::splat(16.0),
+            ),
+        );
+        let zoom = Rect::from_min_size(
+            Pos2::new(start + 730.0, toolbar.center().y - 1.0),
+            Vec2::new(52.0, 3.0),
+        );
+        painter.rect_filled(zoom, 0.0, DIVIDER);
+        painter.circle_filled(
+            Pos2::new(zoom.right() - 16.0, zoom.center().y),
+            4.0,
+            TEXT_DIM,
+        );
+        icon_image("settings", 16.0).paint_at(
+            ui,
+            Rect::from_center_size(
+                Pos2::new(start + 836.0, toolbar.center().y),
+                Vec2::splat(16.0),
+            ),
+        );
+
+        let panel = Rect::from_min_max(
+            Pos2::new(rect.left(), toolbar.bottom()),
+            Pos2::new((rect.left() + 375.0).min(rect.right()), rect.bottom() - 24.0),
+        );
+        painter.rect_filled(panel, 0.0, BG);
+        painter.line_segment(
+            [
+                Pos2::new(panel.right() - 0.5, panel.top()),
+                Pos2::new(panel.right() - 0.5, panel.bottom()),
+            ],
+            Stroke::new(1.0_f32, HAIRLINE),
+        );
+        painter.text(
+            Pos2::new(panel.left() + 10.0, panel.top() + 20.0),
+            Align2::LEFT_CENTER,
+            "Depot:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        self.draw_combo_box(
+            ui,
+            Rect::from_min_size(Pos2::new(panel.left() + 48.0, panel.top() + 8.0), Vec2::new(160.0, 24.0)),
+            "Project",
+            Id::new("sg-depot"),
+        );
+        let depot_filter = Rect::from_min_size(Pos2::new(panel.left() + 212.0, panel.top() + 8.0), Vec2::new(22.0, 24.0));
+        ui.interact(depot_filter, Id::new("sg-depot-filter"), Sense::click())
+            .on_hover_text("Filter streams");
+        icon_image("filter_funnel", 16.0).paint_at(
+            ui,
+            Rect::from_center_size(depot_filter.center(), Vec2::splat(16.0)),
+        );
+        painter.text(
+            Pos2::new(panel.left() + 10.0, panel.top() + 55.0),
+            Align2::LEFT_CENTER,
+            "Mainline:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        self.draw_combo_box(
+            ui,
+            Rect::from_min_size(Pos2::new(panel.left() + 10.0, panel.top() + 68.0), Vec2::new(panel.width() - 20.0, 24.0)),
+            "",
+            Id::new("sg-mainline"),
+        );
+        let stream_row = Rect::from_min_size(Pos2::new(panel.left() + 8.0, panel.top() + 98.0), Vec2::new(panel.width() - 16.0, 23.0));
+        draw_disclosure(ui, Pos2::new(stream_row.left() + 12.0, stream_row.center().y), false, TEXT_DIM);
+        let check_rect = Rect::from_center_size(Pos2::new(stream_row.left() + 36.0, stream_row.center().y), Vec2::splat(13.0));
+        painter.rect_filled(check_rect, 0.0, BG_ALT);
+        painter.rect_stroke(check_rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0x6A, 0x6B, 0x6D)));
+        if self.stream_graph_checked {
+            painter.text(
+                check_rect.center(),
+                Align2::CENTER_CENTER,
+                "✓",
+                FontId::proportional(11.0),
+                TEXT_SOFT,
+            );
+        }
+        let stream_response = ui.interact(stream_row, Id::new("sg-stream"), Sense::click());
+        if stream_response.clicked() {
+            self.stream_graph_checked = !self.stream_graph_checked;
+        }
+        icon_image("stream", 16.0).paint_at(
+            ui,
+            Rect::from_center_size(Pos2::new(stream_row.left() + 62.0, stream_row.center().y), Vec2::splat(16.0)),
+        );
+        painter.text(
+            Pos2::new(stream_row.left() + 76.0, stream_row.center().y),
+            Align2::LEFT_CENTER,
+            "Project",
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        let apply = Rect::from_min_size(
+            Pos2::new(panel.right() - 205.0, panel.bottom() - 36.0),
+            Vec2::new(70.0, 24.0),
+        );
+        let apply_response = ui.interact(apply, Id::new("sg-apply"), Sense::click());
+        paint_button(ui, apply, "Apply", true, apply_response.hovered());
+        painter.text(
+            Pos2::new(panel.left() + 2.0, rect.bottom() - 10.0),
+            Align2::LEFT_CENTER,
+            "//depot/main",
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        let canvas = Rect::from_min_max(
+            Pos2::new(panel.right() + 1.0, toolbar.bottom()),
+            rect.right_bottom(),
+        );
+        painter.rect_filled(canvas, 0.0, BG);
+    }
+
+    // -----------------------------------------------------------------------
+    // Filter bars
+    // -----------------------------------------------------------------------
+
+    fn draw_filter_bar(&mut self, ui: &mut egui::Ui, tab: MainTab, rect: Rect) {
+        let index = tab.index();
+        let filter = self.filters[index].clone();
+        let painter = ui.painter().clone();
+        let header_y = rect.top() + 10.0;
+        let header_height = 23.0;
+        // disclosure triangle
+        let triangle_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 18.0, header_y + header_height / 2.0),
+            Vec2::splat(17.0),
+        );
+        let triangle = if filter.expanded {
+            vec![
+                Pos2::new(triangle_rect.left() + 4.0, triangle_rect.center().y - 2.0),
+                Pos2::new(triangle_rect.right() - 4.0, triangle_rect.center().y - 2.0),
+                Pos2::new(triangle_rect.center().x, triangle_rect.center().y + 3.0),
+            ]
+        } else {
+            vec![
+                Pos2::new(triangle_rect.left() + 5.0, triangle_rect.center().y - 4.0),
+                Pos2::new(triangle_rect.left() + 5.0, triangle_rect.center().y + 4.0),
+                Pos2::new(triangle_rect.right() - 4.0, triangle_rect.center().y),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            triangle,
+            TEXT_DIM,
+            Stroke::NONE,
+        ));
+        let disclosure = ui.interact(
+            triangle_rect,
+            Id::new(("filter-disclosure", index)),
+            Sense::click(),
+        );
+        if disclosure.clicked() {
+            self.filters[index].expanded = !self.filters[index].expanded;
+        }
+        painter.text(
+            Pos2::new(rect.left() + 33.0, header_y + header_height / 2.0),
+            Align2::LEFT_CENTER,
+            "Filter:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        let summary = self.filter_summary(tab);
+        let mut x = rect.left() + 76.0;
+        for (text, color) in &summary {
+            let width = text_width(ui.ctx(), text, 13.0);
+            painter.text(
+                Pos2::new(x, header_y + header_height / 2.0),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(13.0),
+                *color,
+            );
+            x += width;
+        }
+        let count = self.filter_count(tab);
+        let count_text = match count {
+            Some(0) => "no matches".to_string(),
+            Some(1) => "1 match".to_string(),
+            Some(value) if value >= 100 => "100+ matches".to_string(),
+            Some(value) => format!("{value} matches"),
+            None => String::new(),
+        };
+        painter.text(
+            Pos2::new(rect.right() - 120.0, header_y + header_height / 2.0),
+            Align2::RIGHT_CENTER,
+            count_text,
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        let buttons = [
+            ("filter_clear", "Clear filter"),
+            ("filter_apply", "Apply saved filter"),
+            ("filter_funnel", "Unloaded..."),
+            ("filter_refresh", "Refresh filter"),
+        ];
+        let mut filter_action = None;
+        for (slot, (icon, tooltip)) in buttons.iter().enumerate() {
+            let button = Rect::from_min_size(
+                Pos2::new(
+                    rect.right() - 24.0 - (3 - slot) as f32 * 30.0,
+                    header_y,
+                ),
+                Vec2::new(24.0, 23.0),
+            );
+            let enabled = slot != 2;
+            let response = ui.interact(
+                button,
+                Id::new(("filter-button", index, slot)),
+                if enabled { Sense::click() } else { Sense::hover() },
+            );
+            if response.hovered() && enabled {
+                painter.rect_filled(button, 2.0, HOVER);
+            }
+            let tint = if enabled {
+                Color32::WHITE
+            } else {
+                Color32::from_white_alpha(100)
+            };
+            icon_image(icon, 18.0)
+                .tint(tint)
+                .paint_at(ui, Rect::from_center_size(button.center(), Vec2::splat(18.0)));
+            response.clone().on_hover_text(*tooltip);
+            if response.clicked() && enabled {
+                filter_action = Some(match slot {
+                    0 => Action::ClearFilter,
+                    1 => Action::Noop,
+                    3 => Action::RefreshFilter,
+                    _ => Action::Noop,
+                });
+            }
+        }
+        if let Some(action) = filter_action {
+            self.handle_action(action);
+        }
+        if filter.expanded {
+            let bottom = if matches!(
+                tab,
+                MainTab::Jobs | MainTab::Branches | MainTab::Labels
+            ) {
+                rect.top() + 161.0
+            } else {
+                rect.top() + 150.0
+            };
+            let area = Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top() + 35.0),
+                Pos2::new(rect.right(), bottom),
+            );
+            if tab == MainTab::Jobs {
+                self.draw_jobs_filter_fields(ui, area);
+            } else {
+                painter.rect_filled(area, 0.0, BG_FILTER);
+                self.draw_condition_rows(ui, tab, index, area);
+            }
+        }
+    }
+
+    fn draw_jobs_filter_fields(&mut self, ui: &mut egui::Ui, area: Rect) {
+        let label_color = TEXT_DIM;
+        ui.painter().text(
+            Pos2::new(area.left() + 20.0, area.top() + 10.0),
+            Align2::LEFT_CENTER,
+            "Keywords or search query:",
+            FontId::proportional(13.0),
+            label_color,
+        );
+        let keyword_rect = Rect::from_min_size(
+            Pos2::new(area.left() + 20.0, area.top() + 22.0),
+            Vec2::new((area.width() - 40.0).max(100.0), 25.0),
+        );
+        ui.painter().rect_filled(keyword_rect, 0.0, BG_PRESSED);
+        ui.painter()
+            .rect_stroke(keyword_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        ui.put(
+            keyword_rect.shrink2(Vec2::new(6.0, 3.0)),
+            egui::TextEdit::singleline(&mut self.jobs_keyword)
+                .frame(false)
+                .font(FontId::proportional(13.0))
+                .margin(egui::Margin::ZERO)
+                .text_color(TEXT),
+        );
+        ui.painter().text(
+            Pos2::new(area.left() + 20.0, area.top() + 61.0),
+            Align2::LEFT_CENTER,
+            "Files match any of the following file paths:",
+            FontId::proportional(13.0),
+            label_color,
+        );
+        let paths_rect = Rect::from_min_size(
+            Pos2::new(area.left() + 20.0, area.top() + 73.0),
+            Vec2::new((area.width() - 110.0).max(100.0), 25.0),
+        );
+        ui.painter().rect_filled(paths_rect, 0.0, BG_PRESSED);
+        ui.painter()
+            .rect_stroke(paths_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        ui.put(
+            paths_rect.shrink2(Vec2::new(6.0, 3.0)),
+            egui::TextEdit::singleline(&mut self.jobs_paths)
+                .frame(false)
+                .font(FontId::proportional(13.0))
+                .margin(egui::Margin::ZERO)
+                .text_color(TEXT),
+        );
+        let minus = Rect::from_min_size(
+            Pos2::new(area.right() - 63.0, area.top() + 73.0),
+            Vec2::new(24.0, 25.0),
+        );
+        let plus = Rect::from_min_size(
+            Pos2::new(area.right() - 33.0, area.top() + 73.0),
+            Vec2::new(24.0, 25.0),
+        );
+        draw_square_button(ui, minus, "−", true, "Remove file path");
+        draw_square_button(ui, plus, "+", true, "Add file path");
+    }
+
+    fn draw_condition_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: MainTab,
+        index: usize,
+        area: Rect,
+    ) {
+        let mut row_y = area.top() + 12.0;
+        let rows = self.filters[index].rows.clone();
+        let mut remove_row = None;
+        let mut add_row = false;
+        for (row_index, row) in rows.iter().enumerate() {
+            let field_text = fields_for(tab)
+                .get(row.field)
+                .copied()
+                .unwrap_or("");
+            let field_width = (text_width(ui.ctx(), field_text, 13.0) + 34.0).max(59.0);
+            let op_width = match tab {
+                MainTab::Workspaces => 97.0,
+                MainTab::Streams => 147.0,
+                _ => 110.0,
+            };
+            let (remove_offset, add_offset) = if tab == MainTab::Pending {
+                (77.0, 47.0)
+            } else {
+                (63.0, 33.0)
+            };
+            let field_rect = Rect::from_min_size(
+                Pos2::new(area.left() + 20.0, row_y),
+                Vec2::new(field_width, 25.0),
+            );
+            let op_rect = Rect::from_min_size(
+                Pos2::new(field_rect.right() + 6.0, row_y),
+                Vec2::new(op_width, 25.0),
+            );
+            let button_space = remove_offset + 7.0;
+            let value_left = op_rect.right() + 6.0;
+            let value_rect = Rect::from_min_size(
+                Pos2::new(value_left, row_y),
+                Vec2::new((area.right() - button_space - value_left).max(120.0), 25.0),
+            );
+            self.draw_combo_box(
+                ui,
+                field_rect,
+                field_text,
+                Id::new(("filter-field", index, row_index)),
+            );
+            self.draw_combo_box(
+                ui,
+                op_rect,
+                operators_for(tab)
+                    .get(row.op)
+                    .copied()
+                    .unwrap_or(""),
+                Id::new(("filter-op", index, row_index)),
+            );
+            let remove_rect = Rect::from_min_size(
+                Pos2::new(area.right() - remove_offset, row_y),
+                Vec2::new(24.0, 25.0),
+            );
+            let add_rect = Rect::from_min_size(
+                Pos2::new(area.right() - add_offset, row_y),
+                Vec2::new(24.0, 25.0),
+            );
+            let mut value = row.value.clone();
+            ui.painter().rect_filled(value_rect, 0.0, FIELD_BG);
+            ui.painter().rect_stroke(
+                value_rect,
+                0.0,
+                Stroke::new(1.0_f32, FIELD_BORDER),
+            );
+            let placeholder = if tab == MainTab::Pending {
+                match row.field {
+                    0 => "Current User",
+                    1 => "Current workspace",
+                    _ => "",
+                }
+            } else if matches!(tab, MainTab::Branches | MainTab::Labels) && row.field == 0 {
+                "Current User"
+            } else {
+                ""
+            };
+            let value_response = ui.put(
+                value_rect.shrink2(Vec2::new(6.0, 3.0)),
+                egui::TextEdit::singleline(&mut value)
+                    .frame(false)
+                    .font(FontId::proportional(13.0))
+                    .margin(egui::Margin::ZERO)
+                    .text_color(TEXT)
+                    .hint_text(placeholder),
+            );
+            if value_response.changed() {
+                self.filters[index].rows[row_index].value = value;
+            }
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(value_rect.right() - 16.0, value_rect.center().y - 2.0),
+                    Pos2::new(value_rect.right() - 8.0, value_rect.center().y - 2.0),
+                    Pos2::new(value_rect.right() - 12.0, value_rect.center().y + 3.0),
+                ],
+                TEXT_DIM,
+                Stroke::NONE,
+            ));
+            draw_square_button(ui, remove_rect, "−", true, "Remove condition");
+            let remove_response = ui.interact(
+                remove_rect,
+                Id::new(("filter-remove", index, row_index)),
+                Sense::click(),
+            );
+            if remove_response.clicked() && rows.len() > 1 {
+                remove_row = Some(row_index);
+            }
+            draw_square_button(ui, add_rect, "+", true, "Add condition");
+            let add_response = ui.interact(
+                add_rect,
+                Id::new(("filter-add", index, row_index)),
+                Sense::click(),
+            );
+            if add_response.clicked() {
+                add_row = true;
+            }
+            row_y += 33.0;
+        }
+        if let Some(row) = remove_row {
+            self.filters[index].rows.remove(row);
+        }
+        if add_row {
+            self.filters[index].rows.push(FilterRow {
+                field: 0,
+                op: 0,
+                value: String::new(),
+            });
+        }
+        let first_checkbox_y = area.top()
+            + match tab {
+                MainTab::Workspaces | MainTab::Branches | MainTab::Labels => 60.0,
+                MainTab::Pending => 84.0,
+                _ => 86.0,
+            };
+        match tab {
+            MainTab::Pending => {
+                let checked = self.filters[index].show_shelved;
+                let rect = Rect::from_min_size(
+                    Pos2::new(area.left() + 20.0, first_checkbox_y),
+                    Vec2::new(360.0, 20.0),
+                );
+                if checkbox(ui, rect, checked, "Show only pending changelists with shelved files") {
+                    self.handle_action(Action::ToggleShowShelved);
+                }
+                let second_y = first_checkbox_y + 23.0;
+                self.draw_stream_checkbox(ui, tab, area.left() + 20.0, second_y);
+            }
+            MainTab::Workspaces => {
+                let checked = self.filters[index].workspace_only;
+                let rect = Rect::from_min_size(
+                    Pos2::new(area.left() + 20.0, first_checkbox_y),
+                    Vec2::new(420.0, 20.0),
+                );
+                if checkbox(
+                    ui,
+                    rect,
+                    checked,
+                    "Show only workspaces available for use on this computer",
+                ) {
+                    self.handle_action(Action::ToggleWorkspaceOnly);
+                }
+                let checked = self.filters[index].match_case;
+                let rect = Rect::from_min_size(
+                    Pos2::new(area.left() + 20.0, first_checkbox_y + 26.0),
+                    Vec2::new(300.0, 20.0),
+                );
+                if checkbox(ui, rect, checked, "Match case when filtering by name") {
+                    self.handle_action(Action::ToggleMatchCase);
+                }
+            }
+            MainTab::Branches | MainTab::Labels => {
+                let checked = self.filters[index].match_case;
+                let rect = Rect::from_min_size(
+                    Pos2::new(area.left() + 20.0, first_checkbox_y),
+                    Vec2::new(300.0, 20.0),
+                );
+                if checkbox(ui, rect, checked, "Match case when filtering by name") {
+                    self.handle_action(Action::ToggleMatchCase);
+                }
+            }
+            MainTab::Submitted => {
+                self.draw_stream_checkbox(ui, tab, area.left() + 20.0, first_checkbox_y);
+            }
+            MainTab::Streams => {
+                let checked = self.filters[index].show_deleted;
+                let rect = Rect::from_min_size(
+                    Pos2::new(area.left() + 20.0, first_checkbox_y),
+                    Vec2::new(240.0, 20.0),
+                );
+                if checkbox(ui, rect, checked, "Show deleted streams") {
+                    self.handle_action(Action::ToggleShowDeletedStreams);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_stream_checkbox(&mut self, ui: &mut egui::Ui, tab: MainTab, x: f32, y: f32) {
+        let index = tab.index();
+        let checked = self.filters[index].show_stream_check;
+        let box_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(260.0, 20.0));
+        if checkbox(ui, box_rect, checked, "Show only changelists that") {
+            self.handle_action(Action::ToggleShowStreamCheck);
+        }
+        let combo_rect = Rect::from_min_size(Pos2::new(x + 168.0, y), Vec2::new(96.0, 20.0));
+        let contains = self.filters[index].stream_contains;
+        self.draw_combo_box(
+            ui,
+            combo_rect,
+            if contains { "contain" } else { "do not contain" },
+            Id::new(("stream-op", index)),
+        );
+        ui.painter().text(
+            Pos2::new(combo_rect.right() + 6.0, y + 10.0),
+            Align2::LEFT_CENTER,
+            "a stream",
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        let response = ui.interact(combo_rect, Id::new(("stream-op-click", index)), Sense::click());
+        if response.clicked() {
+            self.filters[index].stream_contains = !contains;
+        }
+    }
+
+    fn draw_combo_box(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        text: &str,
+        id: Id,
+    ) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, BG_ALT);
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        let response = ui.interact(rect, id, Sense::click());
+        if response.hovered() {
+            painter.rect_filled(rect, 0.0, HOVER);
+        }
+        painter.text(
+            Pos2::new(rect.left() + 7.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            truncate_text(ui.ctx(), text, 13.0, rect.width() - 24.0),
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(rect.right() - 15.0, rect.center().y - 2.0),
+                Pos2::new(rect.right() - 7.0, rect.center().y - 2.0),
+                Pos2::new(rect.right() - 11.0, rect.center().y + 3.0),
+            ],
+            TEXT_DIM,
+            Stroke::NONE,
+        ));
+    }
+
+    fn filter_summary(&self, tab: MainTab) -> Vec<(String, Color32)> {
+        if tab == MainTab::Jobs {
+            return vec![("none applied".to_string(), TEXT_MUTED)];
+        }
+        let filter = &self.filters[tab.index()];
+        let mut parts: Vec<(String, Color32)> = Vec::new();
+        for (index, row) in filter.rows.iter().enumerate() {
+            if index > 0 {
+                parts.push((" and ".to_string(), TEXT_MUTED));
+            }
+            let field = fields_for(tab).get(row.field).copied().unwrap_or("");
+            let op = operators_for(tab).get(row.op).copied().unwrap_or("");
+            parts.push((format!("{field} {op} "), TEXT_MUTED));
+            let value = if !row.value.is_empty() {
+                row.value.clone()
+            } else if tab == MainTab::Pending {
+                match row.field {
+                    0 => self.demo_user().to_string(),
+                    1 => self.demo_workspace().to_string(),
+                    _ => String::new(),
+                }
+            } else if matches!(tab, MainTab::Branches | MainTab::Labels) {
+                self.demo_user().to_string()
+            } else {
+                String::new()
+            };
+            parts.push((format!("\"{value}\""), TEXT));
+        }
+        parts
+    }
+
+    fn filter_count(&self, tab: MainTab) -> Option<usize> {
+        let index = tab.index();
+        let filter = &self.filters[index];
+        if filter.rows.iter().all(|row| row.value.is_empty()) {
+            return match tab {
+                MainTab::Pending => Some(
+                    self.pending
+                        .iter()
+                        .map(|entry| entry.change)
+                        .collect::<BTreeSet<_>>()
+                        .len(),
+                ),
+                MainTab::Workspaces => Some(self.workspaces.len()),
+                MainTab::Submitted => Some(self.changes.len()),
+                MainTab::Streams => Some(self.streams.len()),
+                MainTab::Branches | MainTab::Labels | MainTab::Jobs => Some(0),
+                _ => None,
+            };
+        }
+        let needle = filter.rows[0].value.to_lowercase();
+        match tab {
+            MainTab::Workspaces => Some(
+                self.workspaces
+                    .iter()
+                    .filter(|workspace| workspace.name.to_lowercase().contains(&needle))
+                    .count(),
+            ),
+            MainTab::Streams => Some(
+                self.streams
+                    .iter()
+                    .filter(|stream| stream.name.to_lowercase().contains(&needle))
+                    .count(),
+            ),
+            MainTab::Submitted => Some(self.changes.len()),
+            MainTab::Pending => Some(
+                self.pending
+                    .iter()
+                    .map(|entry| entry.change)
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+            ),
+            MainTab::Branches | MainTab::Labels | MainTab::Jobs => Some(0),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tables
+    // -----------------------------------------------------------------------
+
+    fn draw_table(&mut self, ui: &mut egui::Ui, tab: MainTab, rect: Rect) {
+        let columns = self.columns_for(tab);
+        let widths = self.column_widths(tab, &columns, rect.width());
+        let header_height = 23.0;
+        let header_rect =
+            Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_height));
+        self.draw_table_header(ui, tab, &columns, header_rect, &widths);
+        let body_rect = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + header_height),
+            rect.right_bottom(),
+        );
+        let file_history = tab == MainTab::History && self.history_is_file();
+        let rows = if file_history {
+            self.history_file_rows()
+        } else if tab == MainTab::Pending {
+            self.pending_rows()
+        } else {
+            self.sorted_rows(tab)
+        };
+        let row_height = if file_history { 21.0 } else { tab.row_height() };
+        let selected_row = self.selected_row[tab.index()];
+        let mut clicked = None;
+        let mut secondary = None;
+        let mut toggled = None;
+        let child = ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(body_rect);
+                ui.set_width(body_rect.width());
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(body_rect.width());
+                        for (index, row) in rows.iter().enumerate() {
+                            let (row_rect, response) = ui.allocate_exact_size(
+                                Vec2::new(body_rect.width(), row_height),
+                                Sense::click(),
+                            );
+                            let response = response.interact(Sense::click());
+                            if row.toggle == RowToggle::HistoryRoot {
+                                ui.painter().rect_filled(row_rect, 0.0, BG_ALT);
+                            }
+                            let selected = selected_row == Some(index)
+                                && !(row.span_all && row.toggle == RowToggle::HistoryRoot);
+                            if selected {
+                                let fill = if response.has_focus() {
+                                    SELECTION
+                                } else {
+                                    SELECTION_UNFOCUSED
+                                };
+                                ui.painter().rect_filled(row_rect, 0.0, fill);
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(row_rect, 0.0, HOVER);
+                            }
+                            if row.span_all {
+                                let mut text_x =
+                                    row_rect.left() + 8.0 + row.depth as f32 * 20.0;
+                                if row.expandable {
+                                    draw_disclosure(
+                                        ui,
+                                        Pos2::new(text_x + 3.0, row_rect.center().y),
+                                        row.expanded,
+                                        TEXT_DIM,
+                                    );
+                                    text_x += 16.0;
+                                }
+                                if let Some(icon) = row.icon {
+                                    icon_image(icon, 16.0).paint_at(
+                                        ui,
+                                        Rect::from_center_size(
+                                            Pos2::new(text_x + 8.0, row_rect.center().y),
+                                            Vec2::splat(16.0),
+                                        ),
+                                    );
+                                    text_x += 22.0;
+                                }
+                                if let Some(cell) = row.cells.first() {
+                                    ui.painter().with_clip_rect(row_rect).text(
+                                        Pos2::new(text_x, row_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        truncate_text(
+                                            ui.ctx(),
+                                            &cell.text,
+                                            13.0,
+                                            (row_rect.right() - text_x - 8.0).max(10.0),
+                                        ),
+                                        FontId::proportional(13.0),
+                                        if selected { TEXT } else { cell.color },
+                                    );
+                                }
+                            } else {
+                                let mut x = row_rect.left();
+                                for (column_index, _column) in columns.iter().enumerate() {
+                                    let cell_rect = Rect::from_min_size(
+                                        Pos2::new(x, row_rect.top()),
+                                        Vec2::new(widths[column_index], row_height),
+                                    );
+                                    if let Some(cell) = row.cells.get(column_index) {
+                                        let indent = if column_index == 0 {
+                                            row.depth as f32 * 20.0
+                                        } else {
+                                            0.0
+                                        };
+                                        let mut text_x = cell_rect.left() + 8.0 + indent;
+                                        if column_index == 0 {
+                                            if row.expandable {
+                                                draw_disclosure(
+                                                    ui,
+                                                    Pos2::new(
+                                                        cell_rect.left() + 9.0 + indent,
+                                                        cell_rect.center().y,
+                                                    ),
+                                                    row.expanded,
+                                                    TEXT_DIM,
+                                                );
+                                                text_x += 14.0;
+                                            }
+                                            if let Some(icon) = row.icon {
+                                                icon_image(icon, 16.0).paint_at(
+                                                    ui,
+                                                    Rect::from_center_size(
+                                                        Pos2::new(
+                                                            text_x + 8.0,
+                                                            cell_rect.center().y,
+                                                        ),
+                                                        Vec2::splat(16.0),
+                                                    ),
+                                                );
+                                                text_x += 20.0;
+                                            }
+                                        }
+                                        ui.painter().with_clip_rect(cell_rect).text(
+                                            Pos2::new(text_x, cell_rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            truncate_text(
+                                                ui.ctx(),
+                                                &cell.text,
+                                                13.0,
+                                                (cell_rect.width()
+                                                    - (text_x - cell_rect.left())
+                                                    - 4.0)
+                                                    .max(10.0),
+                                            ),
+                                            FontId::proportional(13.0),
+                                            if selected { TEXT } else { cell.color },
+                                        );
+                                    }
+                                    x += widths[column_index];
+                                }
+                            }
+                            let pointer = response.interact_pointer_pos();
+                            let near_triangle = pointer
+                                .map(|point| {
+                                    point.x
+                                        < row_rect.left() + 26.0 + row.depth as f32 * 20.0
+                                })
+                                .unwrap_or(false);
+                            if row.expandable
+                                && ((response.clicked() && near_triangle)
+                                    || response.double_clicked())
+                            {
+                                toggled = Some(row.toggle);
+                            } else if response.clicked() {
+                                response.request_focus();
+                                clicked = Some(index);
+                            }
+                            if response.secondary_clicked() {
+                                secondary = Some((index, row_rect));
+                            }
+                        }
+                        ui.allocate_space(Vec2::new(body_rect.width(), 0.0));
+                    });
+            },
+        );
+        let _ = child.response;
+        if let Some(toggle) = toggled {
+            match toggle {
+                RowToggle::Change(change) => {
+                    if !self.expanded_changes.remove(&change) {
+                        self.expanded_changes.insert(change);
+                    }
+                }
+                RowToggle::HistoryRoot => {
+                    self.history_root_expanded = !self.history_root_expanded;
+                }
+                RowToggle::None => {}
+            }
+        }
+        if let Some(index) = clicked {
+            if let Some(row) = rows.get(index) {
+                self.on_row_selected(tab, index, row);
+            }
+        }
+        if let Some((index, row_rect)) = secondary {
+            let row = rows.get(index).cloned();
+            if let Some(row) = &row {
+                self.on_row_selected(tab, index, row);
+            }
+            let pointer = ui
+                .input(|input| input.pointer.interact_pos())
+                .unwrap_or(row_rect.center());
+            let name = row
+                .as_ref()
+                .and_then(|row| row.cells.first())
+                .map(|cell| cell.text.clone())
+                .unwrap_or_default();
+            let in_revision = tab == MainTab::History
+                && row.as_ref().map(|row| !row.span_all).unwrap_or(false)
+                && pointer.x < row_rect.left() + widths[0];
+            let kind = if in_revision {
+                CtxKind::RevisionCell
+            } else {
+                match tab {
+                    MainTab::Files => CtxKind::FileRow,
+                    MainTab::Pending => CtxKind::PendingRow,
+                    MainTab::Streams => CtxKind::StreamRow,
+                    _ => CtxKind::TableHeader,
+                }
+            };
+            self.context = Some(CtxMenu {
+                pos: pointer,
+                kind,
+                target: name.clone(),
+                name,
+                submenu: Vec::new(),
+            });
+        }
+    }
+
+    fn columns_for(&self, tab: MainTab) -> Vec<Column> {
+        if tab == MainTab::History && self.history_is_file() {
+            history_file_columns()
+        } else {
+            tab.columns()
+        }
+    }
+
+    fn column_inventory(&self, tab: MainTab) -> Vec<&'static str> {
+        match tab {
+            MainTab::Files => vec![
+                "File",
+                "In Folder",
+                "Workspace Location",
+                "Depot Location",
+                "Revision",
+                "Revision Status",
+                "Date Modified",
+                "Size",
+                "Ext.",
+                "localDownloaded",
+                "FileType",
+                "Dimensions",
+                "Format",
+                "Resolution",
+                "Depth",
+                "Pending Changelist",
+                "Pending Action",
+                "Resolve Status",
+                "Checked Out By",
+                "Locked By",
+                "Latest Changelist",
+                "Date Last Submitted",
+                "Latest Submit Action",
+                "haveblob",
+                "headblob",
+                "Have Commit",
+                "Head Commit",
+                "Repo Name",
+            ],
+            MainTab::Streams => vec![
+                "Stream",
+                "Stream Root",
+                "Parent",
+                "Owner",
+                "Parent Root",
+                "Type",
+                "Description",
+                "Locked",
+                "Submit Access",
+                "ParentView",
+            ],
+            MainTab::History => {
+                if self.history_is_file() {
+                    vec![
+                        "Revision",
+                        "Changelist",
+                        "Date Submitted",
+                        "Submitted By",
+                        "FileType",
+                        "Description",
+                    ]
+                } else {
+                    vec![
+                        "Revision (Changelist)",
+                        "Date Submitted",
+                        "Submitted By",
+                        "Description",
+                    ]
+                }
+            }
+            _ => self.columns_for(tab).iter().map(|column| column.title).collect(),
+        }
+    }
+
+    fn column_widths(
+        &self,
+        tab: MainTab,
+        columns: &[Column],
+        available: f32,
+    ) -> Vec<f32> {
+        let stored = if tab == MainTab::History && self.history_is_file() {
+            &self.history_file_widths
+        } else {
+            &self.col_widths[tab.index()]
+        };
+        let mut widths = Vec::with_capacity(columns.len());
+        let mut used = 0.0;
+        for (index, column) in columns.iter().enumerate() {
+            let width = if column.flexible {
+                0.0
+            } else {
+                stored.get(index).copied().unwrap_or(column.width)
+            };
+            used += width;
+            widths.push(width);
+        }
+        if let Some(last) = columns.iter().rposition(|column| column.flexible) {
+            widths[last] = (available - used).max(80.0);
+        }
+        widths
+    }
+
+    fn draw_table_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: MainTab,
+        columns: &[Column],
+        rect: Rect,
+        widths: &[f32],
+    ) {
+        let file_history = tab == MainTab::History && self.history_is_file();
+        let painter = ui.painter();
+        paint_table_header(painter, rect);
+        let mut x = rect.left();
+        for (index, column) in columns.iter().enumerate() {
+            let cell_rect =
+                Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(widths[index], rect.height()));
+            let response = ui.interact(
+                cell_rect,
+                Id::new(("table-header", tab.index(), index)),
+                Sense::click(),
+            );
+            if response.clicked() {
+                if self.sort_col[tab.index()] == index {
+                    self.sort_asc[tab.index()] = !self.sort_asc[tab.index()];
+                } else {
+                    self.sort_col[tab.index()] = index;
+                    self.sort_asc[tab.index()] = true;
+                }
+            }
+            if response.secondary_clicked() {
+                let pointer = ui
+                    .input(|input| input.pointer.interact_pos())
+                    .unwrap_or(cell_rect.center());
+                self.context = Some(CtxMenu {
+                    pos: pointer,
+                    kind: CtxKind::TableHeader,
+                    target: tab.label().to_string(),
+                    name: tab.label().to_string(),
+                    submenu: Vec::new(),
+                });
+            }
+            let sort = self.sort_col[tab.index()] == index;
+            let label_width = cell_rect.width() - if sort { 26.0 } else { 12.0 };
+            ui.painter().with_clip_rect(cell_rect).text(
+                Pos2::new(cell_rect.left() + 8.0, cell_rect.center().y),
+                Align2::LEFT_CENTER,
+                truncate_text(ui.ctx(), column.title, 12.0, label_width),
+                FontId::new(12.0, bold_family()),
+                HEADER_TEXT,
+            );
+            if sort {
+                let center = Pos2::new(cell_rect.right() - 12.0, cell_rect.center().y);
+                let triangle = if self.sort_asc[tab.index()] {
+                    vec![
+                        Pos2::new(center.x - 4.0, center.y + 2.0),
+                        Pos2::new(center.x + 4.0, center.y + 2.0),
+                        Pos2::new(center.x, center.y - 3.0),
+                    ]
+                } else {
+                    vec![
+                        Pos2::new(center.x - 4.0, center.y - 2.0),
+                        Pos2::new(center.x + 4.0, center.y - 2.0),
+                        Pos2::new(center.x, center.y + 3.0),
+                    ]
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    triangle,
+                    HEADER_TEXT,
+                    Stroke::NONE,
+                ));
+            }
+            if index + 1 < widths.len() {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(cell_rect.right() - 0.5, cell_rect.top() + 3.0),
+                        Pos2::new(cell_rect.right() - 0.5, cell_rect.bottom() - 3.0),
+                    ],
+                    Stroke::new(1.0_f32, HEADER_LINE_BOTTOM),
+                );
+                let divider_rect = Rect::from_min_max(
+                    Pos2::new(cell_rect.right() - 3.0, cell_rect.top()),
+                    Pos2::new(cell_rect.right() + 3.0, cell_rect.bottom()),
+                );
+                let divider_response = ui.interact(
+                    divider_rect,
+                    Id::new(("col-resize", tab.index(), index)),
+                    Sense::drag(),
+                );
+                if divider_response.dragged() {
+                    let delta = ui.input(|input| input.pointer.delta().x);
+                    if delta != 0.0 {
+                        let stored = if file_history {
+                            &mut self.history_file_widths[index]
+                        } else {
+                            &mut self.col_widths[tab.index()][index]
+                        };
+                        *stored = (*stored + delta).max(50.0);
+                    }
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                if divider_response.double_clicked() {
+                    let target = columns
+                        .get(index)
+                        .map(|column| text_width(ui.ctx(), column.title, 13.0) + 28.0)
+                        .unwrap_or(100.0);
+                    let stored = if file_history {
+                        &mut self.history_file_widths[index]
+                    } else {
+                        &mut self.col_widths[tab.index()][index]
+                    };
+                    *stored = target.max(60.0);
+                }
+            }
+            x += widths[index];
+        }
+    }
+
+    fn sorted_rows(&self, tab: MainTab) -> Vec<TableRow> {
+        let mut rows = self.table_rows(tab);
+        if rows.iter().any(|row| row.expandable) {
+            return rows;
+        }
+        let columns = self.columns_for(tab);
+        let column = self
+            .sort_col[tab.index()]
+            .min(columns.len().saturating_sub(1));
+        if rows.iter().all(|row| row.cells.len() > column) {
+            let numeric = rows
+                .iter()
+                .all(|row| row.cells[column].text.parse::<u64>().is_ok());
+            if numeric {
+                rows.sort_by(|left, right| {
+                    let a = left.cells[column].text.parse::<u64>().unwrap_or(0);
+                    let b = right.cells[column].text.parse::<u64>().unwrap_or(0);
+                    a.cmp(&b)
+                });
+            } else {
+                rows.sort_by(|left, right| {
+                    left.cells[column]
+                        .text
+                        .to_lowercase()
+                        .cmp(&right.cells[column].text.to_lowercase())
+                });
+            }
+            if !self.sort_asc[tab.index()] {
+                rows.reverse();
+            }
+        }
+        rows
+    }
+
+    fn table_rows(&self, tab: MainTab) -> Vec<TableRow> {
+        if tab == MainTab::Pending {
+            return self.pending_rows();
+        }
+        if self.demo_mode() {
+            return match tab {
+                MainTab::Files => self.demo_files(),
+                MainTab::Pending => Vec::new(),
+                MainTab::History => {
+                    if self
+                        .selected_tree
+                        .as_ref()
+                        .map(|selection| selection.name == "cache")
+                        .unwrap_or(false)
+                    {
+                        empty_items_row(4)
+                    } else {
+                        self.demo_changes(true)
+                    }
+                }
+                MainTab::Workspaces => self.demo_workspaces(),
+                MainTab::Submitted => self.demo_changes(false),
+                MainTab::Streams => self.demo_streams(),
+                MainTab::Branches | MainTab::Labels | MainTab::Jobs => {
+                    empty_items_row(3)
+                }
+                MainTab::StreamGraph => Vec::new(),
+            };
+        }
+        match tab {
+            MainTab::Files => self
+                .files
+                .iter()
+                .map(|entry| {
+                    let name = entry
+                        .depot
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&entry.depot)
+                        .to_string();
+                    TableRow::new(
+                        vec![
+                            cell(name.clone()),
+                            cell(format!("#{}/{}", entry.rev, entry.rev)),
+                            cell(""),
+                            cell(""),
+                            cell(extension(&name).to_uppercase()),
+                            cell(&entry.kind),
+                        ],
+                        Some(file_icon(&name)),
+                    )
+                })
+                .collect(),
+            MainTab::Pending => Vec::new(),
+            MainTab::History | MainTab::Submitted => self
+                .changes
+                .iter()
+                .map(|change| {
+                    TableRow::new(
+                        vec![
+                            cell(change.number.to_string()),
+                            cell(display_date(&change.date)),
+                            cell(&change.user),
+                            cell(&change.description),
+                        ],
+                        Some("changeset"),
+                    )
+                })
+                .collect(),
+            MainTab::Workspaces => self
+                .workspaces
+                .iter()
+                .map(|workspace| {
+                    TableRow::new(
+                        vec![
+                            cell(&workspace.name),
+                            cell(display_date(&workspace.accessed)),
+                            cell(if workspace.owner.is_empty() {
+                                self.demo_user()
+                            } else {
+                                &workspace.owner
+                            }),
+                            cell(&workspace.host),
+                        ],
+                        Some("workspaces"),
+                    )
+                })
+                .collect(),
+            MainTab::Streams => self
+                .streams
+                .iter()
+                .map(|stream| {
+                    TableRow::new(
+                        vec![
+                            cell(&stream.name),
+                            cell(&stream.root),
+                            cell(&stream.parent),
+                            cell(&stream.kind),
+                            cell(&stream.description),
+                        ],
+                        Some("streams"),
+                    )
+                })
+                .collect(),
+            MainTab::Branches | MainTab::Labels | MainTab::Jobs => empty_items_row(3),
+            MainTab::StreamGraph => Vec::new(),
+        }
+    }
+
+    fn on_row_selected(&mut self, tab: MainTab, index: usize, row: &TableRow) {
+        self.selected_row[tab.index()] = Some(index);
+        match tab {
+            MainTab::Pending => {
+                if let Some(change) = row.change {
+                    self.selected_change = Some(change);
+                    self.selected_change_row = Some(index);
+                }
+            }
+            MainTab::History | MainTab::Submitted => {
+                if !row.span_all {
+                    self.selected_change_row = Some(index);
+                    self.selected_change = row
+                        .change
+                        .or_else(|| {
+                            row.cells
+                                .first()
+                                .and_then(|cell| cell.text.parse::<u32>().ok())
+                        });
+                }
+            }
+            MainTab::Files => {
+                if !self.demo_mode() {
+                    if let Some(entry) = self.files.get(index) {
+                        self.address = entry.depot.clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Sample tables ------------------------------------------------------
+
+    fn pending_rows(&self) -> Vec<TableRow> {
+        let mut rows = Vec::new();
+        if self.demo_mode() {
+            rows.push(
+                TableRow::new(
+                    vec![
+                        cell("default"),
+                        cell(DEMO_USER),
+                        cell_colored("<enter description here>", ACCENT),
+                    ],
+                    Some("change"),
+                )
+                .with_change(0),
+            );
+            let expanded = self.expanded_changes.contains(&233);
+            rows.push(
+                TableRow::new(
+                    vec![
+                        cell("233"),
+                        cell(DEMO_USER),
+                        cell("sample change"),
+                    ],
+                    Some("change"),
+                )
+                .tree(0, expanded, RowToggle::Change(233), Some(233)),
+            );
+            if expanded {
+                rows.push(
+                    TableRow::new(
+                        vec![cell(
+                            "//depot/main/src/configuration/settings.json #5/5 <text>",
+                        )],
+                        Some("file_json"),
+                    )
+                    .span_all()
+                    .with_change(233)
+                    .indent(1, Some(233)),
+                );
+                rows.push(
+                    TableRow::new(
+                        vec![cell(
+                            "//depot/main/src/configuration/names.json #4/4 <text>",
+                        )],
+                        Some("file_json"),
+                    )
+                    .span_all()
+                    .with_change(233)
+                    .indent(1, Some(233)),
+                );
+                rows.push(
+                    TableRow::new(
+                        vec![cell("Shelved Items (0)")],
+                        Some("folder"),
+                    )
+                    .span_all()
+                    .with_change(233)
+                    .indent(1, Some(233)),
+                );
+            }
+            return rows;
+        }
+        let mut changes: BTreeMap<u32, Vec<&FileEntry>> = BTreeMap::new();
+        for entry in &self.pending {
+            changes.entry(entry.change).or_default().push(entry);
+        }
+        for (change, files) in changes {
+            let expanded = self.expanded_changes.contains(&change);
+            let label = if change == 0 {
+                "default".to_string()
+            } else {
+                change.to_string()
+            };
+            rows.push(
+                TableRow::new(
+                    vec![
+                        cell(label),
+                        cell(self.demo_user()),
+                        cell(""),
+                    ],
+                    Some("change"),
+                )
+                .tree(0, expanded, RowToggle::Change(change), Some(change)),
+            );
+            if expanded {
+                for entry in files {
+                    rows.push(
+                        TableRow::new(
+                            vec![cell(format!(
+                                "{} #{}/{} <{}>",
+                                entry.depot, entry.rev, entry.rev, entry.kind
+                            ))],
+                            Some(file_icon(
+                                entry.depot.rsplit('/').next().unwrap_or("file"),
+                            )),
+                        )
+                        .span_all()
+                        .with_change(change)
+                        .indent(1, Some(change)),
+                    );
+                }
+                rows.push(
+                    TableRow::new(
+                        vec![cell("Shelved Items (0)")],
+                        Some("folder"),
+                    )
+                    .span_all()
+                    .with_change(change)
+                    .indent(1, Some(change)),
+                );
+            }
+        }
+        rows
+    }
+
+    fn history_file_rows(&self) -> Vec<TableRow> {
+        let depot = self.history_depot_path();
+        if depot.is_empty() {
+            return Vec::new();
+        }
+        let name = depot.rsplit('/').next().unwrap_or(&depot).to_string();
+        vec![TableRow::new(vec![cell(depot)], Some(file_icon(&name)))
+            .span_all()
+            .tree(0, self.history_root_expanded, RowToggle::HistoryRoot, None)]
+    }
+
+    fn pending_change_meta(&self, change: u32) -> (String, String, String, String) {
+        let _ = change;
+        (self.demo_user().to_string(), String::new(), String::new(), String::new())
+    }
+
+    fn demo_files(&self) -> Vec<TableRow> {
+        [
+            ("settings.json", "#5/5", "17/09/2026 15:32", "64.8 KB"),
+            ("names.json", "#4/4", "01/09/2026 18:59", "649 Bytes"),
+            (
+                "config.json",
+                "#11/11",
+                "10/10/2026 20:21",
+                "3.7 KB",
+            ),
+            ("tips.json", "#11/11", "21/09/2026 17:31", "8.2 KB"),
+        ]
+        .into_iter()
+        .map(|(name, revision, date, size)| {
+            TableRow::new(
+                vec![
+                    cell(name),
+                    cell(revision),
+                    cell(date),
+                    cell(size),
+                    cell("JSON document"),
+                    cell("text"),
+                ],
+                Some(file_icon(name)),
+            )
+        })
+        .collect()
+    }
+
+    fn demo_changes(&self, history: bool) -> Vec<TableRow> {
+        let rows: Vec<(u32, &str, &str)> = vec![
+            (232, "10/11/2026 21:04", "Sample change 1 for the project"),
+            (231, "10/11/2026 19:22", "Sample change 2 for the project"),
+            (230, "09/11/2026 17:10", "Sample change 3 for the project"),
+            (229, "10/10/2026 20:23", "Sample change 4 for the project"),
+            (228, "21/09/2026 17:39", "Sample change 5 for the project"),
+            (227, "17/09/2026 15:36", "Sample change 6 for the project"),
+            (226, "17/09/2026 12:43", "Sample change 7 for the project"),
+            (225, "17/09/2026 12:33", "Sample change 8 for the project"),
+            (224, "17/09/2026 11:17", "Sample change 9 for the project"),
+            (223, "17/09/2026 11:10", "Sample change 10 for the project"),
+            (222, "17/09/2026 10:50", "Sample change 11 for the project"),
+            (221, "16/09/2026 11:48", "Sample change 12 for the project"),
+            (220, "16/09/2026 09:47", "Sample change 13 for the project"),
+            (219, "09/09/2026 15:29", "Sample change 14 for the project"),
+            (218, "08/09/2026 22:42", "Sample change 15 for the project"),
+            (217, "06/09/2026 11:57", "Sample change 16 for the project"),
+            (216, "06/09/2026 11:55", "Sample change 17 for the project"),
+            (215, "06/09/2026 09:49", "Sample change 18 for the project"),
+            (214, "06/09/2026 08:28", "Sample change 19 for the project"),
+            (213, "01/09/2026 19:24", "Sample change 20 for the project"),
+            (212, "01/09/2026 18:51", "Sample change 21 for the project"),
+            (211, "01/09/2026 07:05", "Sample change 22 for the project"),
+            (210, "31/08/2026 22:44", "Sample change 23 for the project"),
+            (209, "31/08/2026 22:39", "Sample change 24 for the project"),
+            (208, "31/08/2026 15:50", "Sample change 25 for the project"),
+            (207, "31/08/2026 12:48", "Sample change 26 for the project"),
+            (206, "30/08/2026 19:30", "Sample change 27 for the project"),
+            (205, "23/08/2026 21:20", "Sample change 28 for the project"),
+            (204, "22/08/2026 21:53", "Sample change 29 for the project"),
+        ];
+        let mut selected = rows;
+        if history {
+            selected.truncate(29);
+        }
+        selected
+            .into_iter()
+            .map(|(number, date, description)| {
+                TableRow::new(
+                    vec![
+                        cell(number.to_string()),
+                        cell(date),
+                        cell("demo.user"),
+                        cell(description),
+                    ],
+                    Some("changeset"),
+                )
+            })
+            .collect()
+    }
+
+    fn demo_workspaces(&self) -> Vec<TableRow> {
+        [
+            ("demo_workspace_2", "23/07/2026 22:02"),
+            (
+                "demo_workspace",
+                "23/11/2026 19:45",
+            ),
+            ("stream-tools", "17/09/2026 12:10"),
+            ("game-stream", "25/01/2026 09:31"),
+            ("SoftwareProspect", "15/10/2026 20:15"),
+        ]
+        .into_iter()
+        .map(|(name, accessed)| {
+            TableRow::new(
+                vec![
+                    cell(name),
+                    cell(accessed),
+                    cell(DEMO_USER),
+                    cell(DEMO_HOST),
+                ],
+                Some("workspaces"),
+            )
+        })
+        .collect()
+    }
+
+    fn demo_streams(&self) -> Vec<TableRow> {
+        [
+            (
+                "stream-a",
+                "//depot/stream-a",
+                "",
+                "mainline",
+                "Created by demo.user.",
+                DEMO_USER,
+            ),
+            (
+                "stream-tools",
+                "//tools/stream-tools",
+                "",
+                "mainline",
+                "Created by example.",
+                "example",
+            ),
+            (
+                "Project",
+                "//depot/main",
+                "",
+                "mainline",
+                "Created by demo.user.",
+                DEMO_USER,
+            ),
+            (
+                "studio-stream",
+                "//studio/studio-stream",
+                "",
+                "mainline",
+                "Created by demo.user.",
+                DEMO_USER,
+            ),
+            (
+                "game-stream",
+                "//games/game-stream",
+                "",
+                "mainline",
+                "Created by demo.user.",
+                DEMO_USER,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, root, parent, kind, description, _owner)| {
+            TableRow::new(
+                vec![
+                    cell(name),
+                    cell(root),
+                    cell(parent),
+                    cell(kind),
+                    cell(description),
+                ],
+                Some("streams"),
+            )
+        })
+        .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Details strip
+    // -----------------------------------------------------------------------
+
+    fn detail_labels(&self, tab: MainTab) -> Vec<String> {
+        match tab {
+            MainTab::Files => vec![
+                "Details".to_string(),
+                "Checked Out By".to_string(),
+                "Preview".to_string(),
+            ],
+            MainTab::Pending => vec![
+                "Details".to_string(),
+                "Open Files (0)".to_string(),
+                "Jobs (0)".to_string(),
+                "Diff Summary".to_string(),
+            ],
+            MainTab::History => {
+                if self.history_is_file() {
+                    vec![
+                        "Details".to_string(),
+                        "Integrations".to_string(),
+                        "Labels".to_string(),
+                        "Preview".to_string(),
+                        "Diff Summary".to_string(),
+                    ]
+                } else {
+                    vec![
+                        "Details".to_string(),
+                        "Files (0)".to_string(),
+                        "Diff Summary".to_string(),
+                    ]
+                }
+            }
+            MainTab::Workspaces => vec!["Details".to_string()],
+            MainTab::Submitted => vec![
+                "Details".to_string(),
+                "Files (0)".to_string(),
+                "Jobs (0)".to_string(),
+                "Diff Summary".to_string(),
+            ],
+            MainTab::Streams => vec!["Details".to_string()],
+            MainTab::Branches => vec!["Details".to_string()],
+            MainTab::Labels => vec!["Details".to_string(), "Files (0)".to_string()],
+            MainTab::Jobs => vec!["Details".to_string()],
+            MainTab::StreamGraph => Vec::new(),
+        }
+    }
+
+    fn draw_details_strip(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let strip_height = 38.0;
+        let tabs_height = 35.0;
+        let strip = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.bottom() - strip_height),
+            Vec2::new(rect.width(), strip_height),
+        );
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, BG);
+        painter.line_segment(
+            [
+                Pos2::new(rect.left(), strip.top() + 0.5),
+                Pos2::new(rect.right(), strip.top() + 0.5),
+            ],
+            Stroke::new(1.0_f32, HAIRLINE),
+        );
+        let chevron = Rect::from_min_size(
+            Pos2::new(strip.left(), strip.top() + 7.0),
+            Vec2::new(24.0, 23.0),
+        );
+        let chevron_response = ui.interact(
+            chevron,
+            Id::new("details-chevron"),
+            Sense::click(),
+        );
+        if chevron_response.hovered() {
+            painter.rect_filled(chevron, 2.0, HOVER);
+        }
+        icon_image(
+            if self.details_expanded[self.active_tab.index()] {
+                "chevron_down"
+            } else {
+                "chevron_up"
+            },
+            16.0,
+        )
+        .paint_at(
+            ui,
+            Rect::from_center_size(chevron.center(), Vec2::splat(16.0)),
+        );
+        let expanded = self.details_expanded[self.active_tab.index()];
+        let chevron_response = chevron_response.on_hover_text(if expanded {
+            "Hide Details"
+        } else {
+            "Show Details"
+        });
+        if chevron_response.clicked() {
+            self.details_expanded[self.active_tab.index()] = !expanded;
+        }
+        let labels = self.detail_labels(self.active_tab);
+        self.detail_tab = self.detail_tab.min(labels.len().saturating_sub(1));
+        let mut x = strip.left() + 30.0;
+        for (index, label) in labels.iter().enumerate() {
+            let width = text_width(ui.ctx(), label, 13.0) + 34.0;
+            let tab_rect =
+                Rect::from_min_size(Pos2::new(x, strip.top()), Vec2::new(width, tabs_height));
+            let response = ui.interact(
+                tab_rect,
+                Id::new(("detail-tab", self.active_tab.index(), index)),
+                Sense::click(),
+            );
+            let active = self.detail_tab == index;
+            if active {
+                painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
+                        Vec2::new(tab_rect.width(), 2.0),
+                    ),
+                    0.0,
+                    ACCENT,
+                );
+            }
+            painter.text(
+                Pos2::new(tab_rect.left() + 17.0, tab_rect.center().y - 1.0),
+                Align2::LEFT_CENTER,
+                label,
+                if active {
+                    FontId::new(13.0, bold_family())
+                } else {
+                    FontId::proportional(13.0)
+                },
+                if active { TEXT } else { TEXT_DIM },
+            );
+            if response.clicked() {
+                self.detail_tab = index;
+            }
+            x += width;
+        }
+        painter.line_segment(
+            [
+                Pos2::new(strip.left(), strip.bottom() - 0.5),
+                Pos2::new(strip.right(), strip.bottom() - 0.5),
+            ],
+            Stroke::new(1.0_f32, HAIRLINE),
+        );
+        if self.details_expanded[self.active_tab.index()] {
+            let content = Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top()),
+                Pos2::new(rect.right(), strip.top()),
+            );
+            self.draw_details_content(ui, content);
+        }
+    }
+
+    fn draw_details_content(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, BG);
+        if self.detail_tab == 0 {
+            match self.active_tab {
+                MainTab::Pending => self.draw_pending_details(ui, rect),
+                MainTab::History => {
+                    if self.history_is_file() {
+                        self.draw_file_history_details(ui, rect)
+                    } else {
+                        self.draw_change_details(ui, rect)
+                    }
+                }
+                MainTab::Submitted => self.draw_change_details(ui, rect),
+                MainTab::Files => self.draw_file_details(ui, rect),
+                MainTab::Workspaces => self.draw_workspace_details(ui, rect),
+                MainTab::Streams => self.draw_stream_details(ui, rect),
+                MainTab::Branches => self.draw_branch_details(ui, rect),
+                MainTab::Labels => self.draw_label_details(ui, rect),
+                MainTab::Jobs => self.draw_job_details(ui, rect),
+                MainTab::StreamGraph => {}
+            }
+        } else {
+            let labels = self.detail_labels(self.active_tab);
+            let label = labels.get(self.detail_tab).cloned().unwrap_or_default();
+            if label.starts_with("Diff Summary") {
+                self.draw_diff_summary(ui, rect);
+            } else if label.starts_with("Preview") {
+                painter.text(
+                    Pos2::new(rect.left() + 20.0, rect.top() + 12.0),
+                    Align2::LEFT_TOP,
+                    "No preview available.",
+                    FontId::proportional(13.0),
+                    TEXT_MUTED,
+                );
+            } else {
+                let columns: &[&str] = if label.starts_with("Jobs") {
+                    &["Job", "Status", "User", "Date", "Description"]
+                } else if label.starts_with("Integrations") {
+                    &["Integration", "Action", "Change", "Date"]
+                } else if label.starts_with("Labels") {
+                    &["Label", "Date accessed", "Owner"]
+                } else if label.starts_with("Checked Out By") {
+                    &["User", "Workspace", "Pending Changelist"]
+                } else {
+                    &["File", "In Folder", "Workspace Location", "Depot Location", "Revision", "Date Modified", "Size", "Ext.", "FileType", "Action"]
+                };
+                let header = Rect::from_min_size(
+                    Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
+                    Vec2::new(rect.width() - 20.0, 23.0),
+                );
+                ui.painter().rect_filled(header, 0.0, HEADER_BG);
+                let mut x = header.left();
+                let width = header.width() / columns.len().max(1) as f32;
+                for column in columns {
+                    ui.painter().text(
+                        Pos2::new(x + 8.0, header.center().y),
+                        Align2::LEFT_CENTER,
+                        *column,
+                        FontId::new(12.0, bold_family()),
+                        HEADER_TEXT,
+                    );
+                    x += width;
+                }
+            }
+        }
+    }
+
+    fn draw_pending_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        let Some(change) = self.selected_change else {
+            painter.text(
+                Pos2::new(rect.left() + 20.0, rect.top() + 12.0),
+                Align2::LEFT_TOP,
+                "Select a pending changelist.",
+                FontId::proportional(13.0),
+                TEXT_MUTED,
+            );
+            return;
+        };
+        let label = if change == 0 {
+            "default".to_string()
+        } else {
+            change.to_string()
+        };
+        let (user, description, date, access) = self.pending_change_meta(change);
+        let description_color = if change == 0 { ACCENT } else { TEXT_SOFT };
+        let changelist = label.as_str();
+        let user = user.as_str();
+        let description = description.as_str();
+        let date = date.as_str();
+        let access = access.as_str();
+        let left_x = rect.left() + 20.0;
+        let value_x = rect.left() + 120.0;
+        let right_label_x = rect.left() + 880.0;
+        let right_value_x = rect.left() + 980.0;
+        let mut y = rect.top() + 6.0;
+        painter.text(
+            Pos2::new(left_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Changelist:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        painter.text(
+            Pos2::new(value_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            changelist,
+            FontId::proportional(13.0),
+            ACCENT,
+        );
+        painter.circle_filled(Pos2::new(value_x + text_width(ui.ctx(), changelist, 13.0) + 14.0, y + 8.0), 6.0, TEXT_MUTED);
+        painter.text(
+            Pos2::new(right_label_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Workspace:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        painter.text(
+            Pos2::new(right_value_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            self.demo_workspace(),
+            FontId::proportional(13.0),
+            TEXT,
+        );
+        y += 23.0;
+        painter.text(
+            Pos2::new(left_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Date:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        painter.text(
+            Pos2::new(value_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            date,
+            FontId::proportional(13.0),
+            TEXT,
+        );
+        painter.text(
+            Pos2::new(right_label_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "User:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        painter.text(
+            Pos2::new(right_value_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            user,
+            FontId::proportional(13.0),
+            TEXT,
+        );
+        y += 23.0;
+        painter.text(
+            Pos2::new(left_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Access type:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        painter.text(
+            Pos2::new(value_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            access,
+            FontId::proportional(13.0),
+            TEXT,
+        );
+        painter.text(
+            Pos2::new(right_label_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Stream:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        painter.text(
+            Pos2::new(right_value_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "",
+            FontId::proportional(13.0),
+            TEXT,
+        );
+        y += 23.0;
+        painter.text(
+            Pos2::new(left_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Description:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        let box_rect = Rect::from_min_size(
+            Pos2::new(value_x, y),
+            Vec2::new((rect.right() - value_x - 20.0).max(200.0), 50.0),
+        );
+        painter.rect_filled(box_rect, 0.0, BG_PRESSED);
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.text(
+            Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
+            Align2::LEFT_TOP,
+            description,
+            FontId::proportional(13.0),
+            description_color,
+        );
+        let md_rect = Rect::from_min_size(
+            Pos2::new(box_rect.right() - 28.0, box_rect.top() + 6.0),
+            Vec2::new(20.0, 20.0),
+        );
+        let md_response = ui.interact(md_rect, Id::new("pending-markdown"), Sense::click());
+        if md_response.hovered() {
+            painter.rect_filled(md_rect, 2.0, HOVER);
+        }
+        icon_image("markdown", 16.0)
+            .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
+        md_response.on_hover_text("Click to view the rendered Markdown");
+        let edit_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 95.0, rect.bottom() - 32.0),
+            Vec2::new(75.0, 25.0),
+        );
+        let edit_response = ui.interact(edit_rect, Id::new("pending-edit"), Sense::click());
+        paint_button(ui, edit_rect, "Edit", true, edit_response.hovered());
+        if edit_response.clicked() {
+            self.submit_open = true;
+        }
+    }
+
+    fn draw_change_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        let tab = self.active_tab;
+        let row = self
+            .selected_row[tab.index()]
+            .and_then(|index| self.table_rows(tab).into_iter().nth(index));
+        let Some(row) = row else {
+            painter.text(
+                Pos2::new(rect.left() + 20.0, rect.top() + 12.0),
+                Align2::LEFT_TOP,
+                "Select a changelist.",
+                FontId::proportional(13.0),
+                TEXT_MUTED,
+            );
+            return;
+        };
+        let number = row.cells.first().map(|cell| cell.text.as_str()).unwrap_or("");
+        let date = row.cells.get(1).map(|cell| cell.text.as_str()).unwrap_or("");
+        let user = row.cells.get(2).map(|cell| cell.text.as_str()).unwrap_or("");
+        let description = row.cells.get(3).map(|cell| cell.text.as_str()).unwrap_or("");
+        let left_x = rect.left() + 20.0;
+        let value_x = rect.left() + 120.0;
+        let right_label_x = rect.left() + 880.0;
+        let right_value_x = rect.left() + 980.0;
+        let mut y = rect.top() + 6.0;
+        for (label, value, right_label, right_value) in [
+            ("Changelist:", number, "Workspace:", self.demo_workspace()),
+            ("Date:", date, "User:", user),
+            ("Access type:", "public", "Stream:", ""),
+        ] {
+            painter.text(
+                Pos2::new(left_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            painter.text(
+                Pos2::new(value_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                value,
+                FontId::proportional(13.0),
+                if label == "Changelist:" { ACCENT } else { TEXT },
+            );
+            painter.text(
+                Pos2::new(right_label_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                right_label,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            painter.text(
+                Pos2::new(right_value_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                truncate_text(ui.ctx(), right_value, 13.0, rect.right() - right_value_x - 20.0),
+                FontId::proportional(13.0),
+                TEXT,
+            );
+            y += 23.0;
+        }
+        painter.text(
+            Pos2::new(left_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Description:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        let box_rect = Rect::from_min_size(
+            Pos2::new(value_x, y),
+            Vec2::new((rect.right() - value_x - 20.0).max(200.0), 50.0),
+        );
+        painter.rect_filled(box_rect, 0.0, BG_PRESSED);
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.text(
+            Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
+            Align2::LEFT_TOP,
+            truncate_text(ui.ctx(), description, 13.0, box_rect.width() - 16.0),
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        let edit_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 95.0, rect.bottom() - 37.0),
+            Vec2::new(75.0, 25.0),
+        );
+        let edit_response = ui.interact(edit_rect, Id::new("change-edit"), Sense::click());
+        paint_button(ui, edit_rect, "Edit", false, edit_response.hovered());
+    }
+
+    fn draw_blank_fields(
+        ui: &mut egui::Ui,
+        rect: Rect,
+        left: &[(&str, &str)],
+        right: &[(&str, &str)],
+    ) {
+        let painter = ui.painter();
+        let left_x = rect.left() + 20.0;
+        let value_x = rect.left() + 150.0;
+        let right_label_x = rect.left() + 880.0;
+        let right_value_x = rect.left() + 1010.0;
+        let mut y = rect.top() + 6.0;
+        for index in 0..left.len().max(right.len()) {
+            if let Some((label, value)) = left.get(index) {
+                painter.text(
+                    Pos2::new(left_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    *label,
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(value_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    truncate_text(ui.ctx(), value, 13.0, (right_label_x - value_x - 20.0).max(80.0)),
+                    FontId::proportional(13.0),
+                    TEXT,
+                );
+            }
+            if let Some((label, value)) = right.get(index) {
+                painter.text(
+                    Pos2::new(right_label_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    *label,
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(right_value_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    truncate_text(ui.ctx(), value, 13.0, (rect.right() - right_value_x - 20.0).max(80.0)),
+                    FontId::proportional(13.0),
+                    TEXT,
+                );
+            }
+            y += 23.0;
+        }
+    }
+
+    fn draw_branch_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        Self::draw_blank_fields(
+            ui,
+            rect,
+            &[
+                ("Branch Mapping:", ""),
+                ("Date accessed:", ""),
+                ("Owner:", ""),
+                ("Description:", ""),
+            ],
+            &[("Options:", "")],
+        );
+    }
+
+    fn draw_label_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        Self::draw_blank_fields(
+            ui,
+            rect,
+            &[
+                ("Label:", ""),
+                ("Date accessed:", ""),
+                ("Owner:", ""),
+                ("Description:", ""),
+            ],
+            &[("Options:", "")],
+        );
+    }
+
+    fn draw_job_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        Self::draw_blank_fields(
+            ui,
+            rect,
+            &[
+                ("Job:", ""),
+                ("Status:", ""),
+                ("User:", self.demo_user()),
+                ("Date:", ""),
+                ("Description:", ""),
+            ],
+            &[],
+        );
+    }
+
+    fn draw_file_history_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        let depot = self.history_depot_path();
+        let rows = self.history_file_rows();
+        let selected = self.selected_row[MainTab::History.index()]
+            .and_then(|index| rows.get(index))
+            .filter(|row| row.cells.len() >= 6);
+        let revision = selected
+            .and_then(|row| row.cells[0].text.parse::<u32>().ok())
+            .unwrap_or(0);
+        let changelist = selected
+            .and_then(|row| row.cells.get(1).map(|cell| cell.text.clone()))
+            .unwrap_or_default();
+        let date = selected
+            .and_then(|row| row.cells.get(2).cloned())
+            .unwrap_or_else(|| cell(""));
+        let submitted_by = selected
+            .and_then(|row| row.cells.get(3).cloned())
+            .unwrap_or_else(|| cell(""));
+        let filetype = selected
+            .and_then(|row| row.cells.get(4).cloned())
+            .unwrap_or_else(|| cell(""));
+        let description = selected
+            .and_then(|row| row.cells.get(5).cloned())
+            .unwrap_or_else(|| cell(""));
+        let revision_text = format!("{depot}#{revision}");
+        let left_x = rect.left() + 20.0;
+        let value_x = rect.left() + 150.0;
+        let right_label_x = rect.left() + 880.0;
+        let right_value_x = rect.left() + 1010.0;
+        let left = [
+            ("Revision:", revision_text.as_str()),
+            ("Date submitted:", date.text.as_str()),
+            ("Submitted by:", submitted_by.text.as_str()),
+            ("Workspace:", self.demo_workspace()),
+            ("Action:", ""),
+        ];
+        let right = [
+            ("Changelist:", changelist.as_str()),
+            ("Filetype:", filetype.text.as_str()),
+            ("File size:", ""),
+        ];
+        let mut y = rect.top() + 6.0;
+        for index in 0..left.len() {
+            painter.text(
+                Pos2::new(left_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                left[index].0,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            painter.text(
+                Pos2::new(value_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                truncate_text(ui.ctx(), left[index].1, 13.0, right_label_x - value_x - 20.0),
+                FontId::proportional(13.0),
+                TEXT,
+            );
+            if index < right.len() {
+                painter.text(
+                    Pos2::new(right_label_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    right[index].0,
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                let (color, text) = if index == 0 {
+                    (ACCENT, right[index].1)
+                } else {
+                    (TEXT, right[index].1)
+                };
+                painter.text(
+                    Pos2::new(right_value_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    text,
+                    FontId::proportional(13.0),
+                    color,
+                );
+                if index == 0 {
+                    painter.circle_filled(
+                        Pos2::new(
+                            right_value_x
+                                + text_width(ui.ctx(), right[index].1, 13.0)
+                                + 14.0,
+                            y + 8.0,
+                        ),
+                        6.0,
+                        TEXT_MUTED,
+                    );
+                }
+            }
+            y += 23.0;
+        }
+        painter.text(
+            Pos2::new(left_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Description:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        let box_rect = Rect::from_min_size(
+            Pos2::new(value_x, y),
+            Vec2::new((rect.right() - value_x - 20.0).max(200.0), 50.0),
+        );
+        painter.rect_filled(box_rect, 0.0, BG_PRESSED);
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.text(
+            Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
+            Align2::LEFT_TOP,
+            &description.text,
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        let md_rect = Rect::from_min_size(
+            Pos2::new(box_rect.right() - 28.0, box_rect.top() + 6.0),
+            Vec2::new(20.0, 20.0),
+        );
+        let md_response = ui.interact(md_rect, Id::new("history-markdown"), Sense::click());
+        if md_response.hovered() {
+            painter.rect_filled(md_rect, 2.0, HOVER);
+        }
+        icon_image("markdown", 16.0)
+            .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
+        md_response.on_hover_text("Click to view the rendered Markdown");
+    }
+
+    fn draw_file_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        let row = self
+            .selected_row[MainTab::Files.index()]
+            .and_then(|index| self.table_rows(MainTab::Files).into_iter().nth(index))
+            .or_else(|| self.table_rows(MainTab::Files).into_iter().next());
+        let name = row
+            .as_ref()
+            .and_then(|row| row.cells.first())
+            .map(|cell| cell.text.as_str())
+            .unwrap_or("");
+        let revision = row
+            .as_ref()
+            .and_then(|row| row.cells.get(1))
+            .map(|cell| cell.text.as_str())
+            .unwrap_or("#5/5");
+        let revision = revision
+            .strip_prefix('#')
+            .and_then(|value| value.split_once('/'))
+            .map(|(have, head)| format!("#{have} of {head}"))
+            .unwrap_or_else(|| revision.to_string());
+        let date = row
+            .as_ref()
+            .and_then(|row| row.cells.get(2))
+            .map(|cell| cell.text.as_str())
+            .unwrap_or("");
+        let size = row
+            .as_ref()
+            .and_then(|row| row.cells.get(3))
+            .map(|cell| cell.text.as_str())
+            .unwrap_or("");
+        let ext = row
+            .as_ref()
+            .and_then(|row| row.cells.get(4))
+            .map(|cell| cell.text.as_str())
+            .unwrap_or("");
+        let filetype = row
+            .as_ref()
+            .and_then(|row| row.cells.get(5))
+            .map(|cell| cell.text.as_str())
+            .unwrap_or("text");
+        let workspace_path = format!("{}/{}", self.address.trim_end_matches('/'), name);
+        let depot_path = if self.address.trim().starts_with("//") {
+            format!("{}/{}", self.address.trim_end_matches('/'), name)
+        } else {
+            self.selected_tree
+                .as_ref()
+                .map(|selection| selection.depot_path.clone())
+                .unwrap_or_default()
+        };
+        let fields = [
+            ("Workspace location:", workspace_path),
+            ("Depot location:", depot_path),
+            ("Revision:", revision),
+            ("Date modified:", date.to_string()),
+            ("File size:", size.to_string()),
+            ("Type:", ext.to_string()),
+            ("Filetype:", filetype.to_string()),
+        ];
+        let left_x = rect.left() + 11.0;
+        let value_x = rect.left() + 170.0;
+        let mut y = rect.top() + 10.0;
+        for (label, value) in fields {
+            painter.text(
+                Pos2::new(left_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            painter.text(
+                Pos2::new(value_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                truncate_text(
+                    ui.ctx(),
+                    &value,
+                    13.0,
+                    (rect.right() - value_x - 20.0).max(80.0),
+                ),
+                FontId::proportional(13.0),
+                TEXT,
+            );
+            y += 27.0;
+        }
+        let md_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 44.0, rect.bottom() - 34.0),
+            Vec2::new(24.0, 24.0),
+        );
+        let md_response = ui.interact(md_rect, Id::new("file-markdown"), Sense::click());
+        if md_response.hovered() {
+            painter.rect_filled(md_rect, 2.0, HOVER);
+        }
+        icon_image("markdown", 16.0)
+            .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
+        md_response.on_hover_text("Click to view the rendered Markdown");
+    }
+
+    fn draw_workspace_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        let row = self.selected_row[MainTab::Workspaces.index()]
+            .and_then(|index| self.table_rows(MainTab::Workspaces).into_iter().nth(index));
+        let (name, accessed, owner, host) = match &row {
+            Some(row) => (
+                row.cells[0].text.as_str(),
+                row.cells[1].text.as_str(),
+                row.cells[2].text.as_str(),
+                row.cells[3].text.as_str(),
+            ),
+            None => ("", "", "", ""),
+        };
+        let left = [
+            ("Workspace:", name),
+            ("Date accessed:", accessed),
+            ("Owner:", owner),
+            ("Host:", host),
+            (
+                "Root:",
+                self.workspaces
+                    .iter()
+                    .find(|workspace| workspace.name == name)
+                    .map(|workspace| workspace.root.as_str())
+                    .unwrap_or(""),
+            ),
+        ];
+        let right = [
+            ("Options:", "nomodtime,noclobber,rmdir"),
+            ("Submit Options:", "submitunchanged"),
+            ("Line Endings:", "local"),
+            ("Alt Roots:", ""),
+            ("Server ID:", ""),
+        ];
+        let left_x = rect.left() + 20.0;
+        let value_x = rect.left() + 150.0;
+        let right_label_x = rect.left() + 880.0;
+        let right_value_x = rect.left() + 1010.0;
+        let mut y = rect.top() + 6.0;
+        for index in 0..left.len() {
+            painter.text(
+                Pos2::new(left_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                left[index].0,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            painter.text(
+                Pos2::new(value_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                truncate_text(
+                    ui.ctx(),
+                    left[index].1,
+                    13.0,
+                    (right_label_x - value_x - 20.0).max(80.0),
+                ),
+                FontId::proportional(13.0),
+                TEXT,
+            );
+            painter.text(
+                Pos2::new(right_label_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                right[index].0,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            painter.text(
+                Pos2::new(right_value_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                truncate_text(
+                    ui.ctx(),
+                    right[index].1,
+                    13.0,
+                    (rect.right() - right_value_x - 20.0).max(80.0),
+                ),
+                FontId::proportional(13.0),
+                TEXT,
+            );
+            y += 23.0;
+        }
+    }
+
+    fn draw_stream_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter();
+        let row = self.selected_row[MainTab::Streams.index()]
+            .and_then(|index| self.table_rows(MainTab::Streams).into_iter().nth(index));
+        let (name, root, parent, kind, description) = match &row {
+            Some(row) => (
+                row.cells[0].text.as_str(),
+                row.cells[1].text.as_str(),
+                row.cells[2].text.as_str(),
+                row.cells[3].text.as_str(),
+                row.cells[4].text.as_str(),
+            ),
+            None => ("", "", "", "", ""),
+        };
+        let left = [
+            ("Stream:", name),
+            ("Stream Root:", root),
+            ("Owner:", self.user.as_str()),
+            ("Name:", name),
+            ("Parent:", parent),
+            ("Type:", kind),
+            ("ParentView:", "none"),
+        ];
+        let right = [
+            ("Description:", description),
+            ("Options:", "allsubmit unlocked"),
+            ("Paths:", ""),
+            ("Components:", ""),
+            ("ChangeView:", ""),
+            ("Ignored:", ""),
+            ("In Branch:", ""),
+            ("Stream at change:", ""),
+        ];
+        let left_x = rect.left() + 20.0;
+        let value_x = rect.left() + 150.0;
+        let right_label_x = rect.left() + 880.0;
+        let right_value_x = rect.left() + 1010.0;
+        let mut y = rect.top() + 6.0;
+        for index in 0..left.len() {
+            painter.text(
+                Pos2::new(left_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                left[index].0,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            painter.text(
+                Pos2::new(value_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                truncate_text(
+                    ui.ctx(),
+                    left[index].1,
+                    13.0,
+                    (right_label_x - value_x - 20.0).max(80.0),
+                ),
+                FontId::proportional(13.0),
+                TEXT,
+            );
+            if index < right.len() {
+                painter.text(
+                    Pos2::new(right_label_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    right[index].0,
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(right_value_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    truncate_text(
+                        ui.ctx(),
+                        right[index].1,
+                        13.0,
+                        (rect.right() - right_value_x - 20.0).max(80.0),
+                    ),
+                    FontId::proportional(13.0),
+                    TEXT,
+                );
+            }
+            y += 23.0;
+        }
+    }
+
+    fn draw_diff_summary(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter().clone();
+        let left = rect.left() + 20.0;
+        let y = rect.top() + 6.0;
+        painter.text(
+            Pos2::new(left, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Whitespace:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        let combo = Rect::from_min_size(Pos2::new(left + 90.0, y), Vec2::new(190.0, 25.0));
+        let whitespace = [
+            "Show all differences",
+            "Ignore Line Endings",
+            "Ignore Whitespace Changes",
+            "Ignore Whitespace",
+        ][self.filters[self.active_tab.index()].whitespace.min(3)];
+        self.draw_combo_box(ui, combo, whitespace, Id::new("diff-whitespace"));
+        painter.text(
+            Pos2::new(combo.right() + 30.0, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Lines of Context:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        let context = Rect::from_min_size(
+            Pos2::new(combo.right() + 160.0, y),
+            Vec2::new(70.0, 25.0),
+        );
+        let lines = ["1", "3", "6", "12", "25", "50", "100"]
+            [self.filters[self.active_tab.index()].context_lines.min(6)];
+        self.draw_combo_box(ui, context, lines, Id::new("diff-context"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Log + status popups
+    // -----------------------------------------------------------------------
+
+    fn bottom_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_log && !self.dashboard_open {
+            return;
+        }
+        egui::TopBottomPanel::bottom("log_panel")
+            .exact_height(self.bottom_height.clamp(120.0, 620.0))
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let strip = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 39.0));
+                let painter = ui.painter();
+                let mut x = strip.left();
+                if self.show_log {
+                    let tab_rect =
+                        Rect::from_min_size(Pos2::new(x, strip.top()), Vec2::new(101.0, 39.0));
+                    let tab_response =
+                        ui.interact(tab_rect, Id::new("log-tab"), Sense::click());
+                    let active = self.bottom_tab == BottomTab::Log;
+                    if active {
+                        painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
+                                Vec2::new(tab_rect.width(), 2.0),
+                            ),
+                            0.0,
+                            ACCENT,
+                        );
+                    }
+                    icon_image("log", 16.0).paint_at(
+                        ui,
+                        Rect::from_center_size(
+                            Pos2::new(tab_rect.left() + 18.0, tab_rect.center().y),
+                            Vec2::splat(16.0),
+                        ),
+                    );
+                    painter.text(
+                        Pos2::new(tab_rect.left() + 32.0, tab_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "Log",
+                        FontId::proportional(13.0),
+                        if active { TEXT } else { TEXT_DIM },
+                    );
+                    if active {
+                        let close_rect = Rect::from_center_size(
+                            Pos2::new(tab_rect.right() - 16.0, tab_rect.center().y),
+                            Vec2::splat(16.0),
+                        );
+                        painter.circle_filled(close_rect.center(), 7.0, DIVIDER);
+                        painter.text(
+                            close_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "×",
+                            FontId::proportional(11.0),
+                            TEXT_SOFT,
+                        );
+                        let close_response =
+                            ui.interact(close_rect, Id::new("log-close"), Sense::click());
+                        if close_response.clicked() {
+                            self.show_log = false;
+                            if self.dashboard_open {
+                                self.bottom_tab = BottomTab::Dashboard;
+                            }
+                        }
+                    }
+                    if tab_response.clicked() {
+                        self.bottom_tab = BottomTab::Log;
+                    }
+                    if tab_response.secondary_clicked() {
+                        let pointer = ui
+                            .input(|input| input.pointer.interact_pos())
+                            .unwrap_or(tab_rect.center());
+                        self.context = Some(CtxMenu {
+                            pos: pointer,
+                            kind: CtxKind::LogTab,
+                            target: "Log".to_string(),
+                            name: "Log".to_string(),
+                            submenu: Vec::new(),
+                        });
+                    }
+                    x += 101.0;
+                }
+                if self.dashboard_open {
+                    let tab_rect =
+                        Rect::from_min_size(Pos2::new(x, strip.top()), Vec2::new(120.0, 39.0));
+                    let tab_response =
+                        ui.interact(tab_rect, Id::new("dashboard-tab"), Sense::click());
+                    let active = self.bottom_tab == BottomTab::Dashboard;
+                    if active {
+                        painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
+                                Vec2::new(tab_rect.width(), 2.0),
+                            ),
+                            0.0,
+                            ACCENT,
+                        );
+                    }
+                    icon_image("dashboard", 16.0).paint_at(
+                        ui,
+                        Rect::from_center_size(
+                            Pos2::new(tab_rect.left() + 18.0, tab_rect.center().y),
+                            Vec2::splat(16.0),
+                        ),
+                    );
+                    painter.text(
+                        Pos2::new(tab_rect.left() + 32.0, tab_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "Dashboard",
+                        FontId::proportional(13.0),
+                        if active { TEXT } else { TEXT_DIM },
+                    );
+                    if active {
+                        let close_rect = Rect::from_center_size(
+                            Pos2::new(tab_rect.right() - 16.0, tab_rect.center().y),
+                            Vec2::splat(16.0),
+                        );
+                        painter.circle_filled(close_rect.center(), 7.0, DIVIDER);
+                        painter.text(
+                            close_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "×",
+                            FontId::proportional(11.0),
+                            TEXT_SOFT,
+                        );
+                        let close_response = ui.interact(
+                            close_rect,
+                            Id::new("dashboard-close"),
+                            Sense::click(),
+                        );
+                        if close_response.clicked() {
+                            self.dashboard_open = false;
+                            self.bottom_tab = BottomTab::Log;
+                        }
+                    }
+                    if tab_response.clicked() {
+                        self.bottom_tab = BottomTab::Dashboard;
+                    }
+                }
+                painter.line_segment(
+                    [
+                        Pos2::new(strip.left(), strip.bottom() - 0.5),
+                        Pos2::new(strip.right(), strip.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, HAIRLINE),
+                );
+                let body = Rect::from_min_max(
+                    Pos2::new(rect.left(), strip.bottom()),
+                    rect.right_bottom(),
+                );
+                if self.bottom_tab == BottomTab::Dashboard && self.dashboard_open {
+                    self.draw_dashboard(ui, body);
+                } else if self.show_log {
+                    self.draw_log_body(ui, body);
+                }
+            });
+    }
+
+    fn log_splitter(&mut self, ctx: &egui::Context) {
+        if !self.show_log && !self.dashboard_open {
+            return;
+        }
+        egui::TopBottomPanel::bottom("log_splitter")
+            .exact_height(8.0)
+            .frame(egui::Frame::none().fill(DIVIDER).inner_margin(egui::Margin::ZERO))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().rect_filled(rect, 0.0, DIVIDER);
+                let center = rect.center();
+                for index in 0..6 {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(
+                            Pos2::new(center.x - 10.0 + index as f32 * 4.0, center.y),
+                            Vec2::new(2.0, 2.0),
+                        ),
+                        0.0,
+                        Color32::from_rgb(0x9A, 0x9A, 0x9A),
+                    );
+                }
+                let response = ui.interact(
+                    rect,
+                    Id::new("log-splitter"),
+                    Sense::drag(),
+                );
+                if response.dragged() {
+                    let delta = ui.input(|input| input.pointer.delta().y);
+                    self.bottom_height = (self.bottom_height - delta).clamp(120.0, 620.0);
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                }
+            });
+    }
+
+    fn draw_log_body(&mut self, ui: &mut egui::Ui, body: Rect) {
+        let body_response = ui.interact(body, Id::new("log-body"), Sense::click());
+        if body_response.secondary_clicked() {
+            let pointer = ui
+                .input(|input| input.pointer.interact_pos())
+                .unwrap_or(body.center());
+            self.context = Some(CtxMenu {
+                pos: pointer,
+                kind: CtxKind::LogArea,
+                target: String::new(),
+                name: String::new(),
+                submenu: Vec::new(),
+            });
+        }
+        let filter = self.log_filter.to_lowercase();
+        ui.painter().rect_filled(body, 0.0, BG);
+        let child = ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(body.shrink2(Vec2::new(14.0, 6.0)))
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_width(body.width() - 28.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.set_width(body.width() - 28.0);
+                        let lines: Vec<&LogLine> = self
+                            .log
+                            .iter()
+                            .filter(|line| {
+                                filter.is_empty()
+                                    || line.text.to_lowercase().contains(&filter)
+                            })
+                            .collect();
+                        if lines.is_empty() {
+                            ui.label(egui::RichText::new("").font(FontId::monospace(12.0)));
+                        }
+                        for line in lines {
+                            let color = if line.error { RED } else { LOG_TEXT };
+                            ui.label(
+                                egui::RichText::new(&line.text)
+                                    .font(FontId::monospace(12.0))
+                                    .color(color),
+                            );
+                        }
+                    });
+            },
+        );
+        let _ = child.response;
+    }
+
+    fn draw_dashboard(&mut self, ui: &mut egui::Ui, body: Rect) {
+        let painter = ui.painter();
+        painter.rect_filled(body, 0.0, BG);
+        let x = body.left() + 10.0;
+        painter.text(
+            Pos2::new(x, body.top() + 9.0),
+            Align2::LEFT_CENTER,
+            format!("Workspace folder: {}", if self.demo_mode() { DEMO_ROOT } else { &self.cwd }),
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        painter.text(
+            Pos2::new(x, body.top() + 35.0),
+            Align2::LEFT_CENTER,
+            "Dashboard last updated: 2026-11-23T22:18:05",
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        let link_x = x + text_width(ui.ctx(), "Dashboard last updated: 2026-11-23T22:18:05 ", 13.0);
+        let link_rect = Rect::from_min_size(Pos2::new(link_x, body.top() + 25.0), Vec2::new(80.0, 20.0));
+        let link = ui.interact(link_rect, Id::new("dashboard-update"), Sense::click());
+        painter.text(
+            Pos2::new(link_x, body.top() + 35.0),
+            Align2::LEFT_CENTER,
+            "Update now",
+            FontId::proportional(13.0),
+            ACCENT,
+        );
+        link.on_hover_text("Update the dashboard");
+        painter.text(
+            Pos2::new(x, body.top() + 54.0),
+            Align2::LEFT_CENTER,
+            "Tasks: No tasks available",
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        painter.text(
+            Pos2::new(x + 296.0, body.top() + 54.0),
+            Align2::LEFT_CENTER,
+            "Folder status: All files are at the latest revision.",
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        let header = Rect::from_min_size(
+            Pos2::new(body.left(), body.top() + 67.0),
+            Vec2::new(body.width(), 23.0),
+        );
+        paint_table_header(&painter, header);
+        let columns = [
+            ("Change", 100.0),
+            ("Potential Conflicts", 200.0),
+            ("Date Submitted", 150.0),
+            ("Submitted By", 150.0),
+            ("Description", (body.width() - 600.0).max(100.0)),
+        ];
+        let mut cx = header.left();
+        for (title, width) in columns {
+            painter.with_clip_rect(header).text(
+                Pos2::new(cx + 8.0, header.center().y),
+                Align2::LEFT_CENTER,
+                truncate_text(ui.ctx(), title, 12.0, width - 14.0),
+                FontId::new(12.0, bold_family()),
+                HEADER_TEXT,
+            );
+            cx += width;
+        }
+        let row = Rect::from_min_size(
+            Pos2::new(body.left(), header.bottom()),
+            Vec2::new(body.width(), 21.0),
+        );
+        painter.with_clip_rect(row).text(
+            Pos2::new(row.left() + 8.0, row.center().y),
+            Align2::LEFT_CENTER,
+            truncate_text(ui.ctx(), "No Items Available", 13.0, 92.0),
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+    }
+
+    fn draw_activity_popup(&mut self, ctx: &egui::Context) {
+        if !self.activity_open {
+            return;
+        }
+        let entries: Vec<String> = if self.log.is_empty() {
+            vec![
+                "fcc client -o {1 item(s)}".to_string(),
+                "fcc changes -s {8 item(s)}".to_string(),
+                "fcc changes -s {5 item(s)}".to_string(),
+                "fcc depots {0 item(s)}".to_string(),
+                "fcc stream -o -v {1 item(s)}".to_string(),
+                "fcc fstat -T {3 item(s)}".to_string(),
+                "fcc change -o {0 item(s)}".to_string(),
+            ]
+        } else {
+            self.log
+                .iter()
+                .rev()
+                .take(10)
+                .map(|line| line.text.clone())
+                .collect()
+        };
+        let height = entries.len() as f32 * 31.0 + 8.0;
+        let pos = Pos2::new(
+            ctx.screen_rect().right() - 398.0 - 36.0,
+            ctx.screen_rect().bottom() - 24.0 - height - 8.0,
+        );
+        let mut rect = Rect::ZERO;
+        egui::Area::new(Id::new("activity-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .constrain(true)
+            .show(ctx, |ui| {
+                let (area, _) = ui.allocate_exact_size(Vec2::new(398.0, height), Sense::hover());
+                rect = area;
+                let painter = ui.painter();
+                painter.rect_filled(area, 0.0, ACTIVITY_BG);
+                painter.rect_stroke(area, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+                let mut y = area.top() + 4.0;
+                for entry in &entries {
+                    let row = Rect::from_min_size(
+                        Pos2::new(area.left() + 4.0, y),
+                        Vec2::new(area.width() - 22.0, 31.0),
+                    );
+                    painter.circle_filled(
+                        Pos2::new(row.left() + 10.0, row.center().y),
+                        7.0,
+                        Color32::from_rgb(0x2E, 0x6B, 0x1A),
+                    );
+                    painter.text(
+                        Pos2::new(row.left() + 10.0, row.center().y),
+                        Align2::CENTER_CENTER,
+                        "✓",
+                        FontId::proportional(10.0),
+                        Color32::from_rgb(0x7F, 0xCF, 0x8A),
+                    );
+                    painter.text(
+                        Pos2::new(row.left() + 24.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        truncate_text(ctx, entry, 13.0, row.width() - 28.0),
+                        FontId::proportional(13.0),
+                        TEXT,
+                    );
+                    y += 31.0;
+                }
+                // A slim scrollbar slot is reserved at the right edge.
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(area.right() - 14.0, area.top() + 3.0),
+                        Vec2::new(10.0, area.height() - 6.0),
+                    ),
+                    0.0,
+                    Color32::from_rgb(0x3A, 0x3A, 0x3B),
+                );
+            });
+        if ctx.input(|input| input.pointer.any_pressed()) {
+            if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                if !rect.contains(position) {
+                    self.activity_open = false;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Context menus + simple popups
+    // -----------------------------------------------------------------------
+
+    fn draw_context_menu(&mut self, ctx: &egui::Context) {
+        let Some(mut menu) = self.context.take() else {
+            return;
+        };
+        let entries = self.context_entries(&menu);
+        let mut rects = Vec::new();
+        let mut submenu = std::mem::take(&mut menu.submenu);
+        let width = match menu.kind {
+            CtxKind::TreeFolder => 340.0,
+            CtxKind::TreeFile => 300.0,
+            CtxKind::FileRow => 300.0,
+            CtxKind::PendingRow => 340.0,
+            CtxKind::StreamRow => 362.0,
+            CtxKind::Tab => 160.0,
+            CtxKind::RevisionCell => 360.0,
+            CtxKind::LogTab => 160.0,
+            CtxKind::LogArea => 180.0,
+            CtxKind::TableHeader => 260.0,
+        };
+        let action = paint_menu_popup(
+            ctx,
+            "context",
+            &entries,
+            menu.pos,
+            Some(width),
+            &mut submenu,
+            0,
+            &mut rects,
+        );
+        menu.submenu = submenu;
+        if let Some(action) = action {
+            self.apply_context_action(action, &menu);
+            return;
+        }
+        let pressed = ctx.input(|input| input.pointer.any_pressed());
+        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        if escape {
+            return;
+        }
+        if pressed {
+            if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                if !rects.iter().any(|rect| rect.contains(position)) {
+                    return;
+                }
+            }
+        }
+        self.context = Some(menu);
+    }
+
+    fn context_entries(&self, menu: &CtxMenu) -> Vec<MenuNode> {
+        match menu.kind {
+            CtxKind::TreeFolder => vec![
+                item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
+                item("Get Revision...", Action::Noop),
+                item_disabled("Remove from Workspace", ""),
+                item_disabled("Delete Local File", ""),
+                separator(),
+                item_sc("Check Out...", "Ctrl+E", Action::Checkout),
+                item_disabled("Mark for Add...", ""),
+                item_disabled("Mark for Delete...", ""),
+                separator(),
+                item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
+                item("Revert Unchanged Files", Action::RevertAll),
+                item_sc("Revert Files", "Ctrl+R", Action::Revert),
+                separator(),
+                item("Resolve Files...", Action::Noop),
+                item("Reconcile Offline Work...", Action::ReconcileDialog),
+                item("Shelve Files...", Action::Noop),
+                separator(),
+                item("Files in Folder", Action::SelectTab(MainTab::Files)),
+                item_sc("Folder History", "Ctrl+T", Action::SelectTab(MainTab::History)),
+                item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                item_sc("Find File...", "Ctrl+Shift+F", Action::FindFile),
+                separator(),
+                item_sc("Lock", "Ctrl+L", Action::Lock),
+                item_sc("Unlock", "Ctrl+U", Action::Unlock),
+                separator(),
+                item("Merge/Integrate Files...", Action::Noop),
+                item("Copy Files...", Action::Noop),
+                item_disabled("Branch File...", ""),
+                separator(),
+                item_sc("Rename/Move...", "F2", Action::Noop),
+                item("Undo Changes...", Action::Noop),
+                item("Clean...", Action::Noop),
+                separator(),
+                item("Tag with Label...", Action::Noop),
+                item("New Folder...", Action::Noop),
+                item("Bookmark...", Action::Noop),
+                submenu_w(
+                    "Show In",
+                    287.0,
+                    vec![
+                        item_sc_state(
+                            "Show in File Browser",
+                            "Ctrl+Shift+S",
+                            true,
+                            Action::Noop,
+                        ),
+                        item_sc_state(
+                            "Depot Tree",
+                            "",
+                            self.left_tab != LeftTab::Depot,
+                            Action::SelectLeft(LeftTab::Depot),
+                        ),
+                        item_sc_state(
+                            "Workspace Tree",
+                            "",
+                            self.left_tab != LeftTab::Workspace,
+                            Action::SelectLeft(LeftTab::Workspace),
+                        ),
+                        item_disabled("Code Review", ""),
+                        item_disabled("Copy Code Review URL", ""),
+                        item_disabled("Pending Changelist", ""),
+                    ],
+                ),
+                item("Open Terminal Window Here", Action::Noop),
+                separator(),
+                item_sc(
+                    format!("Refresh '{}'", menu.name),
+                    "",
+                    Action::Refresh,
+                ),
+                item("SetEnvironment", Action::Noop),
+            ],
+            CtxKind::TreeFile => vec![
+                item("Open", Action::Noop),
+                submenu_disabled("Open With"),
+                item_disabled("Delete Local File", ""),
+                item_disabled("Mark for Add...", ""),
+                item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                item("Bookmark...", Action::Noop),
+                item("Show in File Browser", Action::Noop),
+                item("Open Terminal Window Here", Action::Noop),
+                separator(),
+                item_sc(
+                    format!("Refresh '{}'", menu.name),
+                    "",
+                    Action::Refresh,
+                ),
+                item("SetEnvironment", Action::Noop),
+            ],
+            CtxKind::FileRow => vec![
+                item("Open", Action::Noop),
+                submenu_disabled("Open With"),
+                item_disabled("Delete Local File", ""),
+                item_disabled("Mark for Add...", ""),
+                item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                item("Bookmark...", Action::Noop),
+                item_sc("Show in File Browser", "Ctrl+Shift+S", Action::Noop),
+                item("Open Terminal Window Here", Action::Noop),
+                separator(),
+                item_sc(
+                    format!("Refresh '{}'", menu.name),
+                    "",
+                    Action::Refresh,
+                ),
+                item("SetEnvironment", Action::Noop),
+            ],
+            CtxKind::PendingRow => vec![
+                item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
+                item(format!("View Pending Changelist '{}'", menu.name), Action::Noop),
+                item("Copy Pending Changelist Number", Action::Noop),
+                separator(),
+                item("Revert Unchanged Files", Action::RevertAll),
+                item_sc("Revert Files", "Ctrl+R", Action::Revert),
+                separator(),
+                item("Re-resolve Previously Resolved Files...", Action::Noop),
+                item("Move All Files to Another Changelist...", Action::Noop),
+                item_disabled("Shelve Files…", ""),
+                separator(),
+                item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
+                separator(),
+                item_sc("New Pending Changelist...", "Ctrl+N", Action::NewChange),
+                item(format!("Edit Pending Changelist '{}'", menu.name), Action::SubmitDialog),
+                item("Remove All Jobs", Action::Noop),
+                separator(),
+                item("Refresh All Pending Changelists", Action::Refresh),
+                item(
+                    format!("Refresh Pending Changelist '{}'", menu.name),
+                    Action::Refresh,
+                ),
+                separator(),
+                item("SetEnvironment", Action::Noop),
+            ],
+            CtxKind::StreamRow => vec![
+                item(format!("View Stream '{}'", menu.name), Action::Noop),
+                item("Show in Stream Graph", Action::Noop),
+                item("Copy Stream Location", Action::Noop),
+                separator(),
+                item(
+                    format!("Merge/Integrate Files to '{}'...", menu.name),
+                    Action::Noop,
+                ),
+                item(format!("Copy Files to '{}'...", menu.name), Action::Noop),
+                item_disabled("Branch Files...", ""),
+                separator(),
+                item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                separator(),
+                item("Work in this Stream...", Action::Noop),
+                item("New Workspace...", Action::NewWorkspace),
+                separator(),
+                item(
+                    format!("Create New Stream from '{}'...", menu.name),
+                    Action::Noop,
+                ),
+                item(format!("Edit Stream '{}'", menu.name), Action::Noop),
+                item(format!("Delete Stream '{}'…", menu.name), Action::Noop),
+                item(
+                    format!("Merge Stream Spec to {}...", menu.name),
+                    Action::Noop,
+                ),
+                item(format!("Copy Stream Spec to '{}'...", menu.name), Action::Noop),
+                separator(),
+                item_sc(
+                    "Diff Stream Against Have Revision...",
+                    "Ctrl+D",
+                    Action::Noop,
+                ),
+                item_sc("Stream History", "Ctrl+T", Action::Noop),
+                item("Stream Revision Graph...", Action::Noop),
+                separator(),
+                item("Tag with Label...", Action::Noop),
+                item("Show in Depot Tree", Action::Noop),
+                separator(),
+                item("Refresh All Streams", Action::Refresh),
+                item(
+                    format!("Refresh Stream '{}'", menu.name),
+                    Action::Refresh,
+                ),
+                separator(),
+                item("SetEnvironment", Action::Noop),
+            ],
+            CtxKind::Tab => vec![
+                item_disabled("Undock Tab", ""),
+                item("Close Tab", Action::Noop),
+            ],
+            CtxKind::LogTab => vec![
+                item_disabled("Undock Tab", ""),
+                item("Close Tab", Action::CloseLog),
+            ],
+            CtxKind::LogArea => vec![
+                item("Copy Log", Action::CopyLog),
+                item("Clear Log", Action::ClearLog),
+                item("Filter Log...", Action::LogFilterDialog),
+            ],
+            CtxKind::TableHeader => {
+                let tab = MainTab::ALL_TABS
+                    .iter()
+                    .copied()
+                    .find(|tab| tab.label() == menu.target)
+                    .unwrap_or(self.active_tab);
+                let visible: Vec<&str> = self
+                    .columns_for(tab)
+                    .iter()
+                    .map(|column| column.title)
+                    .collect();
+                self.column_inventory(tab)
+                    .into_iter()
+                    .map(|name| item_check(name, visible.contains(&name), Action::Noop))
+                    .collect()
+            }
+            CtxKind::RevisionCell => vec![
+                item("Open", Action::Noop),
+                submenu_disabled("Open With"),
+                item("Get This Revision", Action::Noop),
+                separator(),
+                item_sc("Revision Graph", "Ctrl+Shift+R", Action::Noop),
+                item_sc("Time-lapse View", "Ctrl+Shift+T", Action::Noop),
+                item_sc("Diff Against Previous Revision", "Ctrl+D", Action::Noop),
+                item("Diff Against Workspace File", Action::Noop),
+                item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Noop),
+                item("View Changelist", Action::Noop),
+                submenu(
+                    "Show In",
+                    vec![
+                        item("Depot Tree", Action::SelectLeft(LeftTab::Depot)),
+                        item("Workspace Tree", Action::SelectLeft(LeftTab::Workspace)),
+                    ],
+                ),
+                separator(),
+                item("Merge/Integrate Files...", Action::Noop),
+                item("Copy Files...", Action::Noop),
+                item("Branch File...", Action::Noop),
+                separator(),
+                item("Undo Revision...", Action::Noop),
+                item("Tag with Label...", Action::Noop),
+                separator(),
+                item("SetEnvironment", Action::Noop),
+            ],
+        }
+    }
+
+    fn apply_context_action(&mut self, action: Action, menu: &CtxMenu) {
+        match menu.kind {
+            CtxKind::Tab => {
+                if let Some(tab) = MainTab::ALL_TABS
+                    .iter()
+                    .copied()
+                    .find(|tab| tab.label() == menu.target)
+                {
+                    if matches!(action, Action::Noop) {
+                        self.handle_action(Action::CloseTab(tab));
+                    } else {
+                        self.handle_action(action);
+                    }
+                }
+            }
+            CtxKind::LogTab if matches!(action, Action::Noop) => {
+                self.show_log = false;
+            }
+            _ => self.handle_action(action),
+        }
+    }
+
+    fn draw_nav_popup(&mut self, ctx: &egui::Context) {
+        let Some(popup) = self.nav_popup.take() else {
+            return;
+        };
+        let mut rects = Vec::new();
+        let mut submenu = Vec::new();
+        let action = paint_menu_popup(
+            ctx,
+            "nav-popup",
+            &popup.entries,
+            popup.pos,
+            None,
+            &mut submenu,
+            0,
+            &mut rects,
+        );
+        if let Some(action) = action {
+            self.handle_action(action);
+            return;
+        }
+        if ctx.input(|input| input.pointer.any_pressed()) {
+            if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                if rects.iter().any(|rect| rect.contains(position)) {
+                    self.nav_popup = Some(popup);
+                }
+            }
+        }
+    }
+
+    fn draw_combo_popups(&mut self, ctx: &egui::Context) {
+        let mut rects = Vec::new();
+        let mut submenu = Vec::new();
+        if self.workspace_combo_open {
+            let mut entries: Vec<MenuNode> = self
+                .workspaces
+                .iter()
+                .enumerate()
+                .map(|(index, workspace)| {
+                    item(
+                        format!("{} ({})", workspace.name, workspace.owner),
+                        Action::WorkspaceChoice(index),
+                    )
+                })
+                .collect();
+            if entries.is_empty() {
+                entries.push(item_disabled("No workspaces loaded", ""));
+            }
+            entries.push(separator());
+            entries.push(item("New Workspace...", Action::NewWorkspace));
+            let pos = self.workspace_combo_rect.left_bottom();
+            let width = self.workspace_combo_rect.width().max(300.0);
+            let action = paint_menu_popup(
+                ctx,
+                "workspace-list",
+                &entries,
+                pos,
+                Some(width),
+                &mut submenu,
+                0,
+                &mut rects,
+            );
+            if let Some(action) = action {
+                self.workspace_combo_open = false;
+                self.handle_action(action);
+            } else if ctx.input(|input| input.pointer.any_pressed()) {
+                if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                    if !rects.iter().any(|rect| rect.contains(position))
+                        && !self.workspace_combo_rect.contains(position)
+                    {
+                        self.workspace_combo_open = false;
+                    }
+                }
+            }
+        }
+        if self.address_combo_open {
+            let entries = vec![
+                MenuNode::Item {
+                    label: self.address.clone(),
+                    shortcut: "",
+                    enabled: true,
+                    checked: true,
+                    icon: None,
+                    action: Action::Noop,
+                },
+                item(self.cwd.clone(), Action::Noop),
+                item(self.address.clone(), Action::Noop),
+            ];
+            let pos = self.address_field_rect.left_bottom();
+            let action = paint_menu_popup(
+                ctx,
+                "address-list",
+                &entries,
+                pos,
+                Some(self.address_field_rect.width().min(700.0)),
+                &mut submenu,
+                0,
+                &mut rects,
+            );
+            if let Some(_action) = action {
+                self.address_combo_open = false;
+            } else if ctx.input(|input| input.pointer.any_pressed()) {
+                if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                    if !rects.iter().any(|rect| rect.contains(position)) {
+                        self.address_combo_open = false;
+                    }
+                }
+            }
+        }
+        if self.add_tab_open {
+            let missing: Vec<MainTab> = MainTab::SECONDARY
+                .iter()
+                .copied()
+                .filter(|tab| !self.open_tabs.contains(tab))
+                .collect();
+            if missing.is_empty() {
+                self.add_tab_open = false;
+            } else {
+                let entries: Vec<MenuNode> = missing
+                    .iter()
+                    .map(|tab| MenuNode::Item {
+                        label: if *tab == MainTab::Branches {
+                            "Branch Mappings".to_string()
+                        } else {
+                            tab.label().to_string()
+                        },
+                        shortcut: tab_shortcut(*tab),
+                        enabled: true,
+                        checked: false,
+                        icon: Some(tab.icon()),
+                        action: Action::AddTab(*tab),
+                    })
+                    .collect();
+                let width = if entries.len() == 1 { 178.0 } else { 220.0 };
+                let pos = self.add_tab_rect.left_bottom();
+                let action = paint_menu_popup(
+                    ctx,
+                    "add-tab-list",
+                    &entries,
+                    pos,
+                    Some(width),
+                    &mut submenu,
+                    0,
+                    &mut rects,
+                );
+                if let Some(action) = action {
+                    self.add_tab_open = false;
+                    self.handle_action(action);
+                } else if ctx.input(|input| input.pointer.any_pressed()) {
+                    if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                        if !rects.iter().any(|rect| rect.contains(position)) {
+                            self.add_tab_open = false;
+                        }
+                    }
+                }
+            }
+        }
+        if self.view_mode_open {
+            let entries = if self.active_tab == MainTab::Streams {
+                vec![
+                    item("List", Action::StreamViewList),
+                    item("Tree", Action::StreamViewTree),
+                ]
+            } else if self.active_tab == MainTab::StreamGraph {
+                vec![
+                    item_check("Picker", true, Action::Noop),
+                    item("Filter", Action::Noop),
+                ]
+            } else {
+                vec![
+                    item("List", Action::FileViewList),
+                    item("Large Thumbnail (160x160)", Action::Noop),
+                    item("Medium Thumbnail (120x120)", Action::Noop),
+                    item("Small Thumbnail (80x80)", Action::Noop),
+                ]
+            };
+            let pos = Pos2::new(self.view_mode_rect.left(), self.view_mode_rect.bottom());
+            let action = paint_menu_popup(
+                ctx,
+                "view-mode-list",
+                &entries,
+                pos,
+                None,
+                &mut submenu,
+                0,
+                &mut rects,
+            );
+            if let Some(action) = action {
+                self.view_mode_open = false;
+                self.handle_action(action);
+            } else if ctx.input(|input| input.pointer.any_pressed()) {
+                if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                    if !rects.iter().any(|rect| rect.contains(position)) {
+                        self.view_mode_open = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Dialogs
+    // -----------------------------------------------------------------------
+
+    fn connection_dialog(&mut self, ctx: &egui::Context) {
+        if !self.connection_open {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut command: Option<u8> = None;
+        egui::Window::new("Open Connection")
+            .open(&mut open)
+            .fixed_size([880.0, 341.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.style_mut().visuals.window_fill = Color32::from_rgb(0x22, 0x22, 0x22);
+                ui.style_mut().visuals.window_stroke = Stroke::new(1.0_f32, HAIRLINE_DARK);
+                ui.horizontal(|ui| {
+                    ui.label("Type in connection settings or choose a recent or favorite connection:");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("connection_choices")
+                            .width(140.0)
+                            .selected_text("Connections")
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(false, "Connect").clicked() {
+                                    command = Some(0);
+                                }
+                                if ui.selectable_label(false, "Log In").clicked() {
+                                    command = Some(1);
+                                }
+                                if ui.selectable_label(false, "Trust Certificate").clicked() {
+                                    command = Some(2);
+                                }
+                                if ui.selectable_label(false, "Log Off").clicked() {
+                                    command = Some(3);
+                                }
+                                ui.separator();
+                                ui.label(self.server.clone());
+                            });
+                    });
+                });
+                ui.add_space(6.0);
+                egui::Frame::none()
+                    .fill(BG)
+                    .stroke(Stroke::new(1.0_f32, FIELD_BORDER))
+                    .inner_margin(egui::Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            "Input your remote P4 Server and user information below. A workspace can optionally be created/chosen after you connect.",
+                        );
+                        ui.add_space(6.0);
+                        egui::Grid::new("connection_fields")
+                            .num_columns(4)
+                            .spacing([8.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label("Server:");
+                                ui.add_sized(
+                                    [530.0, 25.0],
+                                    egui::TextEdit::singleline(&mut self.server),
+                                );
+                                ui.label("");
+                                ui.label("");
+                                ui.end_row();
+                                ui.label("User:");
+                                ui.add_sized(
+                                    [530.0, 25.0],
+                                    egui::TextEdit::singleline(&mut self.user),
+                                );
+                                let _ = ui.add_sized([72.0, 25.0], egui::Button::new("Browse..."));
+                                let _ = ui.add_sized([72.0, 25.0], egui::Button::new("New..."));
+                                ui.end_row();
+                                ui.label("Workspace:");
+                                ui.add_sized(
+                                    [530.0, 25.0],
+                                    egui::TextEdit::singleline(&mut self.client),
+                                );
+                                let _ = ui.add_sized([72.0, 25.0], egui::Button::new("Browse..."));
+                                if ui
+                                    .add_sized([72.0, 25.0], egui::Button::new("New..."))
+                                    .clicked()
+                                {
+                                    self.new_workspace_open = true;
+                                    close = true;
+                                    if self.nw_root.trim().is_empty() {
+                                        self.nw_root = self.cwd.clone();
+                                    }
+                                }
+                                ui.end_row();
+                            });
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Help").clicked() {}
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                        if ui.button("OK").clicked() {
+                            close = true;
+                        }
+                    },
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Version:   ForceCraft/0.1.0")
+                        .color(TEXT_SOFT),
+                );
+            });
+        self.connection_open = open && !close;
+        match command {
+            Some(0) => {
+                self.persist_settings();
+                self.configured = true;
+                self.live_data = true;
+                self.connection_open = false;
+                self.begin_initial_load();
+            }
+            Some(1) => {
+                self.persist_settings();
+                self.start(Job::Login, "user-login", vec![]);
+            }
+            Some(2) => self.start(Job::Trust, "", vec![]),
+            Some(3) => self.start(Job::Logout, "user-logout", vec![]),
+            _ => {}
+        }
+    }
+
+    fn preferences_dialog(&mut self, ctx: &egui::Context) {
+        if !self.preferences_open {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Preferences")
+            .open(&mut open)
+            .fixed_size([1276.0, 658.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.style_mut().visuals.window_fill = Color32::from_rgb(0x22, 0x22, 0x22);
+                ui.style_mut().visuals.window_stroke = Stroke::new(1.0_f32, HAIRLINE_DARK);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(224.0, 590.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                        let pages: &[(&str, usize)] = &[
+                            ("Connections", 0),
+                            ("Streams", 1),
+                            ("Performance", 2),
+                            ("Behavior", usize::MAX),
+                            ("Merge-Integrate", 3),
+                            ("Integrate Flags", 4),
+                            ("Copy", 5),
+                            ("Branch", 6),
+                            ("Drag and Drop", 7),
+                            ("Double Click", 8),
+                            ("Context Menus", 9),
+                            ("Shortcuts", 10),
+                            ("Logging", 11),
+                            ("Display", 12),
+                            ("Files and History", 13),
+                            ("Fonts", 14),
+                            ("Features", 15),
+                            ("Tools", usize::MAX),
+                            ("Image Timelapse", 16),
+                            ("File Editors", 17),
+                            ("Terminal and File Manager", 18),
+                            ("Diff", 19),
+                            ("Merge", 20),
+                            ("HTML Tools", 21),
+                        ];
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for (label, page) in pages {
+                                if *page == usize::MAX {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(*label)
+                                            .strong()
+                                            .color(TEXT_SOFT),
+                                    );
+                                    continue;
+                                }
+                                let indent = if *page >= 3 && *page <= 8 || *page >= 16 {
+                                    14.0
+                                } else {
+                                    0.0
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.add_space(indent);
+                                    let response = ui.selectable_label(
+                                        self.preferences_page == *page,
+                                        *label,
+                                    );
+                                    if response.clicked() {
+                                        self.preferences_page = *page;
+                                    }
+                                });
+                            }
+                        });
+                    },
+                    );
+                    let (line_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(1.0, 590.0),
+                        Sense::hover(),
+                    );
+                    ui.painter().rect_filled(line_rect, 0.0, HAIRLINE_DARK);
+                    ui.add_space(14.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(1000.0, 590.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                        match self.preferences_page {
+                            0 => self.pref_connections_page(ui),
+                            12 => self.pref_display_page(ui),
+                            14 => self.pref_fonts_page(ui),
+                            page => {
+                                let titles = [
+                                    "Connections", "Streams", "Performance", "Merge-Integrate",
+                                    "Integrate Flags", "Copy", "Branch", "Drag and Drop",
+                                    "Double Click", "Context Menus", "Shortcuts", "Logging",
+                                    "Display", "Files and History", "Fonts", "Features",
+                                    "Image Timelapse", "File Editors", "Terminal and File Manager",
+                                    "Diff", "Merge", "HTML Tools",
+                                ];
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} settings are not available in this build.",
+                                        titles.get(page).copied().unwrap_or("These")
+                                    ))
+                                    .color(TEXT_DIM),
+                                );
+                            }
+                        }
+                    },
+                    );
+                });
+                ui.add_space(6.0);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.add(icon_image("file"));
-                    ui.heading("Client spec");
-                    if icon_button(ui, "folder_open", "Load", self.busy.is_none())
+                    if ui.button("Help").clicked() {}
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                        if ui.button("Apply").clicked() {}
+                        if ui.button("OK").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        self.preferences_open = open && !close;
+    }
+
+    fn pref_connections_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.label(RichText::new("When the application launches:").strong());
+        ui.add_space(8.0);
+        ui.radio_value(
+            &mut self.pref_launch,
+            0u8,
+            "Show the connection dialog",
+        );
+        ui.radio_value(
+            &mut self.pref_launch,
+            1u8,
+            "Restore all previously opened connections",
+        );
+        ui.radio_value(
+            &mut self.pref_launch,
+            2u8,
+            "Open the connection specified by your environment settings",
+        );
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("Opening and closing connections:").strong());
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut self.pref_ip_tickets,
+            "Use IP-specific tickets when logging in",
+        );
+        ui.checkbox(
+            &mut self.pref_logoff_close,
+            "Automatically log off when closing a connection",
+        );
+        ui.checkbox(
+            &mut self.pref_no_expand,
+            "Don't expand Workspace and Depot trees to their previous state when opening connections",
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.pref_auto_updates,
+                "Automatically check for updates",
+            );
+            ui.label(
+                RichText::new("◈")
+                    .color(Color32::from_rgb(0xE0, 0xC3, 0x41)),
+            );
+        });
+        ui.checkbox(
+            &mut self.pref_usage_data,
+            "Contribute your anonymous usage data to help us improve our products",
+        );
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.pref_autoreconnect,
+                "Automatically try to reconnect to the server every:",
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pref_reconnect_secs)
+                    .desired_width(70.0),
+            );
+            ui.label("seconds");
+        });
+    }
+
+    fn pref_display_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.label(RichText::new("Application:").strong());
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut self.pref_show_item_count,
+            "Show item count on tabs for the detail sections",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Dates:");
+            egui::ComboBox::from_id_salt("pref_dates")
+                .selected_text(["OS format", "Server time", "Local time"][self.pref_dates.min(2)])
+                .show_ui(ui, |ui| {
+                    for (index, label) in ["OS format", "Server time", "Local time"].iter().enumerate() {
+                        ui.selectable_value(&mut self.pref_dates, index, *label);
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Show date and time as:");
+            egui::ComboBox::from_id_salt("pref_time")
+                .selected_text(["Server time", "Local time"][self.pref_time.min(1)])
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.pref_time, 0, "Server time");
+                    ui.selectable_value(&mut self.pref_time, 1, "Local time");
+                });
+        });
+        ui.label(RichText::new("(requires refresh to see changes)").color(TEXT_DIM));
+        ui.add_space(8.0);
+        ui.label("Scale application icons based on (requires restart):");
+        ui.radio_value(
+            &mut self.pref_icon_mode,
+            0u8,
+            "Calculated primary monitor resolution",
+        );
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.pref_icon_mode, 1u8, "Custom size");
+            ui.label("S");
+            ui.add(
+                egui::Slider::new(&mut self.pref_icon_scale, 0.0..=1.0)
+                    .show_value(false),
+            );
+            ui.label("L");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Application color scheme (requires restart):");
+            egui::ComboBox::from_id_salt("pref_scheme")
+                .selected_text(["Light", "Dark"][self.pref_scheme.min(1)])
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.pref_scheme, 0, "Light");
+                    ui.selectable_value(&mut self.pref_scheme, 1, "Dark");
+                });
+        });
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("Localization:").strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Language used for application menus, labels and dialogs (requires restart):");
+            egui::ComboBox::from_id_salt("pref_language")
+                .selected_text("English")
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.pref_language, 0, "English");
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.pref_encoding,
+                "Set encoding for all new connections to unicode servers to:",
+            );
+            egui::ComboBox::from_id_salt("pref_encoding")
+                .selected_text("Unicode (UTF-8)")
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.pref_encoding_value, 0, "Unicode (UTF-8)");
+                });
+        });
+        ui.label(
+            RichText::new("(will not affect connections for which the encoding was previously set)")
+                .color(TEXT_DIM),
+        );
+        ui.checkbox(
+            &mut self.pref_merge_encoding,
+            "Use the system character encoding when connected to non-unicode servers",
+        );
+    }
+
+    fn pref_fonts_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.label(RichText::new("Application font").strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Font family:");
+            egui::ComboBox::from_id_salt("app_font_family")
+                .width(390.0)
+                .selected_text("Artifakt Element")
+                .show_ui(ui, |_ui| {});
+            ui.label("Font style:");
+            egui::ComboBox::from_id_salt("app_font_style")
+                .width(240.0)
+                .selected_text("Bold")
+                .show_ui(ui, |_ui| {});
+            ui.label("Size:");
+            egui::ComboBox::from_id_salt("app_font_size")
+                .width(120.0)
+                .selected_text("10")
+                .show_ui(ui, |_ui| {});
+        });
+        ui.add_space(8.0);
+        ui.label("Sample:");
+        egui::Frame::none()
+            .fill(BG)
+            .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+            .inner_margin(egui::Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.label("abcdefghijklmnopqrstuvwxyz");
+                ui.label("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+                ui.label("1234567890");
+            });
+        ui.label("Application font will change the next time you start ForceCraft.");
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("File content font").strong());
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Font family:");
+            egui::ComboBox::from_id_salt("file_font_family")
+                .width(390.0)
+                .selected_text("Artifakt Element")
+                .show_ui(ui, |_ui| {});
+            ui.label("Font style:");
+            egui::ComboBox::from_id_salt("file_font_style")
+                .width(240.0)
+                .selected_text("Bold")
+                .show_ui(ui, |_ui| {});
+            ui.label("Size:");
+            egui::ComboBox::from_id_salt("file_font_size")
+                .width(120.0)
+                .selected_text("10")
+                .show_ui(ui, |_ui| {});
+        });
+        ui.add_space(8.0);
+        ui.label("Sample:");
+        egui::Frame::none()
+            .fill(BG)
+            .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+            .inner_margin(egui::Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.label("abcdefghijklmnopqrstuvwxyz");
+                ui.label("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+                ui.label("1234567890");
+            });
+        ui.add_space(8.0);
+        ui.checkbox(&mut self.pref_show_fixed_fonts, "Show fixed sized fonts only");
+        if ui.button("Restore Defaults").clicked() {}
+    }
+
+    fn search_dialog(&mut self, ctx: &egui::Context) {
+        if !self.search_open {
+            return;
+        }
+        let mut open = self.search_open;
+        egui::Window::new("Find")
+            .frame(dialog_frame(ctx))
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search for");
+                    ui.add(egui::TextEdit::singleline(&mut self.search_text).desired_width(300.0));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Find").clicked() {
+                        if !self.search_text.trim().is_empty() {
+                            self.address = self.search_text.trim().to_string();
+                        }
+                        self.search_open = false;
+                        self.active_tab = MainTab::Files;
+                        self.refresh_active();
+                    }
+                    if ui.button("Close").clicked() {
+                        self.search_open = false;
+                    }
+                });
+            });
+        self.search_open = open && self.search_open;
+    }
+
+    fn add_files_dialog(&mut self, ctx: &egui::Context) {
+        if !self.add_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Add Files")
+            .open(&mut open)
+            .fixed_size([520.0, 165.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label("Local file or directory to add:");
+                ui.add_sized(
+                    [480.0, 25.0],
+                    egui::TextEdit::singleline(&mut self.add_path),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Relative paths are resolved from the workspace root.")
+                        .color(TEXT_DIM),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.add_open = false;
+                            }
+                        let path = self.add_path.trim().to_string();
+                        if ui
+                            .add_enabled(
+                                !path.is_empty() && self.busy.is_none(),
+                                egui::Button::new("Add"),
+                            )
+                            .clicked()
+                        {
+                            self.start(Job::Add, "user-add", vec![path]);
+                            self.add_open = false;
+                            }
+                    });
+                });
+            });
+        self.add_open = open && self.add_open;
+    }
+
+    fn submit_dialog(&mut self, ctx: &egui::Context) {
+        if !self.submit_open {
+            return;
+        }
+        let mut open = self.submit_open;
+        egui::Window::new("Submit")
+            .frame(dialog_frame(ctx))
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Changelist description");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.description)
+                        .desired_rows(4)
+                        .desired_width(420.0),
+                );
+                if let Some(change) = self.selected_change.filter(|change| *change > 0) {
+                    ui.label(format!("Using changelist {change}"));
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.busy.is_none() && !self.description.trim().is_empty(),
+                            egui::Button::new("Submit"),
+                        )
+                        .clicked()
                     {
+                        let mut args = Vec::new();
+                        if let Some(change) = self.selected_change.filter(|change| *change > 0) {
+                            args.push("-c".to_string());
+                            args.push(change.to_string());
+                        }
+                        args.push("-d".to_string());
+                        args.push(self.description.trim().to_string());
+                        self.start(Job::Submit, "user-submit", args);
+                        self.submit_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.submit_open = false;
+                    }
+                });
+            });
+        self.submit_open = open && self.submit_open;
+    }
+
+    fn reconcile_dialog(&mut self, ctx: &egui::Context) {
+        if !self.reconcile_open {
+            return;
+        }
+        let mut open = self.reconcile_open;
+        egui::Window::new("Reconcile Offline Work")
+            .frame(dialog_frame(ctx))
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Add files to pending changelist: default");
+                ui.checkbox(&mut self.reconcile_preview, "Preview only");
+                ui.label("Detect moved files when reconciling offline work");
+                ui.label("Apply P4IGNORE files for this workspace");
+                ui.horizontal(|ui| {
+                    if ui.button("Preview").clicked() {
+                        self.start(
+                            Job::ReconcilePreview,
+                            "user-reconcile",
+                            vec!["-n".into(), "//...".into()],
+                        );
+                        self.reconcile_open = false;
+                    }
+                    if ui.button("Reconcile").clicked() {
+                        self.start(Job::Reconcile, "user-reconcile", vec!["//...".into()]);
+                        self.reconcile_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.reconcile_open = false;
+                    }
+                });
+            });
+        self.reconcile_open = open && self.reconcile_open;
+    }
+
+    fn client_spec_dialog(&mut self, ctx: &egui::Context) {
+        if !self.client_spec_open {
+            return;
+        }
+        let mut open = self.client_spec_open;
+        egui::Window::new("Workspace")
+            .frame(dialog_frame(ctx))
+            .open(&mut open)
+            .resizable(true)
+            .default_size([620.0, 520.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Load").clicked() {
                         self.start(Job::GetClientSpec, "user-client", vec!["-o".into()]);
                     }
-                    if icon_button(
-                        ui,
-                        "save",
-                        "Save",
-                        self.busy.is_none() && !self.spec_text.is_empty(),
-                    )
+                    if ui
+                        .add_enabled(!self.spec_text.is_empty(), egui::Button::new("Save"))
+                        .clicked()
                     {
                         self.start_with(
                             Job::SaveClientSpec,
@@ -692,46 +8157,786 @@ impl eframe::App for App {
                         );
                     }
                 });
-                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut self.spec_text)
                             .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY)
-                            .desired_rows(8),
+                            .desired_rows(26),
                     );
                 });
             });
+        self.client_spec_open = open;
+    }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(icon_image("log"));
-                ui.heading("Output");
-                if icon_button(ui, "clear", "Clear", true) {
-                    self.log.clear();
+    fn about_dialog(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("About ForceCraft")
+            .open(&mut open)
+            .fixed_size([419.0, 182.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                let (area, _) = ui.allocate_exact_size(Vec2::new(399.0, 162.0), Sense::hover());
+                let painter = ui.painter().with_clip_rect(area);
+                let logo = Rect::from_min_size(area.min + Vec2::new(12.0, 8.0), Vec2::splat(80.0));
+                let points = vec![
+                    Pos2::new(logo.center().x, logo.top()),
+                    Pos2::new(logo.right(), logo.top() + 20.0),
+                    Pos2::new(logo.right(), logo.bottom() - 20.0),
+                    Pos2::new(logo.center().x, logo.bottom()),
+                    Pos2::new(logo.left(), logo.bottom() - 20.0),
+                    Pos2::new(logo.left(), logo.top() + 20.0),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    points,
+                    Color32::from_rgb(0x1E, 0xA8, 0xE0),
+                    Stroke::new(1.0_f32, Color32::from_rgb(0x3D, 0xC3, 0xF5)),
+                ));
+                painter.rect_stroke(
+                    Rect::from_center_size(logo.center(), Vec2::new(40.0, 34.0)),
+                    2.0,
+                    Stroke::new(4.0_f32, Color32::from_rgb(0xE8, 0xF6, 0xFF)),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(logo.center().x, logo.center().y + 10.0),
+                        Pos2::new(logo.center().x, logo.center().y - 16.0),
+                    ],
+                    Stroke::new(5.0_f32, Color32::from_rgb(0xE8, 0xF6, 0xFF)),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(logo.center().x - 9.0, logo.center().y - 6.0),
+                        Pos2::new(logo.center().x, logo.center().y - 16.0),
+                    ],
+                    Stroke::new(5.0_f32, Color32::from_rgb(0xE8, 0xF6, 0xFF)),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(logo.center().x + 9.0, logo.center().y - 6.0),
+                        Pos2::new(logo.center().x, logo.center().y - 16.0),
+                    ],
+                    Stroke::new(5.0_f32, Color32::from_rgb(0xE8, 0xF6, 0xFF)),
+                );
+                painter.text(
+                    Pos2::new(area.left() + 116.0, area.top() + 18.0),
+                    Align2::LEFT_CENTER,
+                    "ForceCraft",
+                    FontId::new(16.0, bold_family()),
+                    TEXT,
+                );
+                let copyright = "Copyright © 2026 ForceCraft contributors.";
+                painter.text(
+                    Pos2::new(area.left() + 116.0, area.top() + 54.0),
+                    Align2::LEFT_CENTER,
+                    copyright,
+                    FontId::proportional(13.0),
+                    TEXT_SOFT,
+                );
+                let prefix = "Copyright © 2002-2026 ";
+                let x = area.left() + 116.0 + text_width(ui.ctx(), prefix, 13.0);
+                painter.text(
+                    Pos2::new(x, area.top() + 54.0),
+                    Align2::LEFT_CENTER,
+                    "ForceCraft Software",
+                    FontId::proportional(13.0),
+                    ACCENT,
+                );
+                painter.text(
+                    Pos2::new(area.left() + 116.0, area.top() + 74.0),
+                    Align2::LEFT_CENTER,
+                    "All rights reserved.",
+                    FontId::proportional(13.0),
+                    TEXT_SOFT,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(area.left() + 116.0, area.top() + 98.0),
+                        Pos2::new(area.right() - 14.0, area.top() + 98.0),
+                    ],
+                    Stroke::new(1.0_f32, HAIRLINE_DARK),
+                );
+                painter.text(
+                    Pos2::new(area.left() + 116.0, area.top() + 118.0),
+                    Align2::LEFT_CENTER,
+                    "2026 January 28",
+                    FontId::proportional(13.0),
+                    TEXT_SOFT,
+                );
+                painter.text(
+                    Pos2::new(area.left() + 116.0, area.top() + 152.0),
+                    Align2::LEFT_CENTER,
+                    concat!("Rev. ForceCraft/", env!("CARGO_PKG_VERSION")),
+                    FontId::proportional(13.0),
+                    TEXT_SOFT,
+                );
+            });
+        self.about_open = open;
+    }
+
+    fn new_workspace_dialog(&mut self, ctx: &egui::Context) {
+        if !self.new_workspace_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("New Workspace")
+            .open(&mut open)
+            .fixed_size([620.0, 260.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                egui::Grid::new("new_workspace_fields")
+                    .num_columns(2)
+                    .spacing([10.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("Workspace name:");
+                        ui.add_sized(
+                            [440.0, 25.0],
+                            egui::TextEdit::singleline(&mut self.nw_name),
+                        );
+                        ui.end_row();
+                        ui.label("Workspace root:");
+                        ui.add_sized(
+                            [440.0, 25.0],
+                            egui::TextEdit::singleline(&mut self.nw_root),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.nw_switch, "Switch to new workspace immediately");
+                ui.label(
+                    RichText::new("The default view maps //depot/... into the new workspace.")
+                        .color(TEXT_DIM),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.new_workspace_open = false;
+                        }
+                        let name = self.nw_name.trim().to_string();
+                        let root = self.nw_root.trim().to_string();
+                        let valid = !name.is_empty()
+                            && !root.is_empty()
+                            && name.chars().all(|value| {
+                                value.is_ascii_alphanumeric() || "._-@".contains(value)
+                            });
+                        if ui
+                            .add_enabled(valid && self.busy.is_none(), egui::Button::new("Create"))
+                            .clicked()
+                        {
+                            let spec = format!(
+                                "Client:\t{name}\nOwner:\t{}\nRoot:\t{root}\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir\nSubmitOptions:\tsubmitunchanged\nLineEnd:\tlocal\nView:\n\t//depot/... //{name}/...\n",
+                                self.user
+                            );
+                            if let Err(error) = std::fs::create_dir_all(&root) {
+                                self.status = format!("Could not create workspace root: {error}");
+                                return;
+                            }
+                            self.client = name;
+                            self.cwd = root;
+                            self.address = "//...".to_string();
+                            self.configured = true;
+                            self.new_workspace_open = false;
+                                self.active_tab = MainTab::Files;
+                            self.start_with(
+                                Job::SaveClientSpec,
+                                "user-client",
+                                vec!["-i".into()],
+                                Some(spec),
+                            );
+                        }
+                    });
+                });
+            });
+        self.new_workspace_open = open && self.new_workspace_open;
+    }
+
+    fn new_change_dialog(&mut self, ctx: &egui::Context) {
+        if !self.new_change_open {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Pending Changelist: New")
+            .open(&mut open)
+            .fixed_size([607.0, 960.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                let (area, _) = ui.allocate_exact_size(Vec2::new(587.0, 900.0), Sense::hover());
+                let painter = ui.painter().with_clip_rect(area);
+                painter.rect_filled(area, 0.0, BG);
+                let left = area.left();
+                let top = area.top();
+                painter.text(
+                    Pos2::new(left + 10.0, top + 10.0),
+                    Align2::LEFT_CENTER,
+                    "Changelist:",
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(left + 90.0, top + 10.0),
+                    Align2::LEFT_CENTER,
+                    "New",
+                    FontId::proportional(13.0),
+                    ACCENT,
+                );
+                painter.circle_filled(Pos2::new(left + 122.0, top + 10.0), 6.0, TEXT_MUTED);
+                painter.text(
+                    Pos2::new(left + 330.0, top + 10.0),
+                    Align2::LEFT_CENTER,
+                    "Workspace:",
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(left + 420.0, top + 10.0),
+                    Align2::LEFT_CENTER,
+                    truncate_text(ui.ctx(), self.demo_workspace(), 13.0, area.width() - 430.0),
+                    FontId::proportional(13.0),
+                    TEXT,
+                );
+                painter.text(
+                    Pos2::new(left + 10.0, top + 34.0),
+                    Align2::LEFT_CENTER,
+                    "Date:",
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(left + 330.0, top + 34.0),
+                    Align2::LEFT_CENTER,
+                    "User:",
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(left + 420.0, top + 34.0),
+                    Align2::LEFT_CENTER,
+                    self.demo_user(),
+                    FontId::proportional(13.0),
+                    TEXT,
+                );
+                let restrict = Rect::from_min_size(Pos2::new(left + 10.0, top + 52.0), Vec2::new(220.0, 20.0));
+                if checkbox(ui, restrict, false, "Restrict access to changelist") {}
+                painter.text(
+                    Pos2::new(left + 225.0, top + 62.0),
+                    Align2::LEFT_CENTER,
+                    "(more info)",
+                    FontId::proportional(13.0),
+                    ACCENT,
+                );
+                let mut y = top + 80.0;
+                // Description section
+                let desc_header = Rect::from_min_size(
+                    Pos2::new(left + 8.0, y),
+                    Vec2::new(area.width() - 8.0, 22.0),
+                );
+                let desc_resp = ui.interact(desc_header, Id::new("nc-desc"), Sense::click());
+                if desc_resp.clicked() {
+                    self.nc_description_open = !self.nc_description_open;
                 }
-                if icon_button(ui, "copy", "Copy", true) {
-                    let text = self
-                        .log
-                        .iter()
-                        .map(|line| line.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ui.ctx().copy_text(text);
+                draw_disclosure(
+                    ui,
+                    Pos2::new(left + 15.0, y + 11.0),
+                    self.nc_description_open,
+                    TEXT_SOFT,
+                );
+                painter.text(
+                    Pos2::new(left + 26.0, y + 10.0),
+                    Align2::LEFT_CENTER,
+                    "Description:",
+                    FontId::proportional(13.0),
+                    TEXT_SOFT,
+                );
+                y += 22.0;
+                if self.nc_description_open {
+                    let desc_box = Rect::from_min_size(
+                        Pos2::new(left + 10.0, y),
+                        Vec2::new(area.width(), 120.0),
+                    );
+                    painter.rect_filled(desc_box, 0.0, FIELD_BG);
+                    painter.rect_stroke(desc_box, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+                    if self.new_change_description.is_empty() {
+                        painter.text(
+                            Pos2::new(desc_box.left() + 6.0, desc_box.top() + 6.0),
+                            Align2::LEFT_TOP,
+                            "",
+                            FontId::proportional(13.0),
+                            TEXT_MUTED,
+                        );
+                    }
+                    ui.put(
+                        desc_box.shrink2(Vec2::new(6.0, 4.0)),
+                        egui::TextEdit::multiline(&mut self.new_change_description)
+                            .frame(false)
+                            .font(FontId::proportional(13.0))
+                            .margin(egui::Margin::ZERO)
+                            .text_color(TEXT),
+                    );
+                    icon_image("markdown", 16.0).paint_at(
+                        ui,
+                        Rect::from_center_size(
+                            Pos2::new(desc_box.right() - 18.0, desc_box.bottom() - 18.0),
+                            Vec2::splat(16.0),
+                        ),
+                    );
+                    y = desc_box.bottom() + 10.0;
+                } else {
+                    y += 4.0;
+                }
+                // Files section
+                let files_toggle = Rect::from_min_size(
+                    Pos2::new(left + 8.0, y),
+                    Vec2::new(area.width() - 8.0, 22.0),
+                );
+                let files_resp = ui.interact(files_toggle, Id::new("nc-files"), Sense::click());
+                if files_resp.clicked() {
+                    self.nc_files_open = !self.nc_files_open;
+                }
+                draw_disclosure(
+                    ui,
+                    Pos2::new(left + 15.0, y + 11.0),
+                    self.nc_files_open,
+                    TEXT_SOFT,
+                );
+                painter.text(
+                    Pos2::new(left + 26.0, y + 10.0),
+                    Align2::LEFT_CENTER,
+                    "Files (0 of 0 selected):",
+                    FontId::proportional(13.0),
+                    TEXT_SOFT,
+                );
+                y += 22.0;
+                if self.nc_files_open {
+                    let files_header = Rect::from_min_size(
+                        Pos2::new(left, y),
+                        Vec2::new(area.width(), 23.0),
+                    );
+                    paint_table_header(&painter, files_header);
+                    let file_check = Rect::from_center_size(
+                        Pos2::new(files_header.left() + 10.0, files_header.center().y),
+                        Vec2::splat(12.0),
+                    );
+                    painter.rect_filled(file_check, 0.0, BG);
+                    painter.rect_stroke(file_check, 0.0, Stroke::new(1.0_f32, TEXT_DIM));
+                    painter.text(
+                        file_check.center(),
+                        Align2::CENTER_CENTER,
+                        "✓",
+                        FontId::proportional(10.0),
+                        TEXT,
+                    );
+                    let file_cols = [
+                        ("", 20.0),
+                        ("File", 100.0),
+                        ("In Folder", 100.0),
+                        ("Resolve Status", 110.0),
+                        ("Ext.", 80.0),
+                        ("Pending Action", 150.0),
+                    ];
+                    let mut cx = files_header.left();
+                    for (title, width) in file_cols {
+                        if !title.is_empty() {
+                            painter.text(
+                                Pos2::new(cx + 6.0, files_header.center().y),
+                                Align2::LEFT_CENTER,
+                                title,
+                                FontId::new(12.0, bold_family()),
+                                HEADER_TEXT,
+                            );
+                        }
+                        cx += width;
+                    }
+                    y = files_header.bottom();
+                    let files_rect = Rect::from_min_size(
+                        Pos2::new(left, y),
+                        Vec2::new(area.width(), 270.0),
+                    );
+                    painter.rect_filled(files_rect, 0.0, BG);
+                    y = files_rect.bottom() + 10.0;
+                }
+                // Jobs section
+                let jobs_toggle = Rect::from_min_size(
+                    Pos2::new(left + 8.0, y),
+                    Vec2::new(area.width() - 8.0, 22.0),
+                );
+                let jobs_resp = ui.interact(jobs_toggle, Id::new("nc-jobs"), Sense::click());
+                if jobs_resp.clicked() {
+                    self.nc_jobs_open = !self.nc_jobs_open;
+                }
+                draw_disclosure(
+                    ui,
+                    Pos2::new(left + 15.0, y + 11.0),
+                    self.nc_jobs_open,
+                    TEXT_SOFT,
+                );
+                painter.text(
+                    Pos2::new(left + 26.0, y + 10.0),
+                    Align2::LEFT_CENTER,
+                    "Jobs (0):",
+                    FontId::proportional(13.0),
+                    TEXT_SOFT,
+                );
+                y += 22.0;
+                if self.nc_jobs_open {
+                    let jobs_header = Rect::from_min_size(
+                        Pos2::new(left, y),
+                        Vec2::new(area.width(), 23.0),
+                    );
+                    paint_table_header(&painter, jobs_header);
+                    let job_check = Rect::from_center_size(
+                        Pos2::new(jobs_header.left() + 10.0, jobs_header.center().y),
+                        Vec2::splat(12.0),
+                    );
+                    painter.rect_filled(job_check, 0.0, BG);
+                    painter.rect_stroke(job_check, 0.0, Stroke::new(1.0_f32, TEXT_DIM));
+                    painter.text(
+                        job_check.center(),
+                        Align2::CENTER_CENTER,
+                        "✓",
+                        FontId::proportional(10.0),
+                        TEXT,
+                    );
+                    let job_cols = [("", 20.0), ("Job", 100.0), ("Status", 100.0), ("Description", 340.0)];
+                    let mut cx = jobs_header.left();
+                    for (title, width) in job_cols {
+                        if !title.is_empty() {
+                            painter.text(
+                                Pos2::new(cx + 6.0, jobs_header.center().y),
+                                Align2::LEFT_CENTER,
+                                title,
+                                FontId::new(12.0, bold_family()),
+                                HEADER_TEXT,
+                            );
+                        }
+                        cx += width;
+                    }
+                    y = jobs_header.bottom();
+                    let jobs_rect = Rect::from_min_size(
+                        Pos2::new(left, y),
+                        Vec2::new(area.width(), 150.0),
+                    );
+                    painter.rect_filled(jobs_rect, 0.0, BG);
+                    y = jobs_rect.bottom() + 12.0;
+                }
+                painter.text(
+                    Pos2::new(left + 10.0, y + 12.0),
+                    Align2::LEFT_CENTER,
+                    "Job:",
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                let job_rect = Rect::from_min_size(
+                    Pos2::new(left + 50.0, y),
+                    Vec2::new(190.0, 25.0),
+                );
+                painter.rect_filled(job_rect, 0.0, FIELD_BG);
+                painter.rect_stroke(job_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+                ui.put(
+                    job_rect.shrink2(Vec2::new(5.0, 3.0)),
+                    egui::TextEdit::singleline(&mut self.new_change_job)
+                        .frame(false)
+                        .font(FontId::proportional(13.0))
+                        .margin(egui::Margin::ZERO)
+                        .text_color(TEXT),
+                );
+                let add_rect = Rect::from_min_size(Pos2::new(left + 260.0, y), Vec2::new(70.0, 25.0));
+                let browse_rect = Rect::from_min_size(Pos2::new(left + 340.0, y), Vec2::new(80.0, 25.0));
+                paint_button(ui, add_rect, "Add", false, false);
+                paint_button(ui, browse_rect, "Browse...", true, false);
+                ui.allocate_space(Vec2::new(area.width(), 30.0));
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                            let save = ui.add_sized(
+                                [190.0, 25.0],
+                                egui::Button::new("Save as Numbered Changelist"),
+                            );
+                            if save.clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+            });
+        self.new_change_open = open && !close;
+    }
+
+    fn unloaded_dialog(&mut self, ctx: &egui::Context) {
+        if !self.unloaded_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(format!("Unloaded Streams ({})", self.server))
+            .open(&mut open)
+            .fixed_size([990.0, 568.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                let (area, _) = ui.allocate_exact_size(Vec2::new(970.0, 548.0), Sense::hover());
+                let painter = ui.painter().with_clip_rect(area);
+                let left = area.left();
+                let top = area.top();
+                let width = area.width();
+                // Filter header
+                draw_disclosure(ui, Pos2::new(left + 14.0, top + 12.0), true, TEXT_DIM);
+                painter.text(
+                    Pos2::new(left + 30.0, top + 12.0),
+                    Align2::LEFT_CENTER,
+                    "Filter:",
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(left + 76.0, top + 12.0),
+                    Align2::LEFT_CENTER,
+                    "Owner is ",
+                    FontId::proportional(13.0),
+                    TEXT_MUTED,
+                );
+                painter.text(
+                    Pos2::new(left + 135.0, top + 12.0),
+                    Align2::LEFT_CENTER,
+                    format!("\"{}\"", self.user),
+                    FontId::proportional(13.0),
+                    TEXT,
+                );
+                painter.text(
+                    Pos2::new(left + width - 128.0, top + 12.0),
+                    Align2::RIGHT_CENTER,
+                    "no matches",
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(left + width - 70.0, top + 12.0),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::proportional(14.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(left + width - 34.0, top + 12.0),
+                    Align2::CENTER_CENTER,
+                    "⚙",
+                    FontId::proportional(14.0),
+                    TEXT_DIM,
+                );
+                let row_y = top + 38.0;
+                self.draw_combo_box(
+                    ui,
+                    Rect::from_min_size(Pos2::new(left + 10.0, row_y), Vec2::new(75.0, 25.0)),
+                    "Owner",
+                    Id::new("unloaded-owner"),
+                );
+                self.draw_combo_box(
+                    ui,
+                    Rect::from_min_size(Pos2::new(left + 91.0, row_y), Vec2::new(97.0, 25.0)),
+                    "is",
+                    Id::new("unloaded-op"),
+                );
+                let value = Rect::from_min_size(
+                    Pos2::new(left + 194.0, row_y),
+                    Vec2::new(width - 194.0 - 130.0, 25.0),
+                );
+                painter.rect_filled(value, 0.0, FIELD_BG);
+                painter.rect_stroke(value, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+                painter.text(
+                    Pos2::new(value.left() + 6.0, value.center().y),
+                    Align2::LEFT_CENTER,
+                    "Current User",
+                    FontId::proportional(13.0),
+                    TEXT_SOFT,
+                );
+                painter.text(
+                    Pos2::new(left + width - 104.0, row_y + 12.0),
+                    Align2::CENTER_CENTER,
+                    "⊗",
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(left + width - 72.0, row_y + 12.0),
+                    Align2::CENTER_CENTER,
+                    "▼",
+                    FontId::proportional(12.0),
+                    TEXT_DIM,
+                );
+                paint_button(ui, Rect::from_min_size(Pos2::new(left + width - 62.0, row_y), Vec2::new(24.0, 25.0)), "−", true, false);
+                paint_button(ui, Rect::from_min_size(Pos2::new(left + width - 32.0, row_y), Vec2::new(24.0, 25.0)), "+", true, false);
+                if checkbox(ui, Rect::from_min_size(Pos2::new(left + 10.0, top + 84.0), Vec2::new(240.0, 20.0)), false, "Show deleted streams") {}
+                let header = Rect::from_min_size(Pos2::new(left, top + 118.0), Vec2::new(width, 23.0));
+                paint_table_header(&painter, header);
+                let cols = [("Stream", 203.0), ("Stream Root", 125.0), ("Parent", 100.0), ("Type", 100.0), ("Description", width - 528.0)];
+                let mut cx = header.left();
+                for (title, cw) in cols {
+                    painter.with_clip_rect(header).text(
+                        Pos2::new(cx + 6.0, header.center().y),
+                        Align2::LEFT_CENTER,
+                        title,
+                        FontId::new(12.0, bold_family()),
+                        HEADER_TEXT,
+                    );
+                    cx += cw;
+                }
+                painter.text(
+                    Pos2::new(left + 6.0, header.bottom() + 12.0),
+                    Align2::LEFT_CENTER,
+                    "No Items Available",
+                    FontId::proportional(13.0),
+                    TEXT_SOFT,
+                );
+            });
+        self.unloaded_open = open;
+    }
+
+    fn log_filter_dialog(&mut self, ctx: &egui::Context) {
+        if !self.log_filter_open {
+            return;
+        }
+        let mut open = self.log_filter_open;
+        egui::Window::new("Filter Log")
+            .frame(dialog_frame(ctx))
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Filter");
+                    ui.add(egui::TextEdit::singleline(&mut self.log_filter).desired_width(260.0));
+                });
+                if ui.button("Close").clicked() {
+                    self.log_filter_open = false;
                 }
             });
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &self.log {
-                        let text = egui::RichText::new(&line.text).monospace();
-                        if line.error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, text);
-                        } else {
-                            ui.label(text);
-                        }
-                    }
+        self.log_filter_open = open;
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+        if !self.started {
+            self.started = true;
+            if std::env::var("FORCECRAFT_GUI_DETAILS")
+                .map(|value| value == "1")
+                .unwrap_or(false)
+            {
+                self.details_expanded = [true; 10];
+            }
+            if let Ok(page) = std::env::var("FORCECRAFT_GUI_PREF_PAGE") {
+                if let Ok(page) = page.parse::<usize>() {
+                    self.preferences_page = page;
+                }
+            }
+            if std::env::var("FORCECRAFT_GUI_ACTIVITY")
+                .map(|value| value == "1")
+                .unwrap_or(false)
+            {
+                self.activity_open = true;
+            }
+            if let Ok(menu) = std::env::var("FORCECRAFT_GUI_MENU") {
+                let labels = [
+                    "File", "Edit", "Search", "View", "Actions", "Connection", "Tools",
+                    "Window", "Help",
+                ];
+                self.open_menu = labels
+                    .iter()
+                    .position(|label| label.eq_ignore_ascii_case(&menu));
+            }
+            if let Ok(context) = std::env::var("FORCECRAFT_GUI_CONTEXT") {
+                let kind = match context.as_str() {
+                    "header" => CtxKind::TableHeader,
+                    "revision" => CtxKind::RevisionCell,
+                    "folder" => CtxKind::TreeFolder,
+                    _ => CtxKind::TableHeader,
+                };
+                self.context = Some(CtxMenu {
+                    pos: Pos2::new(1200.0, 400.0),
+                    kind,
+                    target: if matches!(kind, CtxKind::TableHeader) {
+                        "Files".to_string()
+                    } else {
+                        "Revision".to_string()
+                    },
+                    name: "Files".to_string(),
+                    submenu: Vec::new(),
                 });
-        });
+            }
+            if let Ok(dialog) = std::env::var("FORCECRAFT_GUI_DIALOG") {
+                match dialog.to_ascii_lowercase().as_str() {
+                    "preferences" => self.preferences_open = true,
+                    "connection" => self.connection_open = true,
+                    "workspace" => self.new_workspace_open = true,
+                    "pending" => self.new_change_open = true,
+                    "add" => self.add_open = true,
+                    "about" => self.about_open = true,
+                    "unloaded" => self.unloaded_open = true,
+                    _ => {}
+                }
+            }
+            if self.configured {
+                self.begin_initial_load();
+            }
+        }
+        if self.exit_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let title = self.window_title();
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
+        self.menu_bar(ctx);
+        if self.show_toolbar {
+            self.toolbar(ctx);
+        }
+        if self.show_address {
+            self.address_bar(ctx);
+        }
+        self.status_bar(ctx);
+        self.bottom_panel(ctx);
+        self.log_splitter(ctx);
+        if self.show_left {
+            self.navigation_panel(ctx);
+        }
+        self.right_panel(ctx);
+
+        self.connection_dialog(ctx);
+        self.preferences_dialog(ctx);
+        self.search_dialog(ctx);
+        self.submit_dialog(ctx);
+        self.add_files_dialog(ctx);
+        self.reconcile_dialog(ctx);
+        self.client_spec_dialog(ctx);
+        self.about_dialog(ctx);
+        self.new_workspace_dialog(ctx);
+        self.new_change_dialog(ctx);
+        self.unloaded_dialog(ctx);
+        self.log_filter_dialog(ctx);
+
+        // Popups are drawn last so they sit above every panel.
+        self.draw_main_menu(ctx);
+        self.draw_context_menu(ctx);
+        self.draw_nav_popup(ctx);
+        self.draw_combo_popups(ctx);
+        self.draw_activity_popup(ctx);
 
         if self.busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -741,7 +8946,9 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([2560.0, 1391.0])
+            .with_min_inner_size([1000.0, 700.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -749,4 +8956,833 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))),
     )
+}
+
+fn initial_tab() -> MainTab {
+    match std::env::var("FORCECRAFT_GUI_TAB")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "pending" => MainTab::Pending,
+        "history" => MainTab::History,
+        "workspaces" => MainTab::Workspaces,
+        "submitted" => MainTab::Submitted,
+        "streams" => MainTab::Streams,
+        "branches" | "branch" => MainTab::Branches,
+        "labels" => MainTab::Labels,
+        "jobs" => MainTab::Jobs,
+        "streamgraph" | "stream_graph" => MainTab::StreamGraph,
+        _ => MainTab::Files,
+    }
+}
+
+fn bold_family() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut proportional = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if let Ok(bytes) = std::fs::read("/usr/share/fonts/google-noto/NotoSans-Regular.ttf") {
+        fonts
+            .font_data
+            .insert("noto-sans".to_owned(), egui::FontData::from_owned(bytes));
+        proportional.insert(0, "noto-sans".to_owned());
+    }
+    if let Ok(bytes) = std::fs::read("/usr/share/fonts/google-noto/NotoSans-Bold.ttf") {
+        fonts
+            .font_data
+            .insert("noto-sans-bold".to_owned(), egui::FontData::from_owned(bytes));
+        fonts.families.insert(
+            bold_family(),
+            vec!["noto-sans-bold".to_owned(), "noto-sans".to_owned()],
+        );
+    } else {
+        fonts
+            .families
+            .insert(bold_family(), proportional.clone());
+    }
+    fonts.families.insert(FontFamily::Proportional, proportional);
+    let mut monospace = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    if let Ok(bytes) = std::fs::read("/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf") {
+        fonts
+            .font_data
+            .insert("dejavu-mono".to_owned(), egui::FontData::from_owned(bytes));
+        monospace.insert(0, "dejavu-mono".to_owned());
+    }
+    fonts.families.insert(FontFamily::Monospace, monospace);
+    ctx.set_fonts(fonts);
+}
+
+fn configure_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG;
+    visuals.window_fill = TOOLTIP_BG;
+    visuals.extreme_bg_color = FIELD_BG;
+    visuals.faint_bg_color = BG_ALT;
+    visuals.selection.bg_fill = SELECTION;
+    visuals.selection.stroke = Stroke::new(1.0_f32, SELECTION_LINE);
+    visuals.hyperlink_color = ACCENT;
+    visuals.override_text_color = Some(TEXT_SOFT);
+    visuals.window_rounding = egui::Rounding::ZERO;
+    visuals.window_stroke = Stroke::new(1.0_f32, HAIRLINE_DARK);
+    visuals.menu_rounding = egui::Rounding::ZERO;
+    visuals.widgets.noninteractive.bg_fill = BG;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SOFT);
+    visuals.widgets.inactive.bg_fill = DIVIDER;
+    visuals.widgets.inactive.weak_bg_fill = DIVIDER;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_SOFT);
+    visuals.widgets.hovered.bg_fill = HOVER;
+    visuals.widgets.hovered.weak_bg_fill = HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, DIVIDER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    visuals.widgets.active.bg_fill = BG_PRESSED;
+    visuals.widgets.active.weak_bg_fill = BG_PRESSED;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, DIVIDER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    visuals.widgets.open.bg_fill = BG_POPUP;
+    visuals.widgets.open.weak_bg_fill = BG_POPUP;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, FIELD_BORDER);
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    style.spacing.interact_size = egui::vec2(8.0, 20.0);
+    style.spacing.scroll.floating = true;
+    style.spacing.scroll.bar_width = 14.0;
+    style.spacing.scroll.floating_width = 14.0;
+    style.spacing.scroll.floating_allocated_width = 0.0;
+    style.spacing.scroll.bar_inner_margin = 4.0;
+    style.spacing.scroll.bar_outer_margin = 0.0;
+    style.spacing.scroll.dormant_background_opacity = 0.0;
+    style.spacing.scroll.active_background_opacity = 0.0;
+    style.spacing.scroll.interact_background_opacity = 0.15;
+    style.spacing.scroll.dormant_handle_opacity = 1.0;
+    style.spacing.scroll.active_handle_opacity = 1.0;
+    style.spacing.scroll.interact_handle_opacity = 1.0;
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        FontId::new(13.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        FontId::new(13.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        FontId::new(11.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        FontId::new(12.0, FontFamily::Monospace),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        FontId::new(15.0, FontFamily::Proportional),
+    );
+    ctx.set_style(style);
+}
+
+// ---------------------------------------------------------------------------
+// Small shared UI helpers
+// ---------------------------------------------------------------------------
+
+fn ctx(ui: &egui::Ui) -> &egui::Context {
+    ui.ctx()
+}
+
+fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::window(&ctx.style())
+        .fill(BG)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+        .inner_margin(egui::Margin::same(10.0))
+        .rounding(egui::Rounding::ZERO)
+}
+
+fn paint_table_header(painter: &egui::Painter, rect: Rect) {
+    painter.rect_filled(
+        Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)),
+        0.0,
+        HEADER_LINE_TOP,
+    );
+    let gradient = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.top() + 2.0),
+        Pos2::new(rect.right(), rect.bottom() - 1.0),
+    );
+    let steps = 12;
+    for index in 0..steps {
+        let t = index as f32 / (steps - 1) as f32;
+        let color = if t < 0.5 {
+            let u = t * 2.0;
+            Color32::from_rgb(
+                (HEADER_TOP.r() as f32 * (1.0 - u) + HEADER_MID.r() as f32 * u) as u8,
+                (HEADER_TOP.g() as f32 * (1.0 - u) + HEADER_MID.g() as f32 * u) as u8,
+                (HEADER_TOP.b() as f32 * (1.0 - u) + HEADER_MID.b() as f32 * u) as u8,
+            )
+        } else {
+            let u = (t - 0.5) * 2.0;
+            Color32::from_rgb(
+                (HEADER_MID.r() as f32 * (1.0 - u) + HEADER_BOTTOM.r() as f32 * u) as u8,
+                (HEADER_MID.g() as f32 * (1.0 - u) + HEADER_BOTTOM.g() as f32 * u) as u8,
+                (HEADER_MID.b() as f32 * (1.0 - u) + HEADER_BOTTOM.b() as f32 * u) as u8,
+            )
+        };
+        let step_rect = Rect::from_min_max(
+            Pos2::new(
+                gradient.left(),
+                gradient.top() + gradient.height() * index as f32 / steps as f32,
+            ),
+            Pos2::new(
+                gradient.right(),
+                gradient.top() + gradient.height() * (index + 1) as f32 / steps as f32,
+            ),
+        );
+        painter.rect_filled(step_rect, 0.0, color);
+    }
+    painter.rect_filled(
+        Rect::from_min_size(
+            Pos2::new(rect.left(), rect.bottom() - 1.0),
+            Vec2::new(rect.width(), 1.0),
+        ),
+        0.0,
+        HEADER_LINE_BOTTOM,
+    );
+}
+
+fn draw_disclosure(ui: &egui::Ui, center: Pos2, expanded: bool, color: Color32) {
+    let triangle = if expanded {
+        vec![
+            Pos2::new(center.x - 4.0, center.y - 2.0),
+            Pos2::new(center.x + 4.0, center.y - 2.0),
+            Pos2::new(center.x, center.y + 3.0),
+        ]
+    } else {
+        vec![
+            Pos2::new(center.x - 2.0, center.y - 4.0),
+            Pos2::new(center.x - 2.0, center.y + 4.0),
+            Pos2::new(center.x + 3.0, center.y),
+        ]
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(triangle, color, Stroke::NONE));
+}
+
+fn paint_button(ui: &mut egui::Ui, rect: Rect, label: &str, enabled: bool, hovered: bool) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, if hovered && enabled { HOVER } else { BG_ALT });
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        if enabled { TEXT_SOFT } else { TEXT_DISABLED },
+    );
+}
+
+fn draw_square_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    tooltip: &str,
+) {
+    let hovered = rect.contains(
+        ui.input(|input| input.pointer.interact_pos())
+            .unwrap_or(Pos2::new(-100.0, -100.0)),
+    );
+    paint_button(ui, rect, label, enabled, hovered);
+    ui.interact(rect, Id::new(("square", label, rect.min.x as i32, rect.min.y as i32)), Sense::hover())
+        .on_hover_text(tooltip);
+}
+
+fn checkbox(ui: &mut egui::Ui, rect: Rect, checked: bool, label: &str) -> bool {
+    let painter = ui.painter();
+    let box_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 8.0, rect.center().y),
+        Vec2::splat(13.0),
+    );
+    painter.rect_filled(box_rect, 0.0, BG_ALT);
+    painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0x6A, 0x6B, 0x6D)));
+    if checked {
+        painter.text(
+            box_rect.center(),
+            Align2::CENTER_CENTER,
+            "✓",
+            FontId::proportional(11.0),
+            TEXT_SOFT,
+        );
+    }
+    painter.text(
+        Pos2::new(rect.left() + 22.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        TEXT_SOFT,
+    );
+    let response = ui.interact(
+        Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height().max(17.0))),
+        Id::new(("checkbox", label, rect.min.x as i32, rect.min.y as i32)),
+        Sense::click(),
+    );
+    if response.hovered() {
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, TEXT_DIM));
+    }
+    response.clicked()
+}
+
+fn extension(name: &str) -> &str {
+    name.rsplit_once('.')
+        .map(|(_, extension)| extension)
+        .unwrap_or("")
+}
+
+fn file_icon(name: &str) -> &'static str {
+    match extension(name).to_ascii_lowercase().as_str() {
+        "json" => "file_json",
+        "py" => "file_python",
+        _ => "file_text",
+    }
+}
+
+fn display_date(value: &str) -> String {
+    // ForceCraft shows dates as dd/mm/yyyy hh:mm. The server may give ISO timestamps.
+    if let Some((date, time)) = value.split_once('T') {
+        let mut parts = date.split('-');
+        if let (Some(year), Some(month), Some(day)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            let hhmm = time.get(0..5).unwrap_or(time);
+            return format!("{day}/{month}/{year} {hhmm}");
+        }
+    }
+    value.to_string()
+}
+
+fn fields_for(tab: MainTab) -> &'static [&'static str] {
+    match tab {
+        MainTab::Pending | MainTab::Submitted => &["User", "Workspace", "Files"],
+        MainTab::Workspaces => &["Owner", "Name", "Stream"],
+        MainTab::Branches | MainTab::Labels => &["Owner", "Name"],
+        MainTab::Streams => &["Stream Root", "Owner", "Name", "Parent", "Type", "Depot"],
+        _ => &["Name"],
+    }
+}
+
+fn operators_for(tab: MainTab) -> &'static [&'static str] {
+    match tab {
+        MainTab::Pending | MainTab::Submitted => {
+            &["is", "match any of", "starts with", "contains", "ends with"]
+        }
+        MainTab::Workspaces | MainTab::Branches | MainTab::Labels => {
+            &["is", "is empty", "starts with", "contains", "ends with"]
+        }
+        MainTab::Streams => &[
+            "contains",
+            "does not contain",
+            "is",
+            "is not",
+            "starts with",
+            "does not start with",
+            "ends with",
+            "does not end with",
+        ],
+        _ => &["is"],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Demo trees
+// ---------------------------------------------------------------------------
+
+fn tree_node(
+    parent_workspace: impl AsRef<str>,
+    parent_depot: impl AsRef<str>,
+    name: &str,
+    suffix: &str,
+    icon: &'static str,
+    is_file: bool,
+    children: Vec<TreeNode>,
+) -> TreeNode {
+    let workspace_path = format!(
+        "{}/{}",
+        parent_workspace.as_ref().trim_end_matches('/'),
+        name
+    );
+    let depot_path = format!(
+        "{}/{}",
+        parent_depot.as_ref().trim_end_matches('/'),
+        name
+    );
+    TreeNode {
+        id: format!("ws:{workspace_path}"),
+        name: name.to_string(),
+        suffix: suffix.to_string(),
+        icon,
+        workspace_path,
+        depot_path,
+        is_file,
+        children,
+    }
+}
+
+fn demo_workspace_tree() -> TreeNode {
+    let config = vec![
+        tree_node(
+            &format!("{DEMO_ROOT}/src"),
+            DEMO_DEPOT_CONFIG.trim_end_matches('/').rsplit_once('/').map(|(p, _)| p).unwrap_or(""),
+            "settings.json",
+            "#5/5 <text>",
+            "file_json",
+            true,
+            Vec::new(),
+        ),
+        tree_node(
+            &format!("{DEMO_ROOT}/src"),
+            DEMO_DEPOT_CONFIG.trim_end_matches('/').rsplit_once('/').map(|(p, _)| p).unwrap_or(""),
+            "names.json",
+            "#4/4 <text>",
+            "file_json",
+            true,
+            Vec::new(),
+        ),
+        tree_node(
+            &format!("{DEMO_ROOT}/src"),
+            DEMO_DEPOT_CONFIG.trim_end_matches('/').rsplit_once('/').map(|(p, _)| p).unwrap_or(""),
+            "config.json",
+            "#11/11 <text>",
+            "file_json",
+            true,
+            Vec::new(),
+        ),
+        tree_node(
+            &format!("{DEMO_ROOT}/src"),
+            DEMO_DEPOT_CONFIG.trim_end_matches('/').rsplit_once('/').map(|(p, _)| p).unwrap_or(""),
+            "tips.json",
+            "#11/11 <text>",
+            "file_json",
+            true,
+            Vec::new(),
+        ),
+    ];
+    let configuration = tree_node(
+        &format!("{DEMO_ROOT}/src"),
+        "//depot/main/src",
+        "configuration",
+        "",
+        "folder",
+        false,
+        config,
+    );
+    let skeleton = tree_node(
+        DEMO_ROOT,
+        "//depot/main",
+        "src",
+        "",
+        "folder",
+        false,
+        vec![configuration],
+    );
+    let ui_utils = tree_node(
+        DEMO_ROOT,
+        "//depot/main",
+        "utilities",
+        "",
+        "folder",
+        false,
+        vec![
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                "//depot/main/utilities",
+                "cache",
+                "",
+                "folder",
+                false,
+                Vec::new(),
+            ),
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                "//depot/main/utilities",
+                "__init__.py",
+                "#1/1 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                "//depot/main/utilities",
+                "widgets.py",
+                "#16/16 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                "//depot/main/utilities",
+                "controls.py",
+                "#14/14 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                "//depot/main/utilities",
+                "utils.py",
+                "#32/32 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                "//depot/main/utilities",
+                "ui_utils.py",
+                "#12/12 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+        ],
+    );
+    TreeNode {
+        id: "ws:".to_string(),
+        name: DEMO_ROOT.to_string(),
+        suffix: String::new(),
+        icon: "workspace_root",
+        workspace_path: DEMO_ROOT.to_string(),
+        depot_path: "//depot/main".to_string(),
+        is_file: false,
+        children: vec![
+            tree_node(DEMO_ROOT, "//depot/main", ".git", "", "folder", false, Vec::new()),
+            tree_node(DEMO_ROOT, "//depot/main", ".idea", "", "folder", false, Vec::new()),
+            tree_node(DEMO_ROOT, "//depot/main", ".venv", "", "folder", false, Vec::new()),
+            tree_node(DEMO_ROOT, "//depot/main", "assets", "", "folder", false, Vec::new()),
+            skeleton,
+            ui_utils,
+            tree_node(DEMO_ROOT, "//depot/main", ".gitattributes", "", "file_text", true, Vec::new()),
+            tree_node(DEMO_ROOT, "//depot/main", ".gitignore", "", "file_text", true, Vec::new()),
+            tree_node(DEMO_ROOT, "//depot/main", "LICENSE", "#1/1 <text>", "file_text", true, Vec::new()),
+            tree_node(DEMO_ROOT, "//depot/main", "README.md", "#2/2 <text>", "file_text", true, Vec::new()),
+            tree_node(DEMO_ROOT, "//depot/main", "setup.py", "#1/1 <text>", "file_python", true, Vec::new()),
+        ],
+    }
+}
+
+fn demo_depot_tree() -> TreeNode {
+    let depot_root = "//depot";
+    let stream_root = "//depot/main";
+    let config = vec![
+        tree_node(
+            &format!("{DEMO_ROOT}/src"),
+            format!("{stream_root}/src/configuration"),
+            "settings.json",
+            "#5/5 <text>",
+            "file_json",
+            true,
+            Vec::new(),
+        ),
+        tree_node(
+            &format!("{DEMO_ROOT}/src"),
+            format!("{stream_root}/src/configuration"),
+            "names.json",
+            "#4/4 <text>",
+            "file_json",
+            true,
+            Vec::new(),
+        ),
+        tree_node(
+            &format!("{DEMO_ROOT}/src"),
+            format!("{stream_root}/src/configuration"),
+            "config.json",
+            "#11/11 <text>",
+            "file_json",
+            true,
+            Vec::new(),
+        ),
+        tree_node(
+            &format!("{DEMO_ROOT}/src"),
+            format!("{stream_root}/src/configuration"),
+            "tips.json",
+            "#11/11 <text>",
+            "file_json",
+            true,
+            Vec::new(),
+        ),
+    ];
+    let configuration = tree_node(
+        &format!("{DEMO_ROOT}/src"),
+        format!("{stream_root}/src"),
+        "configuration",
+        "",
+        "folder",
+        false,
+        config,
+    );
+    let skeleton = tree_node(
+        &format!("{DEMO_ROOT}"),
+        stream_root,
+        "src",
+        "",
+        "folder",
+        false,
+        vec![configuration],
+    );
+    let ui_utils = tree_node(
+        &format!("{DEMO_ROOT}"),
+        stream_root,
+        "utilities",
+        "",
+        "folder",
+        false,
+        vec![
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                format!("{stream_root}/utilities"),
+                "__init__.py",
+                "#1/1 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                format!("{stream_root}/utilities"),
+                "widgets.py",
+                "#16/16 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                format!("{stream_root}/utilities"),
+                "controls.py",
+                "#14/14 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                format!("{stream_root}/utilities"),
+                "utils.py",
+                "#32/32 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+            tree_node(
+                &format!("{DEMO_ROOT}/utilities"),
+                format!("{stream_root}/utilities"),
+                "ui_utils.py",
+                "#12/12 <text>",
+                "file_python",
+                true,
+                Vec::new(),
+            ),
+        ],
+    );
+    let stream = TreeNode {
+        id: format!("depot:{stream_root}"),
+        name: "Project (Project)".to_string(),
+        suffix: String::new(),
+        icon: "stream",
+        workspace_path: DEMO_ROOT.to_string(),
+        depot_path: stream_root.to_string(),
+        is_file: false,
+        children: vec![
+            tree_node(
+                &format!("{DEMO_ROOT}"),
+                stream_root,
+                "assets",
+                "",
+                "folder",
+                false,
+                Vec::new(),
+            ),
+            skeleton,
+            ui_utils,
+        ],
+    };
+    let o3de = TreeNode {
+        id: format!("depot:{depot_root}"),
+        name: "Project".to_string(),
+        suffix: String::new(),
+        icon: "depot_db",
+        workspace_path: DEMO_ROOT.to_string(),
+        depot_path: depot_root.to_string(),
+        is_file: false,
+        children: vec![stream],
+    };
+    TreeNode {
+        id: "depot:".to_string(),
+        name: "depot".to_string(),
+        suffix: String::new(),
+        icon: "depot_db",
+        workspace_path: DEMO_ROOT.to_string(),
+        depot_path: "//".to_string(),
+        is_file: false,
+        children: vec![
+            TreeNode {
+                id: "depot://tools-depot".to_string(),
+                name: "tools-depot".to_string(),
+                suffix: String::new(),
+                icon: "depot_db",
+                workspace_path: DEMO_ROOT.to_string(),
+                depot_path: "//tools-depot".to_string(),
+                is_file: false,
+                children: vec![tree_node(
+                    DEMO_ROOT,
+                    "//tools-depot",
+                    "stream-tools",
+                    "",
+                    "folder",
+                    false,
+                    Vec::new(),
+                )],
+            },
+            o3de,
+            TreeNode {
+                id: "depot://depot-a".to_string(),
+                name: "depot-a".to_string(),
+                suffix: String::new(),
+                icon: "depot_db",
+                workspace_path: DEMO_ROOT.to_string(),
+                depot_path: "//depot-a".to_string(),
+                is_file: false,
+                children: Vec::new(),
+            },
+            TreeNode {
+                id: "depot://games-depot".to_string(),
+                name: "games-depot".to_string(),
+                suffix: String::new(),
+                icon: "depot_db",
+                workspace_path: DEMO_ROOT.to_string(),
+                depot_path: "//games-depot".to_string(),
+                is_file: false,
+                children: Vec::new(),
+            },
+            TreeNode {
+                id: "depot://studio-depot".to_string(),
+                name: "studio-depot".to_string(),
+                suffix: String::new(),
+                icon: "depot_db",
+                workspace_path: DEMO_ROOT.to_string(),
+                depot_path: "//studio-depot".to_string(),
+                is_file: false,
+                children: Vec::new(),
+            },
+        ],
+    }
+}
+
+fn build_live_tree(files: &[FileEntry], depot: bool, cwd: &str) -> TreeNode {
+    let mut root = TreeNode {
+        id: if depot { "depot:" } else { "ws:" }.to_string(),
+        name: if depot {
+            "depot".to_string()
+        } else {
+            cwd.to_string()
+        },
+        suffix: String::new(),
+        icon: if depot { "depot_db" } else { "workspace_root" },
+        workspace_path: cwd.to_string(),
+        depot_path: "//".to_string(),
+        is_file: false,
+        children: Vec::new(),
+    };
+    for entry in files {
+        let mut parts: Vec<&str> = entry.depot.trim_start_matches("//").split('/').collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let depot_name = parts.remove(0);
+        let mut node = &mut root;
+        for (depth, component) in parts.iter().enumerate() {
+            let last = depth + 1 == parts.len();
+            let mut workspace = node.workspace_path.clone();
+            let mut depot_path = node.depot_path.clone();
+            if depth == 0 {
+                depot_path = format!("//{depot_name}");
+            }
+            let name = if last {
+                (*component).to_string()
+            } else {
+                (*component).to_string()
+            };
+            workspace = format!("{}/{}", workspace.trim_end_matches('/'), name);
+            depot_path = format!("{}/{}", depot_path.trim_end_matches('/'), name);
+            let pos = node.children.iter().position(|child| child.name == name);
+            let index = match pos {
+                Some(index) => index,
+                None => {
+                    let child = TreeNode {
+                        id: if depot {
+                            format!("depot:{depot_path}")
+                        } else {
+                            format!("ws:{workspace}")
+                        },
+                        name,
+                        suffix: String::new(),
+                        icon: if last {
+                            file_icon(component)
+                        } else {
+                            "folder"
+                        },
+                        workspace_path: workspace,
+                        depot_path,
+                        is_file: last,
+                        children: Vec::new(),
+                    };
+                    node.children.push(child);
+                    node.children.len() - 1
+                }
+            };
+            node = &mut node.children[index];
+            if last {
+                node.suffix = format!("#{}/{} <{}>", entry.rev, entry.rev, entry.kind);
+            }
+        }
+    }
+    root
+}
+
+fn flatten_tree(
+    node: &TreeNode,
+    depth: usize,
+    expanded: &BTreeSet<String>,
+    out: &mut Vec<(usize, TreeNode)>,
+) {
+    out.push((depth, node.clone()));
+    if node.children.is_empty() || !expanded.contains(&node.id) {
+        return;
+    }
+    for child in &node.children {
+        flatten_tree(child, depth + 1, expanded, out);
+    }
+}
+
+fn tree_selection(node: &TreeNode) -> TreeSelection {
+    TreeSelection {
+        id: node.id.clone(),
+        name: node.name.clone(),
+        workspace_path: node.workspace_path.clone(),
+        depot_path: node.depot_path.clone(),
+        is_file: node.is_file,
+    }
 }

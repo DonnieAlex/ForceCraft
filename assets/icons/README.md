@@ -24,10 +24,16 @@ caps and joins. Keep new icons on the same 128 grid and stroke language.
 - **Actions:** `add`, `cancel`, `checkout`, `clear`, `copy`, `delete`,
   `describe`, `diff`, `edit`, `get_latest`, `print`, `refresh`, `revert`,
   `save`, `settings`, `submit`, `sync`, `trust`
-- **Navigation:** `depot`, `files`, `file`, `folder`, `folder_open`, `history`,
-  `log`, `pending`, `streams`, `submitted`, `workspace`, `workspaces`
+- **Navigation:** `change`, `changeset`, `depot`, `depot_db`, `depot_tab`,
+  `files`, `file`, `file_json`, `file_python`, `file_text`, `folder`,
+  `folder_open`, `history`, `log`, `pending`, `stream`, `streams`, `submitted`,
+  `workspace`, `workspace_tab`, `workspace_root`, `workspaces`
 - **Account/connection:** `connection`, `login`, `logout`, `help`, `search`,
-  `filter`, `revgraph`, `timelapse`
+  `filter`, `filter_funnel`, `filter_clear`, `filter_apply`, `filter_refresh`,
+  `revgraph`, `timelapse`, `streamgraph`, `dashboard`, `revmark`
+- **Chrome:** `sort`, `view_list`, `view_tree`, `tearoff`, `chevron_up`,
+  `chevron_down`, `markdown`, `activity`, `update`, `label`, `job`, `branch`,
+  `bookmark`
 
 ## Usage (GUI)
 
@@ -36,6 +42,7 @@ icon_image("submit");                                  // egui::Image
 icon_button(ui, "submit", "Submit", enabled);          // icon + label button
 ```
 
-The GUI resolves icons as `file://<manifest>/../assets/icons/<name>.svg`
-through `egui_extras` with the `file` and `svg` features enabled. Add a new
-`<name>.svg` here and call `icon_image`/`icon_button`; no build step is needed.
+The GUI embeds every SVG into the executable at build time and registers it as
+a `bytes://` image through `egui_extras` with the `svg` feature enabled. Add a
+new `<name>.svg` here and call `icon_image`/`icon_button`; rebuild the GUI to
+include it. No runtime asset directory is required.

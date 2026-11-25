@@ -19,10 +19,13 @@ included in the release archive.
 Linux (from a checkout; a release tarball puts the script at the archive root):
 
 ```sh
-sudo scripts/install-server-linux.sh --bind 0.0.0.0 --superuser admin
-# or:
+sudo scripts/install-server-linux.sh --bind 0.0.0.0 --superuser admin --open-firewall
+# or preview only:
 scripts/install-server-linux.sh --dry-run --bind 0.0.0.0
 ```
+
+`--open-firewall` adds the TCP port through firewalld or ufw when available.
+Omit it if another firewall manager owns the host.
 
 Windows (extract the release zip, then use an elevated PowerShell):
 

@@ -61,7 +61,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends             libwayland-dev libxkbcommon-dev libx11-dev libgl1-mesa-dev libegl1-mesa-dev
       - name: Build desktop client
-        run: cargo build -p forcecraft-gui
+        run: cargo build --release -p forcecraft-gui
+      - name: Package desktop client
+        run: |
+          mkdir -p dist
+          cp target/release/forcecraft-gui dist/
+          tar -czf forcecraft-gui-linux-x86_64.tar.gz -C dist forcecraft-gui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forcecraft-gui-linux-x86_64
+          path: forcecraft-gui-linux-x86_64.tar.gz
 
   # Rocky 9 -> Rocky 8 -> Ubuntu 26.04 -> Ubuntu 24.04.
   linux:
@@ -162,6 +171,8 @@ jobs:
         run: cargo test
       - name: Build
         run: cargo build --release
+      - name: Build desktop client
+        run: cargo build --release -p forcecraft-gui
       - name: Installer dry run
         shell: pwsh
         run: |
@@ -172,7 +183,7 @@ jobs:
             -ConfigDir "$env:TEMP\forcecraft-config"
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\forcecraft-p4p.exe, target\release\forcecraft-broker.exe, target\release\fcc.exe, scripts\install-server-windows.ps1, scripts\install-server-windows.cmd -DestinationPath forcecraft-windows-x86_64.zip
+        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\forcecraft-p4p.exe, target\release\forcecraft-broker.exe, target\release\fcc.exe, target\release\forcecraft-gui.exe, scripts\install-server-windows.ps1, scripts\install-server-windows.cmd -DestinationPath forcecraft-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-windows-x86_64
@@ -181,7 +192,7 @@ jobs:
   # A rolling release on every push to master; a versioned one on v* tags.
   # A platform whose build failed is simply absent from that release.
   release:
-    needs: [gate, linux, portable, windows]
+    needs: [gate, gui, linux, portable, windows]
     if: >-
       always() && needs.gate.result == 'success'
       && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')

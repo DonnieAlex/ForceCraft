@@ -46,6 +46,8 @@ Documentation:
   Linux/Windows service installers, production setup, first super user, users,
   protections, reverse proxy.
 - [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
+- [Cross-machine test](docs/CROSS_MACHINE_TEST.md) — install, connect two
+  clients, populate a depot, and verify sync/submit end to end.
 - [PARITY.md](PARITY.md) — measured server/client parity against official Helix Core.
 - [PLAN.md](Server/PLAN.md) — parity roadmap.
 - [docs/agent-status.md](docs/agent-status.md) — current client work, the

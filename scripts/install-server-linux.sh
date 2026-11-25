@@ -30,6 +30,7 @@ SSL_CERT=
 SSL_KEY=
 ADVERTISE_ADDR=
 REPL_SECRET=
+OPEN_FIREWALL=0
 NO_START=0
 NO_ENABLE=0
 FORCE=0
@@ -58,6 +59,7 @@ Options:
   --ssl-key PATH       TLS private key to install
   --advertise ADDR     FORCECRAFT_ADVERTISE_ADDR value
   --repl-secret VALUE  FORCECRAFT_REPL_SECRET value
+  --open-firewall      open the TCP port with firewalld or ufw
   --no-start           enable the service but do not start it now
   --no-enable          write the unit but do not enable or start it
   --force              overwrite an existing environment file
@@ -121,6 +123,7 @@ while (($#)); do
         --ssl-key) need_value "$@"; SSL_KEY=$2; shift 2 ;;
         --advertise) need_value "$@"; ADVERTISE_ADDR=$2; shift 2 ;;
         --repl-secret) need_value "$@"; REPL_SECRET=$2; shift 2 ;;
+        --open-firewall) OPEN_FIREWALL=1; shift ;;
         --no-start) NO_START=1; shift ;;
         --no-enable) NO_ENABLE=1; shift ;;
         --force) FORCE=1; shift ;;
@@ -137,6 +140,9 @@ if ((EUID != 0)) && ((!DRY_RUN)); then
 fi
 if ((!DRY_RUN && !NO_ENABLE)) && ! command -v systemctl >/dev/null 2>&1; then
     die "systemctl not found; use --no-enable and install the unit manually"
+fi
+if ((OPEN_FIREWALL)) && ! command -v firewall-cmd >/dev/null 2>&1 && ! command -v ufw >/dev/null 2>&1; then
+    die "--open-firewall requested but neither firewall-cmd nor ufw is available"
 fi
 
 if ((PURGE && !UNINSTALL)); then
@@ -286,6 +292,15 @@ if ((!NO_ENABLE)); then
     run systemctl enable "$SERVICE_NAME"
     if ((!NO_START)); then
         run systemctl restart "$SERVICE_NAME"
+    fi
+fi
+
+if ((OPEN_FIREWALL)); then
+    if command -v firewall-cmd >/dev/null 2>&1; then
+        run firewall-cmd --permanent --add-port="$PORT/tcp"
+        run firewall-cmd --reload
+    elif command -v ufw >/dev/null 2>&1; then
+        run ufw allow "$PORT/tcp"
     fi
 fi
 
