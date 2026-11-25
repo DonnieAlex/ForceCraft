@@ -85,6 +85,7 @@ enum Job {
     Info,
     Files,
     Opened,
+    Have,
     Changes,
     Sync,
     Login,
@@ -642,6 +643,17 @@ fn parse_file_entry(line: &str) -> Option<FileEntry> {
         action: action.to_string(),
         kind,
     })
+}
+
+fn parse_have_entry(line: &str) -> Option<(String, u32)> {
+    let raw = line.trim();
+    if !raw.starts_with("//") {
+        return None;
+    }
+    let (depot, rest) = raw.split_once('#')?;
+    let (rev, _) = rest.split_once(' ')?;
+    let rev = rev.parse::<u32>().ok()?;
+    Some((depot.to_string(), rev))
 }
 
 fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
@@ -1344,6 +1356,7 @@ struct App {
 
     files: Vec<FileEntry>,
     pending: Vec<FileEntry>,
+    have: BTreeMap<String, u32>,
     changes: Vec<ChangeEntry>,
     workspaces: Vec<WorkspaceEntry>,
     streams: Vec<StreamEntry>,
@@ -1560,6 +1573,7 @@ impl App {
                 .unwrap_or(false),
             files: Vec::new(),
             pending: Vec::new(),
+            have: BTreeMap::new(),
             changes: Vec::new(),
             workspaces: Vec::new(),
             streams: Vec::new(),
@@ -1783,6 +1797,7 @@ impl App {
             Job::Info => "Reading server info…",
             Job::Files => "Listing files…",
             Job::Opened => "Listing pending changelists…",
+            Job::Have => "Reading have list…",
             Job::Changes => "Listing changelists…",
             Job::Sync => "Synchronizing…",
             Job::Login => "Logging in…",
@@ -1814,6 +1829,7 @@ impl App {
                 self.pending.clear();
                 self.selected_change = None;
             }
+            Job::Have => self.have.clear(),
             Job::Changes => {
                 self.changes.clear();
                 self.selected_change_row = None;
@@ -1882,6 +1898,11 @@ impl App {
                                     self.selected_change = Some(entry.change);
                                 }
                                 self.pending.push(entry);
+                            }
+                        }
+                        Some(Job::Have) => {
+                            if let Some((depot, rev)) = parse_have_entry(&text) {
+                                self.have.insert(depot, rev);
                             }
                         }
                         Some(Job::Changes) => {
@@ -1958,6 +1979,12 @@ impl App {
                 } else if self.pending.is_empty() {
                     self.start(Job::Opened, "user-opened", vec![]);
                 }
+            }
+            if matches!(job, Job::Files | Job::Opened | Job::Changes)
+                && self.have.is_empty()
+                && self.busy.is_none()
+            {
+                self.start(Job::Have, "user-have", vec![]);
             }
             if job == Job::SaveClientSpec && !error {
                 self.persist_settings();
@@ -3663,14 +3690,14 @@ impl App {
 
     fn workspace_tree(&self) -> TreeNode {
         if !self.demo_mode() {
-            return build_live_tree(&self.files, &self.pending, false, &self.cwd);
+            return build_live_tree(&self.files, &self.pending, &self.have, false, &self.cwd);
         }
         demo_workspace_tree()
     }
 
     fn depot_tree(&self) -> TreeNode {
         if !self.demo_mode() {
-            return build_live_tree(&self.files, &self.pending, true, &self.cwd);
+            return build_live_tree(&self.files, &self.pending, &self.have, true, &self.cwd);
         }
         demo_depot_tree()
     }
@@ -9924,7 +9951,7 @@ fn demo_depot_tree() -> TreeNode {
     }
 }
 
-fn build_live_tree(files: &[FileEntry], opened: &[FileEntry], depot: bool, cwd: &str) -> TreeNode {
+fn build_live_tree(files: &[FileEntry], opened: &[FileEntry], have: &BTreeMap<String, u32>, depot: bool, cwd: &str) -> TreeNode {
     let mut root = TreeNode {
         id: if depot { "depot:" } else { "ws:" }.to_string(),
         name: if depot {
@@ -9971,7 +9998,9 @@ fn build_live_tree(files: &[FileEntry], opened: &[FileEntry], depot: bool, cwd: 
                         .iter()
                         .find(|file| file.depot == depot_path)
                         .map_or(0, |file| file.rev);
-                    let stale = pending.is_some_and(|entry| entry.rev < head_rev);
+                    let synced = have.get(&depot_path).copied().unwrap_or(head_rev);
+                    let stale = synced < head_rev
+                        || pending.is_some_and(|entry| entry.rev < head_rev);
                     let status = if last {
                         Some(combine(
                             Some(FileStatus::Current),

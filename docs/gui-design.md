@@ -41,6 +41,15 @@ Typography: host system UI font at ~13 px; monospace log at 12 px.
 
 - Menus open on click/hover after another menu is open; Esc closes; disabled
   items stay visible and greyed.
+- Tree rows expand/collapse from the disclosure triangle on a single click;
+  double-clicking a file opens it in the system-defined editor.
+- Tree context menus offer Mark for Add (untracked files only), Mark for Delete
+  (tracked files only), Check Out (tracked files only), Delete Local File
+  (untracked files only), and Show In > Depot / Workspace / File Browser.
+- Tree file icons carry status overlays: green check (current), amber triangle
+  (not latest), red check (checked out), red plus (marked add), and red minus
+  (marked delete). A checked-out stale file shows the red check and amber
+  triangle together.
 - Tables sort by clicking a header; right-clicking a header opens the column
   chooser; right-clicking a revision cell opens the revision actions.
 - Changelist rows expand to file rows and a shelved-items node.
