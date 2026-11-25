@@ -11,6 +11,9 @@ use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Layout, Pos2, Rect, RichText,
     Sense, Stroke, Vec2,
 };
+mod file_status;
+
+use file_status::{combine, overlay_icon, FileStatus};
 use forcecraft_client::net;
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
@@ -391,6 +394,13 @@ enum Action {
     NewWorkspace,
     ShowUnloadedStreams,
     NewChange,
+    CtxOpen,
+    CtxMarkAdd,
+    CtxMarkDelete,
+    CtxCheckout,
+    CtxDeleteLocal,
+    ShowIn(LeftTab),
+    ShowInBrowser,
 }
 
 enum UiEvent {
@@ -437,6 +447,7 @@ struct FileEntry {
     depot: String,
     rev: u32,
     change: u32,
+    action: String,
     kind: String,
 }
 
@@ -569,6 +580,11 @@ fn icon_image(name: &str, size: f32) -> egui::Image<'static> {
         "submit" => ("submit.svg", &include_bytes!("../../assets/icons/submit.svg")[..]),
         "submitted" => ("submitted.svg", &include_bytes!("../../assets/icons/submitted.svg")[..]),
         "sync" => ("sync.svg", &include_bytes!("../../assets/icons/sync.svg")[..]),
+        "status_add" => ("status_add.svg", &include_bytes!("../../assets/icons/status_add.svg")[..]),
+        "status_checked_out" => ("status_checked_out.svg", &include_bytes!("../../assets/icons/status_checked_out.svg")[..]),
+        "status_current" => ("status_current.svg", &include_bytes!("../../assets/icons/status_current.svg")[..]),
+        "status_delete" => ("status_delete.svg", &include_bytes!("../../assets/icons/status_delete.svg")[..]),
+        "status_not_latest" => ("status_not_latest.svg", &include_bytes!("../../assets/icons/status_not_latest.svg")[..]),
         "tearoff" => ("tearoff.svg", &include_bytes!("../../assets/icons/tearoff.svg")[..]),
         "timelapse" => ("timelapse.svg", &include_bytes!("../../assets/icons/timelapse.svg")[..]),
         "trust" => ("trust.svg", &include_bytes!("../../assets/icons/trust.svg")[..]),
@@ -608,7 +624,7 @@ fn parse_file_entry(line: &str) -> Option<FileEntry> {
     let (rev, tail) = tail.split_once(' ')?;
     let rev = rev.parse::<u32>().ok()?;
     let tail = tail.strip_prefix("- ")?;
-    let (_action, tail) = tail.split_once(' ')?;
+    let (action, tail) = tail.split_once(' ')?;
     let kind = tail
         .rsplit_once('(')
         .and_then(|(_, rest)| rest.strip_suffix(')'))
@@ -623,6 +639,7 @@ fn parse_file_entry(line: &str) -> Option<FileEntry> {
         depot: depot.to_string(),
         rev,
         change,
+        action: action.to_string(),
         kind,
     })
 }
@@ -1221,6 +1238,8 @@ struct TreeNode {
     workspace_path: String,
     depot_path: String,
     is_file: bool,
+    status: Option<FileStatus>,
+    stale: bool,
     children: Vec<TreeNode>,
 }
 
@@ -1454,6 +1473,9 @@ struct CtxMenu {
     kind: CtxKind,
     target: String,
     name: String,
+    workspace_path: String,
+    depot_path: String,
+    tracked: bool,
     submenu: Vec<usize>,
 }
 
@@ -1547,7 +1569,14 @@ impl App {
             selected_tree: None,
             active_tab: initial,
             open_tabs,
-            left_tab: LeftTab::Depot,
+            left_tab: if std::env::var("FORCECRAFT_GUI_LEFT")
+                .map(|value| value.eq_ignore_ascii_case("workspace"))
+                .unwrap_or(false)
+            {
+                LeftTab::Workspace
+            } else {
+                LeftTab::Depot
+            },
             detail_tab: 0,
             details_expanded: [false; 10],
             address: String::new(),
@@ -1926,6 +1955,8 @@ impl App {
                 if let Some(tab) = self.startup_tab.take() {
                     self.active_tab = tab;
                     self.refresh_active();
+                } else if self.pending.is_empty() {
+                    self.start(Job::Opened, "user-opened", vec![]);
                 }
             }
             if job == Job::SaveClientSpec && !error {
@@ -2203,6 +2234,26 @@ impl App {
             }
             Action::SubmitDialog => self.submit_open = true,
             Action::NewChange => self.new_change_open = true,
+            Action::CtxOpen
+            | Action::CtxMarkAdd
+            | Action::CtxMarkDelete
+            | Action::CtxCheckout
+            | Action::CtxDeleteLocal => {}
+            Action::ShowIn(tab) => {
+                if let Some(selection) = self.selected_tree.clone() {
+                    let target = if tab == LeftTab::Depot {
+                        selection.depot_path
+                    } else {
+                        selection.workspace_path
+                    };
+                    self.show_in_tree(tab, &target);
+                }
+            }
+            Action::ShowInBrowser => {
+                if let Some(selection) = self.selected_tree.clone() {
+                    self.open_file_browser(&selection.workspace_path);
+                }
+            }
             Action::NewWorkspace => {
                 self.new_workspace_open = true;
                 if self.nw_root.trim().is_empty() {
@@ -2298,29 +2349,11 @@ impl App {
             separator(),
             submenu_w(
                 "Show In",
-                287.0,
+                180.0,
                 vec![
-                    item_sc_state(
-                        "Show in File Browser",
-                        "Ctrl+Shift+S",
-                        true,
-                        Action::Noop,
-                    ),
-                    item_sc_state(
-                        "Depot Tree",
-                        "",
-                        self.left_tab != LeftTab::Depot,
-                        Action::SelectLeft(LeftTab::Depot),
-                    ),
-                    item_sc_state(
-                        "Workspace Tree",
-                        "",
-                        self.left_tab != LeftTab::Workspace,
-                        Action::SelectLeft(LeftTab::Workspace),
-                    ),
-                    item_disabled("Code Review", ""),
-                    item_disabled("Copy Code Review URL", ""),
-                    item_disabled("Pending Changelist", ""),
+                    item("Depot", Action::ShowIn(LeftTab::Depot)),
+                    item("Workspace", Action::ShowIn(LeftTab::Workspace)),
+                    item("File Browser", Action::ShowInBrowser),
                 ],
             ),
             item_disabled("Export to...", ""),
@@ -3417,6 +3450,7 @@ impl App {
         let mut clicked = None;
         let mut toggled = None;
         let mut secondary = None;
+        let mut open_external = None;
         let selected_id = self.selected_tree.as_ref().map(|selection| selection.id.clone());
         let expanded_set = self.expanded.clone();
         ui.allocate_new_ui(
@@ -3450,12 +3484,14 @@ impl App {
                     }
                     let indent = *depth as f32 * 20.0;
                     let base_x = row_rect.left() + 22.0 + indent;
+                    let mut triangle_hit = None;
                     if !node.children.is_empty() {
                         let expanded = expanded_set.contains(&node.id);
                         let triangle_rect = Rect::from_center_size(
                             Pos2::new(base_x - 9.0, row_rect.center().y),
                             Vec2::splat(14.0),
                         );
+                        triangle_hit = Some(triangle_rect);
                         let triangle = if expanded {
                             vec![
                                 Pos2::new(triangle_rect.left() + 3.0, triangle_rect.center().y - 2.0),
@@ -3474,17 +3510,35 @@ impl App {
                             TEXT_DIM,
                             Stroke::NONE,
                         ));
-                        if response.double_clicked() {
-                            toggled = Some(node.id.clone());
-                        }
                     }
+                    let icon_center = Pos2::new(base_x + 8.0, row_rect.center().y);
                     icon_image(node.icon, 16.0).paint_at(
                         ui,
-                        Rect::from_center_size(
-                            Pos2::new(base_x + 8.0, row_rect.center().y),
-                            Vec2::splat(16.0),
-                        ),
+                        Rect::from_center_size(icon_center, Vec2::splat(16.0)),
                     );
+                    if let Some(status) = node.status {
+                        if let Some(overlay) = overlay_icon(status) {
+                            let offset = match status {
+                                FileStatus::CheckedOut | FileStatus::MarkedAdd => {
+                                    Vec2::new(6.0, -6.0)
+                                }
+                                _ => Vec2::new(6.0, 6.0),
+                            };
+                            icon_image(overlay, 18.0).paint_at(
+                                ui,
+                                Rect::from_center_size(icon_center + offset, Vec2::splat(18.0)),
+                            );
+                        }
+                    }
+                    if node.stale {
+                        icon_image("status_not_latest", 18.0).paint_at(
+                            ui,
+                            Rect::from_center_size(
+                                icon_center + Vec2::new(6.0, 6.0),
+                                Vec2::splat(18.0),
+                            ),
+                        );
+                    }
                     let name_color = if selected { TEXT } else { TEXT_SOFT };
                     let name_x = base_x + 20.0;
                     let suffix_width = if node.suffix.is_empty() {
@@ -3514,7 +3568,18 @@ impl App {
                     }
                     if response.clicked() {
                         response.request_focus();
-                        clicked = Some(node.clone());
+                        let triangle_clicked = triangle_hit
+                            .zip(ui.input(|input| input.pointer.interact_pos()))
+                            .map(|(rect, position)| rect.contains(position))
+                            .unwrap_or(false);
+                        if triangle_clicked {
+                            toggled = Some(node.id.clone());
+                        } else {
+                            clicked = Some(node.clone());
+                        }
+                    }
+                    if node.is_file && response.double_clicked() {
+                        open_external = Some(node.clone());
                     }
                     if response.secondary_clicked() {
                         secondary = Some((node.clone(), row_rect));
@@ -3527,6 +3592,9 @@ impl App {
             if !self.expanded.remove(&id) {
                 self.expanded.insert(id);
             }
+        }
+        if let Some(node) = open_external {
+            self.open_external(&node.workspace_path);
         }
         if let Some((node, row_rect)) = secondary {
             let pointer = ui.input(|input| input.pointer.interact_pos()).unwrap_or(row_rect.center());
@@ -3545,6 +3613,12 @@ impl App {
                     node.workspace_path.clone()
                 },
                 name: node.name.clone(),
+                workspace_path: node.workspace_path.clone(),
+                depot_path: node.depot_path.clone(),
+                tracked: self
+                    .files
+                    .iter()
+                    .any(|entry| entry.depot == node.depot_path),
                 submenu: Vec::new(),
             });
         }
@@ -3564,16 +3638,35 @@ impl App {
         }
     }
 
+    fn open_external(&mut self, path: &str) {
+        if path.is_empty() || !std::path::Path::new(path).is_file() {
+            self.status = format!("File is not available locally: {path}");
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let result = std::process::Command::new("cmd")
+            .args(["/C", "start", "", path])
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let result = std::process::Command::new("open").arg(path).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let result = std::process::Command::new("xdg-open").arg(path).spawn();
+        match result {
+            Ok(_) => self.status = format!("Opened {path}"),
+            Err(error) => self.status = format!("Could not open {path}: {error}"),
+        }
+    }
+
     fn workspace_tree(&self) -> TreeNode {
         if !self.demo_mode() {
-            return build_live_tree(&self.files, false, &self.cwd);
+            return build_live_tree(&self.files, &self.pending, false, &self.cwd);
         }
         demo_workspace_tree()
     }
 
     fn depot_tree(&self) -> TreeNode {
         if !self.demo_mode() {
-            return build_live_tree(&self.files, true, &self.cwd);
+            return build_live_tree(&self.files, &self.pending, true, &self.cwd);
         }
         demo_depot_tree()
     }
@@ -3862,6 +3955,9 @@ impl App {
                 kind: CtxKind::Tab,
                 target: tab.label().to_string(),
                 name: tab.label().to_string(),
+                workspace_path: String::new(),
+                depot_path: String::new(),
+                tracked: false,
                 submenu: Vec::new(),
             });
         }
@@ -4878,6 +4974,9 @@ impl App {
                 kind,
                 target: name.clone(),
                 name,
+                workspace_path: String::new(),
+                depot_path: String::new(),
+                tracked: false,
                 submenu: Vec::new(),
             });
         }
@@ -5023,6 +5122,9 @@ impl App {
                     kind: CtxKind::TableHeader,
                     target: tab.label().to_string(),
                     name: tab.label().to_string(),
+                    workspace_path: String::new(),
+                    depot_path: String::new(),
+                    tracked: false,
                     submenu: Vec::new(),
                 });
             }
@@ -6644,6 +6746,9 @@ impl App {
                             kind: CtxKind::LogTab,
                             target: "Log".to_string(),
                             name: "Log".to_string(),
+                            workspace_path: String::new(),
+                            depot_path: String::new(),
+                            tracked: false,
                             submenu: Vec::new(),
                         });
                     }
@@ -6771,6 +6876,9 @@ impl App {
                 kind: CtxKind::LogArea,
                 target: String::new(),
                 name: String::new(),
+                workspace_path: String::new(),
+                depot_path: String::new(),
+                tracked: false,
                 submenu: Vec::new(),
             });
         }
@@ -7034,11 +7142,11 @@ impl App {
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
                 item("Get Revision...", Action::Noop),
                 item_disabled("Remove from Workspace", ""),
-                item_disabled("Delete Local File", ""),
+                item_sc_state("Delete Local File", "", false, Action::CtxDeleteLocal),
                 separator(),
-                item_sc("Check Out...", "Ctrl+E", Action::Checkout),
-                item_disabled("Mark for Add...", ""),
-                item_disabled("Mark for Delete...", ""),
+                item_sc("Check Out...", "Ctrl+E", Action::CtxCheckout),
+                item("Mark for Add...", Action::CtxMarkAdd),
+                item("Mark for Delete...", Action::CtxMarkDelete),
                 separator(),
                 item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
                 item("Revert Unchanged Files", Action::RevertAll),
@@ -7069,29 +7177,11 @@ impl App {
                 item("Bookmark...", Action::Noop),
                 submenu_w(
                     "Show In",
-                    287.0,
+                    180.0,
                     vec![
-                        item_sc_state(
-                            "Show in File Browser",
-                            "Ctrl+Shift+S",
-                            true,
-                            Action::Noop,
-                        ),
-                        item_sc_state(
-                            "Depot Tree",
-                            "",
-                            self.left_tab != LeftTab::Depot,
-                            Action::SelectLeft(LeftTab::Depot),
-                        ),
-                        item_sc_state(
-                            "Workspace Tree",
-                            "",
-                            self.left_tab != LeftTab::Workspace,
-                            Action::SelectLeft(LeftTab::Workspace),
-                        ),
-                        item_disabled("Code Review", ""),
-                        item_disabled("Copy Code Review URL", ""),
-                        item_disabled("Pending Changelist", ""),
+                        item("Depot", Action::ShowIn(LeftTab::Depot)),
+                        item("Workspace", Action::ShowIn(LeftTab::Workspace)),
+                        item("File Browser", Action::ShowInBrowser),
                     ],
                 ),
                 item("Open Terminal Window Here", Action::Noop),
@@ -7104,13 +7194,23 @@ impl App {
                 item("SetEnvironment", Action::Noop),
             ],
             CtxKind::TreeFile => vec![
-                item("Open", Action::Noop),
+                item("Open", Action::CtxOpen),
                 submenu_disabled("Open With"),
-                item_disabled("Delete Local File", ""),
-                item_disabled("Mark for Add...", ""),
+                item_sc("Check Out...", "Ctrl+E", Action::CtxCheckout),
+                item("Mark for Add...", Action::CtxMarkAdd),
+                item("Mark for Delete...", Action::CtxMarkDelete),
+                item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item("Bookmark...", Action::Noop),
-                item("Show in File Browser", Action::Noop),
+                submenu_w(
+                    "Show In",
+                    180.0,
+                    vec![
+                        item("Depot", Action::ShowIn(LeftTab::Depot)),
+                        item("Workspace", Action::ShowIn(LeftTab::Workspace)),
+                        item("File Browser", Action::ShowInBrowser),
+                    ],
+                ),
                 item("Open Terminal Window Here", Action::Noop),
                 separator(),
                 item_sc(
@@ -7121,13 +7221,23 @@ impl App {
                 item("SetEnvironment", Action::Noop),
             ],
             CtxKind::FileRow => vec![
-                item("Open", Action::Noop),
+                item("Open", Action::CtxOpen),
                 submenu_disabled("Open With"),
-                item_disabled("Delete Local File", ""),
-                item_disabled("Mark for Add...", ""),
+                item_sc("Check Out...", "Ctrl+E", Action::CtxCheckout),
+                item("Mark for Add...", Action::CtxMarkAdd),
+                item("Mark for Delete...", Action::CtxMarkDelete),
+                item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item("Bookmark...", Action::Noop),
-                item_sc("Show in File Browser", "Ctrl+Shift+S", Action::Noop),
+                submenu_w(
+                    "Show In",
+                    180.0,
+                    vec![
+                        item("Depot", Action::ShowIn(LeftTab::Depot)),
+                        item("Workspace", Action::ShowIn(LeftTab::Workspace)),
+                        item("File Browser", Action::ShowInBrowser),
+                    ],
+                ),
                 item("Open Terminal Window Here", Action::Noop),
                 separator(),
                 item_sc(
@@ -7272,8 +7382,59 @@ impl App {
     }
 
     fn apply_context_action(&mut self, action: Action, menu: &CtxMenu) {
-        match menu.kind {
-            CtxKind::Tab => {
+        match action {
+            Action::CtxOpen => {
+                if menu.tracked || !menu.workspace_path.is_empty() {
+                    self.open_external(&menu.workspace_path);
+                }
+            }
+            Action::CtxMarkAdd => {
+                let path = if !menu.workspace_path.is_empty() {
+                    menu.workspace_path.clone()
+                } else {
+                    menu.target.clone()
+                };
+                self.start(Job::Add, "user-add", vec![path]);
+            }
+            Action::CtxMarkDelete => {
+                let path = if !menu.depot_path.is_empty() {
+                    menu.depot_path.clone()
+                } else {
+                    menu.target.clone()
+                };
+                self.start(Job::Delete, "user-delete", vec![path]);
+            }
+            Action::CtxCheckout => {
+                let path = if !menu.depot_path.is_empty() {
+                    menu.depot_path.clone()
+                } else {
+                    menu.target.clone()
+                };
+                self.start(Job::Edit, "user-edit", vec![path]);
+            }
+            Action::CtxDeleteLocal => {
+                let path = &menu.workspace_path;
+                if path.is_empty() {
+                    self.status = "No local file to delete".to_string();
+                } else {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => self.status = format!("Deleted local file {path}"),
+                        Err(error) => self.status = format!("Could not delete {path}: {error}"),
+                    }
+                }
+            }
+            Action::ShowIn(tab) => {
+                let target = if tab == LeftTab::Depot {
+                    &menu.depot_path
+                } else {
+                    &menu.workspace_path
+                };
+                self.show_in_tree(tab, target);
+            }
+            Action::ShowInBrowser => self.open_file_browser(&menu.workspace_path),
+            _ => {
+                match menu.kind {
+                    CtxKind::Tab => {
                 if let Some(tab) = MainTab::ALL_TABS
                     .iter()
                     .copied()
@@ -7286,10 +7447,57 @@ impl App {
                     }
                 }
             }
-            CtxKind::LogTab if matches!(action, Action::Noop) => {
-                self.show_log = false;
+                    CtxKind::LogTab if matches!(action, Action::Noop) => {
+                        self.show_log = false;
+                    }
+                    _ => self.handle_action(action),
+                }
             }
-            _ => self.handle_action(action),
+        }
+    }
+
+    fn show_in_tree(&mut self, tab: LeftTab, target: &str) {
+        self.left_tab = tab;
+        let tree = match tab {
+            LeftTab::Depot => self.depot_tree(),
+            LeftTab::Workspace => self.workspace_tree(),
+        };
+        let mut ancestors = Vec::new();
+        if let Some((node, ids)) = find_tree_path(&tree, target, tab == LeftTab::Depot, &mut ancestors) {
+            for id in ids {
+                self.expanded.insert(id);
+            }
+            self.selected_tree = Some(tree_selection(&node));
+            self.selected_row[MainTab::Files.index()] = None;
+            self.address = if tab == LeftTab::Depot {
+                node.depot_path.clone()
+            } else {
+                node.workspace_path.clone()
+            };
+        } else {
+            self.status = format!("Not found in {} tree: {target}", if tab == LeftTab::Depot { "depot" } else { "workspace" });
+        }
+    }
+
+    fn open_file_browser(&mut self, path: &str) {
+        let path = if path.is_empty() { &self.cwd } else { path };
+        let target = std::path::Path::new(path);
+        let directory = if target.is_dir() {
+            target.to_path_buf()
+        } else {
+            target.parent().map(std::path::Path::to_path_buf).unwrap_or_else(|| target.to_path_buf())
+        };
+        #[cfg(target_os = "windows")]
+        let result = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", target.display()))
+            .spawn();
+        #[cfg(target_os = "macos")]
+        let result = std::process::Command::new("open").arg("-R").arg(target).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let result = std::process::Command::new("xdg-open").arg(&directory).spawn();
+        match result {
+            Ok(_) => self.status = format!("Opened {}", directory.display()),
+            Err(error) => self.status = format!("Could not open file browser: {error}"),
         }
     }
 
@@ -8875,6 +9083,9 @@ impl eframe::App for App {
                         "Revision".to_string()
                     },
                     name: "Files".to_string(),
+                    workspace_path: String::new(),
+                    depot_path: String::new(),
+                    tracked: false,
                     submenu: Vec::new(),
                 });
             }
@@ -9334,6 +9545,8 @@ fn tree_node(
         workspace_path,
         depot_path,
         is_file,
+        status: None,
+        stale: false,
         children,
     }
 }
@@ -9467,6 +9680,8 @@ fn demo_workspace_tree() -> TreeNode {
         workspace_path: DEMO_ROOT.to_string(),
         depot_path: "//depot/main".to_string(),
         is_file: false,
+        status: None,
+        stale: false,
         children: vec![
             tree_node(DEMO_ROOT, "//depot/main", ".git", "", "folder", false, Vec::new()),
             tree_node(DEMO_ROOT, "//depot/main", ".idea", "", "folder", false, Vec::new()),
@@ -9605,6 +9820,8 @@ fn demo_depot_tree() -> TreeNode {
         workspace_path: DEMO_ROOT.to_string(),
         depot_path: stream_root.to_string(),
         is_file: false,
+        status: None,
+        stale: false,
         children: vec![
             tree_node(
                 &format!("{DEMO_ROOT}"),
@@ -9627,6 +9844,8 @@ fn demo_depot_tree() -> TreeNode {
         workspace_path: DEMO_ROOT.to_string(),
         depot_path: depot_root.to_string(),
         is_file: false,
+        status: None,
+        stale: false,
         children: vec![stream],
     };
     TreeNode {
@@ -9637,6 +9856,8 @@ fn demo_depot_tree() -> TreeNode {
         workspace_path: DEMO_ROOT.to_string(),
         depot_path: "//".to_string(),
         is_file: false,
+        status: None,
+        stale: false,
         children: vec![
             TreeNode {
                 id: "depot://tools-depot".to_string(),
@@ -9646,6 +9867,8 @@ fn demo_depot_tree() -> TreeNode {
                 workspace_path: DEMO_ROOT.to_string(),
                 depot_path: "//tools-depot".to_string(),
                 is_file: false,
+                status: None,
+                stale: false,
                 children: vec![tree_node(
                     DEMO_ROOT,
                     "//tools-depot",
@@ -9665,6 +9888,8 @@ fn demo_depot_tree() -> TreeNode {
                 workspace_path: DEMO_ROOT.to_string(),
                 depot_path: "//depot-a".to_string(),
                 is_file: false,
+                status: None,
+                stale: false,
                 children: Vec::new(),
             },
             TreeNode {
@@ -9675,6 +9900,8 @@ fn demo_depot_tree() -> TreeNode {
                 workspace_path: DEMO_ROOT.to_string(),
                 depot_path: "//games-depot".to_string(),
                 is_file: false,
+                status: None,
+                stale: false,
                 children: Vec::new(),
             },
             TreeNode {
@@ -9685,13 +9912,15 @@ fn demo_depot_tree() -> TreeNode {
                 workspace_path: DEMO_ROOT.to_string(),
                 depot_path: "//studio-depot".to_string(),
                 is_file: false,
+                status: None,
+                stale: false,
                 children: Vec::new(),
             },
         ],
     }
 }
 
-fn build_live_tree(files: &[FileEntry], depot: bool, cwd: &str) -> TreeNode {
+fn build_live_tree(files: &[FileEntry], opened: &[FileEntry], depot: bool, cwd: &str) -> TreeNode {
     let mut root = TreeNode {
         id: if depot { "depot:" } else { "ws:" }.to_string(),
         name: if depot {
@@ -9704,6 +9933,8 @@ fn build_live_tree(files: &[FileEntry], depot: bool, cwd: &str) -> TreeNode {
         workspace_path: cwd.to_string(),
         depot_path: "//".to_string(),
         is_file: false,
+        status: None,
+        stale: false,
         children: Vec::new(),
     };
     for entry in files {
@@ -9731,6 +9962,21 @@ fn build_live_tree(files: &[FileEntry], depot: bool, cwd: &str) -> TreeNode {
             let index = match pos {
                 Some(index) => index,
                 None => {
+                    let pending = opened.iter().find(|entry| entry.depot == depot_path);
+                    let head_rev = files
+                        .iter()
+                        .find(|file| file.depot == depot_path)
+                        .map_or(0, |file| file.rev);
+                    let stale = pending.is_some_and(|entry| entry.rev < head_rev);
+                    let status = if last {
+                        Some(combine(
+                            Some(FileStatus::Current),
+                            pending.map(|entry| entry.action.as_str()),
+                            !stale,
+                        ))
+                    } else {
+                        None
+                    };
                     let child = TreeNode {
                         id: if depot {
                             format!("depot:{depot_path}")
@@ -9747,6 +9993,8 @@ fn build_live_tree(files: &[FileEntry], depot: bool, cwd: &str) -> TreeNode {
                         workspace_path: workspace,
                         depot_path,
                         is_file: last,
+                        status,
+                        stale,
                         children: Vec::new(),
                     };
                     node.children.push(child);
@@ -9759,7 +10007,113 @@ fn build_live_tree(files: &[FileEntry], depot: bool, cwd: &str) -> TreeNode {
             }
         }
     }
+    if !depot {
+        let tracked: BTreeSet<String> = files
+            .iter()
+            .map(|entry| depot_relative(&entry.depot))
+            .collect();
+        let mut local = Vec::new();
+        collect_local_files(std::path::Path::new(cwd), "", &mut local);
+        for relative in local {
+            if tracked.contains(&relative) {
+                continue;
+            }
+            let pending = opened.iter().find(|entry| {
+                depot_relative(&entry.depot) == relative
+            });
+            insert_local_file(&mut root, cwd, &relative, pending);
+        }
+    }
     root
+}
+
+fn depot_relative(depot: &str) -> String {
+    depot
+        .trim_start_matches("//")
+        .split_once('/')
+        .map(|(_, rest)| rest.to_string())
+        .unwrap_or_default()
+}
+
+fn collect_local_files(root: &std::path::Path, relative: &str, out: &mut Vec<String>) {
+    if out.len() >= 10_000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" || name == ".forcecraft_gui.conf" {
+            continue;
+        }
+        let path = entry.path();
+        let next = if relative.is_empty() {
+            name
+        } else {
+            format!("{relative}/{name}")
+        };
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => collect_local_files(&path, &next, out),
+            Ok(kind) if kind.is_file() => out.push(next),
+            _ => {}
+        }
+    }
+}
+
+fn insert_local_file(root: &mut TreeNode, cwd: &str, relative: &str, pending: Option<&FileEntry>) {
+    let parts: Vec<&str> = relative.split('/').collect();
+    let mut node = root;
+    for (index, name) in parts.iter().enumerate() {
+        let last = index + 1 == parts.len();
+        let workspace = format!("{}/{}", node.workspace_path.trim_end_matches('/'), name);
+        let position = node.children.iter().position(|child| child.name == *name);
+        let position = match position {
+            Some(position) => position,
+            None => {
+                let status = if last {
+                    Some(combine(None, pending.map(|entry| entry.action.as_str()), true))
+                } else {
+                    None
+                };
+                node.children.push(TreeNode {
+                    id: format!("ws:{workspace}"),
+                    name: (*name).to_string(),
+                    suffix: String::new(),
+                    icon: if last { file_icon(name) } else { "folder" },
+                    workspace_path: workspace,
+                    depot_path: String::new(),
+                    is_file: last,
+                    status,
+                    stale: false,
+                    children: Vec::new(),
+                });
+                node.children.len() - 1
+            }
+        };
+        node = &mut node.children[position];
+    }
+    let _ = cwd;
+}
+
+fn find_tree_path(
+    node: &TreeNode,
+    target: &str,
+    depot: bool,
+    ancestors: &mut Vec<String>,
+) -> Option<(TreeNode, Vec<String>)> {
+    ancestors.push(node.id.clone());
+    let path = if depot { &node.depot_path } else { &node.workspace_path };
+    if path == target {
+        return Some((node.clone(), ancestors.clone()));
+    }
+    for child in &node.children {
+        if let Some(found) = find_tree_path(child, target, depot, ancestors) {
+            return Some(found);
+        }
+    }
+    ancestors.pop();
+    None
 }
 
 fn flatten_tree(

@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Bottom-right status overlay: file is at the latest revision. -->
+  <path d="M70 92l14 14 26-30" stroke="#7FCF8A" stroke-width="14"/>
+</svg>

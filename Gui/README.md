@@ -30,6 +30,15 @@ usual Wayland/X11 client libraries.
   tab strip.
 - Per-view filter bars, sortable tables, expandable changelist rows, a
   collapsible details strip and a Log/Dashboard bottom pane.
+- Tree navigation: click a folder's side triangle to expand or collapse it;
+  double-click a file to open it in the system-defined editor.
+- Tree context menus: Mark for Add, Mark for Delete, Check Out, and Delete
+  Local File for untracked files, plus **Show In > Depot / Workspace / File
+  Browser**.
+- Workspace and depot file icons show overlays: green check (current), amber
+  triangle (not latest), red check (checked out), red plus (marked for add), and
+  red minus (marked for delete). Checked-out files that are no longer at head
+  show both the red check and amber triangle.
 - Dialogs: Preferences, Open Connection, New Workspace, New Pending Changelist,
   About and Unloaded Streams. The connection, workspace, add, submit and client
   spec dialogs are live; secondary pages are marked as stubs.

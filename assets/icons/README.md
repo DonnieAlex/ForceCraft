@@ -34,6 +34,11 @@ caps and joins. Keep new icons on the same 128 grid and stroke language.
 - **Chrome:** `sort`, `view_list`, `view_tree`, `tearoff`, `chevron_up`,
   `chevron_down`, `markdown`, `activity`, `update`, `label`, `job`, `branch`,
   `bookmark`
+- **File status overlays:** `status_current` (green check, bottom-right),
+  `status_not_latest` (amber triangle, bottom-right), `status_checked_out`
+  (red check, top-right), `status_add` (red plus, top-right), `status_delete`
+  (red minus, bottom-right). These are transparent 128×128 glyphs kept inside
+  one corner quadrant for compositing over a file icon.
 
 ## Usage (GUI)
 
