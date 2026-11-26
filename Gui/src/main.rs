@@ -92,6 +92,29 @@ const RESOLVE_MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
 const WORKSPACE_DEFAULT_SIZE: (f32, f32) = (760.0, 640.0);
 const WORKSPACE_DEFAULT_POS: (f32, f32) = (190.0, 100.0);
 
+// Rename/move, filetype and read-only properties (P0-8). Each dialog keeps
+// its own geometry, persisted like the shelve/resolve/workspace windows.
+const RENAME_DEFAULT_SIZE: (f32, f32) = (640.0, 340.0);
+const RENAME_DEFAULT_POS: (f32, f32) = (240.0, 140.0);
+const FILETYPE_DEFAULT_SIZE: (f32, f32) = (520.0, 360.0);
+const FILETYPE_DEFAULT_POS: (f32, f32) = (260.0, 150.0);
+const PROPERTIES_DEFAULT_SIZE: (f32, f32) = (620.0, 520.0);
+const PROPERTIES_DEFAULT_POS: (f32, f32) = (250.0, 120.0);
+
+/// Common p4 filetype modifiers offered by the change-filetype picker. The
+/// server stores the type string verbatim, so unknown modifiers already on a
+/// file are preserved when the dialog re-emits the type.
+const FILETYPE_MODIFIERS: [(&str, &str); 8] = [
+    ("x", "executable (+x)"),
+    ("w", "writable (+w)"),
+    ("l", "exclusive open (+l)"),
+    ("k", "keyword expansion (+k)"),
+    ("C", "compressed (+C)"),
+    ("S", "only head revision (+S)"),
+    ("m", "modtime (+m)"),
+    ("F", "full content (+F)"),
+];
+
 // Background refresh, command activity and the error window (P0-10).
 // The reference client stores its refresh interval in minutes; this store keeps
 // seconds so the timer can be configured more finely. The built-in default is
@@ -159,6 +182,9 @@ enum Job {
     SaveChange,
     DeleteChange,
     Reopen,
+    Move,
+    ReopenType,
+    FstatProps,
     Fix,
     Fixes,
     SubmitCheck,
@@ -557,6 +583,9 @@ enum Action {
     PendingDeleteChange,
     CtxRevertSelected,
     CtxRevertUnchangedSelected,
+    RenameMove,
+    ChangeFiletype,
+    FileProperties,
     ShelveFiles,
     Unshelve,
     DeleteShelved,
@@ -704,6 +733,9 @@ struct QueuedCommand {
     /// Overrides `Config.client` for commands that edit a workspace other than
     /// the currently selected one.
     client: Option<String>,
+    /// Overrides `Config.cwd` for commands whose core implementation resolves
+    /// a target relative to the working directory.
+    cwd: Option<String>,
     batch: Option<Vec<Vec<String>>>,
 }
 
@@ -756,6 +788,9 @@ struct FileEntry {
     change: u32,
     action: String,
     kind: String,
+    /// `opened`/`files` output marks a locked open with `*locked*`; fstat does
+    /// not report lock state, so properties fall back to this pending value.
+    locked: bool,
 }
 
 #[derive(Clone, Default)]
@@ -801,6 +836,73 @@ struct PendingMove {
     paths: Vec<String>,
     source: u32,
     target: String,
+}
+
+/// A file target resolved from the active table row or the selected tree node.
+/// Depot paths are the primary identity; the local path is derived from the
+/// have list (mapping-aware) or the //depot fallback mapping.
+#[derive(Clone, Default)]
+struct FileTarget {
+    depot: String,
+    local: String,
+    tracked: bool,
+    open: bool,
+    open_change: u32,
+    open_action: String,
+    current_type: String,
+    label: String,
+}
+
+/// Rename/move dialog state. `to_depot`/`to_local` are fixed when Apply is
+/// pressed so the asynchronous finish path does not revalidate a destination
+/// that the server has already created.
+#[derive(Clone, Default)]
+struct RenameDialog {
+    from_depot: String,
+    from_local: String,
+    new_name: String,
+    new_location: String,
+    to_depot: String,
+    to_local: String,
+    confirm_overwrite: bool,
+    submitting: bool,
+    /// The source was not open, so Apply first ran `user-edit` and will chain
+    /// `user-move` when that checkout succeeds.
+    awaiting_checkout: bool,
+    checked_out: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct RenamePreview {
+    to_depot: String,
+    to_local: String,
+    error: Option<String>,
+    destination_exists: bool,
+}
+
+#[derive(Clone, Default)]
+struct FiletypeDialog {
+    depot: String,
+    local: String,
+    label: String,
+    current_type: String,
+    base: String,
+    modifiers: BTreeSet<String>,
+    error: Option<String>,
+    submitting: bool,
+}
+
+/// Read-only file properties. Rows are pre-rendered from an fstat record plus
+/// local workspace metadata; nothing in this dialog is editable.
+#[derive(Clone, Default)]
+struct PropertiesDialog {
+    depot: String,
+    label: String,
+    rows: Vec<(String, String)>,
+    loading: bool,
+    error: Option<String>,
+    note: Option<String>,
 }
 
 /// A working copy of the submit window. It is deliberately independent of the
@@ -1667,6 +1769,9 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.workspace.x/y/w/h                 structured workspace editor geometry
 //   ui.workspace.details/mapping/options expanded sections
 //   ui.workspace.advanced=1              raw-spec section expanded
+//   ui.rename.x/y/w/h                    rename/move dialog geometry
+//   ui.filetype.x/y/w/h                  change-filetype dialog geometry
+//   ui.properties.x/y/w/h                read-only properties dialog geometry
 //   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
 //   ui.error.x/y/w/h                     error-window geometry
 //
@@ -2067,8 +2172,9 @@ fn parse_file_entry(line: &str) -> Option<FileEntry> {
     let (action, tail) = tail.split_once(' ')?;
     let kind = tail
         .rsplit_once('(')
-        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .and_then(|(_, rest)| rest.split_once(')').map(|(kind, _)| kind))
         .unwrap_or("")
+        .trim()
         .to_string();
     let change = tail
         .split_once("change ")
@@ -2081,6 +2187,7 @@ fn parse_file_entry(line: &str) -> Option<FileEntry> {
         change,
         action: action.to_string(),
         kind,
+        locked: raw.contains("*locked*"),
     })
 }
 
@@ -2787,6 +2894,124 @@ fn basename(path: &str) -> &str {
     path.rsplit(|ch| ch == '/' || ch == '\\')
         .next()
         .unwrap_or(path)
+}
+
+/// Characters rejected in the rename dialog. The server accepts a broad path
+/// syntax, but these are invalid on at least one supported platform and would
+/// make the workspace copy unreliable.
+fn invalid_path_component(value: &str) -> bool {
+    value.chars().any(|character| {
+        character.is_control()
+            || matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
+    }) || value.ends_with(' ')
+        || value.ends_with('.')
+}
+
+/// Split a p4 filetype such as `text+x+l` into its base and modifier set.
+fn split_filetype(raw: &str) -> (String, BTreeSet<String>) {
+    let mut parts = raw.split('+');
+    let base = parts.next().unwrap_or("").trim().to_string();
+    let mut modifiers = BTreeSet::new();
+    for modifier in parts {
+        let modifier = modifier.trim();
+        if !modifier.is_empty() {
+            modifiers.insert(modifier.to_string());
+        }
+    }
+    (base, modifiers)
+}
+
+/// Render the picker state back into a p4 filetype. Known modifiers use the
+/// canonical order; any unknown modifier found on the file is preserved.
+fn render_filetype(base: &str, modifiers: &BTreeSet<String>) -> String {
+    let mut value = base.trim().to_string();
+    for (modifier, _) in FILETYPE_MODIFIERS {
+        if modifiers.contains(modifier) {
+            value.push('+');
+            value.push_str(modifier);
+        }
+    }
+    for modifier in modifiers {
+        if !FILETYPE_MODIFIERS
+            .iter()
+            .any(|(known, _)| known == modifier)
+        {
+            value.push('+');
+            value.push_str(modifier);
+        }
+    }
+    value
+}
+
+/// Copy the workspace file for a move. The old file is intentionally kept:
+/// the core reads the move/delete source during submit, and the finish path
+/// removes it only after a successful submit.
+fn copy_workspace_file(from: &str, to: &str, overwrite: bool) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    let from_path = std::path::Path::new(from);
+    let to_path = std::path::Path::new(to);
+    if !from_path.is_file() {
+        if to_path.is_file() {
+            return Ok(());
+        }
+        return Err(format!("source file not found: {from}"));
+    }
+    if to_path.exists() {
+        if !overwrite {
+            return Err(format!("destination already exists: {to}"));
+        }
+        std::fs::remove_file(to_path)
+            .map_err(|error| format!("remove existing destination {to}: {error}"))?;
+    }
+    if let Some(parent) = to_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create directory {}: {error}", parent.display()))?;
+    }
+    std::fs::copy(from_path, to_path)
+        .map(|_| ())
+        .map_err(|error| format!("copy {from} to {to}: {error}"))
+}
+
+/// Format a Unix timestamp from fstat. The server stores whole seconds; dates
+/// are rendered in UTC so the dialog does not depend on a timezone crate.
+fn format_unix_timestamp(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return "not available".to_string();
+    }
+    let Ok(seconds) = value.parse::<i64>() else {
+        return value.to_string();
+    };
+    let days = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{day:02}/{month:02}/{year:04} {:02}:{:02}:{:02} UTC",
+        time / 3600,
+        (time % 3600) / 60,
+        time % 60
+    )
+}
+
+/// Howard Hinnant's civil-from-days conversion (days since 1970-01-01).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let days = days + 719_468;
+    let era = (if days >= 0 { days } else { days - 146_096 }) / 146_097;
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096)
+            / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month as u32, day as u32)
 }
 
 fn floor_char_boundary(text: &str, max: usize) -> usize {
@@ -4093,8 +4318,25 @@ struct App {
     submit_after_save: bool,
     submit_errors: Vec<String>,
     submit_fstat_buf: BTreeMap<String, String>,
+    /// Output from the running move/filetype/properties command; the dialogs
+    /// keep these errors visible instead of closing on failure.
+    file_op_errors: Vec<String>,
+    fstat_buf: BTreeMap<String, String>,
+    fstat_records: Vec<BTreeMap<String, String>>,
+    /// Set after a rename so the pending chain finishes with a Files refresh.
+    refresh_workspace_after_file_op: bool,
+    /// Source workspace files for move/delete pairs. A rename keeps the old
+    /// file until submit because this core reads the source during submit;
+    /// the entry is deleted only after a successful submit that included it.
+    move_source_locals: BTreeMap<String, String>,
     pending_editor: Option<PendingEditor>,
     pending_move: Option<PendingMove>,
+    rename_dialog: Option<RenameDialog>,
+    filetype_dialog: Option<FiletypeDialog>,
+    properties_dialog: Option<PropertiesDialog>,
+    /// One-shot target supplied by a context-menu action so a stale tree/table
+    /// selection cannot redirect a menu command to another file.
+    action_target: Option<FileTarget>,
     shelves: BTreeMap<u32, ShelfInfo>,
     shelf_scan: BTreeSet<u32>,
     shelf_errors: Vec<String>,
@@ -4106,6 +4348,9 @@ struct App {
     refresh_workspace_after_resolve: bool,
     shelve_geometry: Option<Rect>,
     unshelve_geometry: Option<Rect>,
+    rename_geometry: Option<Rect>,
+    filetype_geometry: Option<Rect>,
+    properties_geometry: Option<Rect>,
     shelve_revert_after: bool,
     unshelve_delete_after: bool,
     confirm_delete_change: Option<u32>,
@@ -4389,8 +4634,17 @@ impl App {
             submit_after_save: false,
             submit_errors: Vec::new(),
             submit_fstat_buf: BTreeMap::new(),
+            file_op_errors: Vec::new(),
+            fstat_buf: BTreeMap::new(),
+            fstat_records: Vec::new(),
+            refresh_workspace_after_file_op: false,
+            move_source_locals: BTreeMap::new(),
             pending_editor: None,
             pending_move: None,
+            rename_dialog: None,
+            filetype_dialog: None,
+            properties_dialog: None,
+            action_target: None,
             shelves: BTreeMap::new(),
             shelf_scan: BTreeSet::new(),
             shelf_errors: Vec::new(),
@@ -4402,6 +4656,9 @@ impl App {
             refresh_workspace_after_resolve: false,
             shelve_geometry: None,
             unshelve_geometry: None,
+            rename_geometry: None,
+            filetype_geometry: None,
+            properties_geometry: None,
             shelve_revert_after: false,
             unshelve_delete_after: false,
             confirm_delete_change: None,
@@ -4741,6 +4998,45 @@ impl App {
             self.unshelve_delete_after = value;
         }
 
+        // Rename/filetype/properties geometry (P0-8). These dialogs hold no
+        // persisted options: values come from the selected file each time.
+        let rename_x = parse_setting_f32(settings, "ui.rename.x", -10000.0, 10000.0)
+            .unwrap_or(RENAME_DEFAULT_POS.0);
+        let rename_y = parse_setting_f32(settings, "ui.rename.y", -10000.0, 10000.0)
+            .unwrap_or(RENAME_DEFAULT_POS.1);
+        let rename_w = parse_setting_f32(settings, "ui.rename.w", 420.0, 5000.0)
+            .unwrap_or(RENAME_DEFAULT_SIZE.0);
+        let rename_h = parse_setting_f32(settings, "ui.rename.h", 220.0, 4000.0)
+            .unwrap_or(RENAME_DEFAULT_SIZE.1);
+        self.rename_geometry = Some(Rect::from_min_size(
+            Pos2::new(rename_x, rename_y),
+            Vec2::new(rename_w, rename_h),
+        ));
+        let filetype_x = parse_setting_f32(settings, "ui.filetype.x", -10000.0, 10000.0)
+            .unwrap_or(FILETYPE_DEFAULT_POS.0);
+        let filetype_y = parse_setting_f32(settings, "ui.filetype.y", -10000.0, 10000.0)
+            .unwrap_or(FILETYPE_DEFAULT_POS.1);
+        let filetype_w = parse_setting_f32(settings, "ui.filetype.w", 400.0, 5000.0)
+            .unwrap_or(FILETYPE_DEFAULT_SIZE.0);
+        let filetype_h = parse_setting_f32(settings, "ui.filetype.h", 280.0, 4000.0)
+            .unwrap_or(FILETYPE_DEFAULT_SIZE.1);
+        self.filetype_geometry = Some(Rect::from_min_size(
+            Pos2::new(filetype_x, filetype_y),
+            Vec2::new(filetype_w, filetype_h),
+        ));
+        let properties_x = parse_setting_f32(settings, "ui.properties.x", -10000.0, 10000.0)
+            .unwrap_or(PROPERTIES_DEFAULT_POS.0);
+        let properties_y = parse_setting_f32(settings, "ui.properties.y", -10000.0, 10000.0)
+            .unwrap_or(PROPERTIES_DEFAULT_POS.1);
+        let properties_w = parse_setting_f32(settings, "ui.properties.w", 420.0, 5000.0)
+            .unwrap_or(PROPERTIES_DEFAULT_SIZE.0);
+        let properties_h = parse_setting_f32(settings, "ui.properties.h", 300.0, 4000.0)
+            .unwrap_or(PROPERTIES_DEFAULT_SIZE.1);
+        self.properties_geometry = Some(Rect::from_min_size(
+            Pos2::new(properties_x, properties_y),
+            Vec2::new(properties_w, properties_h),
+        ));
+
         // Workspace editor geometry and expansion. Malformed values fall back
         // to the defaults declared on `WorkspaceSections`.
         let workspace_x = parse_setting_f32(settings, "ui.workspace.x", -10000.0, 10000.0)
@@ -5033,6 +5329,66 @@ impl App {
             "ui.unshelve.delete_after".to_string(),
             (self.unshelve_delete_after as u8).to_string(),
         );
+        let rename_rect = self.rename_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(RENAME_DEFAULT_POS.0, RENAME_DEFAULT_POS.1),
+                Vec2::new(RENAME_DEFAULT_SIZE.0, RENAME_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.rename.x".to_string(), format!("{:.1}", rename_rect.min.x));
+        values.insert("ui.rename.y".to_string(), format!("{:.1}", rename_rect.min.y));
+        values.insert(
+            "ui.rename.w".to_string(),
+            format!("{:.1}", rename_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.rename.h".to_string(),
+            format!("{:.1}", rename_rect.height().max(1.0)),
+        );
+        let filetype_rect = self.filetype_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(FILETYPE_DEFAULT_POS.0, FILETYPE_DEFAULT_POS.1),
+                Vec2::new(FILETYPE_DEFAULT_SIZE.0, FILETYPE_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.filetype.x".to_string(),
+            format!("{:.1}", filetype_rect.min.x),
+        );
+        values.insert(
+            "ui.filetype.y".to_string(),
+            format!("{:.1}", filetype_rect.min.y),
+        );
+        values.insert(
+            "ui.filetype.w".to_string(),
+            format!("{:.1}", filetype_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.filetype.h".to_string(),
+            format!("{:.1}", filetype_rect.height().max(1.0)),
+        );
+        let properties_rect = self.properties_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(PROPERTIES_DEFAULT_POS.0, PROPERTIES_DEFAULT_POS.1),
+                Vec2::new(PROPERTIES_DEFAULT_SIZE.0, PROPERTIES_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.properties.x".to_string(),
+            format!("{:.1}", properties_rect.min.x),
+        );
+        values.insert(
+            "ui.properties.y".to_string(),
+            format!("{:.1}", properties_rect.min.y),
+        );
+        values.insert(
+            "ui.properties.w".to_string(),
+            format!("{:.1}", properties_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.properties.h".to_string(),
+            format!("{:.1}", properties_rect.height().max(1.0)),
+        );
         let workspace_rect = self.workspace_geometry.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(WORKSPACE_DEFAULT_POS.0, WORKSPACE_DEFAULT_POS.1),
@@ -5133,6 +5489,7 @@ impl App {
                 && queued.args == command.args
                 && queued.input_spec == command.input_spec
                 && queued.client == command.client
+                && queued.cwd == command.cwd
                 && queued.batch == command.batch
         });
         if duplicate {
@@ -5156,12 +5513,13 @@ impl App {
             };
             match command.batch {
                 Some(arg_sets) => self.start_batch(command.job, &command.func, arg_sets),
-                None => self.start_with_client(
+                None => self.start_with_client_cwd(
                     command.job,
                     &command.func,
                     command.args,
                     command.input_spec,
                     command.client,
+                    command.cwd,
                 ),
             }
         }
@@ -5185,6 +5543,18 @@ impl App {
         input_spec: Option<String>,
         client: Option<String>,
     ) {
+        self.start_with_client_cwd(job, func, args, input_spec, client, None);
+    }
+
+    fn start_with_client_cwd(
+        &mut self,
+        job: Job,
+        func: &str,
+        args: Vec<String>,
+        input_spec: Option<String>,
+        client: Option<String>,
+        cwd: Option<String>,
+    ) {
         if self.busy.is_some() {
             if !self.in_finish {
                 self.enqueue_command(QueuedCommand {
@@ -5193,6 +5563,7 @@ impl App {
                     args,
                     input_spec,
                     client,
+                    cwd,
                     batch: None,
                 });
             }
@@ -5213,6 +5584,9 @@ impl App {
         };
         if let Some(client) = client {
             cfg.client = client;
+        }
+        if let Some(cwd) = cwd {
+            cfg.cwd = cwd;
         }
         let func = func.to_string();
         let (tx, rx) = channel();
@@ -5269,6 +5643,9 @@ impl App {
             Job::SaveChange => "Saving changelist…",
             Job::DeleteChange => "Deleting changelist…",
             Job::Reopen => "Moving files between changelists…",
+            Job::Move => "Renaming/moving the file…",
+            Job::ReopenType => "Changing the filetype…",
+            Job::FstatProps => "Reading file properties…",
             Job::Fix => "Updating changelist jobs…",
             Job::Fixes => "Listing changelist jobs…",
             Job::SubmitCheck => "Checking submit validation…",
@@ -5327,6 +5704,10 @@ impl App {
                 }
             }
             Job::Shelves => self.shelf_scan.clear(),
+            Job::FstatProps => {
+                self.fstat_buf.clear();
+                self.fstat_records.clear();
+            }
             _ => {}
         }
         let ctx = self.ctx.clone();
@@ -5369,6 +5750,7 @@ impl App {
                     args: Vec::new(),
                     input_spec: None,
                     client: None,
+                    cwd: None,
                     batch: Some(arg_sets),
                 });
             }
@@ -5644,6 +6026,18 @@ impl App {
                     if error && self.shelf_stage != ShelfStage::Idle {
                         self.shelf_errors.push(text.clone());
                     }
+                    if error
+                        && (matches!(
+                            self.busy,
+                            Some(Job::Move) | Some(Job::ReopenType) | Some(Job::FstatProps)
+                        ) || (self.busy == Some(Job::Edit)
+                            && self
+                                .rename_dialog
+                                .as_ref()
+                                .is_some_and(|dialog| dialog.awaiting_checkout)))
+                    {
+                        self.file_op_errors.push(text.clone());
+                    }
                     match self.busy {
                         Some(Job::ResolvePreview) | Some(Job::ResolveApply) => {
                             self.append_resolve_capture(&text);
@@ -5754,6 +6148,13 @@ impl App {
                                     self.flush_submit_fstat();
                                 }
                                 self.submit_fstat_buf.insert(key, value);
+                            }
+                        }
+                        Some(Job::FstatProps) => {
+                            if text.trim().is_empty() {
+                                self.flush_fstat_record();
+                            } else if let Some((key, value)) = parse_fstat_field(&text) {
+                                self.fstat_buf.insert(key, value);
                             }
                         }
                         Some(Job::SaveChange) => {
@@ -5872,6 +6273,7 @@ impl App {
             self.in_finish = true;
             let mut submit_handled = false;
             let mut shelf_handled = false;
+            let mut rename_handled = false;
             if error {
                 self.status = format!("{job:?} failed");
             } else {
@@ -5893,6 +6295,15 @@ impl App {
                 ) {
                     self.live_data = true;
                 }
+            }
+            if job == Job::Edit
+                && self
+                    .rename_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.awaiting_checkout)
+            {
+                self.finish_rename_checkout(error);
+                rename_handled = true;
             }
             if job == Job::SaveChange && self.shelf_stage == ShelfStage::Saving {
                 self.finish_shelve_save(error);
@@ -6017,6 +6428,16 @@ impl App {
             if job == Job::Diff {
                 self.finish_diff(error);
             }
+            if job == Job::Move {
+                self.finish_move(error);
+            }
+            if job == Job::ReopenType {
+                self.finish_reopen_type(error);
+            }
+            if job == Job::FstatProps {
+                self.flush_fstat_record();
+                self.finish_fstat_props(error);
+            }
             if job == Job::ResolvePreview {
                 self.finish_resolve_preview(error);
             }
@@ -6119,6 +6540,7 @@ impl App {
             if matches!(job, Job::Add | Job::Delete | Job::Edit | Job::Revert | Job::Submit)
                 && !error
                 && !shelf_handled
+                && !rename_handled
             {
                 self.active_tab = MainTab::Pending;
                 self.refresh_active();
@@ -6132,6 +6554,15 @@ impl App {
             // Refresh Files after the pending/shelf chain has drained.
             if self.refresh_workspace_after_resolve && self.busy.is_none() {
                 self.refresh_workspace_after_resolve = false;
+                let address = if self.address.trim().starts_with("//") {
+                    self.address.trim().to_string()
+                } else {
+                    self.depot_target()
+                };
+                self.start(Job::Files, "user-files", vec![address]);
+            }
+            if self.refresh_workspace_after_file_op && self.busy.is_none() {
+                self.refresh_workspace_after_file_op = false;
                 let address = if self.address.trim().starts_with("//") {
                     self.address.trim().to_string()
                 } else {
@@ -7201,8 +7632,41 @@ impl App {
             .as_ref()
             .map(|state| (state.keep_open, state.change))
             .unwrap_or((false, 0));
+        // Renames keep the old workspace file until the submit that includes
+        // the move/delete pair succeeds (the core reads the source during
+        // submit). Remove only the sources this submit actually consumed.
+        let renamed_sources: Vec<String> = self
+            .submit
+            .as_ref()
+            .map(|state| {
+                state
+                    .files
+                    .iter()
+                    .filter(|file| file.included && file.action == "move/delete")
+                    .map(|file| file.depot.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let had_renamed_sources = !renamed_sources.is_empty();
         self.submit_stage = SubmitStage::Idle;
         self.submit_errors.clear();
+        for depot in renamed_sources {
+            if let Some(local) = self.move_source_locals.remove(&depot) {
+                if std::path::Path::new(&local).is_file() {
+                    if let Err(error) = std::fs::remove_file(&local) {
+                        self.push(
+                            format!(
+                                "fcc: submitted the rename but could not remove the old workspace file {local}: {error}"
+                            ),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        if had_renamed_sources {
+            self.refresh_workspace_after_file_op = true;
+        }
         if let Some(state) = self.submit.as_mut() {
             state.error = None;
             state.last_submitted = Some(change);
@@ -7968,6 +8432,1046 @@ impl App {
             }
         }
         paths
+    }
+
+    // -----------------------------------------------------------------------
+    // Rename/move, filetype and properties (P0-8)
+    // -----------------------------------------------------------------------
+
+    /// Resolve a raw depot or workspace path into the file identity used by
+    /// the P0-8 commands. Missing local mappings stay empty so callers can
+    /// explain why the command is unavailable instead of guessing a path.
+    fn file_target_for_raw(&self, raw: &str) -> FileTarget {
+        let raw = raw.trim();
+        let (depot, local) = if raw.starts_with("//") {
+            (
+                raw.to_string(),
+                self.local_path_for_depot(raw).unwrap_or_default(),
+            )
+        } else {
+            (
+                self.depot_path_for_local(raw).unwrap_or_default(),
+                raw.to_string(),
+            )
+        };
+        let tracked = !depot.is_empty()
+            && (self.files.iter().any(|file| file.depot == depot)
+                || self.pending.iter().any(|file| file.depot == depot));
+        let open_entry = self.pending.iter().find(|file| file.depot == depot);
+        let current_type = open_entry
+            .map(|file| file.kind.clone())
+            .or_else(|| {
+                self.files
+                    .iter()
+                    .find(|file| file.depot == depot)
+                    .map(|file| file.kind.clone())
+            })
+            .unwrap_or_default();
+        let label_raw = if !depot.is_empty() {
+            depot.as_str()
+        } else {
+            raw
+        };
+        let label = basename(label_raw).to_string();
+        FileTarget {
+            depot,
+            local,
+            tracked,
+            open: open_entry.is_some(),
+            open_change: open_entry.map(|file| file.change).unwrap_or(0),
+            open_action: open_entry
+                .map(|file| file.action.clone())
+                .unwrap_or_default(),
+            current_type,
+            label,
+        }
+    }
+
+    /// Mapping-aware local path for a depot path. The have list carries the
+    /// real mapping (including stream views); the //depot fallback covers a
+    /// file that has not been synced yet.
+    fn local_path_for_depot(&self, depot: &str) -> Option<String> {
+        if depot.is_empty() {
+            return None;
+        }
+        if !depot.starts_with("//") {
+            return Some(depot.to_string());
+        }
+        if let Some(local) = self.have_local.get(depot) {
+            return Some(local.clone());
+        }
+        depot
+            .strip_prefix("//depot/")
+            .map(|rest| format!("{}/{}", self.cwd.trim_end_matches('/'), rest))
+    }
+
+    /// Best-effort depot path for a local workspace path. The have list is
+    /// authoritative; the //depot prefix is the default-mapping fallback.
+    fn depot_path_for_local(&self, local: &str) -> Option<String> {
+        if local.starts_with("//") {
+            return Some(local.to_string());
+        }
+        if let Some((depot, _)) = self
+            .have_local
+            .iter()
+            .find(|(_, have_local)| have_local.as_str() == local)
+        {
+            return Some(depot.clone());
+        }
+        let root = self.cwd.trim_end_matches('/');
+        let prefix = format!("{root}/");
+        local
+            .strip_prefix(&prefix)
+            .map(|rest| format!("//depot/{rest}"))
+    }
+
+    fn selected_file_target(&self) -> Result<FileTarget, String> {
+        if self.busy.is_some() {
+            return Err("Another operation is running; wait for it to finish.".to_string());
+        }
+        let tab = self.active_tab;
+        let file_context = matches!(tab, MainTab::Files | MainTab::Pending);
+        if file_context && self.selected_row[tab.index()].is_some() {
+            if self.selected_rows[tab.index()].len() > 1 {
+                return Err(
+                    "Select exactly one file; multi-file rename/move/filetype is not supported."
+                        .to_string(),
+                );
+            }
+            let rows = self.visible_rows(tab);
+            if let Some(path) = self.selected_row[tab.index()]
+                .and_then(|index| rows.get(index))
+                .and_then(|row| row.path.clone())
+                .filter(|path| !path.is_empty())
+            {
+                return Ok(self.file_target_for_raw(&path));
+            }
+            return Err("Select an open file, not a changelist.".to_string());
+        }
+        if let Some(selection) = &self.selected_tree {
+            if selection.is_file {
+                let raw = if !selection.depot_path.is_empty() {
+                    selection.depot_path.clone()
+                } else {
+                    selection.workspace_path.clone()
+                };
+                if !raw.is_empty() {
+                    return Ok(self.file_target_for_raw(&raw));
+                }
+            } else {
+                return Err("Select a single file, not a folder.".to_string());
+            }
+        }
+        Err("Select a file first.".to_string())
+    }
+
+    fn file_target_from_menu(&self, menu: &CtxMenu) -> FileTarget {
+        let raw = if !menu.depot_path.is_empty() && menu.depot_path.starts_with("//") {
+            menu.depot_path.clone()
+        } else if !menu.workspace_path.is_empty() {
+            menu.workspace_path.clone()
+        } else {
+            menu.target.clone()
+        };
+        self.file_target_for_raw(&raw)
+    }
+
+    fn rename_reason_for(&self, target: &FileTarget) -> Option<String> {
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        if target.depot.is_empty() {
+            Some(
+                "Select a depot file; the destination must be inside this workspace mapping."
+                    .to_string(),
+            )
+        } else if !target.tracked {
+            Some("Only files tracked in the depot can be renamed or moved.".to_string())
+        } else if !self.files.iter().any(|file| file.depot == target.depot) {
+            Some(
+                "The source must already exist in the depot; pending adds/moves cannot be renamed again."
+                    .to_string(),
+            )
+        } else if target.local.is_empty() {
+            Some(
+                "The workspace path for this file could not be resolved; sync it first."
+                    .to_string(),
+            )
+        } else if target.open_change > 0 {
+            Some(format!(
+                "This file is open in changelist {}. Move it to the default changelist before renaming.",
+                target.open_change
+            ))
+        } else if target.open && target.open_action != "edit" {
+            Some(format!(
+                "This file is open for '{}'; revert or reopen it for edit before renaming.",
+                target.open_action
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn rename_reason(&self) -> Option<String> {
+        match self.selected_file_target() {
+            Err(reason) => Some(reason),
+            Ok(target) => self.rename_reason_for(&target),
+        }
+    }
+
+    fn filetype_reason_for(&self, target: &FileTarget) -> Option<String> {
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        if target.depot.is_empty() {
+            Some("Select a depot file tracked in this workspace.".to_string())
+        } else if !target.open {
+            Some("Only open files can change filetype; check the file out first.".to_string())
+        } else if target.local.is_empty() {
+            Some(
+                "The workspace path for this file could not be resolved; sync it first."
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn change_filetype_reason(&self) -> Option<String> {
+        match self.selected_file_target() {
+            Err(reason) => Some(reason),
+            Ok(target) => self.filetype_reason_for(&target),
+        }
+    }
+
+    fn properties_reason_for(&self, target: &FileTarget) -> Option<String> {
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        if target.depot.is_empty() && target.local.is_empty() {
+            Some("Select a file first.".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn properties_reason(&self) -> Option<String> {
+        match self.selected_file_target() {
+            Err(reason) => Some(reason),
+            Ok(target) => self.properties_reason_for(&target),
+        }
+    }
+
+    fn rename_context_reason(&self, menu: &CtxMenu) -> Option<String> {
+        match menu.kind {
+            CtxKind::TreeFolder => Some(
+                "Folder rename/move is not supported; select a single tracked file.".to_string(),
+            ),
+            CtxKind::PendingRow => {
+                Some("Select an open file, not a changelist.".to_string())
+            }
+            CtxKind::FileRow | CtxKind::PendingFile if menu.paths.len() > 1 => Some(
+                "Select exactly one file; multi-file rename/move is not supported.".to_string(),
+            ),
+            CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile => {
+                self.rename_reason_for(&self.file_target_from_menu(menu))
+            }
+            _ => self.rename_reason(),
+        }
+    }
+
+    fn filetype_context_reason(&self, menu: &CtxMenu) -> Option<String> {
+        match menu.kind {
+            CtxKind::TreeFolder => Some(
+                "Folder filetype changes are not supported; select a single open file."
+                    .to_string(),
+            ),
+            CtxKind::PendingRow => {
+                Some("Select an open file, not a changelist.".to_string())
+            }
+            CtxKind::FileRow | CtxKind::PendingFile if menu.paths.len() > 1 => Some(
+                "Select exactly one file; multi-file filetype changes are not supported."
+                    .to_string(),
+            ),
+            CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile => {
+                self.filetype_reason_for(&self.file_target_from_menu(menu))
+            }
+            _ => self.change_filetype_reason(),
+        }
+    }
+
+    fn properties_context_reason(&self, menu: &CtxMenu) -> Option<String> {
+        match menu.kind {
+            CtxKind::TreeFolder | CtxKind::PendingRow => {
+                Some("Select a single file.".to_string())
+            }
+            CtxKind::FileRow | CtxKind::PendingFile if menu.paths.len() > 1 => {
+                Some("Select exactly one file.".to_string())
+            }
+            CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile => {
+                self.properties_reason_for(&self.file_target_from_menu(menu))
+            }
+            _ => self.properties_reason(),
+        }
+    }
+
+    fn open_rename_dialog(&mut self) {
+        let target = match self.action_target.take() {
+            Some(target) => target,
+            None => match self.selected_file_target() {
+                Ok(target) => target,
+                Err(reason) => {
+                    self.status = reason;
+                    return;
+                }
+            },
+        };
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        if let Some(reason) = self.rename_reason_for(&target) {
+            self.status = reason;
+            return;
+        }
+        let location = target
+            .depot
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.to_string())
+            .unwrap_or_default();
+        self.rename_dialog = Some(RenameDialog {
+            from_depot: target.depot,
+            from_local: target.local,
+            new_name: target.label,
+            new_location: location,
+            to_depot: String::new(),
+            to_local: String::new(),
+            confirm_overwrite: false,
+            submitting: false,
+            awaiting_checkout: false,
+            checked_out: false,
+            error: None,
+        });
+    }
+
+    fn rename_validation(&self, dialog: &RenameDialog) -> RenamePreview {
+        let name = dialog.new_name.trim();
+        let location = dialog.new_location.trim().trim_end_matches('/');
+        let mut preview = RenamePreview::default();
+        if dialog.from_depot.is_empty() {
+            preview.error = Some("No source file is selected.".to_string());
+            return preview;
+        }
+        if name.is_empty() {
+            preview.error = Some("Enter a new file name.".to_string());
+            return preview;
+        }
+        if name.contains('/') || name.contains('\\') {
+            preview.error = Some(
+                "The new name must be a file name; use the location field for directories."
+                    .to_string(),
+            );
+            return preview;
+        }
+        if invalid_path_component(location) || invalid_path_component(name) {
+            preview.error =
+                Some("The name or location contains an illegal character.".to_string());
+            return preview;
+        }
+        if location.is_empty()
+            || location == "//"
+            || !location.starts_with("//")
+            || location[2..].contains("//")
+            || location
+                .split('/')
+                .any(|part| part == "." || part == "..")
+        {
+            preview.error =
+                Some("The location must be a normalized depot path starting with //.".to_string());
+            return preview;
+        }
+        preview.to_depot = format!("{location}/{name}");
+        if preview.to_depot == dialog.from_depot {
+            preview.error = Some("The new path is the same as the current path.".to_string());
+            return preview;
+        }
+        preview.to_local = self
+            .local_path_for_depot(&preview.to_depot)
+            .unwrap_or_default();
+        if preview.to_local.is_empty() {
+            // A rename within the same depot directory can reuse the source
+            // workspace directory even when the view mapping is not in the
+            // have list (for example a stream workspace).
+            let same_directory = dialog
+                .from_depot
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                == Some(location);
+            if same_directory {
+                if let Some(parent) = std::path::Path::new(&dialog.from_local).parent() {
+                    preview.to_local = parent.join(name).display().to_string();
+                }
+            }
+        }
+        if preview.to_local.is_empty() {
+            preview.error = Some(
+                "The destination is outside this workspace mapping; rename within the same directory or choose a path under //depot/."
+                    .to_string(),
+            );
+            return preview;
+        }
+        preview.destination_exists = self
+            .files
+            .iter()
+            .any(|file| file.depot == preview.to_depot)
+            || self
+                .pending
+                .iter()
+                .any(|file| file.depot == preview.to_depot)
+            || std::path::Path::new(&preview.to_local).exists();
+        if let Some(file) = self
+            .pending
+            .iter()
+            .find(|file| file.depot == dialog.from_depot)
+        {
+            if file.change > 0 {
+                preview.error = Some(format!(
+                    "This file is open in changelist {}. The client core always puts the moved file in the default changelist; move it to the default changelist before renaming.",
+                    file.change
+                ));
+                return preview;
+            }
+            if file.action != "edit" {
+                preview.error = Some(format!(
+                    "This file is open for '{}'; revert or reopen it for edit before renaming.",
+                    file.action
+                ));
+                return preview;
+            }
+        }
+        if !std::path::Path::new(&dialog.from_local).is_file() {
+            preview.error = Some(format!(
+                "The source workspace file is missing: {}. Sync it before renaming.",
+                dialog.from_local
+            ));
+        } else if preview.destination_exists && !dialog.confirm_overwrite {
+            preview.error = Some(format!(
+                "The destination already exists: {}. Enable overwrite to replace it.",
+                preview.to_depot
+            ));
+        }
+        preview
+    }
+
+    fn apply_rename(&mut self, mut dialog: RenameDialog) {
+        if self.busy.is_some() {
+            dialog.error = Some("Another operation is running; wait for it to finish.".to_string());
+            self.rename_dialog = Some(dialog);
+            return;
+        }
+        let preview = self.rename_validation(&dialog);
+        if let Some(error) = preview.error {
+            dialog.error = Some(error);
+            self.rename_dialog = Some(dialog);
+            return;
+        }
+        // `user-move` only converts an existing open into move/delete; for an
+        // unopened source, check it out first and chain the move on success.
+        if !dialog.checked_out
+            && !self
+                .pending
+                .iter()
+                .any(|file| file.depot == dialog.from_depot)
+        {
+            dialog.awaiting_checkout = true;
+            dialog.submitting = true;
+            dialog.error = None;
+            self.file_op_errors.clear();
+            self.start(Job::Edit, "user-edit", vec![dialog.from_depot.clone()]);
+            if self.busy.is_none() {
+                dialog.awaiting_checkout = false;
+                dialog.submitting = false;
+                dialog.error = Some(self.take_file_op_errors(
+                    "The checkout required before the move could not be started; see the Log.",
+                ));
+            }
+            self.rename_dialog = Some(dialog);
+            return;
+        }
+        dialog.to_depot = preview.to_depot;
+        dialog.to_local = preview.to_local;
+        dialog.submitting = true;
+        dialog.error = None;
+        self.file_op_errors.clear();
+        self.start(
+            Job::Move,
+            "user-move",
+            vec![dialog.from_depot.clone(), dialog.to_depot.clone()],
+        );
+        if self.busy.is_none() {
+            dialog.submitting = false;
+            dialog.error = Some(self.take_file_op_errors(
+                "The move command could not be started; see the Log.",
+            ));
+        }
+        self.rename_dialog = Some(dialog);
+    }
+
+    /// First step of a rename for a tracked-but-unopened file: check it out,
+    /// then re-enter `apply_rename` so `user-move` sees an open source.
+    fn finish_rename_checkout(&mut self, error: bool) {
+        let Some(mut dialog) = self.rename_dialog.take() else {
+            self.file_op_errors.clear();
+            return;
+        };
+        dialog.awaiting_checkout = false;
+        if error {
+            dialog.submitting = false;
+            dialog.error = Some(self.take_file_op_errors(
+                "The checkout required before the move failed; the source was not changed.",
+            ));
+            self.rename_dialog = Some(dialog);
+            self.refresh_pending(None);
+            return;
+        }
+        dialog.checked_out = true;
+        self.apply_rename(dialog);
+    }
+
+    fn finish_move(&mut self, error: bool) {
+        let Some(mut dialog) = self.rename_dialog.take() else {
+            self.file_op_errors.clear();
+            return;
+        };
+        dialog.submitting = false;
+        if error {
+            dialog.error = Some(self.take_file_op_errors(
+                "The move failed; the server message is shown in the Log.",
+            ));
+            self.rename_dialog = Some(dialog);
+            self.refresh_pending(None);
+            self.refresh_workspace_after_file_op = true;
+            return;
+        }
+        let from = dialog.from_local.clone();
+        let to = dialog.to_local.clone();
+        match copy_workspace_file(&from, &to, dialog.confirm_overwrite) {
+            Ok(()) => {
+                if from != to {
+                    self.move_source_locals
+                        .insert(dialog.from_depot.clone(), from.clone());
+                    self.status = format!(
+                        "Moved {from} to {to}. The old workspace file stays until this change is submitted."
+                    );
+                } else {
+                    self.status = format!("Moved {}", dialog.from_depot);
+                }
+                if let Some((parent, _)) = dialog.to_depot.rsplit_once('/') {
+                    self.address = parent.to_string();
+                }
+                self.rename_dialog = None;
+                self.active_tab = MainTab::Pending;
+                self.refresh_pending(None);
+                self.refresh_workspace_after_file_op = true;
+            }
+            Err(error) => {
+                dialog.error = Some(format!(
+                    "The depot move succeeded, but the workspace copy could not be written: {error}. Copy {from} to {to} before submitting, or correct the path and try again."
+                ));
+                self.rename_dialog = Some(dialog);
+                self.refresh_pending(None);
+                self.refresh_workspace_after_file_op = true;
+            }
+        }
+    }
+
+    fn open_filetype_dialog(&mut self) {
+        let target = match self.action_target.take() {
+            Some(target) => target,
+            None => match self.selected_file_target() {
+                Ok(target) => target,
+                Err(reason) => {
+                    self.status = reason;
+                    return;
+                }
+            },
+        };
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        if let Some(reason) = self.filetype_reason_for(&target) {
+            self.status = reason;
+            return;
+        }
+        let current = if target.current_type.trim().is_empty() {
+            "text".to_string()
+        } else {
+            target.current_type.trim().to_string()
+        };
+        let (base, modifiers) = split_filetype(&current);
+        self.filetype_dialog = Some(FiletypeDialog {
+            depot: target.depot,
+            local: target.local,
+            label: target.label,
+            current_type: current,
+            base: if base.is_empty() {
+                "text".to_string()
+            } else {
+                base
+            },
+            modifiers,
+            error: None,
+            submitting: false,
+        });
+    }
+
+    fn filetype_validation(&self, dialog: &FiletypeDialog) -> (String, Option<String>) {
+        let new_type = render_filetype(&dialog.base, &dialog.modifiers);
+        if dialog.base.trim().is_empty() {
+            return (
+                new_type,
+                Some("Choose a base filetype (text or binary).".to_string()),
+            );
+        }
+        if dialog.base.contains('+') || dialog.base.chars().any(char::is_whitespace) {
+            return (
+                new_type,
+                Some("The base filetype must not contain spaces or '+'.".to_string()),
+            );
+        }
+        if !self
+            .pending
+            .iter()
+            .any(|file| file.depot == dialog.depot)
+        {
+            return (
+                new_type,
+                Some(
+                    "The file is no longer open; refresh Pending and check it out again."
+                        .to_string(),
+                ),
+            );
+        }
+        let (current_base, current_modifiers) = split_filetype(&dialog.current_type);
+        if new_type == render_filetype(&current_base, &current_modifiers) {
+            return (
+                new_type,
+                Some("The new filetype is the same as the current filetype.".to_string()),
+            );
+        }
+        (new_type, None)
+    }
+
+    fn apply_filetype(&mut self, mut dialog: FiletypeDialog) {
+        if self.busy.is_some() {
+            dialog.error = Some("Another operation is running; wait for it to finish.".to_string());
+            self.filetype_dialog = Some(dialog);
+            return;
+        }
+        let (new_type, error) = self.filetype_validation(&dialog);
+        if let Some(error) = error {
+            dialog.error = Some(error);
+            self.filetype_dialog = Some(dialog);
+            return;
+        }
+        dialog.submitting = true;
+        dialog.error = None;
+        self.file_op_errors.clear();
+        // The core resolves `reopen` targets as cwd + basename, so run it with
+        // the file's own directory while passing the full depot path. This
+        // keeps nested workspace files working without changing the stored
+        // workspace root.
+        let cwd = std::path::Path::new(&dialog.local)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+            .map(|parent| {
+                if parent.is_absolute() {
+                    parent.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map(|current| current.join(parent))
+                        .unwrap_or_else(|_| parent.to_path_buf())
+                }
+            })
+            .map(|parent| parent.display().to_string());
+        self.start_with_client_cwd(
+            Job::ReopenType,
+            "user-reopen",
+            vec!["-t".to_string(), new_type, dialog.depot.clone()],
+            None,
+            None,
+            cwd,
+        );
+        if self.busy.is_none() {
+            dialog.submitting = false;
+            dialog.error = Some(self.take_file_op_errors(
+                "The filetype command could not be started; see the Log.",
+            ));
+        }
+        self.filetype_dialog = Some(dialog);
+    }
+
+    fn finish_reopen_type(&mut self, error: bool) {
+        let Some(mut dialog) = self.filetype_dialog.take() else {
+            self.file_op_errors.clear();
+            return;
+        };
+        dialog.submitting = false;
+        if error {
+            dialog.error = Some(self.take_file_op_errors(
+                "The filetype change failed; the server message is shown in the Log.",
+            ));
+            self.filetype_dialog = Some(dialog);
+        } else {
+            let new_type = render_filetype(&dialog.base, &dialog.modifiers);
+            self.status = format!("Changed filetype of {} to {new_type}", dialog.label);
+        }
+        self.refresh_pending(None);
+    }
+
+    fn open_properties_dialog(&mut self) {
+        let target = match self.action_target.take() {
+            Some(target) => target,
+            None => match self.selected_file_target() {
+                Ok(target) => target,
+                Err(reason) => {
+                    self.status = reason;
+                    return;
+                }
+            },
+        };
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        if let Some(reason) = self.properties_reason_for(&target) {
+            self.status = reason;
+            return;
+        }
+        let mut dialog = PropertiesDialog {
+            depot: target.depot.clone(),
+            label: target.label.clone(),
+            rows: Vec::new(),
+            loading: false,
+            error: None,
+            note: None,
+        };
+        if target.depot.is_empty() || !target.tracked {
+            dialog.rows = self.local_property_rows(&target);
+            dialog.note = Some(
+                "This file is not tracked in the depot; only local workspace properties are shown."
+                    .to_string(),
+            );
+            self.properties_dialog = Some(dialog);
+            return;
+        }
+        if !self
+            .files
+            .iter()
+            .any(|file| file.depot == target.depot)
+        {
+            dialog.rows = self.local_property_rows(&target);
+            dialog.note = Some(
+                "This file has no depot revision yet (open add/move); fstat returns a record only after submit."
+                    .to_string(),
+            );
+            self.properties_dialog = Some(dialog);
+            return;
+        }
+        if !target.depot.starts_with("//depot/") {
+            dialog.rows = self.local_property_rows(&target);
+            dialog.note = Some(
+                "The client core's fstat accepts only //depot paths; local workspace properties are shown."
+                    .to_string(),
+            );
+            self.properties_dialog = Some(dialog);
+            return;
+        }
+        dialog.loading = true;
+        self.fstat_buf.clear();
+        self.fstat_records.clear();
+        self.file_op_errors.clear();
+        self.properties_dialog = Some(dialog);
+        self.start(Job::FstatProps, "user-fstat", vec![target.depot]);
+        if self.busy.is_none() {
+            let error = self.take_file_op_errors(
+                "The fstat command could not be started; see the Log.",
+            );
+            if let Some(dialog) = self.properties_dialog.as_mut() {
+                dialog.loading = false;
+                dialog.error = Some(error);
+            }
+        }
+    }
+
+    fn flush_fstat_record(&mut self) {
+        if self.fstat_buf.is_empty() {
+            return;
+        }
+        let fields = std::mem::take(&mut self.fstat_buf);
+        self.fstat_records.push(fields);
+    }
+
+    fn finish_fstat_props(&mut self, error: bool) {
+        self.flush_fstat_record();
+        let Some(mut dialog) = self.properties_dialog.take() else {
+            self.file_op_errors.clear();
+            return;
+        };
+        dialog.loading = false;
+        if error {
+            dialog.error = Some(self.take_file_op_errors(
+                "The file properties could not be read; the server message is shown in the Log.",
+            ));
+            self.properties_dialog = Some(dialog);
+            return;
+        }
+        let record = self
+            .fstat_records
+            .iter()
+            .find(|fields| fields.get("depotFile") == Some(&dialog.depot))
+            .or_else(|| self.fstat_records.first())
+            .cloned();
+        if let Some(fields) = record {
+            dialog.rows = self.property_rows(&fields);
+            dialog.note = Some(
+                "Read-only values from fstat plus local workspace metadata.".to_string(),
+            );
+            dialog.error = None;
+        } else {
+            dialog.error =
+                Some("The server returned no fstat record for this file.".to_string());
+        }
+        self.properties_dialog = Some(dialog);
+    }
+
+    fn take_file_op_errors(&mut self, fallback: &str) -> String {
+        let mut errors = std::mem::take(&mut self.file_op_errors);
+        if errors.is_empty() {
+            errors.push(fallback.to_string());
+        }
+        errors.join("\n")
+    }
+
+    fn local_property_rows(&self, target: &FileTarget) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        let mut add = |label: &str, value: String| {
+            rows.push((
+                label.to_string(),
+                if value.trim().is_empty() {
+                    "not available".to_string()
+                } else {
+                    value
+                },
+            ));
+        };
+        add(
+            "Depot path",
+            if target.depot.is_empty() {
+                "not tracked in the depot".to_string()
+            } else {
+                target.depot.clone()
+            },
+        );
+        add("Local path", target.local.clone());
+        add(
+            "Opened",
+            if target.open {
+                "yes".to_string()
+            } else {
+                "no".to_string()
+            },
+        );
+        let pending_entry = self
+            .pending
+            .iter()
+            .find(|file| !target.depot.is_empty() && file.depot == target.depot);
+        add(
+            "Opened action",
+            pending_entry
+                .map(|file| file.action.clone())
+                .unwrap_or_else(|| "not opened".to_string()),
+        );
+        add(
+            "Changelist",
+            pending_entry
+                .map(|file| {
+                    if file.change == 0 {
+                        "default".to_string()
+                    } else {
+                        file.change.to_string()
+                    }
+                })
+                .unwrap_or_else(|| "not opened".to_string()),
+        );
+        add(
+            "Filetype (pending)",
+            pending_entry
+                .map(|file| file.kind.clone())
+                .unwrap_or_else(|| "not available".to_string()),
+        );
+        add(
+            "Locked",
+            pending_entry
+                .map(|file| if file.locked { "yes" } else { "no" })
+                .unwrap_or("not opened")
+                .to_string(),
+        );
+        let metadata = std::fs::metadata(&target.local).ok();
+        add(
+            "Size",
+            metadata
+                .as_ref()
+                .map(|metadata| format!("{} bytes", metadata.len()))
+                .unwrap_or_else(|| "not available (workspace file missing)".to_string()),
+        );
+        add(
+            "Local modified",
+            metadata
+                .as_ref()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| {
+                    modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|duration| format_unix_timestamp(&duration.as_secs().to_string()))
+                })
+                .unwrap_or_else(|| "not available".to_string()),
+        );
+        rows
+    }
+
+    fn property_rows(&self, fields: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        let get = |key: &str| fields.get(key).cloned().unwrap_or_default();
+        let depot = get("depotFile");
+        let client = get("clientFile");
+        let local = if !client.is_empty() {
+            client.clone()
+        } else {
+            self.local_path_for_depot(&depot).unwrap_or_default()
+        };
+        let mut rows = Vec::new();
+        let mut add = |label: &str, value: String| {
+            rows.push((
+                label.to_string(),
+                if value.trim().is_empty() {
+                    "not available".to_string()
+                } else {
+                    value
+                },
+            ));
+        };
+        add("Depot path", depot.clone());
+        add("Client path", client);
+        add("Local path", local.clone());
+        add("Mapped", get("isMapped"));
+        let head_rev = get("headRev");
+        add(
+            "Head revision",
+            if head_rev.is_empty() {
+                head_rev
+            } else {
+                format!("#{head_rev}")
+            },
+        );
+        let have_rev = get("haveRev");
+        add(
+            "Have revision",
+            if have_rev.is_empty() {
+                "not in workspace (no have revision)".to_string()
+            } else {
+                format!("#{have_rev}")
+            },
+        );
+        add("Head action", get("headAction"));
+        add("Head change", get("headChange"));
+        let filetype = {
+            let opened_type = get("type");
+            if opened_type.is_empty() {
+                get("headType")
+            } else {
+                opened_type
+            }
+        };
+        add("Filetype", filetype);
+        add(
+            "Opened action",
+            if get("action").is_empty() {
+                "not opened".to_string()
+            } else {
+                get("action")
+            },
+        );
+        add(
+            "Changelist",
+            if get("change").is_empty() {
+                "not opened".to_string()
+            } else {
+                get("change")
+            },
+        );
+        add("Action owner", get("actionOwner"));
+        add("Work revision", get("workRev"));
+        add(
+            "Locked",
+            match self.pending.iter().find(|file| file.depot == depot) {
+                Some(file) => {
+                    if file.locked {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    }
+                }
+                None => "not reported by fstat (not open on this client)".to_string(),
+            },
+        );
+        add(
+            "Head time",
+            format_unix_timestamp(&get("headTime")),
+        );
+        add(
+            "Head modified",
+            format_unix_timestamp(&get("headModTime")),
+        );
+        let metadata = std::fs::metadata(&local).ok();
+        add(
+            "Size (depot)",
+            "not reported by fstat (use `fcc sizes`)".to_string(),
+        );
+        add(
+            "Size (workspace)",
+            metadata
+                .as_ref()
+                .map(|metadata| format!("{} bytes", metadata.len()))
+                .unwrap_or_else(|| "not available (workspace file missing)".to_string()),
+        );
+        add(
+            "Local modified",
+            metadata
+                .as_ref()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| {
+                    modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|duration| format_unix_timestamp(&duration.as_secs().to_string()))
+                })
+                .unwrap_or_else(|| "not available".to_string()),
+        );
+        add(
+            "Digest",
+            "not reported by fstat (use `fcc verify` or the archive)".to_string(),
+        );
+        for (key, value) in fields {
+            if let Some(name) = key
+                .strip_prefix("openattr-")
+                .or_else(|| key.strip_prefix("attr-"))
+            {
+                add(&format!("Attribute {name}"), value.clone());
+            }
+        }
+        rows
     }
 
     fn start_selected_paths(&mut self, job: Job, func: &str, leading: &[&str]) {
@@ -9402,6 +10906,10 @@ impl App {
         rows: &[TableRow],
         page: usize,
     ) -> Option<usize> {
+        if ctx.input(|input| input.key_pressed(egui::Key::F2)) {
+            self.handle_action(Action::RenameMove);
+            return None;
+        }
         if rows.is_empty() {
             return None;
         }
@@ -9502,6 +11010,9 @@ impl App {
             || self.submit.is_some()
             || self.pending_editor.is_some()
             || self.pending_move.is_some()
+            || self.rename_dialog.is_some()
+            || self.filetype_dialog.is_some()
+            || self.properties_dialog.is_some()
             || self.shelve.is_some()
             || self.unshelve.is_some()
             || self.delete_shelf_confirm.is_some()
@@ -9633,6 +11144,9 @@ impl App {
                 self.start_selected_paths(Job::Sync, "user-sync", &["-f"]);
             }
             Action::SubmitDialog => self.open_submit_dialog(),
+            Action::RenameMove => self.open_rename_dialog(),
+            Action::ChangeFiletype => self.open_filetype_dialog(),
+            Action::FileProperties => self.open_properties_dialog(),
             Action::ShelveFiles => {
                 let paths = self.selection_paths(self.active_tab);
                 self.open_shelve_dialog(paths, None);
@@ -9769,6 +11283,9 @@ impl App {
         let delete_shelved_reason = self.delete_shelved_reason();
         let resolve_reason = self.resolve_reason();
         let re_resolve_reason = self.re_resolve_reason();
+        let rename_reason = self.rename_reason();
+        let filetype_reason = self.change_filetype_reason();
+        let properties_reason = self.properties_reason();
 
         let file = vec![
             submenu_w(
@@ -10137,7 +11654,18 @@ impl App {
                     ),
                 ],
             ),
-            item_disabled("Change Filetype...", ""),
+            item_sc_reason(
+                "Change Filetype...",
+                "",
+                Action::ChangeFiletype,
+                filetype_reason.clone(),
+            ),
+            item_sc_reason(
+                "File Properties...",
+                "",
+                Action::FileProperties,
+                properties_reason.clone(),
+            ),
             item_sc("Lock", "Ctrl+L", Action::Lock),
             item_sc("Unlock", "Ctrl+U", Action::Unlock),
             separator(),
@@ -10148,7 +11676,12 @@ impl App {
             item(format!("Copy Files to '{stream_name}'..."), Action::Noop),
             item_disabled("Branch Files...", ""),
             separator(),
-            item_sc("Rename/Move...", "F2", Action::Noop),
+            item_sc_reason(
+                "Rename/Move...",
+                "F2",
+                Action::RenameMove,
+                rename_reason.clone(),
+            ),
             item_disabled("Undo Changes...", ""),
             item("Clean...", Action::Noop),
             separator(),
@@ -16903,6 +18436,9 @@ impl App {
         };
         let resolve_context_reason = self.resolve_context_reason(&resolve_context_paths);
         let re_resolve_context_reason = self.re_resolve_reason();
+        let rename_context_reason = self.rename_context_reason(menu);
+        let filetype_context_reason = self.filetype_context_reason(menu);
+        let properties_context_reason = self.properties_context_reason(menu);
         let shelve_context_reason = if menu.kind == CtxKind::TreeFolder {
             self.shelve_reason()
         } else {
@@ -16969,7 +18505,12 @@ impl App {
                 item("Copy Files...", Action::Noop),
                 item_disabled("Branch File...", ""),
                 separator(),
-                item_sc("Rename/Move...", "F2", Action::Noop),
+                item_sc_reason(
+                    "Rename/Move...",
+                    "F2",
+                    Action::RenameMove,
+                    rename_context_reason.clone(),
+                ),
                 item("Undo Changes...", Action::Noop),
                 item("Clean...", Action::Noop),
                 separator(),
@@ -17002,6 +18543,26 @@ impl App {
                 item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
                 item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
                 item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
+                separator(),
+                item_sc_reason(
+                    "Rename/Move...",
+                    "F2",
+                    Action::RenameMove,
+                    rename_context_reason.clone(),
+                ),
+                item_sc_reason(
+                    "Change Filetype...",
+                    "",
+                    Action::ChangeFiletype,
+                    filetype_context_reason.clone(),
+                ),
+                item_sc_reason(
+                    "File Properties...",
+                    "",
+                    Action::FileProperties,
+                    properties_context_reason.clone(),
+                ),
+                separator(),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item_sc_reason(
                     "Resolve Files…",
@@ -17050,6 +18611,26 @@ impl App {
                 item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
                 item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
                 item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
+                separator(),
+                item_sc_reason(
+                    "Rename/Move...",
+                    "F2",
+                    Action::RenameMove,
+                    rename_context_reason.clone(),
+                ),
+                item_sc_reason(
+                    "Change Filetype...",
+                    "",
+                    Action::ChangeFiletype,
+                    filetype_context_reason.clone(),
+                ),
+                item_sc_reason(
+                    "File Properties...",
+                    "",
+                    Action::FileProperties,
+                    properties_context_reason.clone(),
+                ),
+                separator(),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item_sc_reason(
                     "Resolve Files…",
@@ -17229,6 +18810,25 @@ impl App {
                         delete_shelved_context_reason.clone(),
                     ),
                     separator(),
+                    item_sc_reason(
+                        "Rename/Move...",
+                        "F2",
+                        Action::RenameMove,
+                        rename_context_reason.clone(),
+                    ),
+                    item_sc_reason(
+                        "Change Filetype...",
+                        "",
+                        Action::ChangeFiletype,
+                        filetype_context_reason.clone(),
+                    ),
+                    item_sc_reason(
+                        "File Properties...",
+                        "",
+                        Action::FileProperties,
+                        properties_context_reason.clone(),
+                    ),
+                    separator(),
                     item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
                     item_sc_reason(
                         "Resolve Files…",
@@ -17393,6 +18993,16 @@ impl App {
 
     fn apply_context_action(&mut self, action: Action, menu: &CtxMenu) {
         match action {
+            Action::RenameMove | Action::ChangeFiletype | Action::FileProperties => {
+                if matches!(
+                    menu.kind,
+                    CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile
+                ) {
+                    let target = self.file_target_from_menu(menu);
+                    self.action_target = Some(target);
+                }
+                self.handle_action(action);
+            }
             Action::CtxOpen => {
                 if menu.tracked || !menu.workspace_path.is_empty() {
                     self.open_external(&menu.workspace_path);
@@ -18833,6 +20443,540 @@ impl App {
             self.apply_pending_move(mv.paths, target);
         } else if !cancel && open {
             self.pending_move = Some(mv);
+        }
+    }
+
+    fn rename_move_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.rename_dialog.take() else {
+            return;
+        };
+        let preview = self.rename_validation(&dialog);
+        let idle = self.busy.is_none() && !dialog.submitting;
+        let geometry = self.rename_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(RENAME_DEFAULT_POS.0, RENAME_DEFAULT_POS.1),
+                Vec2::new(RENAME_DEFAULT_SIZE.0, RENAME_DEFAULT_SIZE.1),
+            )
+        });
+        let title = if dialog.from_depot.is_empty() {
+            "Rename/Move".to_string()
+        } else {
+            format!("Rename/Move: {}", basename(&dialog.from_depot))
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let response = egui::Window::new(title)
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([520.0, 300.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label("Current path");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&dialog.from_depot).monospace().color(TEXT),
+                        )
+                        .wrap(),
+                    );
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(dialog.from_depot.clone());
+                    }
+                });
+                ui.label(
+                    RichText::new(format!("Workspace file: {}", dialog.from_local))
+                        .monospace()
+                        .color(TEXT_DIM),
+                );
+                ui.add_space(8.0);
+                egui::Grid::new("rename-fields")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("New name:");
+                        let field_width = ui.available_width();
+                        ui.add_sized(
+                            [field_width, 24.0],
+                            egui::TextEdit::singleline(&mut dialog.new_name),
+                        );
+                        ui.end_row();
+                        ui.label("New location:");
+                        let field_width = ui.available_width();
+                        ui.add_sized(
+                            [field_width, 24.0],
+                            egui::TextEdit::singleline(&mut dialog.new_location),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.label("Destination");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if preview.to_depot.is_empty() {
+                                "—"
+                            } else {
+                                preview.to_depot.as_str()
+                            })
+                            .monospace()
+                            .color(TEXT),
+                        )
+                        .wrap(),
+                    );
+                    if !preview.to_depot.is_empty() && ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(preview.to_depot.clone());
+                    }
+                });
+                if !preview.to_local.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Workspace file: {}", preview.to_local))
+                            .monospace()
+                            .color(TEXT_DIM),
+                    );
+                }
+                if preview.destination_exists {
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut dialog.confirm_overwrite,
+                        "Overwrite the existing destination",
+                    );
+                }
+                if !dialog.from_depot.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "The old workspace file is kept until the move is submitted; the client core reads it during submit.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                    let is_open = self
+                        .pending
+                        .iter()
+                        .any(|file| file.depot == dialog.from_depot);
+                    if !is_open && !dialog.checked_out {
+                        ui.label(
+                            RichText::new(
+                                "The source is not open; Apply checks it out into the default changelist first.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    }
+                }
+                if dialog.submitting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Moving…").color(TEXT_DIM));
+                    });
+                }
+                if let Some(error) = preview.error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).color(Color32::from_rgb(0xE0, 0xB0, 0x40)));
+                }
+                if let Some(error) = dialog.error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("rename-error")
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(RED));
+                        });
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can_apply = idle && preview.error.is_none();
+                        if ui
+                            .add_enabled(can_apply, egui::Button::new("Rename/Move"))
+                            .on_disabled_hover_text(
+                                "Fix the validation message, wait for the running command, or enable overwrite.",
+                            )
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui
+                            .add_enabled(!dialog.submitting, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if apply {
+            self.apply_rename(dialog);
+            return;
+        }
+        if cancel {
+            self.rename_dialog = None;
+            return;
+        }
+        if !open {
+            if dialog.submitting {
+                self.rename_dialog = Some(dialog);
+            } else {
+                self.rename_dialog = None;
+            }
+            return;
+        }
+        self.rename_dialog = Some(dialog);
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .rename_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.rename_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
+    fn change_filetype_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.filetype_dialog.take() else {
+            return;
+        };
+        let (new_type, validation_error) = self.filetype_validation(&dialog);
+        let idle = self.busy.is_none() && !dialog.submitting;
+        let geometry = self.filetype_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(FILETYPE_DEFAULT_POS.0, FILETYPE_DEFAULT_POS.1),
+                Vec2::new(FILETYPE_DEFAULT_SIZE.0, FILETYPE_DEFAULT_SIZE.1),
+            )
+        });
+        let title = if dialog.label.is_empty() {
+            "Change Filetype".to_string()
+        } else {
+            format!("Change Filetype: {}", dialog.label)
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let response = egui::Window::new(title)
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([440.0, 300.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label("Depot path");
+                ui.add(
+                    egui::Label::new(RichText::new(&dialog.depot).monospace().color(TEXT))
+                        .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Current filetype:");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&dialog.current_type).monospace().color(TEXT),
+                        ),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Base type:");
+                    egui::ComboBox::from_id_salt("filetype-base")
+                        .selected_text(dialog.base.as_str())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for base in ["text", "binary", "utf16", "unicode"] {
+                                ui.selectable_value(
+                                    &mut dialog.base,
+                                    base.to_string(),
+                                    base,
+                                );
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("Modifiers").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (modifier, label) in FILETYPE_MODIFIERS {
+                        let mut checked = dialog.modifiers.contains(modifier);
+                        if ui.checkbox(&mut checked, label).changed() {
+                            if checked {
+                                dialog.modifiers.insert(modifier.to_string());
+                            } else {
+                                dialog.modifiers.remove(modifier);
+                            }
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("New filetype:");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(new_type.as_str()).monospace().color(ACCENT),
+                        ),
+                    );
+                });
+                ui.label(
+                    RichText::new(
+                        "The new type is applied to the open file; it is stored by the depot when the pending change is submitted.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                if dialog.submitting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Applying…").color(TEXT_DIM));
+                    });
+                }
+                if let Some(error) = validation_error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).color(Color32::from_rgb(0xE0, 0xB0, 0x40)));
+                }
+                if let Some(error) = dialog.error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("filetype-error")
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(RED));
+                        });
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can_apply = idle && validation_error.is_none();
+                        if ui
+                            .add_enabled(can_apply, egui::Button::new("Apply"))
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui
+                            .add_enabled(!dialog.submitting, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if apply {
+            self.apply_filetype(dialog);
+            return;
+        }
+        if cancel {
+            self.filetype_dialog = None;
+            return;
+        }
+        if !open {
+            if dialog.submitting {
+                self.filetype_dialog = Some(dialog);
+            } else {
+                self.filetype_dialog = None;
+            }
+            return;
+        }
+        self.filetype_dialog = Some(dialog);
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .filetype_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.filetype_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
+    fn file_properties_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.properties_dialog.take() else {
+            return;
+        };
+        let idle = self.busy.is_none();
+        let refreshable = !dialog.depot.is_empty()
+            && dialog.depot.starts_with("//depot/")
+            && self.files.iter().any(|file| file.depot == dialog.depot);
+        let geometry = self.properties_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(PROPERTIES_DEFAULT_POS.0, PROPERTIES_DEFAULT_POS.1),
+                Vec2::new(PROPERTIES_DEFAULT_SIZE.0, PROPERTIES_DEFAULT_SIZE.1),
+            )
+        });
+        let title = if dialog.label.is_empty() {
+            "File Properties".to_string()
+        } else {
+            format!("File Properties: {}", dialog.label)
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut refresh = false;
+        let mut copy_all: Option<String> = None;
+        let response = egui::Window::new(title)
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([480.0, 320.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                if dialog.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Reading fstat…").color(TEXT_DIM));
+                    });
+                }
+                if let Some(note) = dialog.note.as_ref() {
+                    ui.label(RichText::new(note).color(TEXT_DIM));
+                    ui.add_space(4.0);
+                }
+                if let Some(error) = dialog.error.as_ref() {
+                    ui.label(RichText::new(error).color(RED));
+                    ui.add_space(4.0);
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("file-properties-rows")
+                    .auto_shrink([false, false])
+                    .max_height((ui.available_height() - 40.0).max(80.0))
+                    .show(ui, |ui| {
+                        egui::Grid::new("file-properties")
+                            .num_columns(3)
+                            .spacing([10.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (label, value) in &dialog.rows {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(label.as_str())
+                                                .strong()
+                                                .color(TEXT_SOFT),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(value.as_str())
+                                                .monospace()
+                                                .color(TEXT),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(value.clone());
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        if dialog.rows.is_empty() && !dialog.loading {
+                            ui.label(RichText::new("No properties are available.").color(TEXT_DIM));
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let can_refresh = idle && refreshable;
+                    if ui
+                        .add_enabled(can_refresh, egui::Button::new("Refresh"))
+                        .on_disabled_hover_text(
+                            "Only depot files have fstat properties to refresh.",
+                        )
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                    if ui.button("Copy All").clicked() {
+                        copy_all = Some(
+                            dialog
+                                .rows
+                                .iter()
+                                .map(|(label, value)| format!("{label}: {value}"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(text) = copy_all {
+            ctx.copy_text(text);
+        }
+        if refresh {
+            self.properties_dialog = Some(dialog);
+            self.refresh_properties();
+            return;
+        }
+        if close || !open {
+            self.properties_dialog = None;
+            return;
+        }
+        self.properties_dialog = Some(dialog);
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .properties_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.properties_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
+    /// Re-run fstat for the currently displayed properties dialog.
+    fn refresh_properties(&mut self) {
+        let Some(depot) = self
+            .properties_dialog
+            .as_ref()
+            .map(|dialog| dialog.depot.clone())
+            .filter(|depot| !depot.is_empty())
+        else {
+            return;
+        };
+        if self.busy.is_some() {
+            return;
+        }
+        self.fstat_buf.clear();
+        self.fstat_records.clear();
+        self.file_op_errors.clear();
+        if let Some(dialog) = self.properties_dialog.as_mut() {
+            dialog.loading = true;
+            dialog.error = None;
+        }
+        self.start(Job::FstatProps, "user-fstat", vec![depot]);
+        if self.busy.is_none() {
+            let error = self.take_file_op_errors(
+                "The fstat command could not be started; see the Log.",
+            );
+            if let Some(dialog) = self.properties_dialog.as_mut() {
+                dialog.loading = false;
+                dialog.error = Some(error);
+            }
         }
     }
 
@@ -20992,6 +23136,18 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
 
+        // F2 is global for the tree and non-table focus; the focused data
+        // table handles it in `handle_table_keyboard` so the key is not
+        // consumed twice.
+        if !self.modal_open()
+            && !ctx.wants_keyboard_input()
+            && !ctx.memory(|memory| {
+                memory.has_focus(Id::new(("fc-table-body", self.active_tab.index())))
+            })
+            && ctx.input(|input| input.key_pressed(egui::Key::F2))
+        {
+            self.handle_action(Action::RenameMove);
+        }
         self.menu_bar(ctx);
         if self.show_toolbar {
             self.toolbar(ctx);
@@ -21013,6 +23169,9 @@ impl eframe::App for App {
         self.submit_dialog(ctx);
         self.pending_edit_dialog(ctx);
         self.pending_move_dialog(ctx);
+        self.rename_move_dialog(ctx);
+        self.change_filetype_dialog(ctx);
+        self.file_properties_dialog(ctx);
         self.shelve_dialog(ctx);
         self.unshelve_dialog(ctx);
         self.delete_shelf_confirm_dialog(ctx);

@@ -230,6 +230,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-7 implemented: structured workspace editor (fields + mapping table, include/exclude, validation, stream warning, raw escape hatch), shared New Workspace path, workspace-row editing, per-command client override, persisted dialog state. Mapping test is local; server-side exclusion handling remains a core limitation. Build clean; live check pending.
 
+- 2026-11-26: P0-8 implemented: Rename/Move (F2/context, validation, move + pre-edit), Change Filetype (reopen -t), read-only File Properties (fstat + local fallback), shared routing/reasons, persisted geometry. Core move/reopen/fstat limitations documented. Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
