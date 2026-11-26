@@ -232,6 +232,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-8 implemented: Rename/Move (F2/context, validation, move + pre-edit), Change Filetype (reopen -t), read-only File Properties (fstat + local fallback), shared routing/reasons, persisted geometry. Core move/reopen/fstat limitations documented. Build clean; live check pending.
 
+- 2026-11-26: P0-11 implemented: named filters per view (save/apply/rename/delete/duplicate), last-used marker, Manage Filters dialog across views, real Search/filter-bar routing, built-ins, byte-escaped key encoding, malformed fallback, changelist-level Pending filtering with shelf children. Model gaps labelled. Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
@@ -246,6 +248,10 @@ The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-c
 8. Submit is a validation state machine (sync/resolve/lock/moved/deleted, Swarm blockers, save-only path, recoverable failure). P0-2 must model the states, not one form.
 9. Resolve is a two-page wizard (auto strategies + interactive embedded diff), not a single dialog.
 10. Saved filters are keyed by object type × kind, with a separate P4 Search store and per-field remembered values.
+
+### Decision log
+
+- 2026-11-26: P0-13 (command registry) is **deferred until the Phase 0 module split**. A registry rewrite across the still-single 12k-line `main.rs` would collide with every remaining feature stream; the P0-0 routing fixes already removed the destructive silent paths. Revisit immediately after modularisation.
 
 ## 6. Rows added by this board (source-derived gaps)
 

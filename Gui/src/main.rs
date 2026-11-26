@@ -561,6 +561,10 @@ enum Action {
     StreamViewTree,
     ClearFilter,
     RefreshFilter,
+    SaveFilterDialog,
+    ManageFilters,
+    ApplySavedFilter(MainTab, usize),
+    ApplyBuiltinFilter(MainTab, usize),
     ClearLog,
     CopyLog,
     LogFilterDialog,
@@ -1752,6 +1756,10 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.view.historyfile.sort=...           History per-file sort
 //   ui.view.<tab>.details=1                details pane expanded
 //   ui.view.<tab>.filter=1;0;1;1;0:0:foo   expanded;flags;ws;ctx;rows
+//   ui.filters.version=1                   saved-filter schema version
+//   ui.filters.<tab>.<name>=<filter>       named filter (%-escaped key, same
+//                                          value encoding as `.filter`)
+//   ui.filters.<tab>.last=<name>           last applied named filter
 //   ui.diff.x=220 / ui.diff.y=120 / ui.diff.w=1120 / ui.diff.h=720
 //   ui.diff.split=0.500 / ui.diff.combined=1 / ui.diff.whitespace=show_all
 //   ui.diff.chunks=1                     integrated diff window geometry/mode
@@ -4247,6 +4255,221 @@ fn decode_filter_state(text: &str) -> Option<FilterState> {
 }
 
 // ---------------------------------------------------------------------------
+// Saved (named) filters
+//
+// Named filters are stored per view under their stable tab key, e.g.
+//
+//   ui.filters.pending.my%20workspace=<filter state>
+//   ui.filters.pending.last=my workspace
+//
+// The filter state is exactly the value used by `ui.view.<tab>.filter`, so a
+// saved filter captures rows, operators, flags (including match-case) and the
+// diff whitespace/context values. Names are %-escaped in the key because the
+// settings file is a flat `key=value` map and a name may contain `=` or
+// newlines. The `last` marker records the most recently applied named filter
+// for each view. A missing version is treated as the current schema; a
+// different version ignores the namespace instead of guessing.
+// ---------------------------------------------------------------------------
+
+const FILTER_STORE_VERSION: &str = "1";
+const MAX_SAVED_FILTERS_PER_VIEW: usize = 50;
+const MAX_FILTER_NAME_CHARS: usize = 80;
+
+#[derive(Clone)]
+struct SavedFilter {
+    name: String,
+    state: FilterState,
+}
+
+fn valid_filter_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.trim() == name
+        && name.chars().count() <= MAX_FILTER_NAME_CHARS
+        && !name.chars().any(char::is_control)
+}
+
+fn encode_filter_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", *byte));
+        }
+    }
+    // `last` is the reserved marker suffix; escape it so a user can still
+    // name a filter "last" without it being mistaken for the marker.
+    if out == "last" {
+        return "%6Cast".to_string();
+    }
+    out
+}
+
+fn decode_filter_name(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = (*bytes.get(index + 1)? as char).to_digit(16)?;
+            let low = (*bytes.get(index + 2)? as char).to_digit(16)?;
+            out.push((high * 16 + low) as u8);
+            index += 3;
+        } else if bytes[index].is_ascii_alphanumeric()
+            || matches!(bytes[index], b'-' | b'_' | b'.')
+        {
+            out.push(bytes[index]);
+            index += 1;
+        } else {
+            return None;
+        }
+    }
+    let name = String::from_utf8(out).ok()?;
+    valid_filter_name(&name).then_some(name)
+}
+
+/// Clamp a saved/restored filter against the current per-view vocabulary so a
+/// file written by an older or newer build cannot index out of bounds.
+fn clamp_filter_state(tab: MainTab, state: &mut FilterState) {
+    let field_count = fields_for(tab).len().max(1);
+    let op_count = operators_for(tab).len().max(1);
+    for row in &mut state.rows {
+        row.field = row.field.min(field_count - 1);
+        row.op = row.op.min(op_count - 1);
+    }
+    if state.rows.is_empty() && saved_filters_supported(tab) {
+        state.rows.push(FilterRow {
+            field: 0,
+            op: 0,
+            value: String::new(),
+        });
+    }
+}
+
+fn saved_filter_description(tab: MainTab, state: &FilterState) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for row in &state.rows {
+        let op = operators_for(tab).get(row.op).copied().unwrap_or("is");
+        let value = row.value.trim();
+        if value.is_empty() && !matches!(op, "is empty" | "is not empty") {
+            continue;
+        }
+        let field = fields_for(tab).get(row.field).copied().unwrap_or("?");
+        let suffix = if filter_field_supported(tab, row.field) {
+            ""
+        } else {
+            " (ignored: no data)"
+        };
+        if value.is_empty() {
+            parts.push(format!("{field} {op}{suffix}"));
+        } else {
+            parts.push(format!("{field} {op} \"{value}\"{suffix}"));
+        }
+    }
+    if state.show_shelved {
+        parts.push("shelved files only".to_string());
+    }
+    if state.show_stream_check {
+        parts.push(if state.stream_contains {
+            "has a stream (not applied: no stream field)".to_string()
+        } else {
+            "does not have a stream (not applied: no stream field)".to_string()
+        });
+    }
+    if state.workspace_only {
+        parts.push("available on this computer".to_string());
+    }
+    if state.show_deleted {
+        parts.push("show deleted (not applied: no deleted flag)".to_string());
+    }
+    let count = parts.len();
+    if count == 0 {
+        "No conditions (matches everything)".to_string()
+    } else {
+        format!(
+            "{count} condition{}: {}",
+            if count == 1 { "" } else { "s" },
+            parts.join(" and ")
+        )
+    }
+}
+
+fn load_saved_filters(
+    settings: &std::collections::HashMap<String, String>,
+) -> ([Vec<SavedFilter>; 10], [Option<String>; 10]) {
+    let mut saved: [Vec<SavedFilter>; 10] = std::array::from_fn(|_| Vec::new());
+    let mut last: [Option<String>; 10] = std::array::from_fn(|_| None);
+    let version_ok = settings
+        .get("ui.filters.version")
+        .map_or(true, |value| value.trim() == FILTER_STORE_VERSION);
+    if !version_ok {
+        return (saved, last);
+    }
+    for tab in MainTab::ALL_TABS {
+        let prefix = format!("ui.filters.{}.", tab.persist_key());
+        let index = tab.index();
+        for (key, raw) in settings {
+            let Some(suffix) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if suffix == "last" {
+                continue;
+            }
+            let Some(name) = decode_filter_name(suffix) else {
+                continue;
+            };
+            if saved[index]
+                .iter()
+                .any(|entry| entry.name == name)
+                || saved[index].len() >= MAX_SAVED_FILTERS_PER_VIEW
+            {
+                continue;
+            }
+            let Some(mut state) = decode_filter_state(raw) else {
+                continue;
+            };
+            clamp_filter_state(tab, &mut state);
+            saved[index].push(SavedFilter { name, state });
+        }
+        saved[index].sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        if let Some(raw) = settings.get(&format!("{prefix}last")) {
+            let name = raw.trim();
+            if valid_filter_name(name) && saved[index].iter().any(|entry| entry.name == name) {
+                last[index] = Some(name.to_string());
+            }
+        }
+    }
+    (saved, last)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterDialogPage {
+    Save,
+    Manage,
+}
+
+/// Non-modal state for the Save Filter / Manage Filters dialog. Held outside
+/// the window tree so an open dialog also blocks table shortcuts.
+#[derive(Clone)]
+struct FilterDialog {
+    page: FilterDialogPage,
+    /// View the dialog was opened from. Built-ins and "save current" use it.
+    tab: MainTab,
+    name: String,
+    all_views: bool,
+    /// `(view, name)` selected for rename.
+    selected: Option<(MainTab, String)>,
+    rename: String,
+    delete_confirm: Option<(MainTab, String)>,
+    message: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
 
@@ -4298,6 +4521,12 @@ struct App {
     stream_graph_checked: bool,
 
     filters: [FilterState; 10],
+    saved_filters: [Vec<SavedFilter>; 10],
+    last_filter: [Option<String>; 10],
+    filter_dialog: Option<FilterDialog>,
+    /// False when the settings file carries a saved-filter schema this build
+    /// does not understand; the namespace is then left untouched on save.
+    filter_store_compatible: bool,
     expanded: BTreeSet<String>,
     column_state: [Vec<ColumnState>; 10],
     history_file_state: Vec<ColumnState>,
@@ -4614,6 +4843,10 @@ impl App {
             jobs_paths: String::new(),
             stream_graph_checked: true,
             filters,
+            saved_filters: std::array::from_fn(|_| Vec::new()),
+            last_filter: std::array::from_fn(|_| None),
+            filter_dialog: None,
+            filter_store_compatible: true,
             expanded,
             column_state,
             history_file_state,
@@ -4812,6 +5045,24 @@ impl App {
     /// `load_settings`). Every lookup is optional and every parse is fallible;
     /// a corrupt value simply leaves the in-memory default in place.
     fn restore_ui_state(&mut self, settings: &std::collections::HashMap<String, String>) {
+        // Saved filters have their own schema version independent of the UI
+        // snapshot, so load them before the `ui.version` gate below.
+        let (saved_filters, last_filter) = load_saved_filters(settings);
+        self.saved_filters = saved_filters;
+        self.last_filter = last_filter;
+        if let Some(version) = settings.get("ui.filters.version") {
+            if version.trim() != FILTER_STORE_VERSION {
+                self.filter_store_compatible = false;
+                self.push(
+                    format!(
+                        "fcc: saved filters use schema {}; this build understands {} (ignored)",
+                        version.trim(),
+                        FILTER_STORE_VERSION
+                    ),
+                    true,
+                );
+            }
+        }
         if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
             return;
         }
@@ -5450,6 +5701,41 @@ impl App {
                 format!("{prefix}.filter"),
                 encode_filter_state(&self.filters[tab.index()]),
             );
+        }
+        // Saved filters own the `ui.filters.<tab>.` namespace. Remove the
+        // whole namespace first so deleting/renaming a filter also removes the
+        // old key instead of leaving a resurrectable entry behind. If the file
+        // was written by a newer schema, leave it untouched.
+        if self.filter_store_compatible {
+            values.insert(
+                "ui.filters.version".to_string(),
+                FILTER_STORE_VERSION.to_string(),
+            );
+            for tab in MainTab::ALL_TABS {
+                let prefix = format!("ui.filters.{}.", tab.persist_key());
+                let stale: Vec<String> = values
+                    .keys()
+                    .filter(|key| key.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for key in stale {
+                    values.remove(&key);
+                }
+                for saved in &self.saved_filters[tab.index()] {
+                    values.insert(
+                        format!("{prefix}{}", encode_filter_name(&saved.name)),
+                        encode_filter_state(&saved.state),
+                    );
+                }
+                if let Some(name) = &self.last_filter[tab.index()] {
+                    if self.saved_filters[tab.index()]
+                        .iter()
+                        .any(|entry| &entry.name == name)
+                    {
+                        values.insert(format!("{prefix}last"), name.clone());
+                    }
+                }
+            }
         }
         let history_file_columns = history_file_columns();
         values.insert(
@@ -11025,6 +11311,7 @@ impl App {
             || self.workspace_editor.is_some()
             || self.about_open
             || self.log_filter_open
+            || self.filter_dialog.is_some()
             || self.new_workspace_open
             || self.unloaded_open
             || self.errors.open
@@ -11108,13 +11395,23 @@ impl App {
             Action::StreamViewList => self.stream_view_tree = false,
             Action::StreamViewTree => self.stream_view_tree = true,
             Action::ClearFilter => {
-                let index = self.active_tab.index();
-                for row in &mut self.filters[index].rows {
-                    row.value.clear();
+                let tab = self.active_tab;
+                let index = tab.index();
+                let expanded = self.filters[index].expanded;
+                self.filters[index] = FilterState::new(tab);
+                self.filters[index].expanded = expanded;
+                self.last_filter[index] = None;
+                if tab == MainTab::Jobs {
+                    self.jobs_keyword.clear();
+                    self.jobs_paths.clear();
                 }
                 self.mark_ui_dirty();
             }
             Action::RefreshFilter => self.refresh_active(),
+            Action::SaveFilterDialog => self.open_filter_dialog(FilterDialogPage::Save),
+            Action::ManageFilters => self.open_filter_dialog(FilterDialogPage::Manage),
+            Action::ApplySavedFilter(tab, index) => self.apply_saved_filter_at(tab, index),
+            Action::ApplyBuiltinFilter(tab, index) => self.apply_builtin_filter(tab, index),
             Action::ClearLog => self.log.clear(),
             Action::CopyLog => {
                 let text = self
@@ -11423,20 +11720,59 @@ impl App {
                     item_check("Workspace Root", true, Action::Noop),
                 ],
             ),
-            item_disabled("Save Filter...", ""),
-            item("Manage Filters...", Action::Noop),
-            item_disabled("Clear Filter", ""),
-            item_disabled("Refresh Filter", ""),
+            item_sc_reason(
+                "Save Filter...",
+                "",
+                Action::SaveFilterDialog,
+                (!saved_filters_supported(self.active_tab))
+                    .then(|| "This view has no saved-filter model or filter bar".to_string()),
+            ),
+            item("Manage Filters...", Action::ManageFilters),
+            item_sc_reason(
+                "Clear Filter",
+                "",
+                Action::ClearFilter,
+                (!filter_bar_supported(self.active_tab))
+                    .then(|| "This view has no filter bar".to_string()),
+            ),
+            item_sc_reason(
+                "Refresh Filter",
+                "",
+                Action::RefreshFilter,
+                (!filter_bar_supported(self.active_tab))
+                    .then(|| "This view has no filter bar".to_string()),
+            ),
             separator(),
             submenu("File Searches", Vec::new()),
-            submenu("Pending Changelist Filters", Vec::new()),
-            submenu("Submitted Changelist Filters", Vec::new()),
-            submenu("Branch Mapping Filters", Vec::new()),
-            submenu("Label Filters", Vec::new()),
-            submenu("Workspace Filters", Vec::new()),
-            submenu("Job Filters", Vec::new()),
-            submenu("Stream Filters", Vec::new()),
-            submenu("Stream Graph Filters", Vec::new()),
+            submenu(
+                "Pending Changelist Filters",
+                self.filter_menu_children(MainTab::Pending),
+            ),
+            submenu(
+                "Submitted Changelist Filters",
+                self.filter_menu_children(MainTab::Submitted),
+            ),
+            submenu(
+                "Branch Mapping Filters",
+                self.filter_menu_children(MainTab::Branches),
+            ),
+            submenu(
+                "Label Filters",
+                self.filter_menu_children(MainTab::Labels),
+            ),
+            submenu(
+                "Workspace Filters",
+                self.filter_menu_children(MainTab::Workspaces),
+            ),
+            submenu("Job Filters", self.filter_menu_children(MainTab::Jobs)),
+            submenu(
+                "Stream Filters",
+                self.filter_menu_children(MainTab::Streams),
+            ),
+            submenu(
+                "Stream Graph Filters",
+                self.filter_menu_children(MainTab::StreamGraph),
+            ),
         ];
         let sort_by = if self.active_tab == MainTab::StreamGraph {
             vec![
@@ -13425,6 +13761,9 @@ impl App {
             FontId::proportional(13.0),
             TEXT_DIM,
         );
+        let saved_supported = saved_filters_supported(tab);
+        let saved_available = saved_supported
+            && (!self.saved_filters[index].is_empty() || !self.builtin_filters(tab).is_empty());
         let buttons = [
             ("filter_clear", "Clear filter"),
             ("filter_apply", "Apply saved filter"),
@@ -13440,7 +13779,16 @@ impl App {
                 ),
                 Vec2::new(24.0, 23.0),
             );
-            let enabled = slot != 2;
+            let enabled = match slot {
+                0 | 3 => true,
+                1 => saved_available,
+                _ => false,
+            };
+            let tip = match slot {
+                1 if !saved_supported => "Saved filters are not available for this view",
+                1 if !saved_available => "No saved filters for this view",
+                _ => *tooltip,
+            };
             let response = ui.interact(
                 button,
                 Id::new(("filter-button", index, slot)),
@@ -13457,11 +13805,11 @@ impl App {
             icon_image(icon, 18.0)
                 .tint(tint)
                 .paint_at(ui, Rect::from_center_size(button.center(), Vec2::splat(18.0)));
-            response.clone().on_hover_text(*tooltip);
+            response.clone().on_hover_text(tip);
             if response.clicked() && enabled {
                 filter_action = Some(match slot {
                     0 => Action::ClearFilter,
-                    1 => Action::Noop,
+                    1 => Action::ManageFilters,
                     3 => Action::RefreshFilter,
                     _ => Action::Noop,
                 });
@@ -13842,81 +14190,392 @@ impl App {
         ));
     }
 
+    fn filter_menu_children(&self, tab: MainTab) -> Vec<MenuNode> {
+        let mut children = Vec::new();
+        let last = self.last_filter[tab.index()].as_deref();
+        for (index, saved) in self.saved_filters[tab.index()].iter().enumerate() {
+            let label = if last == Some(saved.name.as_str()) {
+                format!("✓ {}", saved.name)
+            } else {
+                saved.name.clone()
+            };
+            children.push(item(label, Action::ApplySavedFilter(tab, index)));
+        }
+        if !children.is_empty() {
+            children.push(separator());
+        }
+        for (index, (label, _)) in self.builtin_filters(tab).iter().enumerate() {
+            children.push(item(
+                format!("{label} (built-in)"),
+                Action::ApplyBuiltinFilter(tab, index),
+            ));
+        }
+        if children.is_empty() {
+            children.push(item_disabled("No saved filters for this view", ""));
+        }
+        children
+    }
+
+    fn open_filter_dialog(&mut self, page: FilterDialogPage) {
+        let tab = self.active_tab;
+        self.filter_dialog = Some(FilterDialog {
+            page,
+            tab,
+            name: String::new(),
+            all_views: !saved_filters_supported(tab),
+            selected: None,
+            rename: String::new(),
+            delete_confirm: None,
+            message: if self.filter_store_compatible {
+                None
+            } else {
+                Some(
+                    "Saved filters from a newer schema were ignored and will not be overwritten."
+                        .to_string(),
+                )
+            },
+        });
+    }
+
+    /// Built-in filters only use fields the current view model can evaluate,
+    /// and keep the symbolic "Current User"/"Current workspace" values so they
+    /// stay correct after the connection's user/client changes.
+    fn builtin_filters(&self, tab: MainTab) -> Vec<(&'static str, FilterState)> {
+        let make = |values: &[(usize, &str)]| -> FilterState {
+            let mut state = FilterState::new(tab);
+            if values.is_empty() {
+                state.rows = vec![FilterRow {
+                    field: 0,
+                    op: 0,
+                    value: String::new(),
+                }];
+            } else {
+                state.rows = values
+                    .iter()
+                    .map(|(field, value)| FilterRow {
+                        field: *field,
+                        op: 0,
+                        value: (*value).to_string(),
+                    })
+                    .collect();
+            }
+            state
+        };
+        let mut list: Vec<(&'static str, FilterState)> = Vec::new();
+        match tab {
+            MainTab::Pending => {
+                list.push(("My pending changes", make(&[(0, "Current User")])));
+                list.push(("My workspace", make(&[(1, "Current workspace")])));
+                list.push((
+                    "My workspace with shelved files",
+                    {
+                        let mut state = make(&[(1, "Current workspace")]);
+                        state.show_shelved = true;
+                        state
+                    },
+                ));
+                list.push((
+                    "Shelved files",
+                    {
+                        let mut state = make(&[]);
+                        state.show_shelved = true;
+                        state
+                    },
+                ));
+            }
+            MainTab::Submitted => {
+                list.push(("My submissions", make(&[(0, "Current User")])));
+                list.push(("My workspace", make(&[(1, "Current workspace")])));
+            }
+            MainTab::Workspaces => {
+                list.push(("My workspaces", make(&[(0, "Current User")])));
+                list.push((
+                    "Available on this computer",
+                    {
+                        let mut state = make(&[]);
+                        state.workspace_only = true;
+                        state
+                    },
+                ));
+            }
+            MainTab::Branches | MainTab::Labels => {
+                list.push(("Owned by me", make(&[(0, "Current User")])));
+            }
+            _ => {}
+        }
+        list
+    }
+
+    fn apply_filter_state(&mut self, tab: MainTab, mut state: FilterState, last: Option<String>) {
+        clamp_filter_state(tab, &mut state);
+        let index = tab.index();
+        self.filters[index] = state;
+        self.last_filter[index] = last;
+        if self.active_tab != tab {
+            self.select_tab(tab);
+        }
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+    }
+
+    fn apply_saved_filter_at(&mut self, tab: MainTab, index: usize) {
+        let Some(saved) = self.saved_filters[tab.index()].get(index).cloned() else {
+            return;
+        };
+        self.apply_filter_state(tab, saved.state, Some(saved.name));
+    }
+
+    fn apply_saved_filter(&mut self, tab: MainTab, name: &str) {
+        if let Some(index) = self.saved_filters[tab.index()]
+            .iter()
+            .position(|entry| entry.name == name)
+        {
+            self.apply_saved_filter_at(tab, index);
+        }
+    }
+
+    fn apply_builtin_filter(&mut self, tab: MainTab, index: usize) {
+        let Some((_, state)) = self.builtin_filters(tab).into_iter().nth(index) else {
+            return;
+        };
+        self.apply_filter_state(tab, state, None);
+    }
+
+    fn save_current_filter(&mut self, tab: MainTab, name: &str) -> Result<(), String> {
+        if !self.filter_store_compatible {
+            return Err(
+                "Saved filters are read-only: the settings file uses a newer schema.".to_string(),
+            );
+        }
+        let name = name.trim();
+        if !valid_filter_name(name) {
+            return Err(
+                "Enter a name of 1-80 characters with no leading/trailing spaces.".to_string(),
+            );
+        }
+        let mut state = self.filters[tab.index()].clone();
+        clamp_filter_state(tab, &mut state);
+        let index = tab.index();
+        if let Some(existing) = self.saved_filters[index]
+            .iter_mut()
+            .find(|entry| entry.name == name)
+        {
+            existing.state = state;
+        } else {
+            if self.saved_filters[index].len() >= MAX_SAVED_FILTERS_PER_VIEW {
+                return Err(format!(
+                    "This view already has {MAX_SAVED_FILTERS_PER_VIEW} saved filters; delete one first."
+                ));
+            }
+            self.saved_filters[index].push(SavedFilter {
+                name: name.to_string(),
+                state,
+            });
+            self.saved_filters[index].sort_by(|left, right| {
+                left.name
+                    .to_lowercase()
+                    .cmp(&right.name.to_lowercase())
+                    .then_with(|| left.name.cmp(&right.name))
+            });
+        }
+        self.last_filter[index] = Some(name.to_string());
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+        Ok(())
+    }
+
+    fn rename_saved_filter(
+        &mut self,
+        tab: MainTab,
+        old: &str,
+        new: &str,
+    ) -> Result<(), String> {
+        if !self.filter_store_compatible {
+            return Err(
+                "Saved filters are read-only: the settings file uses a newer schema.".to_string(),
+            );
+        }
+        let new = new.trim();
+        if !valid_filter_name(new) {
+            return Err(
+                "Enter a name of 1-80 characters with no leading/trailing spaces.".to_string(),
+            );
+        }
+        if new == old {
+            return Ok(());
+        }
+        let index = tab.index();
+        if self.saved_filters[index]
+            .iter()
+            .any(|entry| entry.name == new)
+        {
+            return Err(format!(
+                "A filter named \"{new}\" already exists for this view."
+            ));
+        }
+        {
+            let Some(entry) = self.saved_filters[index]
+                .iter_mut()
+                .find(|entry| entry.name == old)
+            else {
+                return Err(format!("The filter \"{old}\" no longer exists."));
+            };
+            entry.name = new.to_string();
+        }
+        if self.last_filter[index].as_deref() == Some(old) {
+            self.last_filter[index] = Some(new.to_string());
+        }
+        self.saved_filters[index].sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+        Ok(())
+    }
+
+    fn duplicate_saved_filter(&mut self, tab: MainTab, name: &str) -> Result<String, String> {
+        if !self.filter_store_compatible {
+            return Err(
+                "Saved filters are read-only: the settings file uses a newer schema.".to_string(),
+            );
+        }
+        let index = tab.index();
+        let Some(original) = self.saved_filters[index]
+            .iter()
+            .find(|entry| entry.name == name)
+            .cloned()
+        else {
+            return Err(format!("The filter \"{name}\" no longer exists."));
+        };
+        if self.saved_filters[index].len() >= MAX_SAVED_FILTERS_PER_VIEW {
+            return Err(format!(
+                "This view already has {MAX_SAVED_FILTERS_PER_VIEW} saved filters; delete one first."
+            ));
+        }
+        let base: String = name.chars().take(60).collect();
+        let mut candidate = format!("{base} copy");
+        let mut counter = 2;
+        while self.saved_filters[index]
+            .iter()
+            .any(|entry| entry.name == candidate)
+        {
+            candidate = format!("{base} copy {counter}");
+            counter += 1;
+        }
+        self.saved_filters[index].push(SavedFilter {
+            name: candidate.clone(),
+            state: original.state,
+        });
+        self.saved_filters[index].sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+        Ok(candidate)
+    }
+
+    fn delete_saved_filter(&mut self, tab: MainTab, name: &str) {
+        let index = tab.index();
+        self.saved_filters[index].retain(|entry| entry.name != name);
+        if self.last_filter[index].as_deref() == Some(name) {
+            self.last_filter[index] = None;
+        }
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+    }
+
     fn filter_summary(&self, tab: MainTab) -> Vec<(String, Color32)> {
         if tab == MainTab::Jobs {
             return vec![("none applied".to_string(), TEXT_MUTED)];
         }
         let filter = &self.filters[tab.index()];
         let mut parts: Vec<(String, Color32)> = Vec::new();
-        for (index, row) in filter.rows.iter().enumerate() {
-            if index > 0 {
+        let mut shown = 0;
+        for row in &filter.rows {
+            let op = operators_for(tab).get(row.op).copied().unwrap_or("");
+            let value = row.value.trim();
+            if value.is_empty() && !matches!(op, "is empty" | "is not empty") {
+                continue;
+            }
+            if shown > 0 {
                 parts.push((" and ".to_string(), TEXT_MUTED));
             }
             let field = fields_for(tab).get(row.field).copied().unwrap_or("");
-            let op = operators_for(tab).get(row.op).copied().unwrap_or("");
-            parts.push((format!("{field} {op} "), TEXT_MUTED));
-            let value = if !row.value.is_empty() {
-                row.value.clone()
-            } else if tab == MainTab::Pending {
-                match row.field {
-                    0 => self.demo_user().to_string(),
-                    1 => self.demo_workspace().to_string(),
-                    _ => String::new(),
-                }
-            } else if matches!(tab, MainTab::Branches | MainTab::Labels) {
-                self.demo_user().to_string()
+            let suffix = if filter_field_supported(tab, row.field) {
+                ""
             } else {
-                String::new()
+                " (ignored: no data)"
             };
-            parts.push((format!("\"{value}\""), TEXT));
+            if value.is_empty() {
+                parts.push((format!("{field} {op}{suffix}"), TEXT_MUTED));
+            } else {
+                parts.push((
+                    format!("{field} {op} \"{value}\"{suffix}"),
+                    TEXT_MUTED,
+                ));
+            }
+            shown += 1;
+        }
+        let stream_label = if filter.stream_contains {
+            "has a stream (not applied: no stream field)"
+        } else {
+            "does not have a stream (not applied: no stream field)"
+        };
+        let flags = [
+            (filter.show_shelved, "shelved files only"),
+            (filter.show_stream_check, stream_label),
+            (filter.workspace_only, "available on this computer"),
+            (
+                filter.show_deleted,
+                "show deleted (not applied: no deleted flag)",
+            ),
+        ];
+        for (enabled, label) in flags {
+            if !enabled {
+                continue;
+            }
+            if shown > 0 {
+                parts.push((" and ".to_string(), TEXT_MUTED));
+            }
+            parts.push((label.to_string(), TEXT_MUTED));
+            shown += 1;
+        }
+        if shown == 0 {
+            parts.push(("none applied".to_string(), TEXT_MUTED));
         }
         parts
     }
 
     fn filter_count(&self, tab: MainTab) -> Option<usize> {
-        let index = tab.index();
-        let filter = &self.filters[index];
-        if filter.rows.iter().all(|row| row.value.is_empty()) {
-            return match tab {
-                MainTab::Pending => Some(
-                    self.pending
-                        .iter()
-                        .map(|entry| entry.change)
-                        .collect::<BTreeSet<_>>()
-                        .len(),
-                ),
-                MainTab::Workspaces => Some(self.workspaces.len()),
-                MainTab::Submitted => Some(self.changes.len()),
-                MainTab::Streams => Some(self.streams.len()),
-                MainTab::Branches | MainTab::Labels | MainTab::Jobs => Some(0),
-                _ => None,
-            };
+        if !filter_bar_supported(tab) {
+            return None;
         }
-        let needle = filter.rows[0].value.to_lowercase();
-        match tab {
-            MainTab::Workspaces => Some(
-                self.workspaces
-                    .iter()
-                    .filter(|workspace| workspace.name.to_lowercase().contains(&needle))
-                    .count(),
-            ),
-            MainTab::Streams => Some(
-                self.streams
-                    .iter()
-                    .filter(|stream| stream.name.to_lowercase().contains(&needle))
-                    .count(),
-            ),
-            MainTab::Submitted => Some(self.changes.len()),
-            MainTab::Pending => Some(
-                self.pending
-                    .iter()
-                    .map(|entry| entry.change)
-                    .collect::<BTreeSet<_>>()
-                    .len(),
-            ),
-            MainTab::Branches | MainTab::Labels | MainTab::Jobs => Some(0),
-            _ => None,
+        if matches!(tab, MainTab::Branches | MainTab::Labels | MainTab::Jobs) {
+            return Some(0);
         }
+        // Derive the count from the same filtered row model the table draws so
+        // the summary and the visible list cannot disagree.
+        let rows = self.table_rows(tab);
+        let empty = rows.len() == 1
+            && rows[0]
+                .cells
+                .first()
+                .is_some_and(|cell| cell.text.as_str() == "No Items Available");
+        if empty {
+            return Some(0);
+        }
+        Some(
+            rows.iter()
+                .filter(|row| row.depth == 0)
+                .filter(|row| !row.span_all)
+                .count(),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -23014,6 +23673,296 @@ impl App {
         self.unloaded_open = open;
     }
 
+    fn filters_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.filter_dialog.take() else {
+            return;
+        };
+        let save_mode = dialog.page == FilterDialogPage::Save;
+        let tab = dialog.tab;
+        let supported = saved_filters_supported(tab);
+        let tab_label = tab.label();
+        let last_used = self.last_filter[tab.index()].clone();
+        let entries: Vec<(MainTab, String, String)> = {
+            let mut entries = Vec::new();
+            let tabs: Vec<MainTab> = if dialog.all_views {
+                MainTab::ALL_TABS.to_vec()
+            } else {
+                vec![tab]
+            };
+            for entry_tab in tabs {
+                for saved in &self.saved_filters[entry_tab.index()] {
+                    entries.push((
+                        entry_tab,
+                        saved.name.clone(),
+                        saved_filter_description(entry_tab, &saved.state),
+                    ));
+                }
+            }
+            entries
+        };
+        let builtins = self.builtin_filters(tab);
+        let window_size: [f32; 2] = if save_mode {
+            [560.0, 230.0]
+        } else {
+            [720.0, 640.0]
+        };
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(if save_mode {
+            "Save Filter"
+        } else {
+            "Manage Filters"
+        })
+        .open(&mut open)
+        .fixed_size(window_size)
+        .resizable(!save_mode)
+        .collapsible(false)
+        .frame(dialog_frame(ctx))
+        .show(ctx, |ui| {
+            if save_mode {
+                ui.label(format!(
+                    "Save the current {tab_label} filter under a name. The rows, flags and match-case setting are all kept."
+                ));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.name)
+                            .hint_text("Filter name")
+                            .desired_width(320.0),
+                    );
+                });
+                let candidate = dialog.name.trim().to_string();
+                let exists = self.saved_filters[tab.index()]
+                    .iter()
+                    .any(|entry| entry.name == candidate);
+                if exists {
+                    ui.label(
+                        RichText::new(
+                            "A filter with this name already exists; saving replaces it.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                }
+                if !supported {
+                    ui.label(
+                        RichText::new(
+                            "This view cannot save filters yet (only the filter rows are stored).",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let enabled = supported && valid_filter_name(&candidate);
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(if exists { "Replace" } else { "Save" }),
+                        )
+                        .clicked()
+                    {
+                        match self.save_current_filter(tab, &dialog.name) {
+                            Ok(()) => {
+                                dialog.message = Some(format!("Saved \"{candidate}\"."));
+                                close = true;
+                            }
+                            Err(error) => dialog.message = Some(error),
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            } else {
+                ui.label(
+                    RichText::new(match &last_used {
+                        Some(name) => format!("Last applied for {tab_label}: {name}"),
+                        None => format!("No saved filter has been applied for {tab_label} yet."),
+                    })
+                    .color(TEXT_DIM),
+                );
+                ui.checkbox(&mut dialog.all_views, "Show filters for all views");
+                ui.separator();
+                if entries.is_empty() {
+                    ui.label("No saved filters yet. Save the current filter below or from Search > Save Filter...");
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for (entry_tab, name, description) in &entries {
+                                ui.horizontal(|ui| {
+                                    let selected = dialog.selected.as_ref().is_some_and(
+                                        |(selected_tab, selected_name)| {
+                                            selected_tab == entry_tab && selected_name == name
+                                        },
+                                    );
+                                    let label = if dialog.all_views {
+                                        format!("{} — {}", entry_tab.label(), name)
+                                    } else {
+                                        name.clone()
+                                    };
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        dialog.selected = Some((*entry_tab, name.clone()));
+                                        dialog.rename = name.clone();
+                                        dialog.delete_confirm = None;
+                                    }
+                                    ui.label(
+                                        RichText::new(description).color(TEXT_DIM),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Delete").clicked() {
+                                                dialog.delete_confirm =
+                                                    Some((*entry_tab, name.clone()));
+                                            }
+                                            if ui.small_button("Duplicate").clicked() {
+                                                match self
+                                                    .duplicate_saved_filter(*entry_tab, name)
+                                                {
+                                                    Ok(created) => {
+                                                        dialog.message = Some(format!(
+                                                            "Created \"{created}\"."
+                                                        ));
+                                                    }
+                                                    Err(error) => {
+                                                        dialog.message = Some(error);
+                                                    }
+                                                }
+                                            }
+                                            if ui.small_button("Apply").clicked() {
+                                                self.apply_saved_filter(*entry_tab, name);
+                                                dialog.tab = *entry_tab;
+                                                dialog.message =
+                                                    Some(format!("Applied \"{name}\"."));
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                }
+                if let Some((delete_tab, delete_name)) = dialog.delete_confirm.clone() {
+                    ui.separator();
+                    ui.label(format!(
+                        "Delete \"{delete_name}\" from {}? This cannot be undone.",
+                        delete_tab.label()
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            self.delete_saved_filter(delete_tab, &delete_name);
+                            if dialog.selected.as_ref().is_some_and(
+                                |(selected_tab, selected_name)| {
+                                    *selected_tab == delete_tab
+                                        && selected_name == &delete_name
+                                },
+                            ) {
+                                dialog.selected = None;
+                                dialog.rename.clear();
+                            }
+                            dialog.delete_confirm = None;
+                            dialog.message = Some(format!("Deleted \"{delete_name}\"."));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            dialog.delete_confirm = None;
+                        }
+                    });
+                }
+                ui.separator();
+                if let Some((selected_tab, selected_name)) = dialog.selected.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label("Rename selected:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.rename)
+                                .desired_width(220.0),
+                        );
+                        let candidate = dialog.rename.trim().to_string();
+                        let enabled =
+                            valid_filter_name(&candidate) && candidate != selected_name;
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Rename"))
+                            .clicked()
+                        {
+                            match self.rename_saved_filter(
+                                selected_tab,
+                                &selected_name,
+                                &dialog.rename,
+                            ) {
+                                Ok(()) => {
+                                    dialog.selected =
+                                        Some((selected_tab, candidate.clone()));
+                                    dialog.rename = candidate;
+                                    dialog.message = Some("Renamed.".to_string());
+                                }
+                                Err(error) => dialog.message = Some(error),
+                            }
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("Select a filter above to rename it.").color(TEXT_DIM),
+                    );
+                }
+                ui.separator();
+                ui.label(format!("Save the current {tab_label} filter:"));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.name)
+                            .hint_text("Filter name")
+                            .desired_width(220.0),
+                    );
+                    let enabled = supported && valid_filter_name(dialog.name.trim());
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Save Current"))
+                        .clicked()
+                    {
+                        let name = dialog.name.trim().to_string();
+                        match self.save_current_filter(tab, &dialog.name) {
+                            Ok(()) => {
+                                dialog.message = Some(format!("Saved \"{name}\"."));
+                            }
+                            Err(error) => dialog.message = Some(error),
+                        }
+                    }
+                });
+                if !supported {
+                    ui.label(
+                        RichText::new(
+                            "Jobs keyword/path filters are not part of the saved-filter model yet.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                }
+                if !builtins.is_empty() {
+                    ui.separator();
+                    ui.label("Built-in filters for this view:");
+                    ui.horizontal_wrapped(|ui| {
+                        for (index, (label, _)) in builtins.iter().enumerate() {
+                            if ui.button(*label).clicked() {
+                                self.apply_builtin_filter(tab, index);
+                                dialog.message =
+                                    Some(format!("Applied built-in \"{label}\"."));
+                            }
+                        }
+                    });
+                }
+            }
+            if let Some(message) = &dialog.message {
+                ui.separator();
+                ui.label(RichText::new(message).color(ACCENT));
+            }
+            if !save_mode && ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if close || !open {
+            self.filter_dialog = None;
+        } else {
+            self.filter_dialog = Some(dialog);
+        }
+    }
+
     fn log_filter_dialog(&mut self, ctx: &egui::Context) {
         if !self.log_filter_open {
             return;
@@ -23184,6 +24133,7 @@ impl eframe::App for App {
         self.about_dialog(ctx);
         self.unloaded_dialog(ctx);
         self.log_filter_dialog(ctx);
+        self.filters_dialog(ctx);
         self.draw_diff_window(ctx);
         self.draw_resolve_window(ctx);
         self.draw_error_window(ctx);
@@ -23853,7 +24803,9 @@ impl App {
     fn filter_column(tab: MainTab, field: usize) -> Option<usize> {
         match tab {
             MainTab::Pending => [Some(1), None, None].get(field).copied().flatten(),
-            MainTab::Submitted => [Some(2), None, None].get(field).copied().flatten(),
+            // Pending "Workspace" is resolved from the change metadata in
+            // `pending_condition_matches`; Submitted has a real client column.
+            MainTab::Submitted => [Some(2), Some(4), None].get(field).copied().flatten(),
             MainTab::Workspaces => [Some(2), Some(0), None].get(field).copied().flatten(),
             MainTab::Branches | MainTab::Labels => {
                 [Some(2), Some(0)].get(field).copied().flatten()
@@ -23873,7 +24825,7 @@ impl App {
                 return self.user.clone();
             }
         }
-        if tab == MainTab::Pending && field == 1 {
+        if matches!(tab, MainTab::Pending | MainTab::Submitted) && field == 1 {
             if value.eq_ignore_ascii_case("Current workspace") {
                 return self.client.clone();
             }
@@ -23887,6 +24839,77 @@ impl App {
         value.to_string()
     }
 
+    /// Pending filters operate on changelists, not on the flattened file rows:
+    /// a surviving changelist keeps its expanded file/shelf children together.
+    fn apply_pending_filters(
+        &self,
+        rows: Vec<TableRow>,
+        filter: &FilterState,
+        active: &[&FilterRow],
+    ) -> Vec<TableRow> {
+        if active.is_empty() && !filter.show_shelved {
+            return rows;
+        }
+        let mut keep = BTreeSet::new();
+        for row in rows.iter().filter(|row| row.depth == 0) {
+            let Some(change) = row.change else {
+                continue;
+            };
+            if filter.show_shelved && !self.shelves.contains_key(&change) {
+                continue;
+            }
+            if active.iter().all(|condition| {
+                self.pending_condition_matches(change, condition, filter.match_case)
+            }) {
+                keep.insert(change);
+            }
+        }
+        rows.into_iter()
+            .filter(|row| row.change.is_some_and(|change| keep.contains(&change)))
+            .collect()
+    }
+
+    fn pending_condition_matches(
+        &self,
+        change: u32,
+        condition: &FilterRow,
+        match_case: bool,
+    ) -> bool {
+        // Use real change metadata when it has been fetched. Falling back to
+        // the current user/client for an unknown numbered change would make a
+        // "my workspace" filter match every row.
+        let (user, client) = if change == 0 {
+            (self.user.clone(), self.client.clone())
+        } else if let Some(entry) = self
+            .pending_changes
+            .iter()
+            .find(|entry| entry.number == change)
+        {
+            (entry.user.clone(), entry.client.clone())
+        } else if let Some(shelf) = self.shelves.get(&change) {
+            (shelf.user.clone(), shelf.client.clone())
+        } else {
+            (String::new(), String::new())
+        };
+        let file_count = self
+            .pending
+            .iter()
+            .filter(|file| file.change == change)
+            .count();
+        let cell = match condition.field {
+            0 => user,
+            1 => client,
+            2 => file_count.to_string(),
+            _ => return true,
+        };
+        let value = self.filter_value(MainTab::Pending, condition.field, &condition.value);
+        let operator = operators_for(MainTab::Pending)
+            .get(condition.op)
+            .copied()
+            .unwrap_or("is");
+        filter_matches(operator, &cell, &value, match_case)
+    }
+
     fn apply_filters(&self, tab: MainTab, rows: Vec<TableRow>) -> Vec<TableRow> {
         let filter = &self.filters[tab.index()];
         let active: Vec<&FilterRow> = filter
@@ -23897,6 +24920,21 @@ impl App {
                 !row.value.trim().is_empty() || matches!(op, "is empty" | "is not empty")
             })
             .collect();
+        if tab == MainTab::Pending {
+            return self.apply_pending_filters(rows, filter, &active);
+        }
+        let mut rows = rows;
+        if tab == MainTab::Workspaces && filter.workspace_only {
+            let host = net::hostname();
+            rows.retain(|row| {
+                row.path.as_deref().map_or(true, |name| {
+                    self.workspaces
+                        .iter()
+                        .find(|workspace| workspace.name == name)
+                        .is_some_and(|workspace| workspace.host.eq_ignore_ascii_case(&host))
+                })
+            });
+        }
         if active.is_empty() {
             return rows;
         }
@@ -23912,36 +24950,76 @@ impl App {
                         .map(|cell| cell.text.as_str())
                         .unwrap_or("");
                     let value = self.filter_value(tab, condition.field, &condition.value);
-                    let (cell_cmp, value_cmp) = if filter.match_case {
-                        (cell.to_string(), value.clone())
-                    } else {
-                        (cell.to_lowercase(), value.to_lowercase())
-                    };
-                    match operators_for(tab)
+                    let operator = operators_for(tab)
                         .get(condition.op)
                         .copied()
-                        .unwrap_or("is")
-                    {
-                        "is" => cell_cmp == value_cmp,
-                        "is not" => cell_cmp != value_cmp,
-                        "contains" => cell_cmp.contains(&value_cmp),
-                        "does not contain" => !cell_cmp.contains(&value_cmp),
-                        "starts with" => cell_cmp.starts_with(&value_cmp),
-                        "does not start with" => !cell_cmp.starts_with(&value_cmp),
-                        "ends with" => cell_cmp.ends_with(&value_cmp),
-                        "does not end with" => !cell_cmp.ends_with(&value_cmp),
-                        "is empty" => cell.trim().is_empty(),
-                        "is not empty" => !cell.trim().is_empty(),
-                        "match any of" => value_cmp
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|part| !part.is_empty())
-                            .any(|part| cell_cmp == part),
-                        _ => cell_cmp.contains(&value_cmp),
-                    }
+                        .unwrap_or("is");
+                    filter_matches(operator, cell, &value, filter.match_case)
                 })
             })
             .collect()
+    }
+}
+
+/// One shared operator implementation so row visibility, the summary and the
+/// match count all use the same semantics.
+fn filter_matches(operator: &str, cell: &str, value: &str, match_case: bool) -> bool {
+    let (cell_cmp, value_cmp) = if match_case {
+        (cell.to_string(), value.to_string())
+    } else {
+        (cell.to_lowercase(), value.to_lowercase())
+    };
+    match operator {
+        "is" => cell_cmp == value_cmp,
+        "is not" => cell_cmp != value_cmp,
+        "contains" => cell_cmp.contains(&value_cmp),
+        "does not contain" => !cell_cmp.contains(&value_cmp),
+        "starts with" => cell_cmp.starts_with(&value_cmp),
+        "does not start with" => !cell_cmp.starts_with(&value_cmp),
+        "ends with" => cell_cmp.ends_with(&value_cmp),
+        "does not end with" => !cell_cmp.ends_with(&value_cmp),
+        "is empty" => cell.trim().is_empty(),
+        "is not empty" => !cell.trim().is_empty(),
+        "match any of" => value_cmp
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .any(|part| cell_cmp == part),
+        _ => cell_cmp.contains(&value_cmp),
+    }
+}
+
+fn filter_bar_supported(tab: MainTab) -> bool {
+    matches!(
+        tab,
+        MainTab::Pending
+            | MainTab::Workspaces
+            | MainTab::Submitted
+            | MainTab::Streams
+            | MainTab::Branches
+            | MainTab::Labels
+            | MainTab::Jobs
+    )
+}
+
+/// Views whose `FilterState` fully describes the predicate. Jobs uses keyword
+/// and path fields outside `FilterState`, so it is deliberately excluded from
+/// saved filters rather than saving only half of what the user sees.
+fn saved_filters_supported(tab: MainTab) -> bool {
+    filter_bar_supported(tab) && tab != MainTab::Jobs
+}
+
+/// Fields that the view's row model can actually evaluate. An active condition
+/// on any other field is ignored (and labelled as such) instead of silently
+/// matching every row.
+fn filter_field_supported(tab: MainTab, field: usize) -> bool {
+    match tab {
+        MainTab::Pending => field <= 2,
+        MainTab::Submitted | MainTab::Workspaces | MainTab::Branches | MainTab::Labels => {
+            field <= 1
+        }
+        MainTab::Streams => matches!(field, 0 | 2 | 3 | 4),
+        _ => false,
     }
 }
 
