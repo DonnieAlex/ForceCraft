@@ -87,6 +87,11 @@ const RESOLVE_DEFAULT_POS: (f32, f32) = (190.0, 100.0);
 const RESOLVE_AUTO_LIMIT: usize = 100;
 const RESOLVE_MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
 
+// Structured workspace editor (P0-7). Geometry and section expansion are
+// independent of the main window, mirroring the reference workspace dialog.
+const WORKSPACE_DEFAULT_SIZE: (f32, f32) = (760.0, 640.0);
+const WORKSPACE_DEFAULT_POS: (f32, f32) = (190.0, 100.0);
+
 // Background refresh, command activity and the error window (P0-10).
 // The reference client stores its refresh interval in minutes; this store keeps
 // seconds so the timer can be configured more finely. The built-in default is
@@ -507,6 +512,7 @@ enum Action {
     RevertAll,
     Logout,
     EditClientSpec,
+    EditWorkspace,
     SelectTab(MainTab),
     SelectLeft(LeftTab),
     CloseTab(MainTab),
@@ -695,6 +701,9 @@ struct QueuedCommand {
     func: String,
     args: Vec<String>,
     input_spec: Option<String>,
+    /// Overrides `Config.client` for commands that edit a workspace other than
+    /// the currently selected one.
+    client: Option<String>,
     batch: Option<Vec<Vec<String>>>,
 }
 
@@ -950,6 +959,80 @@ struct WorkspaceEntry {
     owner: String,
     host: String,
     root: String,
+}
+
+/// One line of a client view. The depot side is stored without the leading
+/// `-`; `exclude` renders it back as `-//depot/... //client/...`.
+#[derive(Clone, Default, PartialEq)]
+struct ClientViewLine {
+    depot: String,
+    client: String,
+    exclude: bool,
+}
+
+/// Editable copy of a client spec. `raw` keeps the server's complete text so
+/// structured edits can rewrite only the fields the form understands and leave
+/// every unknown field (Backup, ChangeView, LimitView, comments) untouched.
+#[derive(Clone, Default)]
+struct ClientSpecForm {
+    raw: String,
+    client: String,
+    owner: String,
+    host: String,
+    root: String,
+    alt_roots: String,
+    options: String,
+    submit_options: String,
+    line_end: String,
+    stream: String,
+    stream_at_change: String,
+    server_id: String,
+    type_field: String,
+    description: String,
+    view: Vec<ClientViewLine>,
+    errors: Vec<String>,
+    notice: Option<String>,
+    test_path: String,
+    /// Resolved client (and local) path, or the reason it did not map.
+    test_result: Option<(bool, String)>,
+}
+
+#[derive(Clone)]
+struct WorkspaceEditor {
+    form: ClientSpecForm,
+    /// Server text as loaded, used to save it byte-for-byte when the structured
+    /// fields were not edited.
+    original_raw: String,
+    /// Name used by `user-client` for load/save. Empty for a new workspace.
+    editing_name: String,
+    is_new: bool,
+    switch_after: bool,
+    loading: bool,
+    saving: bool,
+    load_error: Option<String>,
+    /// Stream workspaces get their view from the server; a custom view needs
+    /// an explicit confirmation before it is replaced.
+    confirm_stream_save: bool,
+    advanced: bool,
+}
+
+#[derive(Clone, Copy)]
+struct WorkspaceSections {
+    details: bool,
+    mapping: bool,
+    options: bool,
+    advanced: bool,
+}
+
+impl Default for WorkspaceSections {
+    fn default() -> Self {
+        Self {
+            details: true,
+            mapping: true,
+            options: false,
+            advanced: false,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1581,6 +1664,9 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.resolve.whitespace=show_all       embedded diff whitespace mode
 //   ui.resolve.pref=safe|yours|theirs|merge  saved auto-resolve default
 //   ui.resolve.save_default=1            remember the auto-resolve strategy
+//   ui.workspace.x/y/w/h                 structured workspace editor geometry
+//   ui.workspace.details/mapping/options expanded sections
+//   ui.workspace.advanced=1              raw-spec section expanded
 //   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
 //   ui.error.x/y/w/h                     error-window geometry
 //
@@ -2097,6 +2183,510 @@ fn spec_value(spec: &str, key: &str) -> Option<String> {
         return Some(parts.join("\n"));
     }
     None
+}
+
+/// Keys the structured form owns. Everything else in the raw spec (Backup,
+/// ChangeView, LimitView, comments, server-generated fields) is passed through
+/// verbatim by `render_client_spec`.
+const CLIENT_SPEC_FIELDS: [&str; 14] = [
+    "Client",
+    "Owner",
+    "Host",
+    "Root",
+    "AltRoots",
+    "Options",
+    "SubmitOptions",
+    "LineEnd",
+    "Stream",
+    "StreamAtChange",
+    "ServerID",
+    "Type",
+    "Description",
+    "View",
+];
+
+fn client_spec_key(line: &str) -> Option<&str> {
+    if line.is_empty() || line.starts_with([' ', '\t', '#']) {
+        return None;
+    }
+    let (key, _) = line.split_once(':')?;
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(key)
+}
+
+fn parse_client_view(text: &str) -> Vec<ClientViewLine> {
+    text.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let raw_depot = parts.next().unwrap_or("");
+            let client = parts.next().unwrap_or("").to_string();
+            let (exclude, depot) = match raw_depot.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, raw_depot),
+            };
+            Some(ClientViewLine {
+                depot: depot.to_string(),
+                client,
+                exclude,
+            })
+        })
+        .collect()
+}
+
+/// Strip the help block the server prepends to every `client -o` reply. The
+/// stored spec never contains it; without this, each save would accumulate a
+/// new copy of the comments. Only the two known headers are treated as help,
+/// so user comments after the first field are preserved.
+fn client_spec_body(text: &str) -> String {
+    let header = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    if header != "# A Perforce Client Specification."
+        && header != "# A ForceCraft Client Specification."
+    {
+        return text.to_string();
+    }
+    let mut out = Vec::new();
+    let mut skipping = true;
+    for line in text.lines() {
+        if skipping {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            skipping = false;
+        }
+        out.push(line);
+    }
+    let mut body = out.join("\n");
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body
+}
+
+fn parse_client_spec(raw: &str) -> ClientSpecForm {
+    ClientSpecForm {
+        raw: raw.to_string(),
+        client: spec_value(raw, "Client").unwrap_or_default(),
+        owner: spec_value(raw, "Owner").unwrap_or_default(),
+        host: spec_value(raw, "Host").unwrap_or_default(),
+        root: spec_value(raw, "Root").unwrap_or_default(),
+        alt_roots: spec_value(raw, "AltRoots").unwrap_or_default(),
+        options: spec_value(raw, "Options").unwrap_or_default(),
+        submit_options: spec_value(raw, "SubmitOptions").unwrap_or_default(),
+        line_end: spec_value(raw, "LineEnd").unwrap_or_default(),
+        stream: spec_value(raw, "Stream").unwrap_or_default(),
+        stream_at_change: spec_value(raw, "StreamAtChange").unwrap_or_default(),
+        server_id: spec_value(raw, "ServerID").unwrap_or_default(),
+        type_field: spec_value(raw, "Type").unwrap_or_default(),
+        description: spec_value(raw, "Description").unwrap_or_default(),
+        view: parse_client_view(&spec_value(raw, "View").unwrap_or_default()),
+        ..ClientSpecForm::default()
+    }
+}
+
+fn emit_client_spec_field(key: &str, form: &ClientSpecForm, out: &mut Vec<String>) {
+    match key {
+        "Client" => {
+            if !form.client.trim().is_empty() {
+                out.push(format!("Client:\t{}", form.client.trim()));
+            }
+        }
+        "Owner" => {
+            if !form.owner.trim().is_empty() {
+                out.push(format!("Owner:\t{}", form.owner.trim()));
+            }
+        }
+        "Host" => {
+            if !form.host.trim().is_empty() {
+                out.push(format!("Host:\t{}", form.host.trim()));
+            }
+        }
+        "Root" => {
+            if !form.root.trim().is_empty() {
+                out.push(format!("Root:\t{}", form.root.trim()));
+            }
+        }
+        "AltRoots" => {
+            let roots: Vec<&str> = form
+                .alt_roots
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            if !roots.is_empty() {
+                out.push("AltRoots:".to_string());
+                for root in roots {
+                    out.push(format!("\t{root}"));
+                }
+            }
+        }
+        "Options" => {
+            if !form.options.trim().is_empty() {
+                out.push(format!("Options:\t{}", form.options.trim()));
+            }
+        }
+        "SubmitOptions" => {
+            if !form.submit_options.trim().is_empty() {
+                out.push(format!("SubmitOptions:\t{}", form.submit_options.trim()));
+            }
+        }
+        "LineEnd" => {
+            if !form.line_end.trim().is_empty() {
+                out.push(format!("LineEnd:\t{}", form.line_end.trim()));
+            }
+        }
+        "Stream" => {
+            if !form.stream.trim().is_empty() {
+                out.push(format!("Stream:\t{}", form.stream.trim()));
+            }
+        }
+        "StreamAtChange" => {
+            if !form.stream_at_change.trim().is_empty() {
+                out.push(format!("StreamAtChange:\t{}", form.stream_at_change.trim()));
+            }
+        }
+        "ServerID" => {
+            if !form.server_id.trim().is_empty() {
+                out.push(format!("ServerID:\t{}", form.server_id.trim()));
+            }
+        }
+        "Type" => {
+            if !form.type_field.trim().is_empty() {
+                out.push(format!("Type:\t{}", form.type_field.trim()));
+            }
+        }
+        "Description" => {
+            out.push("Description:".to_string());
+            let mut wrote = false;
+            for line in form.description.lines() {
+                out.push(format!("\t{line}"));
+                wrote = true;
+            }
+            if !wrote {
+                out.push("\t".to_string());
+            }
+        }
+        "View" => {
+            // Stream workspaces have no explicit view: the server derives it.
+            if form.view.is_empty() {
+                return;
+            }
+            out.push("View:".to_string());
+            for line in &form.view {
+                let depot = line.depot.trim();
+                let client = line.client.trim();
+                if depot.is_empty() && client.is_empty() {
+                    continue;
+                }
+                let depot = if line.exclude {
+                    format!("-{depot}")
+                } else {
+                    depot.to_string()
+                };
+                out.push(format!("\t{depot} {client}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rewrite only fields the structured form owns. Unknown fields and comments
+/// are copied through, including their indented continuation lines.
+fn render_client_spec(form: &ClientSpecForm) -> String {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut lines = form.raw.lines().peekable();
+    while let Some(line) = lines.next() {
+        if let Some(key) = client_spec_key(line) {
+            let known = CLIENT_SPEC_FIELDS.contains(&key);
+            if known {
+                while lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with('\t') || next.starts_with("    "))
+                {
+                    lines.next();
+                }
+                if seen.insert(key.to_string()) {
+                    emit_client_spec_field(key, form, &mut out);
+                }
+            } else {
+                out.push(line.to_string());
+                while lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with('\t') || next.starts_with("    "))
+                {
+                    if let Some(next) = lines.next() {
+                        out.push(next.to_string());
+                    }
+                }
+            }
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    for key in CLIENT_SPEC_FIELDS {
+        if !seen.contains(key) {
+            emit_client_spec_field(key, form, &mut out);
+        }
+    }
+    let mut text = out.join("\n");
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+impl ClientSpecForm {
+    fn validate(&mut self, is_new: bool, existing: &[String]) {
+        self.errors.clear();
+        let name = self.client.trim();
+        let root = self.root.trim();
+        if name.is_empty() {
+            self.errors.push("Client name is required.".to_string());
+        } else if !name
+            .chars()
+            .all(|value| value.is_ascii_alphanumeric() || "._-@".contains(value))
+        {
+            self.errors.push(
+                "Client name may only contain letters, digits, '.', '_', '-' and '@'."
+                    .to_string(),
+            );
+        }
+        if is_new && existing.iter().any(|entry| entry.eq_ignore_ascii_case(name)) {
+            self.errors.push(format!(
+                "A workspace named '{name}' already exists. Open it to edit instead."
+            ));
+        }
+        if self.owner.trim().is_empty() {
+            self.errors.push("Owner is required.".to_string());
+        }
+        if root.is_empty() {
+            self.errors.push("Workspace root is required.".to_string());
+        } else if !root.starts_with('/') && !root.contains(':') {
+            self.errors
+                .push("Workspace root should be an absolute path.".to_string());
+        }
+        for (index, alt) in self.alt_roots.lines().map(str::trim).enumerate() {
+            if alt.is_empty() {
+                continue;
+            }
+            if !alt.starts_with('/') && !alt.contains(':') {
+                self.errors.push(format!(
+                    "Alt root {} should be an absolute path.",
+                    index + 1
+                ));
+            }
+        }
+        if self.view.is_empty() && self.stream.trim().is_empty() {
+            self.errors.push(
+                "Add at least one depot/client mapping, or set a Stream.".to_string(),
+            );
+        }
+        let mut depots: BTreeSet<String> = BTreeSet::new();
+        for (index, line) in self.view.iter().enumerate() {
+            let depot = line.depot.trim();
+            let client = line.client.trim();
+            let number = index + 1;
+            if depot.is_empty() {
+                self.errors
+                    .push(format!("Mapping {number}: depot path is empty."));
+            } else {
+                if !depot.starts_with("//") {
+                    self.errors.push(format!(
+                        "Mapping {number}: depot path must start with //."
+                    ));
+                }
+                if depot.contains(char::is_whitespace) {
+                    self.errors
+                        .push(format!("Mapping {number}: depot path contains whitespace."));
+                }
+                let key = depot.trim_end_matches('/').to_string();
+                if !depots.insert(key) {
+                    self.errors.push(format!(
+                        "Mapping {number}: duplicate depot path '{depot}'."
+                    ));
+                }
+            }
+            if client.is_empty() {
+                self.errors
+                    .push(format!("Mapping {number}: client path is empty."));
+            } else {
+                if !client.starts_with("//") {
+                    self.errors.push(format!(
+                        "Mapping {number}: client path must start with //."
+                    ));
+                }
+                if client.contains(char::is_whitespace) {
+                    self.errors
+                        .push(format!("Mapping {number}: client path contains whitespace."));
+                }
+            }
+        }
+    }
+
+    fn has_custom_mappings(&self) -> bool {
+        self.view.iter().any(|line| {
+            !line.depot.trim().is_empty() || !line.client.trim().is_empty()
+        })
+    }
+
+    /// Compare only fields the structured form exposes. Transient UI state
+    /// (errors, notices, mapping-test input) is ignored.
+    fn same_editable_fields(&self, other: &Self) -> bool {
+        self.client.trim() == other.client.trim()
+            && self.owner.trim() == other.owner.trim()
+            && self.host.trim() == other.host.trim()
+            && self.root.trim() == other.root.trim()
+            && self.alt_roots.trim() == other.alt_roots.trim()
+            && self.options.trim() == other.options.trim()
+            && self.submit_options.trim() == other.submit_options.trim()
+            && self.line_end.trim() == other.line_end.trim()
+            && self.stream.trim() == other.stream.trim()
+            && self.stream_at_change.trim() == other.stream_at_change.trim()
+            && self.server_id.trim() == other.server_id.trim()
+            && self.type_field.trim() == other.type_field.trim()
+            && self.description.trim() == other.description.trim()
+            && self.view == other.view
+    }
+
+    fn needs_stream_confirmation(&self) -> bool {
+        !self.stream.trim().is_empty() && self.has_custom_mappings()
+    }
+}
+
+fn view_pattern_captures(pattern: &str, path: &str) -> Option<Vec<String>> {
+    fn walk(pattern: &[&str], path: &[&str]) -> Option<Vec<String>> {
+        let Some(first) = pattern.first() else {
+            return if path.is_empty() { Some(Vec::new()) } else { None };
+        };
+        if *first == "..." {
+            for take in 0..=path.len() {
+                if let Some(mut rest) = walk(&pattern[1..], &path[take..]) {
+                    let mut captures = vec![path[..take].join("/")];
+                    captures.append(&mut rest);
+                    return Some(captures);
+                }
+            }
+            return None;
+        }
+        let next = path.first()?;
+        if *first == "*" {
+            let mut rest = walk(&pattern[1..], &path[1..])?;
+            let mut captures = vec![(*next).to_string()];
+            captures.append(&mut rest);
+            return Some(captures);
+        }
+        if first == next {
+            walk(&pattern[1..], &path[1..])
+        } else {
+            None
+        }
+    }
+    let pattern: Vec<&str> = pattern.trim().split('/').collect();
+    let path: Vec<&str> = path.trim().split('/').collect();
+    walk(&pattern, &path)
+}
+
+fn substitute_view_captures(pattern: &str, captures: &[String]) -> String {
+    let mut captures = captures.iter();
+    let mut result = String::new();
+    for (index, part) in pattern.split('/').enumerate() {
+        if index > 0 {
+            result.push('/');
+        }
+        if part == "*" || part == "..." {
+            if let Some(capture) = captures.next() {
+                result.push_str(capture);
+            }
+        } else {
+            result.push_str(part);
+        }
+    }
+    result
+}
+
+/// Resolve a depot path through the edited view entirely client-side. The core
+/// has no non-mutating "test this unsaved view" command; this mirrors the
+/// include/exclude matching used by the server before a save.
+fn resolve_client_view(view: &[ClientViewLine], sample: &str) -> Result<String, String> {
+    let sample = sample.trim();
+    if !sample.starts_with("//") {
+        return Err("Enter a depot path starting with //, for example //depot/main/file.txt.".to_string());
+    }
+    let mut best: Option<(usize, &ClientViewLine, Vec<String>)> = None;
+    for line in view.iter().filter(|line| !line.exclude) {
+        let depot = line.depot.trim();
+        if depot.is_empty() {
+            continue;
+        }
+        if let Some(captures) = view_pattern_captures(depot, sample) {
+            // Most specific literal prefix wins, matching Perforce's view order.
+            let score = depot.find('*').unwrap_or(depot.len());
+            if best.as_ref().map(|(current, _, _)| score > *current).unwrap_or(true) {
+                best = Some((score, line, captures));
+            }
+        }
+    }
+    let Some((_, line, captures)) = best else {
+        return Err(format!("{sample} is not mapped by any include line."));
+    };
+    for excluded in view.iter().filter(|line| line.exclude) {
+        let depot = excluded.depot.trim();
+        if !depot.is_empty() && view_pattern_captures(depot, sample).is_some() {
+            return Err(format!(
+                "{sample} is mapped by {} but excluded by -{depot}.",
+                line.depot.trim()
+            ));
+        }
+    }
+    Ok(substitute_view_captures(line.client.trim(), &captures))
+}
+
+fn client_path_to_local(root: &str, client_path: &str) -> String {
+    let root = root.trim().trim_end_matches('/');
+    let relative = client_path
+        .trim()
+        .strip_prefix("//")
+        .and_then(|rest| rest.split_once('/').map(|(_, tail)| tail))
+        .unwrap_or("");
+    if root.is_empty() {
+        return client_path.trim().to_string();
+    }
+    if relative.is_empty() {
+        root.to_string()
+    } else {
+        format!("{root}/{relative}")
+    }
+}
+
+fn collapsed_section(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    open: &mut bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let id = ui.make_persistent_id(id);
+    let state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, *open);
+    let was_open = state.is_open();
+    let (header_response, _, _) = state
+        .show_header(ui, |ui| {
+            ui.label(RichText::new(label).strong().color(TEXT));
+        })
+        .body(contents);
+    if header_response.clicked() {
+        *open = !was_open;
+    }
 }
 
 fn parse_change_spec(raw: &str) -> ChangeSpec {
@@ -3492,7 +4082,9 @@ struct App {
     history_file_sort_asc: bool,
     column_chooser: Option<ColumnChooser>,
 
-    spec_text: String,
+    workspace_editor: Option<WorkspaceEditor>,
+    workspace_geometry: Option<Rect>,
+    workspace_sections: WorkspaceSections,
     diff: DiffWindow,
     resolve: ResolveWindow,
 
@@ -3530,7 +4122,6 @@ struct App {
     search_text: String,
     reconcile_open: bool,
     reconcile_preview: bool,
-    client_spec_open: bool,
     about_open: bool,
     log_filter_open: bool,
     preferences_page: usize,
@@ -3633,6 +4224,7 @@ enum CtxKind {
     PendingRow,
     PendingFile,
     StreamRow,
+    WorkspaceRow,
     Tab,
     RevisionCell,
     LogTab,
@@ -3787,7 +4379,9 @@ impl App {
             history_file_sort_col: 0,
             history_file_sort_asc: true,
             column_chooser: None,
-            spec_text: String::new(),
+            workspace_editor: None,
+            workspace_geometry: None,
+            workspace_sections: WorkspaceSections::default(),
             diff: DiffWindow::default(),
             resolve: ResolveWindow::default(),
             submit: None,
@@ -3824,7 +4418,6 @@ impl App {
             search_text: String::new(),
             reconcile_open: false,
             reconcile_preview: false,
-            client_spec_open: false,
             about_open: false,
             log_filter_open: false,
             preferences_page: 0,
@@ -4148,6 +4741,45 @@ impl App {
             self.unshelve_delete_after = value;
         }
 
+        // Workspace editor geometry and expansion. Malformed values fall back
+        // to the defaults declared on `WorkspaceSections`.
+        let workspace_x = parse_setting_f32(settings, "ui.workspace.x", -10000.0, 10000.0)
+            .unwrap_or(WORKSPACE_DEFAULT_POS.0);
+        let workspace_y = parse_setting_f32(settings, "ui.workspace.y", -10000.0, 10000.0)
+            .unwrap_or(WORKSPACE_DEFAULT_POS.1);
+        let workspace_w = parse_setting_f32(settings, "ui.workspace.w", 520.0, 5000.0)
+            .unwrap_or(WORKSPACE_DEFAULT_SIZE.0);
+        let workspace_h = parse_setting_f32(settings, "ui.workspace.h", 360.0, 4000.0)
+            .unwrap_or(WORKSPACE_DEFAULT_SIZE.1);
+        self.workspace_geometry = Some(Rect::from_min_size(
+            Pos2::new(workspace_x, workspace_y),
+            Vec2::new(workspace_w, workspace_h),
+        ));
+        if let Some(value) = settings
+            .get("ui.workspace.details")
+            .and_then(|value| parse_bool(value))
+        {
+            self.workspace_sections.details = value;
+        }
+        if let Some(value) = settings
+            .get("ui.workspace.mapping")
+            .and_then(|value| parse_bool(value))
+        {
+            self.workspace_sections.mapping = value;
+        }
+        if let Some(value) = settings
+            .get("ui.workspace.options")
+            .and_then(|value| parse_bool(value))
+        {
+            self.workspace_sections.options = value;
+        }
+        if let Some(value) = settings
+            .get("ui.workspace.advanced")
+            .and_then(|value| parse_bool(value))
+        {
+            self.workspace_sections.advanced = value;
+        }
+
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             // Column state was reconciled in `App::new` before the table can
@@ -4401,6 +5033,44 @@ impl App {
             "ui.unshelve.delete_after".to_string(),
             (self.unshelve_delete_after as u8).to_string(),
         );
+        let workspace_rect = self.workspace_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(WORKSPACE_DEFAULT_POS.0, WORKSPACE_DEFAULT_POS.1),
+                Vec2::new(WORKSPACE_DEFAULT_SIZE.0, WORKSPACE_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.workspace.x".to_string(),
+            format!("{:.1}", workspace_rect.min.x),
+        );
+        values.insert(
+            "ui.workspace.y".to_string(),
+            format!("{:.1}", workspace_rect.min.y),
+        );
+        values.insert(
+            "ui.workspace.w".to_string(),
+            format!("{:.1}", workspace_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.workspace.h".to_string(),
+            format!("{:.1}", workspace_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.workspace.details".to_string(),
+            (self.workspace_sections.details as u8).to_string(),
+        );
+        values.insert(
+            "ui.workspace.mapping".to_string(),
+            (self.workspace_sections.mapping as u8).to_string(),
+        );
+        values.insert(
+            "ui.workspace.options".to_string(),
+            (self.workspace_sections.options as u8).to_string(),
+        );
+        values.insert(
+            "ui.workspace.advanced".to_string(),
+            (self.workspace_sections.advanced as u8).to_string(),
+        );
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             values.insert(
@@ -4462,6 +5132,7 @@ impl App {
                 && queued.func == command.func
                 && queued.args == command.args
                 && queued.input_spec == command.input_spec
+                && queued.client == command.client
                 && queued.batch == command.batch
         });
         if duplicate {
@@ -4485,11 +5156,12 @@ impl App {
             };
             match command.batch {
                 Some(arg_sets) => self.start_batch(command.job, &command.func, arg_sets),
-                None => self.start_with(
+                None => self.start_with_client(
                     command.job,
                     &command.func,
                     command.args,
                     command.input_spec,
+                    command.client,
                 ),
             }
         }
@@ -4502,6 +5174,17 @@ impl App {
         args: Vec<String>,
         input_spec: Option<String>,
     ) {
+        self.start_with_client(job, func, args, input_spec, None);
+    }
+
+    fn start_with_client(
+        &mut self,
+        job: Job,
+        func: &str,
+        args: Vec<String>,
+        input_spec: Option<String>,
+        client: Option<String>,
+    ) {
         if self.busy.is_some() {
             if !self.in_finish {
                 self.enqueue_command(QueuedCommand {
@@ -4509,6 +5192,7 @@ impl App {
                     func: func.to_string(),
                     args,
                     input_spec,
+                    client,
                     batch: None,
                 });
             }
@@ -4519,7 +5203,7 @@ impl App {
         } else {
             command_text(func, &args)
         };
-        let cfg = match self.config(input_spec) {
+        let mut cfg = match self.config(input_spec) {
             Ok(cfg) => cfg,
             Err(error) => {
                 self.push(format!("fcc: {error}"), true);
@@ -4527,6 +5211,9 @@ impl App {
                 return;
             }
         };
+        if let Some(client) = client {
+            cfg.client = client;
+        }
         let func = func.to_string();
         let (tx, rx) = channel();
         self.rx = Some(rx);
@@ -4633,7 +5320,12 @@ impl App {
             Job::Streams => {
                 self.streams.clear();
             }
-            Job::GetClientSpec => self.spec_text.clear(),
+            Job::GetClientSpec => {
+                if let Some(editor) = self.workspace_editor.as_mut() {
+                    editor.loading = true;
+                    editor.load_error = None;
+                }
+            }
             Job::Shelves => self.shelf_scan.clear(),
             _ => {}
         }
@@ -4676,6 +5368,7 @@ impl App {
                     func: func.to_string(),
                     args: Vec::new(),
                     input_spec: None,
+                    client: None,
                     batch: Some(arg_sets),
                 });
             }
@@ -5093,7 +5786,19 @@ impl App {
                 }
                 UiEvent::Text(data) => {
                     if self.busy == Some(Job::GetClientSpec) {
-                        self.spec_text = String::from_utf8_lossy(&data).into_owned();
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(editor) = self.workspace_editor.as_mut() {
+                            if text.trim().is_empty() {
+                                editor.load_error =
+                                    Some("The server returned an empty client spec.".to_string());
+                                editor.loading = false;
+                            } else {
+                                editor.original_raw = text.clone();
+                                editor.form = parse_client_spec(&text);
+                                editor.loading = false;
+                                editor.load_error = None;
+                            }
+                        }
                     } else if self.busy == Some(Job::DescribeChange) {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         if let Some(editor) = self.pending_editor.as_mut() {
@@ -5237,6 +5942,7 @@ impl App {
                 } else {
                     self.active_tab = MainTab::Files;
                     self.new_workspace_open = true;
+                    self.nw_name = self.client.clone();
                     self.status = format!(
                         "Workspace '{}' does not exist on this server; create it first.",
                         self.client
@@ -5364,10 +6070,51 @@ impl App {
                 }
                 self.refresh_pending(number.or(self.selected_change));
             }
-            if job == Job::SaveClientSpec && !error {
-                self.persist_settings();
-                self.active_tab = MainTab::Files;
-                self.refresh_active();
+            if job == Job::GetClientSpec {
+                if let Some(editor) = self.workspace_editor.as_mut() {
+                    editor.loading = false;
+                    if error {
+                        editor.load_error = Some(
+                            "Could not load the workspace spec. The server error is shown in the Log."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if job == Job::SaveClientSpec {
+                if !error {
+                    if let Some(editor) = self.workspace_editor.take() {
+                        let name = editor.form.client.trim().to_string();
+                        let root = editor.form.root.trim().to_string();
+                        let switch = editor.switch_after;
+                        let current = name == self.client;
+                        if switch || current {
+                            self.client = name.clone();
+                            self.workspace_choice = name.clone();
+                            self.cwd = root;
+                            self.address = "//...".to_string();
+                            self.configured = true;
+                        }
+                        if switch {
+                            self.active_tab = MainTab::Files;
+                        }
+                        self.persist_settings();
+                        if switch || current || self.active_tab == MainTab::Workspaces {
+                            self.refresh_active();
+                        }
+                        self.push(format!("Workspace '{name}' saved."), false);
+                    } else {
+                        self.persist_settings();
+                        self.active_tab = MainTab::Files;
+                        self.refresh_active();
+                    }
+                } else if let Some(editor) = self.workspace_editor.as_mut() {
+                    editor.saving = false;
+                    editor.form.notice = Some(
+                        "Save failed. The server error is shown in the Log; the editor keeps your changes."
+                            .to_string(),
+                    );
+                }
             }
             if matches!(job, Job::Add | Job::Delete | Job::Edit | Job::Revert | Job::Submit)
                 && !error
@@ -8620,6 +9367,13 @@ impl App {
         let Some(row) = rows.get(index) else {
             return;
         };
+        if self.active_tab == MainTab::Workspaces {
+            let name = row.path.clone().unwrap_or_default();
+            if !name.is_empty() {
+                self.open_workspace_editor(Some(name), false);
+                return;
+            }
+        }
         if let Some(path) = row.path.clone() {
             self.open_external(&path);
         } else if row.expandable {
@@ -8757,7 +9511,7 @@ impl App {
             || self.confirm_delete.is_some()
             || self.add_open
             || self.reconcile_open
-            || self.client_spec_open
+            || self.workspace_editor.is_some()
             || self.about_open
             || self.log_filter_open
             || self.new_workspace_open
@@ -8923,10 +9677,7 @@ impl App {
                 }
             }
             Action::NewWorkspace => {
-                self.new_workspace_open = true;
-                if self.nw_root.trim().is_empty() {
-                    self.nw_root = self.cwd.clone();
-                }
+                self.open_workspace_editor(None, true);
             }
             Action::ShowUnloadedStreams => self.unloaded_open = true,
             Action::Checkout => {
@@ -8986,9 +9737,11 @@ impl App {
             Action::RevertAll => self.start(Job::RevertAll, "user-revert", vec!["-a".into()]),
             Action::Logout => self.start(Job::Logout, "user-logout", vec![]),
             Action::EditClientSpec => {
-                self.client_spec_open = true;
-                self.start(Job::GetClientSpec, "user-client", vec!["-o".into()]);
+                self.open_workspace_editor(None, false);
             }
+            // Workspace-row context menus supply the target name, so this
+            // action is handled in `apply_context_action`.
+            Action::EditWorkspace => {}
         }
     }
 
@@ -11876,11 +12629,16 @@ impl App {
             let pointer = ui
                 .input(|input| input.pointer.interact_pos())
                 .unwrap_or(row_rect.center());
-            let name = row
-                .as_ref()
-                .and_then(|row| row.cells.first())
-                .map(|cell| cell.text.clone())
-                .unwrap_or_default();
+            let name = if tab == MainTab::Workspaces {
+                row.as_ref()
+                    .and_then(|row| row.path.clone())
+                    .unwrap_or_default()
+            } else {
+                row.as_ref()
+                    .and_then(|row| row.cells.first())
+                    .map(|cell| cell.text.clone())
+                    .unwrap_or_default()
+            };
             let in_revision = tab == MainTab::History
                 && row.as_ref().map(|row| !row.span_all).unwrap_or(false)
                 && pointer.x < row_rect.left() + widths[0];
@@ -11901,6 +12659,7 @@ impl App {
                         }
                     }
                     MainTab::Streams => CtxKind::StreamRow,
+                    MainTab::Workspaces => CtxKind::WorkspaceRow,
                     _ => CtxKind::TableHeader,
                 }
             };
@@ -12354,6 +13113,7 @@ impl App {
                             ),
                             Some("workspaces"),
                         )
+                        .with_path(workspace.name.clone())
                     })
                     .collect()
             }
@@ -15971,6 +16731,7 @@ impl App {
             CtxKind::PendingRow => 340.0,
             CtxKind::PendingFile => 300.0,
             CtxKind::StreamRow => 362.0,
+            CtxKind::WorkspaceRow => 300.0,
             CtxKind::Tab => 160.0,
             CtxKind::RevisionCell => 360.0,
             CtxKind::LogTab => 160.0,
@@ -16542,6 +17303,15 @@ impl App {
                 separator(),
                 item("SetEnvironment", Action::Noop),
             ],
+            CtxKind::WorkspaceRow => vec![
+                item(
+                    format!("Edit Workspace '{}'...", menu.name),
+                    Action::EditWorkspace,
+                ),
+                item("New Workspace...", Action::NewWorkspace),
+                separator(),
+                item("Refresh", Action::Refresh),
+            ],
             CtxKind::Tab => {
                 let tab = MainTab::ALL_TABS
                     .iter()
@@ -16727,6 +17497,13 @@ impl App {
                 self.show_in_tree(tab, target);
             }
             Action::ShowInBrowser => self.open_file_browser(&menu.workspace_path),
+            Action::EditWorkspace => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a workspace first".to_string();
+                } else {
+                    self.open_workspace_editor(Some(menu.name.clone()), false);
+                }
+            }
             Action::Diff | Action::DiffPrevious => {
                 let path = if !menu.depot_path.is_empty() {
                     menu.depot_path.clone()
@@ -17102,6 +17879,7 @@ impl App {
                                     .clicked()
                                 {
                                     self.new_workspace_open = true;
+                                    self.nw_name = self.client.clone();
                                     close = true;
                                     if self.nw_root.trim().is_empty() {
                                         self.nw_root = self.cwd.clone();
@@ -19184,44 +19962,709 @@ impl App {
         self.reconcile_open = open && self.reconcile_open;
     }
 
-    fn client_spec_dialog(&mut self, ctx: &egui::Context) {
-        if !self.client_spec_open {
+    /// Open a structured spec editor. A new workspace starts empty (no fixed
+    /// `//depot/...` mapping); an existing workspace is fetched by name using a
+    /// per-command client override so it does not disturb the current one.
+    fn open_workspace_editor(&mut self, name: Option<String>, is_new: bool) {
+        if is_new {
+            let root = if self.nw_root.trim().is_empty() {
+                self.cwd.clone()
+            } else {
+                self.nw_root.trim().to_string()
+            };
+            let form = ClientSpecForm {
+                client: self.nw_name.trim().to_string(),
+                owner: self.user.clone(),
+                host: net::hostname(),
+                root,
+                options: "noallwrite noclobber nocompress unlocked nomodtime normdir"
+                    .to_string(),
+                submit_options: "submitunchanged".to_string(),
+                line_end: "local".to_string(),
+                ..ClientSpecForm::default()
+            };
+            let form = if self.workspace_sections.advanced {
+                let raw = render_client_spec(&form);
+                ClientSpecForm { raw, ..form }
+            } else {
+                form
+            };
+            self.workspace_editor = Some(WorkspaceEditor {
+                form,
+                original_raw: String::new(),
+                editing_name: String::new(),
+                is_new: true,
+                switch_after: self.nw_switch,
+                loading: false,
+                saving: false,
+                load_error: None,
+                confirm_stream_save: false,
+                advanced: self.workspace_sections.advanced,
+            });
+            self.nw_name.clear();
+            self.mark_ui_dirty();
             return;
         }
-        let mut open = self.client_spec_open;
-        egui::Window::new("Workspace")
-            .frame(dialog_frame(ctx))
+        let name = name.unwrap_or_else(|| self.client.clone());
+        if name.trim().is_empty() {
+            self.status = "Select a workspace first".to_string();
+            return;
+        }
+        self.workspace_editor = Some(WorkspaceEditor {
+            form: ClientSpecForm::default(),
+            original_raw: String::new(),
+            editing_name: name.clone(),
+            is_new: false,
+            switch_after: false,
+            loading: true,
+            saving: false,
+            load_error: None,
+            confirm_stream_save: false,
+            advanced: self.workspace_sections.advanced,
+        });
+        self.start_with_client(
+            Job::GetClientSpec,
+            "user-client",
+            vec!["-o".into(), name.clone()],
+            None,
+            Some(name),
+        );
+    }
+
+    fn reload_workspace_editor(&mut self) {
+        let Some(editor) = self.workspace_editor.as_ref() else {
+            return;
+        };
+        if editor.is_new || editor.loading || editor.saving {
+            return;
+        }
+        let name = editor.editing_name.clone();
+        if let Some(editor) = self.workspace_editor.as_mut() {
+            editor.loading = true;
+            editor.load_error = None;
+            editor.form.errors.clear();
+            editor.form.notice = None;
+        }
+        self.start_with_client(
+            Job::GetClientSpec,
+            "user-client",
+            vec!["-o".into(), name.clone()],
+            None,
+            Some(name),
+        );
+    }
+
+    fn save_workspace_editor(&mut self) {
+        let Some(mut editor) = self.workspace_editor.take() else {
+            return;
+        };
+        if editor.loading || editor.saving {
+            self.workspace_editor = Some(editor);
+            return;
+        }
+        editor.form.notice = None;
+        let existing: Vec<String> = self
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.name.clone())
+            .collect();
+        let (spec, target, root) = if editor.advanced {
+            // The raw view is the escape hatch: save it verbatim and do not
+            // reject fields the structured form does not understand.
+            let parsed = parse_client_spec(&editor.form.raw);
+            let target = parsed.client.trim().to_string();
+            if target.is_empty() {
+                editor.form.errors = vec![
+                    "Advanced spec has no Client: field; add one before saving.".to_string(),
+                ];
+                self.workspace_editor = Some(editor);
+                return;
+            }
+            if !editor.is_new && target != editor.editing_name {
+                editor.form.errors = vec![format!(
+                    "The Client field cannot be changed while editing '{}'. Use New Workspace to create another workspace.",
+                    editor.editing_name
+                )];
+                self.workspace_editor = Some(editor);
+                return;
+            }
+            if parsed.needs_stream_confirmation() && !editor.confirm_stream_save {
+                editor.form = parsed;
+                editor.confirm_stream_save = true;
+                self.workspace_editor = Some(editor);
+                return;
+            }
+            let root = parsed.root.trim().to_string();
+            editor.form = parsed;
+            (editor.form.raw.clone(), target, root)
+        } else {
+            editor.form.validate(editor.is_new, &existing);
+            if !editor.form.errors.is_empty() {
+                self.workspace_editor = Some(editor);
+                return;
+            }
+            if editor.form.needs_stream_confirmation() && !editor.confirm_stream_save {
+                editor.confirm_stream_save = true;
+                self.workspace_editor = Some(editor);
+                return;
+            }
+            let original = parse_client_spec(&editor.original_raw);
+            let spec = if !editor.is_new
+                && !editor.original_raw.is_empty()
+                && editor.form.same_editable_fields(&original)
+            {
+                editor.original_raw.clone()
+            } else {
+                render_client_spec(&editor.form)
+            };
+            editor.form.raw = spec.clone();
+            let target = editor.form.client.trim().to_string();
+            let root = editor.form.root.trim().to_string();
+            (spec, target, root)
+        };
+        let spec = client_spec_body(&spec);
+        if editor.is_new && !root.is_empty() {
+            if let Err(error) = std::fs::create_dir_all(&root) {
+                editor.form.errors = vec![format!("Could not create workspace root: {error}")];
+                self.workspace_editor = Some(editor);
+                return;
+            }
+        }
+        editor.saving = true;
+        editor.confirm_stream_save = false;
+        self.workspace_editor = Some(editor);
+        self.start_with_client(
+            Job::SaveClientSpec,
+            "user-client",
+            vec!["-i".into()],
+            Some(spec),
+            Some(target),
+        );
+    }
+
+    fn client_spec_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.workspace_editor.take() else {
+            return;
+        };
+        let existing: Vec<String> = self
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.name.clone())
+            .collect();
+        if !editor.loading {
+            editor.form.validate(editor.is_new, &existing);
+        }
+        let mut sections = self.workspace_sections;
+        let geometry = self.workspace_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(WORKSPACE_DEFAULT_POS.0, WORKSPACE_DEFAULT_POS.1),
+                Vec2::new(WORKSPACE_DEFAULT_SIZE.0, WORKSPACE_DEFAULT_SIZE.1),
+            )
+        });
+        let title = if editor.is_new {
+            "New Workspace".to_string()
+        } else {
+            format!("Workspace: {}", editor.editing_name)
+        };
+        let mut open = true;
+        let mut close_requested = false;
+        let mut reload_requested = false;
+        let mut save_requested = false;
+        let mut remove_row: Option<usize> = None;
+        let mut move_up: Option<usize> = None;
+        let mut move_down: Option<usize> = None;
+        let response = egui::Window::new(title)
             .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([560.0, 420.0])
             .resizable(true)
-            .default_size([620.0, 520.0])
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Load").clicked() {
-                        self.start(Job::GetClientSpec, "user-client", vec!["-o".into()]);
-                    }
-                    if ui
-                        .add_enabled(!self.spec_text.is_empty(), egui::Button::new("Save"))
-                        .clicked()
-                    {
-                        self.start_with(
-                            Job::SaveClientSpec,
-                            "user-client",
-                            vec!["-i".into()],
-                            Some(self.spec_text.clone()),
+                    if editor.is_new {
+                        ui.label(
+                            RichText::new(
+                                "Create a workspace with an explicit client view. No mapping is assumed.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Loaded from the server; unedited fields are preserved on save."
+                            ))
+                            .color(TEXT_DIM),
                         );
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !editor.is_new && !editor.loading && !editor.saving,
+                                egui::Button::new("Reload"),
+                            )
+                            .on_hover_text("Discard edits and load the spec again")
+                            .clicked()
+                        {
+                            reload_requested = true;
+                        }
+                    });
                 });
+                if editor.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Loading workspace spec…").color(TEXT_DIM));
+                    });
+                }
+                if let Some(error) = &editor.load_error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(440.0)
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(!editor.loading && !editor.saving, |ui| {
+                            collapsed_section(ui, "workspace-details", "Details", &mut sections.details, |ui| {
+                                egui::Grid::new("workspace-detail-fields")
+                                    .num_columns(2)
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Client:");
+                                        if editor.is_new {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut editor.form.client)
+                                                    .desired_width(430.0),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new(editor.form.client.clone())
+                                                    .color(TEXT_SOFT),
+                                            );
+                                        }
+                                        ui.end_row();
+                                        ui.label("Owner:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut editor.form.owner)
+                                                .desired_width(430.0),
+                                        );
+                                        ui.end_row();
+                                        ui.label("Host:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut editor.form.host)
+                                                .desired_width(430.0),
+                                        );
+                                        ui.end_row();
+                                        ui.label("Root:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut editor.form.root)
+                                                .desired_width(430.0),
+                                        );
+                                        ui.end_row();
+                                        ui.label("AltRoots:");
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut editor.form.alt_roots)
+                                                .desired_width(430.0)
+                                                .desired_rows(2)
+                                                .hint_text("One absolute path per line"),
+                                        );
+                                        ui.end_row();
+                                        ui.label("Description:");
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut editor.form.description)
+                                                .desired_width(430.0)
+                                                .desired_rows(3),
+                                        );
+                                        ui.end_row();
+                                    });
+                            });
+
+                            collapsed_section(ui, "workspace-options", "Workspace options", &mut sections.options, |ui| {
+                                egui::Grid::new("workspace-option-fields")
+                                    .num_columns(2)
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Options:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut editor.form.options)
+                                                .desired_width(430.0),
+                                        );
+                                        ui.end_row();
+                                        ui.label("SubmitOptions:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut editor.form.submit_options,
+                                            )
+                                            .desired_width(430.0),
+                                        );
+                                        ui.end_row();
+                                        ui.label("LineEnd:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut editor.form.line_end)
+                                                .desired_width(160.0),
+                                        );
+                                        ui.end_row();
+                                        ui.label("Stream:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut editor.form.stream)
+                                                .desired_width(430.0)
+                                                .hint_text("//depot/stream (optional)"),
+                                        );
+                                        ui.end_row();
+                                        ui.label("StreamAtChange:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                &mut editor.form.stream_at_change,
+                                            )
+                                            .desired_width(430.0),
+                                        );
+                                        ui.end_row();
+                                        ui.label("ServerID:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut editor.form.server_id)
+                                                .desired_width(430.0),
+                                        );
+                                        ui.end_row();
+                                        ui.label("Type:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut editor.form.type_field)
+                                                .desired_width(430.0),
+                                        );
+                                        ui.end_row();
+                                    });
+                            });
+
+                            let stream_set = !editor.form.stream.trim().is_empty();
+                            if stream_set {
+                                let warning = if editor.form.has_custom_mappings() {
+                                    format!(
+                                        "Stream is set. The server generates the view for a stream workspace, so saving will replace the {} custom mapping(s) below.",
+                                        editor.form.view.len()
+                                    )
+                                } else {
+                                    "Stream is set. The server generates the workspace view; no custom mapping is needed.".to_string()
+                                };
+                                ui.label(
+                                    RichText::new(warning)
+                                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                );
+                            }
+
+                            collapsed_section(ui, "workspace-mapping", "View mapping", &mut sections.mapping, |ui| {
+                                if editor.form.view.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "No mappings. Add a depot/client pair, or set a Stream above.",
+                                        )
+                                        .color(TEXT_DIM),
+                                    );
+                                } else {
+                                    egui::Grid::new("workspace-view-rows")
+                                        .num_columns(6)
+                                        .striped(true)
+                                        .spacing([8.0, 4.0])
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("Depot path").strong());
+                                            ui.label(RichText::new("Client path").strong());
+                                            ui.label(RichText::new("Exclude").strong());
+                                            ui.label("");
+                                            ui.label("");
+                                            ui.label("");
+                                            ui.end_row();
+                                            let row_count = editor.form.view.len();
+                                            for (index, line) in
+                                                editor.form.view.iter_mut().enumerate()
+                                            {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut line.depot)
+                                                        .desired_width(230.0)
+                                                        .hint_text("//depot/path/..."),
+                                                );
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut line.client)
+                                                        .desired_width(230.0)
+                                                        .hint_text("//client/path/..."),
+                                                );
+                                                ui.checkbox(&mut line.exclude, "");
+                                                if ui
+                                                    .add_enabled(
+                                                        index > 0,
+                                                        egui::Button::new("↑").small(),
+                                                    )
+                                                    .on_hover_text("Move mapping up")
+                                                    .clicked()
+                                                {
+                                                    move_up = Some(index);
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        index + 1 < row_count,
+                                                        egui::Button::new("↓").small(),
+                                                    )
+                                                    .on_hover_text("Move mapping down")
+                                                    .clicked()
+                                                {
+                                                    move_down = Some(index);
+                                                }
+                                                if ui.small_button("Remove").clicked() {
+                                                    remove_row = Some(index);
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui.button("Add Include").clicked() {
+                                        editor.form.view.push(ClientViewLine::default());
+                                    }
+                                    if ui.button("Add Exclude").clicked() {
+                                        editor.form.view.push(ClientViewLine {
+                                            exclude: true,
+                                            ..ClientViewLine::default()
+                                        });
+                                    }
+                                    ui.label(
+                                        RichText::new(
+                                            "Exclude rows are saved as -//depot/... ; '...' is allowed.",
+                                        )
+                                        .color(TEXT_DIM),
+                                    );
+                                });
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label("Test depot path:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut editor.form.test_path,
+                                        )
+                                        .desired_width(340.0)
+                                        .hint_text("//depot/main/src/file.txt"),
+                                    );
+                                    if ui.button("Test Mapping").clicked() {
+                                        let result = resolve_client_view(
+                                            &editor.form.view,
+                                            &editor.form.test_path,
+                                        );
+                                        let (ok, text) = match result {
+                                            Ok(client_path) => {
+                                                let local = client_path_to_local(
+                                                    &editor.form.root,
+                                                    &client_path,
+                                                );
+                                                (
+                                                    true,
+                                                    format!(
+                                                        "Maps to {client_path}\nLocal path: {local}"
+                                                    ),
+                                                )
+                                            }
+                                            Err(error) => (false, error),
+                                        };
+                                        editor.form.test_result = Some((ok, text));
+                                    }
+                                });
+                                if let Some((ok, text)) = &editor.form.test_result {
+                                    ui.label(
+                                        RichText::new(text).color(if *ok {
+                                            Color32::from_rgb(0x7F, 0xC8, 0x7F)
+                                        } else {
+                                            RED
+                                        }),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(
+                                        "The mapping test is evaluated locally from this edited view without saving. The core has no non-mutating server-side mapping test; server validation happens on save.",
+                                    )
+                                    .color(TEXT_MUTED),
+                                );
+                                if !editor.form.stream.trim().is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "This test covers explicit View lines only; a stream workspace's view is generated by the server.",
+                                        )
+                                        .color(TEXT_MUTED),
+                                    );
+                                }
+                            });
+
+                            ui.separator();
+                            let advanced_changed = ui
+                                .checkbox(
+                                    &mut editor.advanced,
+                                    "Advanced: edit the raw client spec",
+                                )
+                                .on_hover_text(
+                                    "Saved as-is; unsupported fields are never dropped in this mode.",
+                                )
+                                .changed();
+                            if advanced_changed {
+                                if editor.advanced {
+                                    editor.form.raw = render_client_spec(&editor.form);
+                                } else {
+                                    let raw = editor.form.raw.clone();
+                                    editor.form = parse_client_spec(&raw);
+                                }
+                            }
+                            if editor.advanced {
+                                ui.label(
+                                    RichText::new(
+                                        "Raw mode saves this text exactly. Switching back parses the fields above.",
+                                    )
+                                    .color(TEXT_DIM),
+                                );
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut editor.form.raw)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(14),
+                                );
+                            }
+                        });
+                    });
                 ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.spec_text)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(26),
-                    );
+                if !editor.form.errors.is_empty() {
+                    egui::Frame::none()
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(1.0_f32, RED))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            for error in &editor.form.errors {
+                                ui.label(RichText::new(format!("✖ {error}")).color(RED));
+                            }
+                        });
+                }
+                if let Some(notice) = &editor.form.notice {
+                    ui.label(RichText::new(notice).color(TEXT_DIM));
+                }
+                if editor.confirm_stream_save {
+                    egui::Frame::none()
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xE0, 0xB0, 0x40)))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Stream '{}' is set. The server generates/replaces the workspace view. Save anyway and let it replace the custom mapping(s)?",
+                                    editor.form.stream.trim()
+                                ))
+                                .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Save anyway").clicked() {
+                                    save_requested = true;
+                                }
+                                if ui.button("Keep custom mapping").clicked() {
+                                    editor.confirm_stream_save = false;
+                                }
+                            });
+                        });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if !editor.is_new {
+                        ui.checkbox(
+                            &mut editor.switch_after,
+                            "Switch to this workspace after saving",
+                        );
+                    } else {
+                        ui.checkbox(
+                            &mut editor.switch_after,
+                            "Switch to new workspace immediately",
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!editor.saving, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            close_requested = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !editor.loading && !editor.saving,
+                                egui::Button::new("Validate"),
+                            )
+                            .on_hover_text("Check the form and mappings without saving")
+                            .clicked()
+                        {
+                            editor.form.notice = if editor.form.errors.is_empty() {
+                                Some(
+                                    "Validation passed. Nothing was sent to the server."
+                                        .to_string(),
+                                )
+                            } else {
+                                None
+                            };
+                        }
+                        let can_save = !editor.loading
+                            && !editor.saving
+                            && (editor.advanced || editor.form.errors.is_empty());
+                        let save_label = if editor.confirm_stream_save {
+                            "Save anyway"
+                        } else if editor.is_new {
+                            "Create"
+                        } else {
+                            "Save"
+                        };
+                        if ui
+                            .add_enabled(can_save, egui::Button::new(save_label))
+                            .clicked()
+                        {
+                            save_requested = true;
+                        }
+                    });
                 });
             });
-        self.client_spec_open = open;
+        for index in [move_up, move_down].into_iter().flatten() {
+            if move_up == Some(index) && index > 0 {
+                editor.form.view.swap(index, index - 1);
+            } else if move_down == Some(index) && index + 1 < editor.form.view.len() {
+                editor.form.view.swap(index, index + 1);
+            }
+        }
+        if let Some(index) = remove_row {
+            if index < editor.form.view.len() {
+                editor.form.view.remove(index);
+            }
+        }
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if self.workspace_geometry.map(|saved| saved != rect).unwrap_or(true) {
+                self.workspace_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        sections.advanced = editor.advanced;
+        if sections.details != self.workspace_sections.details
+            || sections.mapping != self.workspace_sections.mapping
+            || sections.options != self.workspace_sections.options
+            || sections.advanced != self.workspace_sections.advanced
+        {
+            self.workspace_sections = sections;
+            self.mark_ui_dirty();
+        }
+        if reload_requested {
+            self.workspace_editor = Some(editor);
+            self.reload_workspace_editor();
+            return;
+        }
+        if save_requested {
+            self.workspace_editor = Some(editor);
+            self.save_workspace_editor();
+            return;
+        }
+        if close_requested || !open {
+            if !editor.saving {
+                self.workspace_editor = None;
+                self.mark_ui_dirty();
+            } else {
+                self.workspace_editor = Some(editor);
+            }
+            return;
+        }
+        self.workspace_editor = Some(editor);
     }
 
     fn about_dialog(&mut self, ctx: &egui::Context) {
@@ -19290,101 +20733,12 @@ impl App {
     }
 
     fn new_workspace_dialog(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
         if !self.new_workspace_open {
             return;
         }
-        let mut open = true;
-        egui::Window::new("New Workspace")
-            .open(&mut open)
-            .fixed_size([620.0, 260.0])
-            .resizable(false)
-            .collapsible(false)
-            .frame(dialog_frame(ctx))
-            .show(ctx, |ui| {
-                ui.add_space(6.0);
-                egui::Grid::new("new_workspace_fields")
-                    .num_columns(2)
-                    .spacing([10.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label("Workspace name:");
-                        ui.add_sized(
-                            [440.0, 25.0],
-                            egui::TextEdit::singleline(&mut self.nw_name),
-                        );
-                        ui.end_row();
-                        ui.label("Workspace root:");
-                        ui.add_sized(
-                            [440.0, 25.0],
-                            egui::TextEdit::singleline(&mut self.nw_root),
-                        );
-                        ui.end_row();
-                    });
-                ui.add_space(6.0);
-                ui.checkbox(&mut self.nw_switch, "Switch to new workspace immediately");
-                ui.label(
-                    RichText::new("The default view maps //depot/... into the new workspace.")
-                        .color(TEXT_DIM),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.new_workspace_open = false;
-                        }
-                        let name = self.nw_name.trim().to_string();
-                        let root = self.nw_root.trim().to_string();
-                        let already_exists = self
-                            .table_rows(MainTab::Workspaces)
-                            .iter()
-                            .any(|row| {
-                                row.cells
-                                    .first()
-                                    .map(|cell| cell.text == name)
-                                    .unwrap_or(false)
-                            });
-                        if already_exists {
-                            ui.label(
-                                RichText::new(
-                                    "That workspace already exists; this dialog only creates new workspaces.",
-                                )
-                                .color(TEXT_DIM),
-                            );
-                        }
-                        let valid = !name.is_empty()
-                            && !root.is_empty()
-                            && !already_exists
-                            && name.chars().all(|value| {
-                                value.is_ascii_alphanumeric() || "._-@".contains(value)
-                            });
-                        if ui
-                            .add_enabled(valid && self.busy.is_none(), egui::Button::new("Create"))
-                            .clicked()
-                        {
-                            let spec = format!(
-                                "Client:\t{name}\nOwner:\t{}\nRoot:\t{root}\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir\nSubmitOptions:\tsubmitunchanged\nLineEnd:\tlocal\nView:\n\t//depot/... //{name}/...\n",
-                                self.user
-                            );
-                            if let Err(error) = std::fs::create_dir_all(&root) {
-                                self.status = format!("Could not create workspace root: {error}");
-                                return;
-                            }
-                            self.client = name;
-                            self.cwd = root;
-                            self.address = "//...".to_string();
-                            self.configured = true;
-                            self.new_workspace_open = false;
-                                self.active_tab = MainTab::Files;
-                            self.start_with(
-                                Job::SaveClientSpec,
-                                "user-client",
-                                vec!["-i".into()],
-                                Some(spec),
-                            );
-                        }
-                    });
-                });
-            });
-        self.new_workspace_open = open && self.new_workspace_open;
+        self.new_workspace_open = false;
+        self.open_workspace_editor(None, true);
     }
 
     fn unloaded_dialog(&mut self, ctx: &egui::Context) {
@@ -19666,9 +21020,9 @@ impl eframe::App for App {
         self.delete_confirm_dialog(ctx);
         self.add_files_dialog(ctx);
         self.reconcile_dialog(ctx);
+        self.new_workspace_dialog(ctx);
         self.client_spec_dialog(ctx);
         self.about_dialog(ctx);
-        self.new_workspace_dialog(ctx);
         self.unloaded_dialog(ctx);
         self.log_filter_dialog(ctx);
         self.draw_diff_window(ctx);

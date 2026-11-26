@@ -228,6 +228,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-10 implemented: timed auto-refresh with coalescing/queueing, real activity list with durations/items/empty/clear, unread-error badge and error window (next/prev/clear/copy), persisted interval/geometry. Cancellation is disabled with a reason because the core exposes no cancel hook; severity is inferred from text. Build clean; live check pending.
 
+- 2026-11-26: P0-7 implemented: structured workspace editor (fields + mapping table, include/exclude, validation, stream warning, raw escape hatch), shared New Workspace path, workspace-row editing, per-command client override, persisted dialog state. Mapping test is local; server-side exclusion handling remains a core limitation. Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
