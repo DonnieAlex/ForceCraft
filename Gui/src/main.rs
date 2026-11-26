@@ -158,8 +158,9 @@ const DEPOT_TYPES: [&str; 6] = [
     "Graph",
 ];
 
-// Generic spec editor (P1-5). The seven standard server forms share one
-// descriptor-driven window: label, job, branch, stream, depot, user and group.
+// Generic spec editor (P1-5). The standard server forms share one
+// descriptor-driven window: label, job, branch, stream, depot, user, group and
+// repo.
 // Geometry and section expansion are persisted per type.
 const SPEC_DEFAULT_SIZE: (f32, f32) = (780.0, 660.0);
 const SPEC_DEFAULT_POS: (f32, f32) = (210.0, 100.0);
@@ -173,10 +174,11 @@ enum SpecType {
     Depot,
     User,
     Group,
+    Repo,
 }
 
 impl SpecType {
-    const ALL: [SpecType; 7] = [
+    const ALL: [SpecType; 8] = [
         SpecType::Label,
         SpecType::Job,
         SpecType::Branch,
@@ -184,6 +186,7 @@ impl SpecType {
         SpecType::Depot,
         SpecType::User,
         SpecType::Group,
+        SpecType::Repo,
     ];
 
     fn key(self) -> &'static str {
@@ -195,6 +198,7 @@ impl SpecType {
             SpecType::Depot => "depot",
             SpecType::User => "user",
             SpecType::Group => "group",
+            SpecType::Repo => "repo",
         }
     }
 
@@ -207,6 +211,7 @@ impl SpecType {
             SpecType::Depot => "user-depot",
             SpecType::User => "user-user",
             SpecType::Group => "user-group",
+            SpecType::Repo => "user-repo",
         }
     }
 
@@ -219,6 +224,7 @@ impl SpecType {
             SpecType::Depot => "Depot",
             SpecType::User => "User",
             SpecType::Group => "Group",
+            SpecType::Repo => "Repo",
         }
     }
 
@@ -231,6 +237,7 @@ impl SpecType {
             SpecType::Depot => "Depot",
             SpecType::User => "User",
             SpecType::Group => "Group",
+            SpecType::Repo => "Repo",
         }
     }
 
@@ -255,6 +262,7 @@ impl SpecType {
                 }
             }
             SpecType::Group => "newgroup".to_string(),
+            SpecType::Repo => "//depot/repo/newrepo".to_string(),
         }
     }
 
@@ -267,6 +275,7 @@ impl SpecType {
             SpecType::Depot => &DEPOT_FIELDS,
             SpecType::User => &USER_FIELDS,
             SpecType::Group => &GROUP_FIELDS,
+            SpecType::Repo => &REPO_FIELDS,
         }
     }
 }
@@ -508,6 +517,15 @@ static GROUP_FIELDS: [SpecField; 17] = [
     spec_list("Users", "Users", false, "One user name per line."),
 ];
 
+static REPO_FIELDS: [SpecField; 6] = [
+    spec_required("Repo", "Repo", "//depot/repo/newrepo"),
+    spec_field("Owner", "Owner", "", "User who owns the repo."),
+    spec_read_only("Created", "Created", "Creation date (server)."),
+    spec_text("Description", "Description", false),
+    spec_field("Options", "Options", "lfs", "lfs or nolfs."),
+    spec_field("DefaultBranch", "DefaultBranch", "", "Default Git branch name."),
+];
+
 #[derive(Clone, Default)]
 struct SpecForm {
     /// Server body with the leading help block removed. Unknown fields and
@@ -626,7 +644,15 @@ enum Job {
     SaveSpec(SpecType),
     DeleteSpec(SpecType),
     ListSpec(SpecType),
+    ListGroups,
+    GroupSpecs,
+    ListRepos,
+    RepoSpecs,
 }
+
+/// Number of entries in `MainTab::ALL_TABS`. Every fixed-size per-view array
+/// uses this constant so adding a view cannot leave a stale `10` behind.
+const MAIN_TAB_COUNT: usize = 14;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MainTab {
@@ -640,6 +666,10 @@ enum MainTab {
     Labels,
     Jobs,
     StreamGraph,
+    Groups,
+    RemoteMappings,
+    Repos,
+    GitReferences,
 }
 
 impl MainTab {
@@ -651,7 +681,7 @@ impl MainTab {
         MainTab::Submitted,
         MainTab::Streams,
     ];
-    const ALL_TABS: [MainTab; 10] = [
+    const ALL_TABS: [MainTab; MAIN_TAB_COUNT] = [
         MainTab::Files,
         MainTab::Pending,
         MainTab::History,
@@ -662,21 +692,20 @@ impl MainTab {
         MainTab::Labels,
         MainTab::Jobs,
         MainTab::StreamGraph,
+        MainTab::Groups,
+        MainTab::RemoteMappings,
+        MainTab::Repos,
+        MainTab::GitReferences,
     ];
 
+    /// Position in `ALL_TABS`, which is also the slot used by every fixed-size
+    /// per-view array. Deriving it from the table avoids a second hand-written
+    /// index map that could silently drift when a view is added.
     fn index(self) -> usize {
-        match self {
-            MainTab::Files => 0,
-            MainTab::Pending => 1,
-            MainTab::History => 2,
-            MainTab::Workspaces => 3,
-            MainTab::Submitted => 4,
-            MainTab::Streams => 5,
-            MainTab::Branches => 6,
-            MainTab::Labels => 7,
-            MainTab::Jobs => 8,
-            MainTab::StreamGraph => 9,
-        }
+        Self::ALL_TABS
+            .iter()
+            .position(|tab| *tab == self)
+            .expect("every MainTab is present in ALL_TABS")
     }
 
     /// Display label shared by the tab strip, the View menu, the "+" menu and
@@ -693,6 +722,10 @@ impl MainTab {
             MainTab::Labels => "Labels",
             MainTab::Jobs => "Jobs",
             MainTab::StreamGraph => "Stream Graph",
+            MainTab::Groups => "Groups",
+            MainTab::RemoteMappings => "Remote Mappings",
+            MainTab::Repos => "Repos",
+            MainTab::GitReferences => "Git References",
         }
     }
 
@@ -711,6 +744,10 @@ impl MainTab {
             MainTab::Labels => "labels",
             MainTab::Jobs => "jobs",
             MainTab::StreamGraph => "streamgraph",
+            MainTab::Groups => "groups",
+            MainTab::RemoteMappings => "remotes",
+            MainTab::Repos => "repos",
+            MainTab::GitReferences => "gitrefs",
         }
     }
 
@@ -726,6 +763,10 @@ impl MainTab {
             "labels" => Some(MainTab::Labels),
             "jobs" => Some(MainTab::Jobs),
             "streamgraph" | "stream_graph" => Some(MainTab::StreamGraph),
+            "groups" => Some(MainTab::Groups),
+            "remotes" | "remote" | "remote_mappings" => Some(MainTab::RemoteMappings),
+            "repos" | "repo" => Some(MainTab::Repos),
+            "gitrefs" | "git_refs" | "gitreferences" => Some(MainTab::GitReferences),
             _ => None,
         }
     }
@@ -742,6 +783,10 @@ impl MainTab {
             MainTab::Labels => "label",
             MainTab::Jobs => "job",
             MainTab::StreamGraph => "streamgraph",
+            MainTab::Groups => "workspaces",
+            MainTab::RemoteMappings => "connection",
+            MainTab::Repos => "depot_db",
+            MainTab::GitReferences => "revgraph",
         }
     }
 
@@ -757,6 +802,10 @@ impl MainTab {
             MainTab::Labels => 90.0,
             MainTab::Jobs => 80.0,
             MainTab::StreamGraph => 135.0,
+            MainTab::Groups => 82.0,
+            MainTab::RemoteMappings => 152.0,
+            MainTab::Repos => 76.0,
+            MainTab::GitReferences => 138.0,
         }
     }
 
@@ -766,7 +815,11 @@ impl MainTab {
             | MainTab::Streams
             | MainTab::Branches
             | MainTab::Labels
-            | MainTab::Jobs => 21.0,
+            | MainTab::Jobs
+            | MainTab::Groups
+            | MainTab::RemoteMappings
+            | MainTab::Repos
+            | MainTab::GitReferences => 21.0,
             _ => 23.0,
         }
     }
@@ -856,6 +909,37 @@ impl MainTab {
                 Column::new("status", "Status", 100.0),
                 Column::flex("description", "Description", 1559.0),
             ],
+            // The group list command returns names only; the group specs are
+            // fetched afterwards to fill owners, users and subgroups.
+            MainTab::Groups => vec![
+                Column::new("group", "Group", 160.0),
+                Column::new("owners", "Owners", 180.0),
+                Column::new("users", "Users", 240.0),
+                Column::new("subgroups", "Subgroups", 160.0),
+                Column::flex("description", "Description", 800.0),
+            ],
+            MainTab::RemoteMappings => vec![
+                Column::new("remote_id", "Remote ID / Mapping Name", 220.0),
+                Column::new("address", "Address", 240.0),
+                Column::new("options", "Options", 180.0),
+                Column::flex("description", "Description", 900.0),
+            ],
+            // The repo list command carries name/owner/created/description;
+            // the repo specs fill Options and DefaultBranch.
+            MainTab::Repos => vec![
+                Column::new("repo", "Repo Name", 240.0),
+                Column::new("owner", "Owner", 150.0),
+                Column::new("created", "Created", 160.0),
+                Column::new("options", "Options", 120.0),
+                Column::flex("default_branch", "Default Branch", 400.0),
+            ],
+            MainTab::GitReferences => vec![
+                Column::new("ref", "Ref", 260.0),
+                Column::new("type", "Type", 100.0),
+                Column::new("author", "Author", 160.0),
+                Column::new("committer_date", "Committer Date", 160.0),
+                Column::flex("sha", "SHA", 400.0),
+            ],
             MainTab::StreamGraph => Vec::new(),
         }
     }
@@ -892,7 +976,12 @@ fn tab_shortcut(tab: MainTab) -> &'static str {
         MainTab::Jobs => "Ctrl+6",
         MainTab::Streams => "Ctrl+7",
         MainTab::StreamGraph => "Alt+7",
-        MainTab::Files | MainTab::History => "",
+        MainTab::Files
+        | MainTab::History
+        | MainTab::Groups
+        | MainTab::RemoteMappings
+        | MainTab::Repos
+        | MainTab::GitReferences => "",
     }
 }
 
@@ -1197,6 +1286,8 @@ fn is_refresh_job(job: Job) -> bool {
             | Job::Clients
             | Job::Streams
             | Job::ListSpec(_)
+            | Job::ListGroups
+            | Job::ListRepos
     )
 }
 
@@ -1585,6 +1676,24 @@ struct StreamEntry {
     parent: String,
     kind: String,
     description: String,
+}
+
+#[derive(Clone, Default)]
+struct GroupEntry {
+    name: String,
+    description: String,
+    owners: Vec<String>,
+    users: Vec<String>,
+    subgroups: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct RepoEntry {
+    name: String,
+    owner: String,
+    created: String,
+    options: String,
+    default_branch: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -3778,6 +3887,16 @@ fn validate_spec_form(
                     );
                 }
             }
+            SpecType::Repo => {
+                let parts = name.trim_start_matches("//").split('/').count();
+                if !name.starts_with("//") || parts < 2 {
+                    spec_field_error(
+                        form,
+                        name_key,
+                        "Repo name must be a depot path such as //depot/repo/name.".to_string(),
+                    );
+                }
+            }
             SpecType::Label | SpecType::Job | SpecType::Branch | SpecType::User | SpecType::Group => {
                 if name.contains('/') {
                     spec_field_error(
@@ -3815,6 +3934,20 @@ fn validate_spec_form(
                 form,
                 "Status",
                 "Status must be open, closed or suspended.".to_string(),
+            );
+        }
+    }
+    if spec_type == SpecType::Repo {
+        let options = form
+            .values
+            .get("Options")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !options.is_empty() && !matches!(options.as_str(), "lfs" | "nolfs") {
+            spec_field_error(
+                form,
+                "Options",
+                "Options must be lfs or nolfs.".to_string(),
             );
         }
     }
@@ -4460,6 +4593,115 @@ fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
         parent: rest.get(1).copied().unwrap_or("").to_string(),
         kind: rest.get(2).copied().unwrap_or("").to_string(),
         description: rest.join(" "),
+    })
+}
+
+fn spec_list_owned(value: Option<&String>) -> Vec<String> {
+    value
+        .map(|value| {
+            spec_list_lines(value)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `user-groups` prints one bare group name per line.
+fn parse_group_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let name = trimmed.strip_prefix("Group ").unwrap_or(trimmed).trim();
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn parse_group_spec_entry(raw: &str) -> Option<GroupEntry> {
+    let form = parse_spec_form(raw, SpecType::Group, false);
+    let name = form.values.get("Group")?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(GroupEntry {
+        name,
+        description: form
+            .values
+            .get("Description")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default(),
+        owners: spec_list_owned(form.values.get("Owners")),
+        users: spec_list_owned(form.values.get("Users")),
+        subgroups: spec_list_owned(form.values.get("Subgroups")),
+    })
+}
+
+fn is_repo_date_token(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('/').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+/// `user-repos` prints `%repo% %owner% %forked% %created% %description%`.
+/// The `forked` field is empty in this core, so the created date arrives as
+/// two whitespace-separated tokens before the free-form description.
+fn parse_repo_list_entry(line: &str) -> Option<RepoEntry> {
+    let mut parts = line.split_whitespace();
+    let name = parts.next()?.to_string();
+    if !name.starts_with("//") {
+        return None;
+    }
+    let owner = parts.next().unwrap_or("").to_string();
+    let mut created = String::new();
+    if let Some(first) = parts.next() {
+        if is_repo_date_token(first) {
+            created.push_str(first);
+            if let Some(time) = parts.next() {
+                if time.contains(':') {
+                    created.push(' ');
+                    created.push_str(time);
+                }
+            }
+        }
+    }
+    Some(RepoEntry {
+        name,
+        owner,
+        created,
+        ..Default::default()
+    })
+}
+
+fn parse_repo_spec_entry(raw: &str) -> Option<RepoEntry> {
+    let form = parse_spec_form(raw, SpecType::Repo, false);
+    let name = form.values.get("Repo")?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(RepoEntry {
+        name,
+        owner: form
+            .values
+            .get("Owner")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default(),
+        created: form
+            .values
+            .get("Created")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default(),
+        options: form
+            .values
+            .get("Options")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default(),
+        default_branch: form
+            .values
+            .get("DefaultBranch")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default(),
     })
 }
 
@@ -5560,6 +5802,29 @@ fn empty_items_row(columns: usize) -> Vec<TableRow> {
     vec![TableRow::new(cells, None)]
 }
 
+/// Explicit empty state for a view the client core cannot populate. It is a
+/// spanning row, so it is never mistaken for a selectable record.
+fn unsupported_view_row(columns: usize, message: &str) -> Vec<TableRow> {
+    let mut cells = vec![cell_colored(message, TEXT_DIM)];
+    for _ in 1..columns.max(1) {
+        cells.push(cell(""));
+    }
+    vec![TableRow::new(cells, None).span_all()]
+}
+
+fn unsupported_view_note(tab: MainTab) -> Option<&'static str> {
+    match tab {
+        MainTab::RemoteMappings => Some(
+            "Remote Mappings are not supported: this client core exposes no remote mapping command.",
+        ),
+        MainTab::GitReferences => Some(
+            "Git References are not supported: this core exposes graph log/rev-list/cat-file \
+             but no ref listing command.",
+        ),
+        _ => None,
+    }
+}
+
 /// Builds a full-schema cell vector in canonical column order. Callers pass
 /// only the columns they can fill; every other column renders empty. This is
 /// what keeps cells aligned after columns are hidden or moved.
@@ -5660,7 +5925,13 @@ impl FilterState {
                     value: String::new(),
                 },
             ],
-            MainTab::Workspaces | MainTab::Branches | MainTab::Labels => vec![FilterRow {
+            MainTab::Workspaces
+            | MainTab::Branches
+            | MainTab::Labels
+            | MainTab::Groups
+            | MainTab::RemoteMappings
+            | MainTab::Repos
+            | MainTab::GitReferences => vec![FilterRow {
                 field: 0,
                 op: 0,
                 value: String::new(),
@@ -5965,9 +6236,9 @@ fn saved_filter_description(tab: MainTab, state: &FilterState) -> String {
 
 fn load_saved_filters(
     settings: &std::collections::HashMap<String, String>,
-) -> ([Vec<SavedFilter>; 10], [Option<String>; 10]) {
-    let mut saved: [Vec<SavedFilter>; 10] = std::array::from_fn(|_| Vec::new());
-    let mut last: [Option<String>; 10] = std::array::from_fn(|_| None);
+) -> ([Vec<SavedFilter>; MAIN_TAB_COUNT], [Option<String>; MAIN_TAB_COUNT]) {
+    let mut saved: [Vec<SavedFilter>; MAIN_TAB_COUNT] = std::array::from_fn(|_| Vec::new());
+    let mut last: [Option<String>; MAIN_TAB_COUNT] = std::array::from_fn(|_| None);
     let version_ok = settings
         .get("ui.filters.version")
         .map_or(true, |value| value.trim() == FILTER_STORE_VERSION);
@@ -6061,9 +6332,9 @@ struct App {
     workspaces: Vec<WorkspaceEntry>,
     streams: Vec<StreamEntry>,
 
-    selected_row: [Option<usize>; 10],
-    selected_rows: [BTreeSet<usize>; 10],
-    selection_anchor: [Option<usize>; 10],
+    selected_row: [Option<usize>; MAIN_TAB_COUNT],
+    selected_rows: [BTreeSet<usize>; MAIN_TAB_COUNT],
+    selection_anchor: [Option<usize>; MAIN_TAB_COUNT],
     selected_change: Option<u32>,
     selected_change_row: Option<usize>,
     pending_reselect: Option<u32>,
@@ -6073,7 +6344,7 @@ struct App {
     open_tabs: Vec<MainTab>,
     left_tab: LeftTab,
     detail_tab: usize,
-    details_expanded: [bool; 10],
+    details_expanded: [bool; MAIN_TAB_COUNT],
 
     address: String,
     log_filter: String,
@@ -6089,18 +6360,18 @@ struct App {
     jobs_paths: String,
     stream_graph_checked: bool,
 
-    filters: [FilterState; 10],
-    saved_filters: [Vec<SavedFilter>; 10],
-    last_filter: [Option<String>; 10],
+    filters: [FilterState; MAIN_TAB_COUNT],
+    saved_filters: [Vec<SavedFilter>; MAIN_TAB_COUNT],
+    last_filter: [Option<String>; MAIN_TAB_COUNT],
     filter_dialog: Option<FilterDialog>,
     /// False when the settings file carries a saved-filter schema this build
     /// does not understand; the namespace is then left untouched on save.
     filter_store_compatible: bool,
     expanded: BTreeSet<String>,
-    column_state: [Vec<ColumnState>; 10],
+    column_state: [Vec<ColumnState>; MAIN_TAB_COUNT],
     history_file_state: Vec<ColumnState>,
-    sort_col: [usize; 10],
-    sort_asc: [bool; 10],
+    sort_col: [usize; MAIN_TAB_COUNT],
+    sort_asc: [bool; MAIN_TAB_COUNT],
     history_file_sort_col: usize,
     history_file_sort_asc: bool,
     column_chooser: Option<ColumnChooser>,
@@ -6115,6 +6386,8 @@ struct App {
     branches: Vec<SpecListEntry>,
     labels: Vec<SpecListEntry>,
     jobs: Vec<SpecListEntry>,
+    groups: Vec<GroupEntry>,
+    repos: Vec<RepoEntry>,
     diff: DiffWindow,
     resolve: ResolveWindow,
     preview: PreviewState,
@@ -6319,12 +6592,12 @@ impl App {
             .and_then(|value| value.trim().parse::<u64>().ok())
             .filter(|value| *value <= MAX_REFRESH_SECS)
             .unwrap_or(DEFAULT_REFRESH_SECS);
-        let filters: [FilterState; 10] = std::array::from_fn(|index| {
+        let filters: [FilterState; MAIN_TAB_COUNT] = std::array::from_fn(|index| {
             FilterState::new(MainTab::ALL_TABS[index])
         });
         let ui_version_ok =
             settings.get("ui.version").map(String::as_str) == Some(UI_VERSION);
-        let mut column_state: [Vec<ColumnState>; 10] = Default::default();
+        let mut column_state: [Vec<ColumnState>; MAIN_TAB_COUNT] = Default::default();
         for tab in MainTab::ALL_TABS {
             let columns = tab.columns();
             column_state[tab.index()] = if ui_version_ok {
@@ -6389,9 +6662,9 @@ impl App {
             changes: Vec::new(),
             workspaces: Vec::new(),
             streams: Vec::new(),
-            selected_row: [None; 10],
+            selected_row: [None; MAIN_TAB_COUNT],
             selected_rows: std::array::from_fn(|_| BTreeSet::new()),
-            selection_anchor: [None; 10],
+            selection_anchor: [None; MAIN_TAB_COUNT],
             selected_change: None,
             selected_change_row: None,
             pending_reselect: None,
@@ -6407,7 +6680,7 @@ impl App {
                 LeftTab::Depot
             },
             detail_tab: 0,
-            details_expanded: [false; 10],
+            details_expanded: [false; MAIN_TAB_COUNT],
             address: String::new(),
             log_filter: String::new(),
             file_view_list: true,
@@ -6433,9 +6706,9 @@ impl App {
             expanded,
             column_state,
             history_file_state,
-            sort_col: [0; 10],
+            sort_col: [0; MAIN_TAB_COUNT],
             sort_asc: [
-                true, true, false, true, false, true, true, true, true, true,
+                true, true, false, true, false, true, true, true, true, true, true, true, true, true,
             ],
             history_file_sort_col: 0,
             history_file_sort_asc: true,
@@ -6450,6 +6723,8 @@ impl App {
             branches: Vec::new(),
             labels: Vec::new(),
             jobs: Vec::new(),
+            groups: Vec::new(),
+            repos: Vec::new(),
             diff: DiffWindow::default(),
             resolve: ResolveWindow::default(),
             preview: PreviewState::default(),
@@ -7645,6 +7920,10 @@ impl App {
             Job::SaveSpec(_) => "Saving specification…",
             Job::DeleteSpec(_) => "Deleting specification…",
             Job::ListSpec(_) => "Listing specifications…",
+            Job::ListGroups => "Listing groups…",
+            Job::GroupSpecs => "Loading group specs…",
+            Job::ListRepos => "Listing repos…",
+            Job::RepoSpecs => "Loading repo specs…",
         }
         .to_string();
         match job {
@@ -7690,6 +7969,8 @@ impl App {
                 SpecType::Job => self.jobs.clear(),
                 _ => {}
             },
+            Job::ListGroups => self.groups.clear(),
+            Job::ListRepos => self.repos.clear(),
             Job::GetSpec(spec) => {
                 if let Some(editor) = self.spec_editor.as_mut() {
                     if editor.spec_type == spec {
@@ -7887,6 +8168,8 @@ impl App {
             Job::PendingChanges => Some(self.pending_changes.len()),
             Job::Clients => Some(self.workspaces.len()),
             Job::Streams => Some(self.streams.len()),
+            Job::ListGroups => Some(self.groups.len()),
+            Job::ListRepos => Some(self.repos.len()),
             Job::Shelves => Some(self.shelf_scan.len()),
             Job::Fixes => self
                 .pending_editor
@@ -8196,6 +8479,21 @@ impl App {
                                 }
                             }
                         }
+                        Some(Job::ListGroups) => {
+                            if let Some(name) = parse_group_name(&text) {
+                                if !self.groups.iter().any(|entry| entry.name == name) {
+                                    self.groups.push(GroupEntry {
+                                        name,
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                        Some(Job::ListRepos) => {
+                            if let Some(entry) = parse_repo_list_entry(&text) {
+                                self.repos.push(entry);
+                            }
+                        }
                         Some(Job::SaveSpec(_)) | Some(Job::DeleteSpec(_)) if error => {
                             if let Some(editor) = self.spec_editor.as_mut() {
                                 editor.server_error = Some(text.clone());
@@ -8246,6 +8544,28 @@ impl App {
                                     editor.loading = false;
                                     editor.load_error = None;
                                 }
+                            }
+                        }
+                    } else if self.busy == Some(Job::GroupSpecs) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(entry) = parse_group_spec_entry(&text) {
+                            if let Some(existing) =
+                                self.groups.iter_mut().find(|group| group.name == entry.name)
+                            {
+                                *existing = entry;
+                            } else {
+                                self.groups.push(entry);
+                            }
+                        }
+                    } else if self.busy == Some(Job::RepoSpecs) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(entry) = parse_repo_spec_entry(&text) {
+                            if let Some(existing) =
+                                self.repos.iter_mut().find(|repo| repo.name == entry.name)
+                            {
+                                *existing = entry;
+                            } else {
+                                self.repos.push(entry);
                             }
                         }
                     } else if self.busy == Some(Job::DescribeChange) {
@@ -8370,6 +8690,8 @@ impl App {
                         | Job::PendingChanges
                         | Job::Shelves
                         | Job::ListSpec(_)
+                        | Job::ListGroups
+                        | Job::ListRepos
                 ) {
                     self.live_data = true;
                 }
@@ -8449,6 +8771,25 @@ impl App {
             if job == Job::Opened && !error && self.busy.is_none() {
                 let args = self.pending_change_args();
                 self.start(Job::PendingChanges, "user-changes", args);
+            }
+            // `user-groups` and `user-repos` only print names/headers. Fetch
+            // the individual specs to fill the group member and repo option
+            // columns; both spec commands are read-only without super access.
+            if job == Job::ListGroups && !error && self.busy.is_none() && !self.groups.is_empty() {
+                let arg_sets = self
+                    .groups
+                    .iter()
+                    .map(|group| vec![group.name.clone()])
+                    .collect();
+                self.start_batch(Job::GroupSpecs, "user-group", arg_sets);
+            }
+            if job == Job::ListRepos && !error && self.busy.is_none() && !self.repos.is_empty() {
+                let arg_sets = self
+                    .repos
+                    .iter()
+                    .map(|repo| vec![repo.name.clone()])
+                    .collect();
+                self.start_batch(Job::RepoSpecs, "user-repo", arg_sets);
             }
             if job == Job::PendingChanges && !error {
                 // Leave an unresolved reselect for the shelf fetch: a
@@ -8736,7 +9077,12 @@ impl App {
                 self.start(Job::ListSpec(SpecType::Label), "user-labels", vec![])
             }
             MainTab::Jobs => self.start(Job::ListSpec(SpecType::Job), "user-jobs", vec![]),
-            MainTab::StreamGraph => {}
+            MainTab::Groups => self.start(Job::ListGroups, "user-groups", vec![]),
+            MainTab::Repos => self.start(Job::ListRepos, "user-repos", vec![]),
+            // The core exposes no remote-mapping or Git-ref listing command.
+            // The views show an explicit not-supported row instead of
+            // synthesizing data.
+            MainTab::RemoteMappings | MainTab::GitReferences | MainTab::StreamGraph => {}
         }
     }
 
@@ -8755,6 +9101,12 @@ impl App {
             }
             (SpecType::Job, MainTab::Jobs) => {
                 self.start(Job::ListSpec(SpecType::Job), "user-jobs", vec![])
+            }
+            (SpecType::Group, MainTab::Groups) => {
+                self.start(Job::ListGroups, "user-groups", vec![])
+            }
+            (SpecType::Repo, MainTab::Repos) => {
+                self.start(Job::ListRepos, "user-repos", vec![])
             }
             _ => {}
         }
@@ -13036,6 +13388,10 @@ impl App {
         let Some(row) = rows.get(index) else {
             return;
         };
+        if let Some(note) = unsupported_view_note(self.active_tab) {
+            self.status = note.to_string();
+            return;
+        }
         if self.active_tab == MainTab::Workspaces {
             let name = row.path.clone().unwrap_or_default();
             if !name.is_empty() {
@@ -13048,6 +13404,8 @@ impl App {
             MainTab::Labels => Some(SpecType::Label),
             MainTab::Jobs => Some(SpecType::Job),
             MainTab::Streams => Some(SpecType::Stream),
+            MainTab::Groups => Some(SpecType::Group),
+            MainTab::Repos => Some(SpecType::Repo),
             _ => None,
         };
         if let Some(spec_type) = spec_row {
@@ -13535,6 +13893,20 @@ impl App {
                         "workspaces",
                         Action::NewSpec(SpecType::Group),
                     ),
+                    item_icon(
+                        "Repo...",
+                        "depot_db",
+                        Action::NewSpec(SpecType::Repo),
+                    ),
+                    item_sc_reason(
+                        "Remote Mapping...",
+                        "",
+                        Action::Noop,
+                        Some(
+                            "The client core exposes no remote mapping command or spec."
+                                .to_string(),
+                        ),
+                    ),
                 ],
             ),
             submenu_w(
@@ -13548,6 +13920,16 @@ impl App {
                     item("Depot...", Action::OpenSpec(SpecType::Depot)),
                     item("User...", Action::OpenSpec(SpecType::User)),
                     item("Group...", Action::OpenSpec(SpecType::Group)),
+                    item("Repo...", Action::OpenSpec(SpecType::Repo)),
+                    item_sc_reason(
+                        "Remote Mapping...",
+                        "",
+                        Action::Noop,
+                        Some(
+                            "The client core exposes no remote mapping command or spec."
+                                .to_string(),
+                        ),
+                    ),
                 ],
             ),
             item_disabled("Open", ""),
@@ -13731,6 +14113,16 @@ impl App {
                 "Stream Graph Filters",
                 self.filter_menu_children(MainTab::StreamGraph),
             ),
+            submenu("Group Filters", self.filter_menu_children(MainTab::Groups)),
+            submenu(
+                "Remote Mapping Filters",
+                self.filter_menu_children(MainTab::RemoteMappings),
+            ),
+            submenu("Repo Filters", self.filter_menu_children(MainTab::Repos)),
+            submenu(
+                "Git Reference Filters",
+                self.filter_menu_children(MainTab::GitReferences),
+            ),
         ];
         let sort_by = if self.active_tab == MainTab::StreamGraph {
             vec![
@@ -13813,6 +14205,26 @@ impl App {
                 MainTab::StreamGraph.label(),
                 tab_shortcut(MainTab::StreamGraph),
                 Action::SelectTab(MainTab::StreamGraph),
+            ),
+            item_sc(
+                MainTab::Groups.label(),
+                tab_shortcut(MainTab::Groups),
+                Action::SelectTab(MainTab::Groups),
+            ),
+            item_sc(
+                MainTab::RemoteMappings.label(),
+                tab_shortcut(MainTab::RemoteMappings),
+                Action::SelectTab(MainTab::RemoteMappings),
+            ),
+            item_sc(
+                MainTab::Repos.label(),
+                tab_shortcut(MainTab::Repos),
+                Action::SelectTab(MainTab::Repos),
+            ),
+            item_sc(
+                MainTab::GitReferences.label(),
+                tab_shortcut(MainTab::GitReferences),
+                Action::SelectTab(MainTab::GitReferences),
             ),
             submenu(
                 "Unloaded",
@@ -14103,6 +14515,8 @@ impl App {
             MainTab::Branches => SpecType::Branch,
             MainTab::Labels => SpecType::Label,
             MainTab::Jobs => SpecType::Job,
+            MainTab::Groups => SpecType::Group,
+            MainTab::Repos => SpecType::Repo,
             _ => return None,
         };
         let row = self.selected_row[self.active_tab.index()]?;
@@ -15456,6 +15870,10 @@ impl App {
                 | MainTab::Workspaces
                 | MainTab::Submitted
                 | MainTab::Streams
+                | MainTab::Groups
+                | MainTab::RemoteMappings
+                | MainTab::Repos
+                | MainTab::GitReferences
         ) {
             150.0
         } else if matches!(tab, MainTab::Branches | MainTab::Labels | MainTab::Jobs) {
@@ -15977,6 +16395,8 @@ impl App {
                 }
             } else if matches!(tab, MainTab::Branches | MainTab::Labels) && row.field == 0 {
                 "Current User"
+            } else if matches!(tab, MainTab::Groups | MainTab::Repos) && row.field == 1 {
+                "Current User"
             } else {
                 ""
             };
@@ -16274,6 +16694,9 @@ impl App {
             }
             MainTab::Branches | MainTab::Labels => {
                 list.push(("Owned by me", make(&[(0, "Current User")])));
+            }
+            MainTab::Groups | MainTab::Repos => {
+                list.push(("Owned by me", make(&[(1, "Current User")])));
             }
             _ => {}
         }
@@ -16842,6 +17265,16 @@ impl App {
                     {
                         CtxKind::SpecRow(SpecType::Job)
                     }
+                    MainTab::Groups
+                        if row.as_ref().map(|row| !row.span_all).unwrap_or(false) =>
+                    {
+                        CtxKind::SpecRow(SpecType::Group)
+                    }
+                    MainTab::Repos
+                        if row.as_ref().map(|row| !row.span_all).unwrap_or(false) =>
+                    {
+                        CtxKind::SpecRow(SpecType::Repo)
+                    }
                     _ => CtxKind::TableHeader,
                 }
             };
@@ -17175,8 +17608,14 @@ impl App {
                 MainTab::Workspaces => self.demo_workspaces(),
                 MainTab::Submitted => self.demo_changes(false),
                 MainTab::Streams => self.demo_streams(),
-                MainTab::Branches | MainTab::Labels | MainTab::Jobs => {
-                    empty_items_row(tab.columns().len())
+                MainTab::Branches
+                | MainTab::Labels
+                | MainTab::Jobs
+                | MainTab::Groups
+                | MainTab::Repos => empty_items_row(tab.columns().len()),
+                MainTab::RemoteMappings | MainTab::GitReferences => {
+                    let message = unsupported_view_note(tab).unwrap_or("No Items Available");
+                    unsupported_view_row(tab.columns().len(), message)
                 }
                 MainTab::StreamGraph => Vec::new(),
             };
@@ -17376,6 +17815,54 @@ impl App {
                         )
                     })
                     .collect()
+            }
+            MainTab::Groups => {
+                let columns = self.columns_for(tab);
+                self.groups
+                    .iter()
+                    .map(|entry| {
+                        TableRow::new(
+                            cells_for(
+                                &columns,
+                                &[
+                                    ("group", cell(&entry.name)),
+                                    ("owners", cell(entry.owners.join(", "))),
+                                    ("users", cell(entry.users.join(", "))),
+                                    ("subgroups", cell(entry.subgroups.join(", "))),
+                                    ("description", cell(&entry.description)),
+                                ],
+                            ),
+                            Some("workspaces"),
+                        )
+                        .with_path(entry.name.clone())
+                    })
+                    .collect()
+            }
+            MainTab::Repos => {
+                let columns = self.columns_for(tab);
+                self.repos
+                    .iter()
+                    .map(|entry| {
+                        TableRow::new(
+                            cells_for(
+                                &columns,
+                                &[
+                                    ("repo", cell(&entry.name)),
+                                    ("owner", cell(&entry.owner)),
+                                    ("created", cell(display_date(&entry.created))),
+                                    ("options", cell(&entry.options)),
+                                    ("default_branch", cell(&entry.default_branch)),
+                                ],
+                            ),
+                            Some("depot_db"),
+                        )
+                        .with_path(entry.name.clone())
+                    })
+                    .collect()
+            }
+            MainTab::RemoteMappings | MainTab::GitReferences => {
+                let message = unsupported_view_note(tab).unwrap_or("No Items Available");
+                unsupported_view_row(self.columns_for(tab).len(), message)
             }
             MainTab::StreamGraph => Vec::new(),
         }
@@ -18572,6 +19059,10 @@ impl App {
             MainTab::Branches => vec!["Details".to_string()],
             MainTab::Labels => vec!["Details".to_string(), "Files (0)".to_string()],
             MainTab::Jobs => vec!["Details".to_string()],
+            MainTab::Groups
+            | MainTab::RemoteMappings
+            | MainTab::Repos
+            | MainTab::GitReferences => vec!["Details".to_string()],
             MainTab::StreamGraph => Vec::new(),
         }
     }
@@ -18702,6 +19193,13 @@ impl App {
                 MainTab::Branches => self.draw_branch_details(ui, rect),
                 MainTab::Labels => self.draw_label_details(ui, rect),
                 MainTab::Jobs => self.draw_job_details(ui, rect),
+                MainTab::Groups => self.draw_group_details(ui, rect),
+                MainTab::RemoteMappings | MainTab::GitReferences => {
+                    let message = unsupported_view_note(self.active_tab)
+                        .unwrap_or("No Items Available");
+                    Self::draw_notice_details(ui, rect, message);
+                }
+                MainTab::Repos => self.draw_repo_details(ui, rect),
                 MainTab::StreamGraph => {}
             }
         } else {
@@ -19090,6 +19588,65 @@ impl App {
                 ("User:", self.demo_user()),
                 ("Date:", ""),
                 ("Description:", ""),
+            ],
+            &[],
+        );
+    }
+
+    fn selected_row_values(&self, tab: MainTab) -> Vec<String> {
+        self.selected_row[tab.index()]
+            .and_then(|index| self.table_rows(tab).into_iter().nth(index))
+            .map(|row| row.cells.into_iter().map(|cell| cell.text).collect())
+            .unwrap_or_default()
+    }
+
+    fn draw_notice_details(ui: &mut egui::Ui, rect: Rect, message: &str) {
+        ui.painter().text(
+            Pos2::new(rect.left() + 20.0, rect.top() + 16.0),
+            Align2::LEFT_TOP,
+            message,
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+    }
+
+    fn draw_group_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let values = self.selected_row_values(MainTab::Groups);
+        let group = values.first().cloned().unwrap_or_default();
+        let owners = values.get(1).cloned().unwrap_or_default();
+        let users = values.get(2).cloned().unwrap_or_default();
+        let subgroups = values.get(3).cloned().unwrap_or_default();
+        let description = values.get(4).cloned().unwrap_or_default();
+        Self::draw_blank_fields(
+            ui,
+            rect,
+            &[
+                ("Group:", group.as_str()),
+                ("Owners:", owners.as_str()),
+                ("Users:", users.as_str()),
+                ("Subgroups:", subgroups.as_str()),
+                ("Description:", description.as_str()),
+            ],
+            &[],
+        );
+    }
+
+    fn draw_repo_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let values = self.selected_row_values(MainTab::Repos);
+        let repo = values.first().cloned().unwrap_or_default();
+        let owner = values.get(1).cloned().unwrap_or_default();
+        let created = values.get(2).cloned().unwrap_or_default();
+        let options = values.get(3).cloned().unwrap_or_default();
+        let default_branch = values.get(4).cloned().unwrap_or_default();
+        Self::draw_blank_fields(
+            ui,
+            rect,
+            &[
+                ("Repo Name:", repo.as_str()),
+                ("Owner:", owner.as_str()),
+                ("Created:", created.as_str()),
+                ("Options:", options.as_str()),
+                ("Default Branch:", default_branch.as_str()),
             ],
             &[],
         );
@@ -22441,6 +22998,8 @@ impl App {
                     Some(MainTab::Branches) => Some(SpecType::Branch),
                     Some(MainTab::Labels) => Some(SpecType::Label),
                     Some(MainTab::Jobs) => Some(SpecType::Job),
+                    Some(MainTab::Groups) => Some(SpecType::Group),
+                    Some(MainTab::Repos) => Some(SpecType::Repo),
                     _ => None,
                 };
                 if let Some(spec) = spec {
@@ -25658,7 +26217,9 @@ impl App {
             SpecType::Label => self.labels.iter().map(|entry| entry.name.clone()).collect(),
             SpecType::Job => self.jobs.iter().map(|entry| entry.name.clone()).collect(),
             SpecType::Stream => self.streams.iter().map(|entry| entry.name.clone()).collect(),
-            SpecType::Depot | SpecType::User | SpecType::Group => Vec::new(),
+            SpecType::Group => self.groups.iter().map(|entry| entry.name.clone()).collect(),
+            SpecType::Repo => self.repos.iter().map(|entry| entry.name.clone()).collect(),
+            SpecType::Depot | SpecType::User => Vec::new(),
         }
     }
 
@@ -27634,7 +28195,7 @@ impl eframe::App for App {
                 .map(|value| value == "1")
                 .unwrap_or(false)
             {
-                self.details_expanded = [true; 10];
+                self.details_expanded = [true; MAIN_TAB_COUNT];
             }
             if let Ok(page) = std::env::var("FORCECRAFT_GUI_PREF_PAGE") {
                 if let Ok(page) = page.parse::<usize>() {
@@ -27839,6 +28400,10 @@ fn initial_tab() -> MainTab {
         "labels" => MainTab::Labels,
         "jobs" => MainTab::Jobs,
         "streamgraph" | "stream_graph" => MainTab::StreamGraph,
+        "groups" => MainTab::Groups,
+        "remotes" | "remote" | "remote_mappings" => MainTab::RemoteMappings,
+        "repos" | "repo" => MainTab::Repos,
+        "gitrefs" | "git_refs" | "gitreferences" => MainTab::GitReferences,
         _ => MainTab::Files,
     }
 }
@@ -28440,6 +29005,17 @@ impl App {
                 .get(field)
                 .copied()
                 .flatten(),
+            MainTab::Groups | MainTab::RemoteMappings => {
+                [Some(0), Some(1), Some(2), Some(3)].get(field).copied().flatten()
+            }
+            MainTab::Repos => [Some(0), Some(1), Some(3), Some(4)]
+                .get(field)
+                .copied()
+                .flatten(),
+            MainTab::GitReferences => [Some(0), Some(1), Some(2), Some(4)]
+                .get(field)
+                .copied()
+                .flatten(),
             _ => None,
         }
     }
@@ -28458,6 +29034,12 @@ impl App {
         }
         if matches!(tab, MainTab::Workspaces | MainTab::Branches | MainTab::Labels)
             && field == 0
+            && value.eq_ignore_ascii_case("Current User")
+        {
+            return self.user.clone();
+        }
+        if matches!(tab, MainTab::Groups | MainTab::Repos)
+            && field == 1
             && value.eq_ignore_ascii_case("Current User")
         {
             return self.user.clone();
@@ -28625,6 +29207,10 @@ fn filter_bar_supported(tab: MainTab) -> bool {
             | MainTab::Branches
             | MainTab::Labels
             | MainTab::Jobs
+            | MainTab::Groups
+            | MainTab::RemoteMappings
+            | MainTab::Repos
+            | MainTab::GitReferences
     )
 }
 
@@ -28645,6 +29231,9 @@ fn filter_field_supported(tab: MainTab, field: usize) -> bool {
             field <= 1
         }
         MainTab::Streams => matches!(field, 0 | 2 | 3 | 4),
+        MainTab::Groups => field <= 3,
+        MainTab::RemoteMappings | MainTab::Repos => field <= 3,
+        MainTab::GitReferences => field <= 3,
         _ => false,
     }
 }
@@ -28655,6 +29244,10 @@ fn fields_for(tab: MainTab) -> &'static [&'static str] {
         MainTab::Workspaces => &["Owner", "Name", "Stream"],
         MainTab::Branches | MainTab::Labels => &["Owner", "Name"],
         MainTab::Streams => &["Stream Root", "Owner", "Name", "Parent", "Type", "Depot"],
+        MainTab::Groups => &["Group", "Owner", "User", "Subgroup"],
+        MainTab::RemoteMappings => &["Remote ID", "Address", "Options", "Description"],
+        MainTab::Repos => &["Repo Name", "Owner", "Options", "Default Branch"],
+        MainTab::GitReferences => &["Ref", "Type", "Author", "SHA"],
         _ => &["Name"],
     }
 }
@@ -28667,7 +29260,11 @@ fn operators_for(tab: MainTab) -> &'static [&'static str] {
         MainTab::Workspaces | MainTab::Branches | MainTab::Labels => {
             &["is", "is empty", "starts with", "contains", "ends with"]
         }
-        MainTab::Streams => &[
+        MainTab::Streams
+        | MainTab::Groups
+        | MainTab::RemoteMappings
+        | MainTab::Repos
+        | MainTab::GitReferences => &[
             "contains",
             "does not contain",
             "is",
