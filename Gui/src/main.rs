@@ -184,6 +184,16 @@ const DEPOT_TYPES: [&str; 6] = [
     "Graph",
 ];
 
+// Bookmarks and Go To (P1-9). Bookmarks are scoped to the connection they were
+// captured from and persisted with the other UI keys. Go To resolves a name by
+// opening the matching spec editor or navigating the tree.
+const BOOKMARKS_DEFAULT_SIZE: (f32, f32) = (800.0, 540.0);
+const BOOKMARKS_DEFAULT_POS: (f32, f32) = (210.0, 110.0);
+const BOOKMARK_ADD_DEFAULT_SIZE: (f32, f32) = (470.0, 250.0);
+const BOOKMARK_ADD_DEFAULT_POS: (f32, f32) = (300.0, 180.0);
+const GOTO_DEFAULT_SIZE: (f32, f32) = (520.0, 270.0);
+const GOTO_DEFAULT_POS: (f32, f32) = (300.0, 170.0);
+
 // Generic spec editor (P1-5). The standard server forms share one
 // descriptor-driven window: label, job, branch, stream, depot, user, group and
 // repo.
@@ -1090,6 +1100,10 @@ enum Action {
     OpenFavorite(usize),
     AddFavoriteConnection,
     ManageFavorites,
+    OpenBookmark(usize),
+    AddBookmark,
+    ManageBookmarks,
+    GoTo,
     ClearRecentConnections,
     ConnectionEnvironment,
     Reconnect,
@@ -3505,6 +3519,10 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.rename.x/y/w/h                    rename/move dialog geometry
 //   ui.filetype.x/y/w/h                  change-filetype dialog geometry
 //   ui.properties.x/y/w/h                read-only properties dialog geometry
+//   ui.bookmarks.v1                       encoded bookmark list (additive)
+//   ui.bookmarks.x/y/w/h                  Manage Bookmarks window geometry
+//   ui.bookmark.add.x/y/w/h               Add Bookmark window geometry
+//   ui.goto.x/y/w/h                       Go To window geometry
 //   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
 //   ui.error.x/y/w/h                     error-window geometry
 //
@@ -7421,6 +7439,281 @@ fn decode_connection_profiles(raw: &str) -> Vec<ConnectionProfile> {
     profiles
 }
 
+// ---------------------------------------------------------------------------
+// Bookmarks and Go To (P1-9)
+//
+// The flat settings store keeps one bounded, percent-encoded record per
+// bookmark. `|` separates fields and `;` separates records, so the existing
+// connection-field encoder is reused. Any malformed record rejects the whole
+// list (the caller falls back to an empty list rather than resurrecting a
+// partially decoded target).
+// ---------------------------------------------------------------------------
+
+const BOOKMARK_STORE_KEY: &str = "ui.bookmarks.v1";
+const MAX_BOOKMARKS: usize = 50;
+const MAX_BOOKMARK_LABEL_CHARS: usize = 80;
+const MAX_BOOKMARK_TARGET_CHARS: usize = 1_024;
+const MAX_GOTO_NAME_CHARS: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BookmarkKind {
+    DepotFolder,
+    DepotFile,
+    WorkspaceFolder,
+    WorkspaceFile,
+    Spec(SpecType),
+}
+
+impl BookmarkKind {
+    fn key(self) -> String {
+        match self {
+            BookmarkKind::DepotFolder => "depot-folder".to_string(),
+            BookmarkKind::DepotFile => "depot-file".to_string(),
+            BookmarkKind::WorkspaceFolder => "workspace-folder".to_string(),
+            BookmarkKind::WorkspaceFile => "workspace-file".to_string(),
+            BookmarkKind::Spec(spec) => format!("spec:{}", spec.key()),
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "depot-folder" => Some(BookmarkKind::DepotFolder),
+            "depot-file" => Some(BookmarkKind::DepotFile),
+            "workspace-folder" => Some(BookmarkKind::WorkspaceFolder),
+            "workspace-file" => Some(BookmarkKind::WorkspaceFile),
+            other => other
+                .strip_prefix("spec:")
+                .and_then(|key| SpecType::ALL.iter().copied().find(|spec| spec.key() == key))
+                .map(BookmarkKind::Spec),
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            BookmarkKind::DepotFolder => "Depot folder".to_string(),
+            BookmarkKind::DepotFile => "Depot file".to_string(),
+            BookmarkKind::WorkspaceFolder => "Workspace folder".to_string(),
+            BookmarkKind::WorkspaceFile => "Workspace file".to_string(),
+            BookmarkKind::Spec(spec) => format!("{} spec", spec.label()),
+        }
+    }
+
+    fn is_depot(self) -> bool {
+        matches!(self, BookmarkKind::DepotFolder | BookmarkKind::DepotFile)
+    }
+
+    fn is_workspace(self) -> bool {
+        matches!(self, BookmarkKind::WorkspaceFolder | BookmarkKind::WorkspaceFile)
+    }
+
+    fn is_file(self) -> bool {
+        matches!(
+            self,
+            BookmarkKind::DepotFile | BookmarkKind::WorkspaceFile
+        )
+    }
+}
+
+#[derive(Clone)]
+struct Bookmark {
+    label: String,
+    kind: BookmarkKind,
+    target: String,
+    server: String,
+    user: String,
+    client: String,
+}
+
+fn encode_bookmarks(bookmarks: &[Bookmark]) -> String {
+    bookmarks
+        .iter()
+        .take(MAX_BOOKMARKS)
+        .map(|bookmark| {
+            let kind = bookmark.kind.key();
+            [
+                bookmark.label.as_str(),
+                kind.as_str(),
+                bookmark.target.as_str(),
+                bookmark.server.as_str(),
+                bookmark.user.as_str(),
+                bookmark.client.as_str(),
+            ]
+            .iter()
+            .map(|field| encode_connection_field(field))
+            .collect::<Vec<_>>()
+            .join("|")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn decode_bookmarks(raw: &str) -> Vec<Bookmark> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut bookmarks = Vec::new();
+    for record in raw.split(';') {
+        if record.is_empty() {
+            continue;
+        }
+        if bookmarks.len() >= MAX_BOOKMARKS {
+            break;
+        }
+        let parts = record.split('|').collect::<Vec<_>>();
+        if parts.len() != 6 {
+            return Vec::new();
+        }
+        let mut fields = Vec::with_capacity(6);
+        for part in &parts {
+            let Some(value) = decode_connection_field(*part) else {
+                return Vec::new();
+            };
+            fields.push(value);
+        }
+        let label = fields[0].trim().to_string();
+        let Some(kind) = BookmarkKind::from_key(&fields[1]) else {
+            return Vec::new();
+        };
+        let target = fields[2].trim().to_string();
+        if label.is_empty()
+            || label.chars().count() > MAX_BOOKMARK_LABEL_CHARS
+            || label.chars().any(char::is_control)
+            || target.is_empty()
+            || target.chars().count() > MAX_BOOKMARK_TARGET_CHARS
+            || target.chars().any(char::is_control)
+        {
+            return Vec::new();
+        }
+        bookmarks.push(Bookmark {
+            label,
+            kind,
+            target,
+            server: fields[3].clone(),
+            user: fields[4].clone(),
+            client: fields[5].clone(),
+        });
+    }
+    bookmarks
+}
+
+fn validate_bookmark_label(label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("Enter a bookmark label.".to_string());
+    }
+    if label.chars().count() > MAX_BOOKMARK_LABEL_CHARS {
+        return Err(format!(
+            "Bookmark labels are limited to {MAX_BOOKMARK_LABEL_CHARS} characters."
+        ));
+    }
+    if label.chars().any(char::is_control) {
+        return Err("Bookmark labels cannot contain control characters.".to_string());
+    }
+    Ok(label.to_string())
+}
+
+#[derive(Clone)]
+struct BookmarkDraft {
+    label: String,
+    kind: BookmarkKind,
+    target: String,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GotoType {
+    User,
+    Workspace,
+    Depot,
+    Stream,
+    Label,
+    Branch,
+    Job,
+    Change,
+    File,
+}
+
+impl GotoType {
+    const ALL: [GotoType; 9] = [
+        GotoType::User,
+        GotoType::Workspace,
+        GotoType::Depot,
+        GotoType::Stream,
+        GotoType::Label,
+        GotoType::Branch,
+        GotoType::Job,
+        GotoType::Change,
+        GotoType::File,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            GotoType::User => "User",
+            GotoType::Workspace => "Workspace/Client",
+            GotoType::Depot => "Depot",
+            GotoType::Stream => "Stream",
+            GotoType::Label => "Label",
+            GotoType::Branch => "Branch",
+            GotoType::Job => "Job",
+            GotoType::Change => "Change",
+            GotoType::File => "File",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            GotoType::User => "User name",
+            GotoType::Workspace => "Workspace/client name",
+            GotoType::Depot => "Depot name (or a //depot path)",
+            GotoType::Stream => "Stream depot path",
+            GotoType::Label => "Label name",
+            GotoType::Branch => "Branch mapping name",
+            GotoType::Job => "Job name",
+            GotoType::Change => "Changelist number",
+            GotoType::File => "Depot or local path (or a name under the current address)",
+        }
+    }
+
+    fn spec_type(self) -> Option<SpecType> {
+        match self {
+            GotoType::User => Some(SpecType::User),
+            GotoType::Depot => Some(SpecType::Depot),
+            GotoType::Stream => Some(SpecType::Stream),
+            GotoType::Label => Some(SpecType::Label),
+            GotoType::Branch => Some(SpecType::Branch),
+            GotoType::Job => Some(SpecType::Job),
+            _ => None,
+        }
+    }
+
+    fn from_spec(spec: SpecType) -> Option<GotoType> {
+        match spec {
+            SpecType::User => Some(GotoType::User),
+            SpecType::Depot => Some(GotoType::Depot),
+            SpecType::Stream => Some(GotoType::Stream),
+            SpecType::Label => Some(GotoType::Label),
+            SpecType::Branch => Some(GotoType::Branch),
+            SpecType::Job => Some(GotoType::Job),
+            SpecType::Group | SpecType::Repo => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GotoDialog {
+    kind: GotoType,
+    name: String,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct PendingLocation {
+    kind: BookmarkKind,
+    target: String,
+    label: String,
+}
+
 fn looks_like_connection_failure(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if !lower.starts_with("fcc:") {
@@ -7632,6 +7925,17 @@ struct App {
     favorites_selected: Option<usize>,
     favorite_name: String,
     favorite_error: Option<String>,
+    bookmarks: Vec<Bookmark>,
+    bookmark_draft: Option<BookmarkDraft>,
+    bookmarks_open: bool,
+    bookmarks_selected: Option<usize>,
+    bookmark_label: String,
+    bookmark_error: Option<String>,
+    bookmark_geometry: Option<Rect>,
+    bookmark_add_geometry: Option<Rect>,
+    goto: Option<GotoDialog>,
+    goto_geometry: Option<Rect>,
+    pending_location: Option<PendingLocation>,
     environment_open: bool,
     password_open: bool,
     password_current: String,
@@ -7704,12 +8008,14 @@ struct App {
     nav_popup: Option<NavPopup>,
     workspace_combo_open: bool,
     address_combo_open: bool,
+    bookmark_combo_open: bool,
     add_tab_open: bool,
     view_mode_open: bool,
     activity_open: bool,
     last_title: String,
     workspace_combo_rect: Rect,
     address_field_rect: Rect,
+    bookmark_rect: Rect,
     add_tab_rect: Rect,
     view_mode_rect: Rect,
 
@@ -7995,6 +8301,17 @@ impl App {
             favorites_selected: None,
             favorite_name: String::new(),
             favorite_error: None,
+            bookmarks: Vec::new(),
+            bookmark_draft: None,
+            bookmarks_open: false,
+            bookmarks_selected: None,
+            bookmark_label: String::new(),
+            bookmark_error: None,
+            bookmark_geometry: None,
+            bookmark_add_geometry: None,
+            goto: None,
+            goto_geometry: None,
+            pending_location: None,
             environment_open: false,
             password_open: false,
             password_current: String::new(),
@@ -8065,12 +8382,14 @@ impl App {
             nav_popup: None,
             workspace_combo_open: false,
             address_combo_open: false,
+            bookmark_combo_open: false,
             add_tab_open: false,
             view_mode_open: false,
             activity_open: false,
             last_title: String::new(),
             workspace_combo_rect: Rect::NOTHING,
             address_field_rect: Rect::NOTHING,
+            bookmark_rect: Rect::NOTHING,
             add_tab_rect: Rect::NOTHING,
             view_mode_rect: Rect::NOTHING,
             log: Vec::new(),
@@ -8176,6 +8495,11 @@ impl App {
         if let Some(raw) = settings.get(FAVORITE_STORE_KEY) {
             self.favorites = decode_connection_profiles(raw);
             self.favorites.truncate(MAX_FAVORITE_CONNECTIONS);
+        }
+        // Bookmarks are additive like the connection lists: they survive a UI
+        // schema mismatch so a user's saved places are not silently forgotten.
+        if let Some(raw) = settings.get(BOOKMARK_STORE_KEY) {
+            self.bookmarks = decode_bookmarks(raw);
         }
         if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
             return;
@@ -8554,6 +8878,49 @@ impl App {
             Vec2::new(properties_w, properties_h),
         ));
 
+        // Bookmarks/Go To (P1-9) geometry. Each window falls back to its own
+        // default when a single key is malformed or missing.
+        let bookmarks_x = parse_setting_f32(settings, "ui.bookmarks.x", -10000.0, 10000.0)
+            .unwrap_or(BOOKMARKS_DEFAULT_POS.0);
+        let bookmarks_y = parse_setting_f32(settings, "ui.bookmarks.y", -10000.0, 10000.0)
+            .unwrap_or(BOOKMARKS_DEFAULT_POS.1);
+        let bookmarks_w = parse_setting_f32(settings, "ui.bookmarks.w", 560.0, 5000.0)
+            .unwrap_or(BOOKMARKS_DEFAULT_SIZE.0);
+        let bookmarks_h = parse_setting_f32(settings, "ui.bookmarks.h", 360.0, 4000.0)
+            .unwrap_or(BOOKMARKS_DEFAULT_SIZE.1);
+        self.bookmark_geometry = Some(Rect::from_min_size(
+            Pos2::new(bookmarks_x, bookmarks_y),
+            Vec2::new(bookmarks_w, bookmarks_h),
+        ));
+        let bookmark_add_x =
+            parse_setting_f32(settings, "ui.bookmark.add.x", -10000.0, 10000.0)
+                .unwrap_or(BOOKMARK_ADD_DEFAULT_POS.0);
+        let bookmark_add_y =
+            parse_setting_f32(settings, "ui.bookmark.add.y", -10000.0, 10000.0)
+                .unwrap_or(BOOKMARK_ADD_DEFAULT_POS.1);
+        let bookmark_add_w =
+            parse_setting_f32(settings, "ui.bookmark.add.w", 360.0, 5000.0)
+                .unwrap_or(BOOKMARK_ADD_DEFAULT_SIZE.0);
+        let bookmark_add_h =
+            parse_setting_f32(settings, "ui.bookmark.add.h", 180.0, 4000.0)
+                .unwrap_or(BOOKMARK_ADD_DEFAULT_SIZE.1);
+        self.bookmark_add_geometry = Some(Rect::from_min_size(
+            Pos2::new(bookmark_add_x, bookmark_add_y),
+            Vec2::new(bookmark_add_w, bookmark_add_h),
+        ));
+        let goto_x = parse_setting_f32(settings, "ui.goto.x", -10000.0, 10000.0)
+            .unwrap_or(GOTO_DEFAULT_POS.0);
+        let goto_y = parse_setting_f32(settings, "ui.goto.y", -10000.0, 10000.0)
+            .unwrap_or(GOTO_DEFAULT_POS.1);
+        let goto_w = parse_setting_f32(settings, "ui.goto.w", 380.0, 5000.0)
+            .unwrap_or(GOTO_DEFAULT_SIZE.0);
+        let goto_h = parse_setting_f32(settings, "ui.goto.h", 180.0, 4000.0)
+            .unwrap_or(GOTO_DEFAULT_SIZE.1);
+        self.goto_geometry = Some(Rect::from_min_size(
+            Pos2::new(goto_x, goto_y),
+            Vec2::new(goto_w, goto_h),
+        ));
+
         // Workspace editor geometry and expansion. Malformed values fall back
         // to the defaults declared on `WorkspaceSections`.
         let workspace_x = parse_setting_f32(settings, "ui.workspace.x", -10000.0, 10000.0)
@@ -8794,6 +9161,10 @@ impl App {
         values.insert(
             FAVORITE_STORE_KEY.to_string(),
             encode_connection_profiles(&self.favorites),
+        );
+        values.insert(
+            BOOKMARK_STORE_KEY.to_string(),
+            encode_bookmarks(&self.bookmarks),
         );
         let error_rect = self.errors.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
@@ -9131,6 +9502,66 @@ impl App {
         values.insert(
             "ui.properties.h".to_string(),
             format!("{:.1}", properties_rect.height().max(1.0)),
+        );
+        let bookmarks_rect = self.bookmark_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(BOOKMARKS_DEFAULT_POS.0, BOOKMARKS_DEFAULT_POS.1),
+                Vec2::new(BOOKMARKS_DEFAULT_SIZE.0, BOOKMARKS_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.bookmarks.x".to_string(),
+            format!("{:.1}", bookmarks_rect.min.x),
+        );
+        values.insert(
+            "ui.bookmarks.y".to_string(),
+            format!("{:.1}", bookmarks_rect.min.y),
+        );
+        values.insert(
+            "ui.bookmarks.w".to_string(),
+            format!("{:.1}", bookmarks_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.bookmarks.h".to_string(),
+            format!("{:.1}", bookmarks_rect.height().max(1.0)),
+        );
+        let bookmark_add_rect = self.bookmark_add_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(BOOKMARK_ADD_DEFAULT_POS.0, BOOKMARK_ADD_DEFAULT_POS.1),
+                Vec2::new(BOOKMARK_ADD_DEFAULT_SIZE.0, BOOKMARK_ADD_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.bookmark.add.x".to_string(),
+            format!("{:.1}", bookmark_add_rect.min.x),
+        );
+        values.insert(
+            "ui.bookmark.add.y".to_string(),
+            format!("{:.1}", bookmark_add_rect.min.y),
+        );
+        values.insert(
+            "ui.bookmark.add.w".to_string(),
+            format!("{:.1}", bookmark_add_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.bookmark.add.h".to_string(),
+            format!("{:.1}", bookmark_add_rect.height().max(1.0)),
+        );
+        let goto_rect = self.goto_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(GOTO_DEFAULT_POS.0, GOTO_DEFAULT_POS.1),
+                Vec2::new(GOTO_DEFAULT_SIZE.0, GOTO_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.goto.x".to_string(), format!("{:.1}", goto_rect.min.x));
+        values.insert("ui.goto.y".to_string(), format!("{:.1}", goto_rect.min.y));
+        values.insert(
+            "ui.goto.w".to_string(),
+            format!("{:.1}", goto_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.goto.h".to_string(),
+            format!("{:.1}", goto_rect.height().max(1.0)),
         );
         let workspace_rect = self.workspace_geometry.unwrap_or_else(|| {
             Rect::from_min_size(
@@ -11184,6 +11615,7 @@ impl App {
                 }
             }
             if job == Job::Files {
+                self.process_pending_location(error);
                 if let Some(tab) = self.startup_tab.take() {
                     self.active_tab = tab;
                     self.refresh_active();
@@ -16750,6 +17182,7 @@ impl App {
             || self.column_chooser.is_some()
             || self.workspace_combo_open
             || self.address_combo_open
+            || self.bookmark_combo_open
             || self.add_tab_open
             || self.view_mode_open
             || self.activity_open
@@ -16759,6 +17192,9 @@ impl App {
             || self.password_open
             || self.preferences_open
             || self.search_open
+            || self.bookmarks_open
+            || self.bookmark_draft.is_some()
+            || self.goto.is_some()
             || self.submit.is_some()
             || self.pending_editor.is_some()
             || self.pending_move.is_some()
@@ -16812,6 +17248,10 @@ impl App {
             }
             Action::AddFavoriteConnection => self.open_manage_favorites(true),
             Action::ManageFavorites => self.open_manage_favorites(false),
+            Action::OpenBookmark(index) => self.open_bookmark(index),
+            Action::AddBookmark => self.open_add_bookmark(),
+            Action::ManageBookmarks => self.open_manage_bookmarks(),
+            Action::GoTo => self.open_goto(),
             Action::ClearRecentConnections => self.clear_recent_connections(),
             Action::ConnectionEnvironment => self.environment_open = true,
             Action::Reconnect => self.reconnect(),
@@ -16857,7 +17297,13 @@ impl App {
                 }
             }
             Action::ToggleToolbar => self.show_toolbar = !self.show_toolbar,
-            Action::ToggleAddress => self.show_address = !self.show_address,
+            Action::ToggleAddress => {
+                self.show_address = !self.show_address;
+                if !self.show_address {
+                    self.address_combo_open = false;
+                    self.bookmark_combo_open = false;
+                }
+            }
             Action::ToggleLeft => self.show_left = !self.show_left,
             Action::ToggleDetailsPane => self.show_details = !self.show_details,
             Action::ToggleTabs => self.show_tabs = !self.show_tabs,
@@ -17139,6 +17585,7 @@ impl App {
         let properties_reason = self.properties_reason();
         let revgraph_reason = self.revision_graph_reason();
         let tlv_reason = self.tlv_reason();
+        let bookmark_add_reason = self.bookmark_add_reason();
 
         let file = vec![
             submenu_w(
@@ -17277,7 +17724,7 @@ impl App {
             item_sc("Find...", "Ctrl+F", Action::Search),
             item_sc("Find File...", "Ctrl+Shift+F", Action::FindFile),
             item_sc("Find in Streams...", "Ctrl+Shift+X", Action::Noop),
-            item_sc("Go To...", "Ctrl+G", Action::Noop),
+            item_sc("Go To...", "Ctrl+G", Action::GoTo),
             separator(),
             submenu_w(
                 "Filter Depot",
@@ -17733,11 +18180,41 @@ impl App {
             separator(),
             submenu_w(
                 "Bookmarks",
-                186.0,
-                vec![
-                    item_icon("Add Bookmark...", "bookmark", Action::Noop),
-                    item("Manage Bookmarks...", Action::Noop),
-                ],
+                220.0,
+                {
+                    let mut entries = vec![
+                        item_sc_reason(
+                            "Add Bookmark...",
+                            "",
+                            Action::AddBookmark,
+                            bookmark_add_reason.clone(),
+                        ),
+                        item("Manage Bookmarks...", Action::ManageBookmarks),
+                        separator(),
+                    ];
+                    if self.bookmarks.is_empty() {
+                        entries.push(item_disabled("No bookmarks", ""));
+                    } else {
+                        entries.extend(self.bookmarks.iter().take(15).enumerate().map(
+                            |(index, bookmark)| {
+                                item(
+                                    format!("{}  [{}]", bookmark.label, bookmark.kind.label()),
+                                    Action::OpenBookmark(index),
+                                )
+                            },
+                        ));
+                        if self.bookmarks.len() > 15 {
+                            entries.push(item_disabled(
+                                format!(
+                                    "{} more in Manage Bookmarks...",
+                                    self.bookmarks.len() - 15
+                                ),
+                                "",
+                            ));
+                        }
+                    }
+                    entries
+                },
             ),
             submenu_w(
                 "Manage Tools",
@@ -18201,7 +18678,11 @@ impl App {
                 let rect = ui.max_rect();
                 let field_rect = Rect::from_min_size(
                     Pos2::new(rect.left() + 15.0, rect.top() + 6.0),
-                    Vec2::new((rect.width() - 55.0).max(120.0), 27.0),
+                    Vec2::new((rect.width() - 92.0).max(120.0), 27.0),
+                );
+                let bookmark_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - 74.0, rect.top() + 7.0),
+                    Vec2::new(32.0, 25.0),
                 );
                 let folder_rect = Rect::from_min_size(
                     Pos2::new(rect.right() - 38.0, rect.top() + 7.0),
@@ -18218,6 +18699,7 @@ impl App {
                     Stroke::new(1.0_f32, HAIRLINE),
                 );
                 self.address_field_rect = field_rect;
+                self.bookmark_rect = bookmark_rect;
                 let text_rect = field_rect.shrink2(Vec2::new(8.0, 2.0));
                 let response = ui.put(
                     text_rect,
@@ -18251,6 +18733,25 @@ impl App {
                 );
                 if combo_response.clicked() {
                     self.address_combo_open = !self.address_combo_open;
+                    self.bookmark_combo_open = false;
+                }
+                let bookmark_response = ui.interact(
+                    bookmark_rect,
+                    Id::new("address-bookmark"),
+                    Sense::click(),
+                );
+                if bookmark_response.hovered() {
+                    painter.rect_filled(bookmark_rect, 0.0, HOVER);
+                }
+                icon_image("bookmark", 17.0).paint_at(
+                    ui,
+                    Rect::from_center_size(bookmark_rect.center(), Vec2::splat(17.0)),
+                );
+                let bookmark_response =
+                    bookmark_response.on_hover_text("Bookmarks for this connection");
+                if bookmark_response.clicked() {
+                    self.bookmark_combo_open = !self.bookmark_combo_open;
+                    self.address_combo_open = false;
                 }
                 let folder_response = ui.interact(
                     folder_rect,
@@ -18267,6 +18768,7 @@ impl App {
                 let folder_response = folder_response.on_hover_text("Select folder to view");
                 if folder_response.clicked() {
                     self.address_combo_open = !self.address_combo_open;
+                    self.bookmark_combo_open = false;
                 }
             });
     }
@@ -28098,7 +28600,7 @@ impl App {
                 separator(),
                 item("Tag with Label...", Action::Noop),
                 item("New Folder...", Action::Noop),
-                item("Bookmark...", Action::Noop),
+                item("Bookmark...", Action::AddBookmark),
                 submenu_w(
                     "Show In",
                     180.0,
@@ -28176,7 +28678,7 @@ impl App {
                     Action::ShelveFiles,
                     shelve_context_reason.clone(),
                 ),
-                item("Bookmark...", Action::Noop),
+                item("Bookmark...", Action::AddBookmark),
                 submenu_w(
                     "Show In",
                     180.0,
@@ -28256,7 +28758,7 @@ impl App {
                     Action::ShelveFiles,
                     shelve_context_reason.clone(),
                 ),
-                item("Bookmark...", Action::Noop),
+                item("Bookmark...", Action::AddBookmark),
                 submenu_w(
                     "Show In",
                     180.0,
@@ -28567,6 +29069,7 @@ impl App {
                     item_sc("Stream History", "Ctrl+T", Action::Noop),
                     item("Stream Revision Graph...", Action::Noop),
                     separator(),
+                    item("Bookmark...", Action::AddBookmark),
                     item("Tag with Label...", Action::Noop),
                     item("Show in Depot Tree", Action::Noop),
                     separator(),
@@ -28602,6 +29105,7 @@ impl App {
                     format!("New {}...", spec.label()),
                     Action::NewSpec(spec),
                 ),
+                item("Bookmark...", Action::AddBookmark),
                 separator(),
                 item("Refresh", Action::Refresh),
             ],
@@ -28713,6 +29217,13 @@ impl App {
 
     fn apply_context_action(&mut self, action: Action, menu: &CtxMenu) {
         match action {
+            Action::AddBookmark => {
+                if let Some((kind, target, label)) = self.bookmark_target_from_menu(menu) {
+                    self.open_bookmark_draft(kind, target, label);
+                } else {
+                    self.status = "This context has no path or spec to bookmark".to_string();
+                }
+            }
             Action::RenameMove | Action::ChangeFiletype | Action::FileProperties => {
                 if matches!(
                     menu.kind,
@@ -28947,7 +29458,7 @@ impl App {
         }
     }
 
-    fn show_in_tree(&mut self, tab: LeftTab, target: &str) {
+    fn show_in_tree(&mut self, tab: LeftTab, target: &str) -> bool {
         self.left_tab = tab;
         let tree = match tab {
             LeftTab::Depot => self.depot_tree(),
@@ -28965,8 +29476,784 @@ impl App {
             } else {
                 node.workspace_path.clone()
             };
+            true
         } else {
             self.status = format!("Not found in {} tree: {target}", if tab == LeftTab::Depot { "depot" } else { "workspace" });
+            false
+        }
+    }
+
+    fn location_parent(path: &str) -> String {
+        let trimmed = path.trim_end_matches('/');
+        match trimmed.rfind('/') {
+            Some(index) => trimmed[..=index].to_string(),
+            None => String::new(),
+        }
+    }
+
+    fn bookmark_add_reason(&self) -> Option<String> {
+        if self.current_bookmark_target().is_some() {
+            None
+        } else {
+            Some(
+                "Select a depot/workspace folder or file, a spec row, or open a named spec first."
+                    .to_string(),
+            )
+        }
+    }
+
+    /// The location an Add Bookmark command would capture. A loaded spec
+    /// editor wins over a tree selection so a spec can be bookmarked while it
+    /// is being viewed.
+    fn current_bookmark_target(&self) -> Option<(BookmarkKind, String, String)> {
+        if let Some(editor) = &self.spec_editor {
+            let name = editor.editing_name.trim();
+            if !editor.is_new && !name.is_empty() {
+                return Some((
+                    BookmarkKind::Spec(editor.spec_type),
+                    name.to_string(),
+                    format!("{} {}", editor.spec_type.label(), name),
+                ));
+            }
+        }
+        if let Some((spec, name)) = self.selected_spec_row() {
+            let name = name.trim().to_string();
+            if !name.is_empty() {
+                return Some((
+                    BookmarkKind::Spec(spec),
+                    name.clone(),
+                    format!("{} {}", spec.label(), name),
+                ));
+            }
+        }
+        if let Some(selection) = &self.selected_tree {
+            let target = if self.left_tab == LeftTab::Depot {
+                selection.depot_path.clone()
+            } else {
+                selection.workspace_path.clone()
+            };
+            if !target.trim().is_empty() {
+                let kind = if target.starts_with("//") {
+                    if selection.is_file {
+                        BookmarkKind::DepotFile
+                    } else {
+                        BookmarkKind::DepotFolder
+                    }
+                } else if selection.is_file {
+                    BookmarkKind::WorkspaceFile
+                } else {
+                    BookmarkKind::WorkspaceFolder
+                };
+                let label = if selection.name.trim().is_empty() {
+                    basename(&target).to_string()
+                } else {
+                    selection.name.clone()
+                };
+                return Some((kind, target, label));
+            }
+        }
+        let address = self.address.trim().trim_end_matches('/');
+        if address.starts_with("//") && address.len() > 2 {
+            let is_file = self.files.iter().any(|entry| entry.depot == address)
+                || self.pending.iter().any(|entry| entry.depot == address)
+                || self.have.contains_key(address);
+            return Some((
+                if is_file {
+                    BookmarkKind::DepotFile
+                } else {
+                    BookmarkKind::DepotFolder
+                },
+                address.to_string(),
+                basename(address).to_string(),
+            ));
+        }
+        None
+    }
+
+    fn bookmark_target_from_menu(&self, menu: &CtxMenu) -> Option<(BookmarkKind, String, String)> {
+        if let CtxKind::SpecRow(spec) = menu.kind {
+            let name = menu.name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            return Some((
+                BookmarkKind::Spec(spec),
+                name.to_string(),
+                format!("{} {}", spec.label(), name),
+            ));
+        }
+        if matches!(menu.kind, CtxKind::StreamRow) {
+            let name = if !menu.name.trim().is_empty() {
+                menu.name.trim()
+            } else {
+                menu.target.trim()
+            };
+            if name.is_empty() {
+                return None;
+            }
+            return Some((
+                BookmarkKind::Spec(SpecType::Stream),
+                name.to_string(),
+                format!("Stream {}", name),
+            ));
+        }
+        let is_file = !matches!(menu.kind, CtxKind::TreeFolder);
+        let target = match menu.kind {
+            CtxKind::TreeFolder | CtxKind::TreeFile => {
+                if !menu.target.trim().is_empty() {
+                    menu.target.trim().to_string()
+                } else if !menu.depot_path.trim().is_empty() {
+                    menu.depot_path.trim().to_string()
+                } else {
+                    menu.workspace_path.trim().to_string()
+                }
+            }
+            CtxKind::FileRow | CtxKind::PendingFile | CtxKind::PendingRow => {
+                if !menu.depot_path.trim().is_empty() {
+                    menu.depot_path.trim().to_string()
+                } else if !menu.workspace_path.trim().is_empty() {
+                    menu.workspace_path.trim().to_string()
+                } else {
+                    menu.target.trim().to_string()
+                }
+            }
+            _ => menu.target.trim().to_string(),
+        };
+        if target.is_empty() {
+            return None;
+        }
+        let kind = if target.starts_with("//") {
+            if is_file {
+                BookmarkKind::DepotFile
+            } else {
+                BookmarkKind::DepotFolder
+            }
+        } else if is_file {
+            BookmarkKind::WorkspaceFile
+        } else {
+            BookmarkKind::WorkspaceFolder
+        };
+        let label = if menu.name.trim().is_empty() {
+            basename(&target).to_string()
+        } else {
+            menu.name.clone()
+        };
+        Some((kind, target, label))
+    }
+
+    fn open_add_bookmark(&mut self) {
+        let Some((kind, target, label)) = self.current_bookmark_target() else {
+            self.status = self
+                .bookmark_add_reason()
+                .unwrap_or_else(|| "No location to bookmark".to_string());
+            return;
+        };
+        self.open_bookmark_draft(kind, target, label);
+    }
+
+    fn open_add_bookmark_for(&mut self, kind: BookmarkKind, target: String, label: String) {
+        self.open_bookmark_draft(kind, target, label);
+    }
+
+    fn open_bookmark_draft(&mut self, kind: BookmarkKind, target: String, label: String) {
+        self.bookmark_draft = Some(BookmarkDraft {
+            label,
+            kind,
+            target,
+            error: None,
+        });
+        self.bookmark_error = None;
+    }
+
+    fn commit_bookmark(&mut self, draft: BookmarkDraft) -> Result<(), String> {
+        let label = validate_bookmark_label(&draft.label)?;
+        if self
+            .bookmarks
+            .iter()
+            .any(|bookmark| bookmark.kind == draft.kind && bookmark.target == draft.target)
+        {
+            return Err(format!(
+                "'{}' is already bookmarked; rename it in Manage Bookmarks instead.",
+                draft.target
+            ));
+        }
+        self.bookmarks.push(Bookmark {
+            label: label.clone(),
+            kind: draft.kind,
+            target: draft.target.clone(),
+            server: self.server.clone(),
+            user: self.user.clone(),
+            client: self.client.clone(),
+        });
+        while self.bookmarks.len() > MAX_BOOKMARKS {
+            self.bookmarks.remove(0);
+        }
+        self.bookmarks_selected = Some(self.bookmarks.len().saturating_sub(1));
+        self.bookmark_label = label.clone();
+        self.bookmarks_changed();
+        self.status = format!("Bookmarked '{}' ({})", label, draft.target);
+        Ok(())
+    }
+
+    fn open_manage_bookmarks(&mut self) {
+        self.bookmarks_open = true;
+        self.bookmark_error = None;
+        if self.bookmarks_selected.is_none() && !self.bookmarks.is_empty() {
+            self.bookmarks_selected = Some(0);
+        }
+        self.sync_bookmark_label();
+    }
+
+    fn sync_bookmark_label(&mut self) {
+        self.bookmark_label = self
+            .bookmarks_selected
+            .and_then(|index| self.bookmarks.get(index))
+            .map(|bookmark| bookmark.label.clone())
+            .unwrap_or_default();
+    }
+
+    fn bookmarks_changed(&mut self) {
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+    }
+
+    fn rename_selected_bookmark(&mut self) {
+        let Some(index) = self.bookmarks_selected else {
+            return;
+        };
+        let label = match validate_bookmark_label(&self.bookmark_label) {
+            Ok(label) => label,
+            Err(error) => {
+                self.bookmark_error = Some(error);
+                return;
+            }
+        };
+        if self
+            .bookmarks
+            .iter()
+            .enumerate()
+            .any(|(other, bookmark)| other != index && bookmark.label == label)
+        {
+            self.bookmark_error = Some(format!("A bookmark named '{}' already exists.", label));
+            return;
+        }
+        if let Some(bookmark) = self.bookmarks.get_mut(index) {
+            bookmark.label = label.clone();
+            self.bookmark_label = label;
+            self.bookmark_error = None;
+            self.bookmarks_changed();
+            self.status = "Bookmark renamed".to_string();
+        }
+    }
+
+    fn remove_selected_bookmark(&mut self) {
+        let Some(index) = self.bookmarks_selected else {
+            return;
+        };
+        if index >= self.bookmarks.len() {
+            return;
+        }
+        let removed = self.bookmarks.remove(index);
+        self.bookmarks_selected = if self.bookmarks.is_empty() {
+            None
+        } else {
+            Some(index.min(self.bookmarks.len() - 1))
+        };
+        self.sync_bookmark_label();
+        self.bookmark_error = None;
+        self.bookmarks_changed();
+        self.status = format!("Removed bookmark '{}'", removed.label);
+    }
+
+    fn move_selected_bookmark(&mut self, delta: isize) {
+        let Some(index) = self.bookmarks_selected else {
+            return;
+        };
+        let target = (index as isize + delta).clamp(0, self.bookmarks.len().saturating_sub(1) as isize)
+            as usize;
+        if target == index || index >= self.bookmarks.len() {
+            return;
+        }
+        let bookmark = self.bookmarks.remove(index);
+        self.bookmarks.insert(target, bookmark);
+        self.bookmarks_selected = Some(target);
+        self.bookmarks_changed();
+    }
+
+    fn bookmark_scope_error(&self, bookmark: &Bookmark) -> Option<String> {
+        if !bookmark.server.trim().is_empty()
+            && !bookmark.server.eq_ignore_ascii_case(&self.server)
+        {
+            return Some(format!(
+                "Bookmark '{}' belongs to server '{}', but the current connection is '{}'. Open that connection first.",
+                bookmark.label, bookmark.server, self.server
+            ));
+        }
+        if bookmark.kind.is_workspace()
+            && !bookmark.client.trim().is_empty()
+            && !bookmark.client.eq_ignore_ascii_case(&self.client)
+        {
+            return Some(format!(
+                "Bookmark '{}' belongs to workspace '{}', but the current workspace is '{}'. Switch workspace first, or bookmark the path again.",
+                bookmark.label, bookmark.client, self.client
+            ));
+        }
+        None
+    }
+
+    fn bookmark_scope_note(&self, bookmark: &Bookmark) -> Option<String> {
+        if !bookmark.server.trim().is_empty()
+            && !bookmark.server.eq_ignore_ascii_case(&self.server)
+        {
+            return Some(format!("Different server ({})", bookmark.server));
+        }
+        if bookmark.kind.is_workspace()
+            && !bookmark.client.trim().is_empty()
+            && !bookmark.client.eq_ignore_ascii_case(&self.client)
+        {
+            return Some(format!("Different workspace ({})", bookmark.client));
+        }
+        if bookmark.kind.is_workspace() && !std::path::Path::new(&bookmark.target).exists() {
+            return Some("Target no longer exists on this machine".to_string());
+        }
+        None
+    }
+
+    fn fail_location(&mut self, message: String) {
+        self.bookmark_error = Some(message.clone());
+        self.status = message;
+    }
+
+    fn open_bookmark(&mut self, index: usize) {
+        let Some(bookmark) = self.bookmarks.get(index).cloned() else {
+            return;
+        };
+        if let Some(error) = self.bookmark_scope_error(&bookmark) {
+            self.fail_location(error);
+            return;
+        }
+        if !self.connected && (matches!(bookmark.kind, BookmarkKind::Spec(_)) || bookmark.kind.is_depot()) {
+            self.fail_location(format!(
+                "Bookmark '{}' needs a server connection; connect before opening {}.",
+                bookmark.label, bookmark.target
+            ));
+            return;
+        }
+        self.bookmark_error = None;
+        match bookmark.kind {
+            BookmarkKind::Spec(spec) => {
+                self.focus_spec_tab(spec);
+                self.open_spec_editor(spec, Some(bookmark.target.clone()), false);
+                self.status = format!(
+                    "Opening {} '{}' from bookmark '{}'",
+                    spec.label(),
+                    bookmark.target,
+                    bookmark.label
+                );
+            }
+            BookmarkKind::DepotFolder | BookmarkKind::DepotFile => {
+                self.navigate_depot_location(
+                    bookmark.kind,
+                    bookmark.target,
+                    bookmark.label,
+                );
+            }
+            BookmarkKind::WorkspaceFolder | BookmarkKind::WorkspaceFile => {
+                self.navigate_workspace_location(
+                    bookmark.kind,
+                    bookmark.target,
+                    bookmark.label,
+                );
+            }
+        }
+    }
+
+    fn navigate_depot_location(&mut self, kind: BookmarkKind, target: String, label: String) {
+        if self.show_in_tree(LeftTab::Depot, &target) {
+            self.finish_location_navigation(kind, &target, &label);
+            return;
+        }
+        self.left_tab = LeftTab::Depot;
+        self.active_tab = MainTab::Files;
+        if !self.open_tabs.contains(&MainTab::Files) {
+            self.open_tabs.push(MainTab::Files);
+        }
+        self.detail_tab = 0;
+        self.address = if kind.is_file() {
+            Self::location_parent(&target)
+        } else {
+            format!("{}/", target.trim_end_matches('/'))
+        };
+        let query = if kind.is_file() {
+            target.clone()
+        } else {
+            format!("{}/", target.trim_end_matches('/'))
+        };
+        self.pending_location = Some(PendingLocation {
+            kind,
+            target: target.clone(),
+            label: label.clone(),
+        });
+        self.start(Job::Files, "user-files", vec![query]);
+        self.status = if label == "Go To" {
+            format!("Locating {}…", target)
+        } else {
+            format!("Locating bookmark '{}'…", label)
+        };
+    }
+
+    fn navigate_workspace_location(&mut self, kind: BookmarkKind, target: String, label: String) {
+        if !std::path::Path::new(&target).exists() {
+            let subject = if label == "Go To" {
+                "Go To target".to_string()
+            } else {
+                format!("Bookmark '{}' target", label)
+            };
+            self.fail_location(format!(
+                "{subject} no longer exists in this workspace: {}",
+                target
+            ));
+            return;
+        }
+        if self.show_in_tree(LeftTab::Workspace, &target) {
+            self.finish_location_navigation(kind, &target, &label);
+        } else {
+            let subject = if label == "Go To" {
+                "Go To target".to_string()
+            } else {
+                format!("Bookmark '{}' target", label)
+            };
+            self.fail_location(format!(
+                "{subject} is not in the loaded workspace tree: {}. Refresh Files or check the workspace root.",
+                target
+            ));
+        }
+    }
+
+    fn finish_location_navigation(&mut self, kind: BookmarkKind, target: &str, label: &str) {
+        let actual_file = self
+            .selected_tree
+            .as_ref()
+            .map(|selection| selection.is_file)
+            .unwrap_or_else(|| kind.is_file());
+        let tab = if kind.is_workspace() || !target.starts_with("//") {
+            LeftTab::Workspace
+        } else {
+            LeftTab::Depot
+        };
+        self.left_tab = tab;
+        self.active_tab = MainTab::Files;
+        if !self.open_tabs.contains(&MainTab::Files) {
+            self.open_tabs.push(MainTab::Files);
+        }
+        self.detail_tab = 0;
+        let visible_path = if actual_file {
+            if tab == LeftTab::Depot {
+                self.selected_tree
+                    .as_ref()
+                    .map(|selection| selection.depot_path.clone())
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or_else(|| target.to_string())
+            } else {
+                self.selected_tree
+                    .as_ref()
+                    .map(|selection| selection.workspace_path.clone())
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or_else(|| target.to_string())
+            }
+        } else if tab == LeftTab::Depot {
+            self.selected_tree
+                .as_ref()
+                .map(|selection| selection.depot_path.clone())
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| target.to_string())
+        } else {
+            self.selected_tree
+                .as_ref()
+                .map(|selection| selection.workspace_path.clone())
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| target.to_string())
+        };
+        let address = if actual_file {
+            Self::location_parent(&visible_path)
+        } else if visible_path.is_empty() {
+            visible_path.clone()
+        } else {
+            format!("{}/", visible_path.trim_end_matches('/'))
+        };
+        self.address = address;
+        let depot_query = self
+            .selected_tree
+            .as_ref()
+            .map(|selection| selection.depot_path.clone())
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| self.depot_target());
+        let query = if actual_file {
+            depot_query
+        } else {
+            format!("{}/", depot_query.trim_end_matches('/'))
+        };
+        self.start(Job::Files, "user-files", vec![query]);
+        self.bookmark_error = None;
+        self.status = if label == "Go To" {
+            format!("Opened {}", target)
+        } else {
+            format!("Opened bookmark '{}' ({})", label, target)
+        };
+    }
+
+    fn process_pending_location(&mut self, error: bool) {
+        let Some(pending) = self.pending_location.take() else {
+            return;
+        };
+        if !error && self.show_in_tree(LeftTab::Depot, &pending.target) {
+            self.finish_location_navigation(pending.kind, &pending.target, &pending.label);
+        } else {
+            let subject = if pending.label == "Go To" {
+                "Go To target".to_string()
+            } else {
+                format!("Bookmark '{}' target", pending.label)
+            };
+            self.fail_location(format!(
+                "{subject} was not found or is inaccessible in the depot; it may have been deleted or moved: {}",
+                pending.target
+            ));
+        }
+    }
+
+    fn open_goto(&mut self) {
+        if self.goto.is_some() {
+            return;
+        }
+        let (kind, name) = self.goto_seed();
+        self.goto = Some(GotoDialog {
+            kind,
+            name,
+            error: None,
+        });
+    }
+
+    fn focus_spec_tab(&mut self, spec: SpecType) {
+        let tab = match spec {
+            SpecType::Stream => Some(MainTab::Streams),
+            SpecType::Branch => Some(MainTab::Branches),
+            SpecType::Label => Some(MainTab::Labels),
+            SpecType::Job => Some(MainTab::Jobs),
+            SpecType::Group => Some(MainTab::Groups),
+            SpecType::Repo => Some(MainTab::Repos),
+            SpecType::Depot | SpecType::User => None,
+        };
+        if let Some(tab) = tab {
+            if !self.open_tabs.contains(&tab) {
+                self.open_tabs.push(tab);
+            }
+            self.active_tab = tab;
+            self.detail_tab = 0;
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn goto_seed(&self) -> (GotoType, String) {
+        if let Some(editor) = &self.spec_editor {
+            if let Some(kind) = GotoType::from_spec(editor.spec_type) {
+                let name = if !editor.editing_name.trim().is_empty() {
+                    editor.editing_name.trim().to_string()
+                } else {
+                    editor
+                        .form
+                        .values
+                        .get(editor.spec_type.name_key())
+                        .map(|value| value.trim().to_string())
+                        .unwrap_or_default()
+                };
+                return (kind, name);
+            }
+        }
+        match self.active_tab {
+            MainTab::Streams => (
+                GotoType::Stream,
+                self.selected_stream_name().unwrap_or_default(),
+            ),
+            MainTab::Branches => (
+                GotoType::Branch,
+                self.selected_spec_row()
+                    .filter(|(spec, _)| *spec == SpecType::Branch)
+                    .map(|(_, name)| name)
+                    .unwrap_or_default(),
+            ),
+            MainTab::Labels => (
+                GotoType::Label,
+                self.selected_spec_row()
+                    .filter(|(spec, _)| *spec == SpecType::Label)
+                    .map(|(_, name)| name)
+                    .unwrap_or_default(),
+            ),
+            MainTab::Jobs => (
+                GotoType::Job,
+                self.selected_spec_row()
+                    .filter(|(spec, _)| *spec == SpecType::Job)
+                    .map(|(_, name)| name)
+                    .unwrap_or_default(),
+            ),
+            MainTab::Workspaces => (
+                GotoType::Workspace,
+                self.selected_row[MainTab::Workspaces.index()]
+                    .and_then(|index| self.visible_rows(MainTab::Workspaces).get(index).cloned())
+                    .and_then(|row| row.path)
+                    .unwrap_or_default(),
+            ),
+            MainTab::Pending | MainTab::Submitted | MainTab::History => (
+                GotoType::Change,
+                self.selected_change.map(|change| change.to_string()).unwrap_or_default(),
+            ),
+            _ => {
+                let path = if self.active_tab == MainTab::Files && self.selected_tree.is_none() {
+                    self.address.trim().to_string()
+                } else {
+                    self.selection_path()
+                };
+                (
+                    GotoType::File,
+                    if path.is_empty() {
+                        self.address.trim().to_string()
+                    } else {
+                        path
+                    },
+                )
+            }
+        }
+    }
+
+    fn validate_goto_name(kind: GotoType, name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(format!("Enter a {} name.", kind.label().to_lowercase()));
+        }
+        if name.chars().count() > MAX_GOTO_NAME_CHARS {
+            return Err(format!(
+                "Names are limited to {MAX_GOTO_NAME_CHARS} characters."
+            ));
+        }
+        if name.chars().any(char::is_control) {
+            return Err("Names cannot contain control characters.".to_string());
+        }
+        if kind == GotoType::Change {
+            let number = name
+                .parse::<u32>()
+                .map_err(|_| "Change must be a positive changelist number.".to_string())?;
+            if number == 0 {
+                return Err("Change must be a positive changelist number.".to_string());
+            }
+        }
+        Ok(name.to_string())
+    }
+
+    fn run_goto(&mut self, kind: GotoType, name: String) {
+        if let Some(spec) = kind.spec_type() {
+            if kind == GotoType::Depot && name.starts_with("//") {
+                let bookmark_kind = if name.ends_with('/') {
+                    BookmarkKind::DepotFolder
+                } else {
+                    BookmarkKind::DepotFile
+                };
+                self.navigate_depot_location(bookmark_kind, name, "Go To".to_string());
+                return;
+            }
+            self.open_spec_editor(spec, Some(name.clone()), false);
+            self.focus_spec_tab(spec);
+            self.status = format!("Opening {} '{}'", spec.label(), name);
+            return;
+        }
+        match kind {
+            GotoType::Workspace => {
+                self.open_workspace_editor(Some(name.clone()), false);
+                if !self.open_tabs.contains(&MainTab::Workspaces) {
+                    self.open_tabs.push(MainTab::Workspaces);
+                }
+                self.active_tab = MainTab::Workspaces;
+                self.detail_tab = 0;
+                self.mark_ui_dirty();
+                self.status = format!("Opening workspace '{}'", name);
+            }
+            GotoType::Change => match name.parse::<u32>() {
+                Ok(number) if number > 0 => self.goto_change(number),
+                _ => self.status = "Change must be a positive changelist number.".to_string(),
+            },
+            GotoType::File => self.goto_file(&name),
+            _ => {}
+        }
+    }
+
+    fn goto_change(&mut self, number: u32) {
+        let pending = self
+            .pending_changes
+            .iter()
+            .any(|entry| entry.number == number)
+            || self.pending.iter().any(|file| file.change == number);
+        let tab = if pending {
+            MainTab::Pending
+        } else {
+            MainTab::Submitted
+        };
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab);
+        }
+        self.active_tab = tab;
+        self.detail_tab = 0;
+        self.selected_change = Some(number);
+        if pending {
+            self.pending_reselect = Some(number);
+        }
+        let rows = self.visible_rows(tab);
+        if let Some(index) = rows.iter().position(|row| row.change == Some(number)) {
+            if let Some(row) = rows.get(index).cloned() {
+                self.select_single(tab, index);
+                self.on_row_selected(tab, index, &row);
+            }
+        }
+        self.open_pending_editor(Some(number));
+        self.mark_ui_dirty();
+        self.status = format!(
+            "Opened change {} in the {} view",
+            number,
+            tab.label()
+        );
+    }
+
+    fn goto_file(&mut self, name: &str) {
+        let raw = name.trim();
+        if raw.is_empty() {
+            self.status = "Enter a file or folder path.".to_string();
+            return;
+        }
+        let address = self.address.trim();
+        let target = if raw.starts_with("//")
+            || raw.starts_with('/')
+            || raw.starts_with("./")
+            || raw.starts_with("../")
+            || std::path::Path::new(raw).is_absolute()
+        {
+            raw.to_string()
+        } else if address.starts_with("//") && !address.is_empty() {
+            format!("{}/{}", address.trim_end_matches('/'), raw)
+        } else {
+            format!("{}/{}", self.cwd.trim_end_matches('/'), raw)
+        };
+        let kind = if target.starts_with("//") {
+            if target.ends_with('/') {
+                BookmarkKind::DepotFolder
+            } else {
+                BookmarkKind::DepotFile
+            }
+        } else if std::path::Path::new(&target).is_dir() {
+            BookmarkKind::WorkspaceFolder
+        } else {
+            BookmarkKind::WorkspaceFile
+        };
+        if kind.is_depot() {
+            self.navigate_depot_location(kind, target, "Go To".to_string());
+        } else {
+            self.navigate_workspace_location(kind, target, "Go To".to_string());
         }
     }
 
@@ -29097,6 +30384,53 @@ impl App {
                 if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
                     if !rects.iter().any(|rect| rect.contains(position)) {
                         self.address_combo_open = false;
+                    }
+                }
+            }
+        }
+        if self.bookmark_combo_open {
+            let mut entries: Vec<MenuNode> = self
+                .bookmarks
+                .iter()
+                .enumerate()
+                .map(|(index, bookmark)| {
+                    item(
+                        format!("{}  [{}]", bookmark.label, bookmark.kind.label()),
+                        Action::OpenBookmark(index),
+                    )
+                })
+                .collect();
+            if entries.is_empty() {
+                entries.push(item_disabled("No bookmarks", ""));
+            }
+            entries.push(separator());
+            entries.push(item_sc_reason(
+                "Add Bookmark...",
+                "",
+                Action::AddBookmark,
+                self.bookmark_add_reason(),
+            ));
+            entries.push(item("Manage Bookmarks...", Action::ManageBookmarks));
+            let pos = self.bookmark_rect.left_bottom();
+            let action = paint_menu_popup(
+                ctx,
+                "bookmark-list",
+                &entries,
+                pos,
+                Some(320.0),
+                &mut submenu,
+                0,
+                &mut rects,
+            );
+            if let Some(action) = action {
+                self.bookmark_combo_open = false;
+                self.handle_action(action);
+            } else if ctx.input(|input| input.pointer.any_pressed()) {
+                if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
+                    if !rects.iter().any(|rect| rect.contains(position))
+                        && !self.bookmark_rect.contains(position)
+                    {
+                        self.bookmark_combo_open = false;
                     }
                 }
             }
@@ -29593,8 +30927,465 @@ impl App {
         }
     }
 
-    fn environment_dialog(&mut self, ctx: &egui::Context) {
-        if !self.environment_open {
+    fn manage_bookmarks_dialog(&mut self, ctx: &egui::Context) {
+        if !self.bookmarks_open {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut rename = false;
+        let mut remove = false;
+        let mut move_up = false;
+        let mut move_down = false;
+        let mut open_selected = false;
+        let mut add = false;
+        let bookmarks = self.bookmarks.clone();
+        let geometry = self.bookmark_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(BOOKMARKS_DEFAULT_POS.0, BOOKMARKS_DEFAULT_POS.1),
+                Vec2::new(BOOKMARKS_DEFAULT_SIZE.0, BOOKMARKS_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new("Manage Bookmarks")
+            .id(Id::new("manage-bookmarks"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([620.0, 380.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Bookmarks keep a label and the connection they were captured from. \
+                         Stale targets stay in the list and report why they cannot be opened.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(340.0, 340.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.label(RichText::new("Bookmarks").strong());
+                            egui::ScrollArea::vertical()
+                                .id_salt("bookmark-list")
+                                .max_height(315.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if bookmarks.is_empty() {
+                                        ui.label(
+                                            RichText::new("No bookmarks yet.").color(TEXT_DIM),
+                                        );
+                                    }
+                                    for (index, bookmark) in bookmarks.iter().enumerate() {
+                                        let selected = self.bookmarks_selected == Some(index);
+                                        let note = self.bookmark_scope_note(bookmark);
+                                        let label = if note.is_some() {
+                                            format!("⚠ {}", bookmark.label)
+                                        } else {
+                                            bookmark.label.clone()
+                                        };
+                                        if ui.selectable_label(selected, label).clicked() {
+                                            self.bookmarks_selected = Some(index);
+                                            self.bookmark_label = bookmark.label.clone();
+                                            self.bookmark_error = None;
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {}",
+                                                bookmark.kind.label(),
+                                                bookmark.target
+                                            ))
+                                            .size(10.0)
+                                            .color(TEXT_DIM),
+                                        );
+                                        if let Some(note) = note {
+                                            ui.label(
+                                                RichText::new(note).size(10.0).color(RED),
+                                            );
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        if let Some(index) = self.bookmarks_selected {
+                            if let Some(bookmark) = bookmarks.get(index) {
+                                ui.label("Label:");
+                                ui.add_sized(
+                                    [360.0, 22.0],
+                                    egui::TextEdit::singleline(&mut self.bookmark_label),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.button("Rename").clicked() {
+                                        rename = true;
+                                    }
+                                    if ui.button("Remove").clicked() {
+                                        remove = true;
+                                    }
+                                    if ui
+                                        .add_enabled(index > 0, egui::Button::new("Move Up"))
+                                        .clicked()
+                                    {
+                                        move_up = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            index + 1 < bookmarks.len(),
+                                            egui::Button::new("Move Down"),
+                                        )
+                                        .clicked()
+                                    {
+                                        move_down = true;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                egui::Grid::new("bookmark-details")
+                                    .num_columns(2)
+                                    .spacing([10.0, 3.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Kind:");
+                                        ui.label(bookmark.kind.label());
+                                        ui.end_row();
+                                        ui.label("Target:");
+                                        ui.label(bookmark.target.as_str());
+                                        ui.end_row();
+                                        ui.label("Server:");
+                                        ui.label(bookmark.server.as_str());
+                                        ui.end_row();
+                                        ui.label("User:");
+                                        ui.label(bookmark.user.as_str());
+                                        ui.end_row();
+                                        ui.label("Workspace:");
+                                        ui.label(if bookmark.client.is_empty() {
+                                            "(none)"
+                                        } else {
+                                            bookmark.client.as_str()
+                                        });
+                                        ui.end_row();
+                                    });
+                                if let Some(note) = self.bookmark_scope_note(bookmark) {
+                                    ui.label(RichText::new(note).color(RED));
+                                }
+                                ui.add_space(6.0);
+                                if ui.button("Open").clicked() {
+                                    open_selected = true;
+                                }
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Select a bookmark to rename, remove, reorder or open it.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Add Current Location...").clicked() {
+                            add = true;
+                        }
+                    });
+                });
+                if let Some(error) = &self.bookmark_error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Bookmarks are stored in ui.bookmarks.v1 in the GUI settings file.",
+                        )
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .bookmark_geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.bookmark_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if !open || close {
+            self.bookmarks_open = false;
+        }
+        if rename {
+            self.rename_selected_bookmark();
+        }
+        if remove {
+            self.remove_selected_bookmark();
+        }
+        if move_up {
+            self.move_selected_bookmark(-1);
+        }
+        if move_down {
+            self.move_selected_bookmark(1);
+        }
+        if open_selected {
+            if let Some(index) = self.bookmarks_selected {
+                self.open_bookmark(index);
+            }
+        }
+        if add {
+            self.open_add_bookmark();
+        }
+    }
+
+    fn bookmark_add_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.bookmark_draft.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut add = false;
+        let mut close = false;
+        let geometry = self.bookmark_add_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(BOOKMARK_ADD_DEFAULT_POS.0, BOOKMARK_ADD_DEFAULT_POS.1),
+                Vec2::new(BOOKMARK_ADD_DEFAULT_SIZE.0, BOOKMARK_ADD_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new("Add Bookmark")
+            .id(Id::new("add-bookmark"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([380.0, 200.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label("Label:");
+                let label_response = ui.add_sized(
+                    [420.0, 22.0],
+                    egui::TextEdit::singleline(&mut draft.label),
+                );
+                if label_response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    add = true;
+                }
+                ui.add_space(4.0);
+                egui::Grid::new("add-bookmark-details")
+                    .num_columns(2)
+                    .spacing([10.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.label("Kind:");
+                        ui.label(draft.kind.label());
+                        ui.end_row();
+                        ui.label("Target:");
+                        ui.label(draft.target.as_str());
+                        ui.end_row();
+                        ui.label("Connection:");
+                        ui.label(format!(
+                            "{} / {} / {}",
+                            self.server,
+                            self.user,
+                            if self.client.is_empty() {
+                                "(no workspace)"
+                            } else {
+                                self.client.as_str()
+                            }
+                        ));
+                        ui.end_row();
+                    });
+                if let Some(error) = &draft.error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Add").clicked() {
+                        add = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .bookmark_add_geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.bookmark_add_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if !open || close {
+            self.bookmark_draft = None;
+            return;
+        }
+        if add {
+            match self.commit_bookmark(draft.clone()) {
+                Ok(()) => {
+                    self.bookmark_draft = None;
+                    return;
+                }
+                Err(error) => {
+                    draft.error = Some(error);
+                    self.bookmark_draft = Some(draft);
+                    return;
+                }
+            }
+        }
+        self.bookmark_draft = Some(draft);
+    }
+
+    fn goto_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.goto.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut go = false;
+        let mut close = false;
+        let connected = self.connected;
+        let geometry = self.goto_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(GOTO_DEFAULT_POS.0, GOTO_DEFAULT_POS.1),
+                Vec2::new(GOTO_DEFAULT_SIZE.0, GOTO_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new("Go To")
+            .id(Id::new("goto-dialog"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([440.0, 210.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Resolve a name by opening its spec editor, or navigate to a change or file.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Type:");
+                    egui::ComboBox::from_id_salt("goto-type")
+                        .selected_text(dialog.kind.label())
+                        .width(170.0)
+                        .show_ui(ui, |ui| {
+                            for kind in GotoType::ALL {
+                                if ui
+                                    .selectable_label(dialog.kind == kind, kind.label())
+                                    .clicked()
+                                {
+                                    dialog.kind = kind;
+                                    dialog.error = None;
+                                }
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    let response = ui.add_sized(
+                        [360.0, 22.0],
+                        egui::TextEdit::singleline(&mut dialog.name)
+                            .hint_text(dialog.kind.hint()),
+                    );
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        go = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(dialog.kind.hint())
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                );
+                if !connected {
+                    ui.label(
+                        RichText::new(
+                            "Not connected: Go To needs the server to resolve specs, changes and paths.",
+                        )
+                        .color(RED),
+                    );
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(connected, egui::Button::new("Go"))
+                        .clicked()
+                    {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .goto_geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.goto_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if !open || close {
+            self.goto = None;
+            return;
+        }
+        if go {
+            if !connected {
+                dialog.error =
+                    Some("Not connected: connect before resolving a Go To target.".to_string());
+                self.goto = Some(dialog);
+                return;
+            }
+            match Self::validate_goto_name(dialog.kind, &dialog.name) {
+                Ok(name) => {
+                    let kind = dialog.kind;
+                    self.goto = None;
+                    self.run_goto(kind, name);
+                    return;
+                }
+                Err(error) => {
+                    dialog.error = Some(error);
+                    self.goto = Some(dialog);
+                    return;
+                }
+            }
+        }
+        self.goto = Some(dialog);
+    }
+
+    fn environment_dialog(&mut self, ctx: &egui::Context) {        if !self.environment_open {
             return;
         }
         let rows = self.connection_environment_rows();
@@ -32715,6 +34506,7 @@ impl App {
         let mut reload_requested = false;
         let mut save_requested = false;
         let mut delete_requested = false;
+        let mut bookmark_requested = false;
         let enabled = !editor.loading && !editor.saving && !editor.deleting;
         let response = egui::Window::new(title)
             .id(Id::new(("spec-editor", spec_type.key())))
@@ -32745,6 +34537,16 @@ impl App {
                             .clicked()
                         {
                             reload_requested = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !editor.is_new && enabled,
+                                egui::Button::new("Bookmark..."),
+                            )
+                            .on_hover_text("Add this named spec to Tools > Bookmarks")
+                            .clicked()
+                        {
+                            bookmark_requested = true;
                         }
                     });
                 });
@@ -33111,6 +34913,32 @@ impl App {
         {
             self.spec_sections.insert(spec_type, sections);
             self.mark_ui_dirty();
+        }
+        if bookmark_requested {
+            let name = if !editor.editing_name.trim().is_empty() {
+                editor.editing_name.trim().to_string()
+            } else {
+                editor
+                    .form
+                    .values
+                    .get(spec_type.name_key())
+                    .map(|value| value.trim().to_string())
+                    .unwrap_or_default()
+            };
+            self.spec_editor = Some(editor);
+            if name.is_empty() {
+                self.status = format!(
+                    "Save the {} before bookmarking it",
+                    spec_type.label().to_lowercase()
+                );
+            } else {
+                self.open_add_bookmark_for(
+                    BookmarkKind::Spec(spec_type),
+                    name.clone(),
+                    format!("{} {}", spec_type.label(), name),
+                );
+            }
+            return;
         }
         if reload_requested {
             self.spec_editor = Some(editor);
@@ -34474,6 +36302,14 @@ impl eframe::App for App {
             self.handle_action(Action::RenameMove);
         }
         if !self.modal_open()
+            && ctx.input(|input| {
+                (input.modifiers.command || input.modifiers.ctrl)
+                    && input.key_pressed(egui::Key::G)
+            })
+        {
+            self.handle_action(Action::GoTo);
+        }
+        if !self.modal_open()
             && !ctx.wants_keyboard_input()
             && ctx.input(|input| {
                 input.modifiers.command
@@ -34510,6 +36346,9 @@ impl eframe::App for App {
 
         self.connection_dialog(ctx);
         self.manage_favorites_dialog(ctx);
+        self.manage_bookmarks_dialog(ctx);
+        self.bookmark_add_dialog(ctx);
+        self.goto_dialog(ctx);
         self.environment_dialog(ctx);
         self.change_password_dialog(ctx);
         self.preferences_dialog(ctx);

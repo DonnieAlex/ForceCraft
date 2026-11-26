@@ -274,6 +274,8 @@ None recorded at baseline.
 - 2026-11-26: P1-2 implemented: text TLV (filelog + per-revision print, LCS line attribution, age/lifetime/user modes, bounds/slider, whitespace/line-ending toggles, line details + diff), PNG image TLV where supported; deep mode and non-PNG images disabled with reasons; persisted state. Build clean; live check pending.
 
 - 2026-11-26: P1-7 implemented: recent/favourite connection profiles with persistence and menus, richer connection/environment dialogs, password change, real reconnect/close/log-off with auto-reconnect status, disabled charset/MFA/SSL with reasons. Build clean; live check pending.
+- 2026-11-26: P1-9 implemented: persistent bookmarks (locations/specs), Manage dialog, address-bar/menu/context wiring, and Go To for user/workspace/depot/stream/label/branch/job/change/file with navigation/spec resolution and disabled reasons. Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/reference-client/06-mechanics-index.md`](../re/reference-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
