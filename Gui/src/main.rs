@@ -400,6 +400,8 @@ enum Action {
     CtxMarkDelete,
     CtxCheckout,
     CtxDeleteLocal,
+    DeleteStreamSpec,
+    EditPendingChange,
     CtxRevertSelected,
     CtxRevertUnchangedSelected,
     ShowIn(LeftTab),
@@ -506,10 +508,13 @@ fn load_settings() -> std::collections::HashMap<String, String> {
     values
 }
 
-fn save_settings(values: &[(&str, &str)]) -> Result<(), String> {
+fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(), String> {
     let path = settings_path();
     let mut text = String::from("# ForceCraft GUI settings\n");
-    for (key, value) in values {
+    let mut keys: Vec<&String> = values.keys().collect();
+    keys.sort();
+    for key in keys {
+        let value = &values[key];
         if !value.contains(['\n', '\r']) {
             text.push_str(&format!("{key}={value}\n"));
         }
@@ -1456,6 +1461,8 @@ struct App {
     spec_text: String,
 
     submit_open: bool,
+    pending_edit_open: Option<String>,
+    confirm_delete: Option<String>,
     add_open: bool,
     add_path: String,
     connection_open: bool,
@@ -1683,6 +1690,8 @@ impl App {
             description: String::new(),
             spec_text: String::new(),
             submit_open: false,
+            pending_edit_open: None,
+            confirm_delete: None,
             add_open: false,
             add_path: String::new(),
             connection_open: !configured,
@@ -1798,13 +1807,18 @@ impl App {
     }
 
     fn persist_settings(&mut self) {
-        match save_settings(&[
-            ("server", &self.server),
-            ("user", &self.user),
-            ("client", &self.client),
-            ("cwd", &self.cwd),
-            ("insecure", if self.insecure { "1" } else { "0" }),
-        ]) {
+        // Merge into the existing store so keys written by other features are
+        // not lost when one part of the UI saves.
+        let mut values = load_settings();
+        values.insert("server".to_string(), self.server.clone());
+        values.insert("user".to_string(), self.user.clone());
+        values.insert("client".to_string(), self.client.clone());
+        values.insert("cwd".to_string(), self.cwd.clone());
+        values.insert(
+            "insecure".to_string(),
+            if self.insecure { "1" } else { "0" }.to_string(),
+        );
+        match save_settings(&values) {
             Ok(()) => self.status = "Settings saved".to_string(),
             Err(error) => self.push(format!("fcc: {error}"), true),
         }
@@ -2380,6 +2394,25 @@ impl App {
                     self.start(Job::Delete, "user-delete", vec![path]);
                 }
             }
+            Action::DeleteStreamSpec => {
+                if let Some(name) = self.selected_stream_name() {
+                    self.start(
+                        Job::Delete,
+                        "user-stream",
+                        vec!["-d".to_string(), name],
+                    );
+                } else {
+                    self.status = "Select a stream to delete".to_string();
+                }
+            }
+            Action::EditPendingChange => {
+                let name = self
+                    .selected_row[self.active_tab.index()]
+                    .and_then(|index| self.table_rows(self.active_tab).into_iter().nth(index))
+                    .and_then(|row| row.cells.first().map(|cell| cell.text.clone()))
+                    .unwrap_or_else(|| "default".to_string());
+                self.pending_edit_open = Some(name);
+            }
             Action::Revert => {
                 if let Some(path) = self.target_path() {
                     self.start(Job::Revert, "user-revert", vec![path]);
@@ -2490,7 +2523,11 @@ impl App {
                 enabled: self.selected_stream_name().is_some(),
                 checked: false,
                 icon: None,
-                action: Action::Delete,
+                action: if self.selected_stream_name().is_some() {
+                    Action::DeleteStreamSpec
+                } else {
+                    Action::Delete
+                },
             },
             separator(),
             item("Preferences...", Action::Preferences),
@@ -6237,7 +6274,11 @@ impl App {
         let edit_response = ui.interact(edit_rect, Id::new("pending-edit"), Sense::click());
         paint_button(ui, edit_rect, "Edit", true, edit_response.hovered());
         if edit_response.clicked() {
-            self.submit_open = true;
+            let name = self.selected_row[MainTab::Pending.index()]
+                .and_then(|index| self.table_rows(MainTab::Pending).into_iter().nth(index))
+                .and_then(|row| row.cells.first().map(|cell| cell.text.clone()))
+                .unwrap_or_else(|| "default".to_string());
+            self.pending_edit_open = Some(name);
         }
     }
 
@@ -7454,7 +7495,7 @@ impl App {
                 item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
                 separator(),
                 item_sc("New Pending Changelist...", "Ctrl+N", Action::NewChange),
-                item(format!("Edit Pending Changelist '{}'", menu.name), Action::SubmitDialog),
+                item(format!("Edit Pending Changelist '{}'", menu.name), Action::EditPendingChange),
                 item("Remove All Jobs", Action::Noop),
                 separator(),
                 item("Refresh All Pending Changelists", Action::Refresh),
@@ -7506,7 +7547,7 @@ impl App {
                     Action::Noop,
                 ),
                 item(format!("Edit Stream '{}'", menu.name), Action::Noop),
-                item(format!("Delete Stream '{}'…", menu.name), Action::Noop),
+                item(format!("Delete Stream '{}'…", menu.name), Action::DeleteStreamSpec),
                 item(
                     format!("Merge Stream Spec to {}...", menu.name),
                     Action::Noop,
@@ -7628,10 +7669,7 @@ impl App {
                 if path.is_empty() {
                     self.status = "No local file to delete".to_string();
                 } else {
-                    match std::fs::remove_file(path) {
-                        Ok(()) => self.status = format!("Deleted local file {path}"),
-                        Err(error) => self.status = format!("Could not delete {path}: {error}"),
-                    }
+                    self.confirm_delete = Some(path.clone());
                 }
             }
             Action::CtxRevertSelected | Action::CtxRevertUnchangedSelected => {
@@ -8491,6 +8529,73 @@ impl App {
         self.add_open = open && self.add_open;
     }
 
+    fn pending_edit_dialog(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.pending_edit_open.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Pending Changelist")
+            .open(&mut open)
+            .fixed_size([460.0, 220.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.label(format!("Changelist: {name}"));
+                ui.label("This is a read-only changelist view. Editing (description, files, jobs, shelving) lands in P0-3; Submit is only reachable through the explicit Submit command.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(false, egui::Button::new("Save")).clicked() {
+                        // intentionally disabled until the changelist editor exists
+                    }
+                    if ui.button("Close").clicked() {
+                        self.pending_edit_open = None;
+                    }
+                });
+            });
+        if !open {
+            self.pending_edit_open = None;
+        }
+    }
+
+    fn delete_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.confirm_delete.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        egui::Window::new("Delete Local File")
+            .open(&mut open)
+            .fixed_size([520.0, 170.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.label("Delete this untracked local file?");
+                ui.label(egui::RichText::new(&path).monospace());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete = None;
+                    }
+                });
+            });
+        if confirmed {
+            match std::fs::remove_file(&path) {
+                Ok(()) => self.status = format!("Deleted local file {path}"),
+                Err(error) => self.status = format!("Could not delete {path}: {error}"),
+            }
+            self.confirm_delete = None;
+        } else if !open {
+            self.confirm_delete = None;
+        }
+    }
+
     fn submit_dialog(&mut self, ctx: &egui::Context) {
         if !self.submit_open {
             return;
@@ -8720,8 +8825,26 @@ impl App {
                         }
                         let name = self.nw_name.trim().to_string();
                         let root = self.nw_root.trim().to_string();
+                        let already_exists = self
+                            .table_rows(MainTab::Workspaces)
+                            .iter()
+                            .any(|row| {
+                                row.cells
+                                    .first()
+                                    .map(|cell| cell.text == name)
+                                    .unwrap_or(false)
+                            });
+                        if already_exists {
+                            ui.label(
+                                RichText::new(
+                                    "That workspace already exists; this dialog only creates new workspaces.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
                         let valid = !name.is_empty()
                             && !root.is_empty()
+                            && !already_exists
                             && name.chars().all(|value| {
                                 value.is_ascii_alphanumeric() || "._-@".contains(value)
                             });
@@ -9323,6 +9446,8 @@ impl eframe::App for App {
         self.preferences_dialog(ctx);
         self.search_dialog(ctx);
         self.submit_dialog(ctx);
+        self.pending_edit_dialog(ctx);
+        self.delete_confirm_dialog(ctx);
         self.add_files_dialog(ctx);
         self.reconcile_dialog(ctx);
         self.client_spec_dialog(ctx);

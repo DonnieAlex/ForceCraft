@@ -77,7 +77,7 @@ build.
 
 | Priority | Tasks | Todo | In progress | Blocked | Done | Deferred |
 |---|---:|---:|---:|---:|---:|---:|
-| P0-0 gate | 5 | 5 | 0 | 0 | 0 | 0 |
+| P0-0 gate | 5 | 2 | 3 | 0 | 0 | 0 |
 | P0 | 14 | 8 | 5 | 1 | 0 | 0 |
 | P1 | 17 | 12 | 5 | 0 | 0 | 0 |
 | P2 | 13 | 11 | 2 | 0 | 0 | 0 |
