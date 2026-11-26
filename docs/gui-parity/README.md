@@ -1,0 +1,240 @@
+# ForceCraft GUI parity — master board
+
+Status: active plan · created 2026-11-26 · client UI only.
+
+This board turns the static comparison in
+[`docs/gui-parity-roadmap.md`](../gui-parity-roadmap.md) into trackable work for
+the ForceCraft desktop GUI (`Gui/`). Server and `fcc` CLI parity are separate and
+already tracked in [`PARITY.md`](../../PARITY.md) and
+[`Server/PARITY.md`](../../Server/PARITY.md); do not duplicate that work here.
+
+- Task detail: [`P0.md`](P0.md) · [`P1.md`](P1.md) · [`P2.md`](P2.md)
+- Agent rules and file ownership: [`ORCHESTRATION.md`](ORCHESTRATION.md)
+- Evidence index and conventions: [`EVIDENCE.md`](EVIDENCE.md)
+- Companion source audit (independent, read-only):
+  [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md), `action-inventory.csv`,
+  `dialog-view-inventory.csv`. The board references it as EV-011; it does not
+  replace the roadmap or this board's IDs.
+
+The authoritative feature inventory is the roadmap, not this board. This board
+adds IDs, status, ownership, acceptance checks and dependencies so work can be
+scheduled and marked complete without rewriting the comparison.
+
+---
+
+## 1. Purpose and rules of engagement
+
+1. **One row, one outcome.** Every row names a verifiable acceptance check. A
+   task is not Done until the check has been run against a live server/workspace
+   and recorded in [`EVIDENCE.md`](EVIDENCE.md).
+2. **No invented features.** Rows come from the roadmap's P0/P1/P2 lists, its
+   gap analysis, or a named source location in `Gui/src/main.rs`. The appendix
+   in §6 records each added row and why.
+3. **Stable IDs.** IDs never change or get reused. If a task is split, add
+   `-a`, `-b` suffixes. If it is dropped, mark it `Deferred` and keep the row.
+4. **Docs are not code.** This board does not authorize source edits, builds,
+   test runs, GUI launches or server starts. Only the orchestrator (or a human
+   owner) performs integration and verification; see
+   [`ORCHESTRATION.md`](ORCHESTRATION.md).
+5. **Clean-room.** Evidence may quote short vendor labels and symbol names as
+   data to identify behaviour. Never import vendor icons, stylesheets,
+   translations, HTML/JS assets, logos or copied UI text. See roadmap §12.
+6. **Current implementation is evidence, not a promise.** Where a scaffold
+   exists but the scoped behaviour does not, the task stays `In progress` and
+   the current state is stated in its detail file.
+
+### Status legend
+
+| Status | Meaning |
+|---|---|
+| **Todo** | Not started. No working subset of the scoped behaviour ships. |
+| **In progress** | A working subset ships, or an owner is actively implementing the task. Remaining work is described in the task file. |
+| **Blocked** | Cannot progress until the named dependency, decision or external artefact exists. Record the blocker in the task file. |
+| **Done** | Every Definition-of-done item is checked, the acceptance check passed on a live workspace, and evidence is linked. |
+| **Deferred** | Intentionally out of the current cycle. Keep the row and a one-line reason. |
+
+`Owner` is `unassigned (<workstream>)` until a person or agent is assigned.
+Workstreams are:
+
+| ID | Workstream | Charter |
+|---|---|---|
+| **A** | Shell & state | Window, tabs, persistence, selection, keyboard, menus/action routing, activity, refresh, notifications, theming, localisation pipeline, help surface, OS integration. |
+| **B** | Views & data | Files/pending/submitted/history/streams/workspaces and secondary views, filters, columns, details panes, parsers/data models, stream graph, preview, dashboard, navigation trees, thumbnails, search results. |
+| **C** | Workflows & dialogs | Submit, changelist editing, shelve, resolve, diff/merge, workspace/spec editors, preferences, connection manager, rename/move, unloaded, custom tools, print/export, DVCS, administration, Swarm/search actions, context-menu/double-click/DnD preferences. |
+
+Ownership is by **file**, not by feature. A workstream that needs a change in a
+file it does not own requests it through a handoff; see
+[`ORCHESTRATION.md`](ORCHESTRATION.md) §3.
+
+---
+
+## 2. Summary counts (baseline)
+
+Baseline: commit `fe8c38a`, `Gui/src/main.rs` SHA-256
+`d27504f4126244abfbfc7a9cf0f97178729bb566fedf240c530dcdf26acf513c`
+(10,340 lines). Counts below are derived from source inspection, not from a
+build.
+
+| Priority | Tasks | Todo | In progress | Blocked | Done | Deferred |
+|---|---:|---:|---:|---:|---:|---:|
+| P0-0 gate | 5 | 5 | 0 | 0 | 0 | 0 |
+| P0 | 14 | 8 | 5 | 1 | 0 | 0 |
+| P1 | 17 | 12 | 5 | 0 | 0 | 0 |
+| P2 | 13 | 11 | 2 | 0 | 0 | 0 |
+| **Total** | **49** | **36** | **12** | **1** | **0** | **0** |
+
+### Baseline facts from the companion audit (EV-011)
+
+These numbers are the shared starting point. Do not restate them as "parity"
+without checking the source anchors.
+
+| Measure | Baseline |
+|---|---|
+| `Action` variants | 63: 38 wired, 5 partial/demo, 19 cosmetic/misrouted, 1 pure stub (`Noop`) |
+| Main views | 10: 6 live lists, 3 empty shells, 1 placeholder |
+| Dialogs | 12 `egui::Window` functions |
+| Preferences | 3 of 22 selectable pages live; 19 stubs plus 2 section headers |
+| Persisted settings keys | 5 (`server`, `user`, `client`, `cwd`, `insecure`) |
+| Filters | UI facade: field/operator combos cannot open and no list applies the predicate |
+| Keyboard | No general key handler; only Escape in menus/context and Enter in the address bar |
+
+---
+
+## 3. Master board
+
+Evidence shorthand: `EV-001` is the roadmap, `EV-002` is the current source
+baseline; all IDs are defined in [`EVIDENCE.md`](EVIDENCE.md). A `†` marks a row
+added by this board from source inspection (see §6). The P0-0.x rows are the
+safety gate derived from EV-011 and must be Done before P0-1..14 are integrated.
+
+### P0-0 — Safety and correctness fixes (gate)
+
+The gate is closed until all five items are Done. No P0 feature handoff is
+integrated first; the orchestrator may waive one item only with a written
+decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..14.
+
+| ID | Workstream | Item | Status | Owner | Acceptance check | Evidence | Target files | Depends on |
+|---|---|---|---|---|---|---|---|---|
+| P0-0.1 | A | Delete routing: split stream-spec delete from file delete; confirm local delete | Todo | unassigned (A) | `Delete Stream '<name>'` issues a stream delete, never `user-delete` on a file/depot path; `Delete Local File` confirms and refuses tracked files. | EV-011 §11.1–11.3; EV-002 `Action::Delete`, `CtxDeleteLocal` | `shell/actions.rs`, `shell/menu.rs`; now `main.rs:2378`, `main.rs:7626` | — |
+| P0-0.2 | A | Pending Edit routing: Edit must open a changelist editor, never Submit | Todo | unassigned (A) | Details Edit and `Edit Pending Changelist` open the changelist surface; no submit command is invoked. | EV-011 §11.2; EV-002 `draw_pending_details`, `apply_context_action` | `shell/actions.rs`; now `main.rs:6239`, `main.rs:7457` | — |
+| P0-0.3 | A | Persistence trap: `save_settings` rewrites from a fixed five-key slice | Todo | unassigned (A) | Adding a synthetic key survives an unrelated five-key save; unknown keys are preserved; P0-1 can add state without loss. | EV-011 §7.3; EV-002 `save_settings`, `persist_settings` | `state/settings.rs`; now `main.rs:509`, `main.rs:1800` | — |
+| P0-0.4 | C | New Workspace overwrite: fixed `//depot/...` mapping + fixed options via `user-client -i` | Todo | unassigned (C) | Open an existing spec with mappings, save unchanged, and every mapping/option round-trips byte-identically; no silent overwrite. | EV-011 §11.5; EV-002 `new_workspace_dialog` | `workflows/specs.rs`; now `main.rs:8679` | — |
+| P0-0.5 | B | Filter builder facade: combos cannot open; predicates are never applied to rows | Todo | unassigned (B) | Field/operator combos open and either filter rows or the filter UI is visibly disabled with an explanation; the match count never contradicts visible rows. | EV-011 §6; EV-002 `draw_condition_rows`, `filter_count` | `views/filters.rs`; now `main.rs:4507`, `main.rs:4800` | — |
+
+### P0 — credible daily-use client (after the safety gate)
+
+| ID | Workstream | Item | Status | Owner | Acceptance check | Evidence | Target files | Depends on |
+|---|---|---|---|---|---|---|---|---|
+| P0-1 | A | Persist UI state: window geometry, splitters, visible/current tab, per-view column widths/visibility/order, sort, filter rows, recent workspaces | Todo | unassigned (A) | Kill and relaunch; the same layout, tab, columns, sort and filters return. | EV-001 §10 P0-1; EV-002 `persist_settings`, `new` | `state/settings.rs`, `state/tabs.rs`, `app.rs`; now `main.rs:1800`, `main.rs:1577` | P0-0.3 |
+| P0-2 | C | Real Submit window: description, per-file inclusion, options, jobs, shelved items, validation, progress | Todo | unassigned (C) | Select two files, submit with a description and one job; server changelist matches the dialog and progress is shown. | EV-001 §10 P0-2; EV-002 `submit_dialog` | `workflows/submit.rs`; now `main.rs:8494` | P0-3, P0-14 |
+| P0-3 | C | Pending changelist editing: create/describe, move files, remove, jobs, revert selected, default changelist | Todo | unassigned (C) | Create a numbered changelist, move two files into it, add a job, submit it, verify via the server. | EV-001 §10 P0-3; EV-002 `new_change_dialog`, `pending_rows` | `workflows/changelist.rs`; now `main.rs:8759`, `main.rs:5564` | P0-0.2, P0-14 |
+| P0-4 | C | Integrated diff viewer: vs have/head/previous/selected, side-by-side and combined, whitespace/line-ending toggles, chunk navigation, summary | Todo | unassigned (C) | Open a modified file's diff in-app, toggle whitespace, jump chunks, close without an external process. | EV-001 §10 P0-4; EV-002 `Action::Diff`, `user-diff` | `workflows/diff.rs`; now `main.rs:2388` | P0-14 |
+| P0-5 | C | Shelve/unshelve: files and stream specs, unshelve, delete shelved, promote/global shelf, revert after shelve | Todo | unassigned (C) | Shelve a file, revert it, unshelve it, restore identical content, delete the shelf. | EV-001 §10 P0-5; EV-001 §5 shelving | `workflows/shelve.rs` | P0-3 |
+| P0-6 | C | Resolve workflow: auto-resolve, interactive accept source/target/merged, re-resolve, resolved list, conflict preview | Todo | unassigned (C) | Produce a merge conflict, resolve it in-app, submit the resolved file. | EV-001 §10 P0-6; EV-001 §5 resolve | `workflows/resolve.rs` | P0-3, P0-4 |
+| P0-7 | C | Workspace editor: view mappings, alt roots, options, stream association, validate/test mapping | In progress | unassigned (C) | Create a workspace with a non-default mapping and sync a file through it. | EV-001 §10 P0-7; EV-002 `client_spec_dialog`, `new_workspace_dialog` | `workflows/specs.rs`; now `main.rs:8574`, `main.rs:8679` | P0-0.4 |
+| P0-8 | C | Rename/move, change filetype, read-only file properties | Todo | unassigned (C) | Rename a tracked file in-app, submit, confirm the depot rename; change a filetype. | EV-001 §10 P0-8; EV-001 §3.4, §5 | `workflows/rename.rs` | P0-3, P0-9 |
+| P0-9 | A | Selection and keyboard parity: Shift-range, Ctrl-toggle, Ctrl+A, arrows/Home/End, Enter/double-click open | In progress | unassigned (A) | Select a contiguous range of 10 rows with Shift and apply one action to all. | EV-001 §10 P0-9; EV-002 `draw_table` click handling | `state/selection.rs`, `shell/input.rs`; now `main.rs:5013` | — |
+| P0-10 | A | Background refresh, real activity queue, error window: timed refresh, progress/cancel, next/previous error | Todo | unassigned (A) | A long sync shows live progress and can be cancelled; the tree updates without F5; errors remain reviewable. | EV-001 §10 P0-10; EV-002 `start_with`, `draw_activity_popup` | `state/activity.rs`, `state/errors.rs`, `shell/refresh.rs`; now `main.rs:1817`, `main.rs:7189` | P0-13 |
+| P0-11 | B | Saved filters and filter parity: per-view fields/operators, case/whole-word, named filters, manage/clear/refresh, unloaded/shelved/deleted toggles | Blocked | unassigned (B) | Save a Pending "my workspace + shelved" filter, relaunch, apply it, get the same rows. | EV-001 §10 P0-11; EV-002 `FilterState`, `filter_count` | `views/filters.rs`; now `main.rs:1333`, `main.rs:4800` | P0-1, **P0-0.5** |
+| P0-12 | A | View labels and tab lifecycle: reference labels, close/reopen/add, per-tab state preserved | In progress | unassigned (A) | Close Pending, reopen it from "+"; its filters/columns/sort are unchanged. | EV-001 §10 P0-12; EV-002 `MainTab::label`, `draw_tab_strip` | `state/tabs.rs`, `shell/tabs_ui.rs`; now `main.rs:168`, `main.rs:3817` | P0-1 |
+| P0-13 † | A | Command dispatch parity: menu/toolbar/context/shortcut invoke one action path; no silent `Noop` on daily commands | In progress | unassigned (A) | Every in-scope menu/toolbar item invokes a real handler or is explicitly disabled; one dispatch path is used. | EV-002 `Action`, `handle_action`, `menu_defs` | `shell/menu.rs`, `shell/actions.rs`; now `main.rs:343`, `main.rs:2222`, `main.rs:2417` | — |
+| P0-14 † | B | Primary-view column and row-metadata parity: live file/changelist/stream/workspace fields, not placeholders | In progress | unassigned (B) | Files shows paths, head/have, status, pending action, checked-out/locked, changelist; Pending/Submitted show client/stream/files/jobs/shelved; Streams/Workspaces show owner/date/options/root. | EV-001 §4.1; EV-002 `table_rows`, `MainTab::columns` | `views/table.rs`, `views/*.rs`, `data/parsers.rs`; now `main.rs:224`, `main.rs:5395` | — |
+
+### P1 — important parity
+
+| ID | Workstream | Item | Status | Owner | Acceptance check | Evidence | Target files | Depends on |
+|---|---|---|---|---|---|---|---|---|
+| P1-1 | B | Revision Graph: branch/date/change/client/delete filters, zoom, export | Todo | unassigned (B) | Open a graph for a file, filter to one branch/date range, export an image/PDF. | EV-001 §10 P1-1 | `views/revgraph.rs` | P0-7, P0-14 |
+| P1-2 | B | Time-lapse View (text): aging, lifetimes, users, line numbers, whitespace, revision bounds | Todo | unassigned (B) | Open TLV for a text file and step revisions with the configured bounds. | EV-001 §10 P1-2 | `views/timelapse.rs` | P0-14 |
+| P1-3 | B | Preview pane: text with syntax highlighting, images, audio/video, Markdown, populated Diff Summary | Todo | unassigned (B) | Select a text, PNG and Markdown file; see correct previews; Diff Summary is populated. | EV-001 §10 P1-3 | `views/preview.rs`, `views/details.rs`; now `main.rs:6550` | P0-4 |
+| P1-4 | B | Groups, Remote Mappings, Repos, Git References views with basic actions | Todo | unassigned (B) | Each view lists live server data and its primary create/edit/delete/sync action works. | EV-001 §10 P1-4; EV-001 §4 | `views/secondary.rs`, `data/parsers.rs`; now `main.rs:5502` | P0-14 |
+| P1-5 | C | Generic spec editor for Label, Job, Branch, Stream, Depot, User, Group | Todo | unassigned (C) | Create/edit one spec of each type; validation errors appear inline; save round-trips. | EV-001 §10 P1-5; EV-001 §5 specs | `workflows/specs.rs` | P0-7 |
+| P1-6 | C | Stream actions: create/edit/delete, copy/merge spec, populate, sparse/task, unload/reload, resolve | Todo | unassigned (C) | Create a child stream, populate it, unload/reload it from the UI. | EV-001 §10 P1-6 | `workflows/specs.rs`, `workflows/streams.rs` | P1-5 |
+| P1-7 | C | Connection manager: recent/favourite connections, environment, charset, password change, reconnect, MFA | In progress | unassigned (C) | Reconnect after a dropped session; switch charset; open a favourite connection. | EV-001 §10 P1-7; EV-002 `connection_dialog` | `workflows/connection.rs`; now `main.rs:7930` | P0-1 |
+| P1-8 | A | Multi-window/docking: tear off tabs/views, dock/undock, Window-menu registry | Todo | unassigned (A) | Tear Pending into its own window, dock it back, see both in the Window menu. | EV-001 §10 P1-8; EV-002 `tear_off` | `state/windows.rs`, `shell/tabs_ui.rs` | P0-12 |
+| P1-9 | A | Bookmarks and Go To: add/manage bookmarks, jump by form name | Todo | unassigned (A) | Add a bookmark, restart, navigate to it; Go To opens a named spec. | EV-001 §10 P1-9 | `state/bookmarks.rs`, `shell/address.rs` | P0-1 |
+| P1-10 | C | Custom tools and HTML surface: tools manager, context inclusion, HTML tabs/windows/actions/alerts, import/export | Todo | unassigned (C) | Add a terminal custom tool in the file context menu; add an HTML tab. | EV-001 §10 P1-10 | `workflows/custom_tools.rs` | P0-13 |
+| P1-11 | C | Print/export: preview and field options, save graph, export tools/HTML, diff export | Todo | unassigned (C) | Print a file list with empty fields hidden; export a graph; re-import a tool set. | EV-001 §10 P1-11 | `workflows/print_export.rs` | P1-1, P1-10 |
+| P1-12 | B | Dashboard live widgets: pending/sync/resolve/conflicts/jobs/changelists counts, refresh interval | Todo | unassigned (B) | Dashboard counts match the server and refresh on the configured interval. | EV-001 §10 P1-12; EV-002 `draw_dashboard` | `views/dashboard.rs`; now `main.rs:7110` | P0-14 |
+| P1-13 † | B | Stream Graph: graph model, picker, filters, copy-merge hints, zoom, navigation | In progress | unassigned (B) | A depot's stream graph renders from live data; filter and zoom change the graph. | EV-001 §4 item 6; EV-002 `draw_stream_graph` | `views/stream_graph.rs`; now `main.rs:4126` | P0-14 |
+| P1-14 † | B | Search and Find File results: query view, result columns, jump to item | In progress | unassigned (B) | Search returns live matching paths/revisions; activating a result navigates to it. | EV-001 §4 item 2; EV-002 `search_dialog` | `views/search.rs`; now `main.rs:8418` | P0-14 |
+| P1-15 † | B | History viewer parity: file/folder history, filters, revision actions, annotate | In progress | unassigned (B) | Open a file and a folder history, filter it, get/diff a revision, annotate a file. | EV-001 §4 item 18; EV-002 `history_file_rows` | `views/history.rs`; now `main.rs:5681` | P0-14 |
+| P1-16 † | B | Workspace tree parity: local scan beyond cwd, hidden/deleted/ignored toggles, type restriction, per-tree actions | In progress | unassigned (B) | Tree shows workspace files under the client root, toggles hidden/deleted, restricts by depot type. | EV-001 §9 tree navigation; EV-002 `build_live_tree`, `collect_local_files` | `views/nav_tree.rs`; now `main.rs:10119`, `main.rs:10236` | P0-14 |
+| P1-17 † | A | Notification surface: MOTD, What's New, update banner, copyable diagnostics | Todo | unassigned (A) | MOTD/What's New/update banner is visible, dismissible, and never blocks startup. | EV-001 §8.2; EV-002 `draw_dashboard` status line | `state/notifications.rs`, `shell/status.rs` | P0-10 |
+
+### P2 — nice-to-have
+
+| ID | Workstream | Item | Status | Owner | Acceptance check | Evidence | Target files | Depends on |
+|---|---|---|---|---|---|---|---|---|
+| P2-1 | C | Unloaded surface: workspaces, labels and streams in one dialog/view with reload | In progress | unassigned (C) | Unload a workspace and a label; both appear and reload successfully. | EV-001 §10 P2-1; EV-002 `unloaded_dialog` | `workflows/unloaded.rs`; now `main.rs:9076` | P1-5 |
+| P2-2 | C | Job view builder and saved job queries | Todo | unassigned (C) | Build a job view, save it, reuse it as a Pending filter. | EV-001 §10 P2-2 | `workflows/jobview.rs` | P0-11 |
+| P2-3 | C | Image diff (slider/overlay/tween) and folder diff with filters | Todo | unassigned (C) | Compare two image revisions in-app; run a folder diff with identical/unique/moved filters. | EV-001 §10 P2-3 | `workflows/diff.rs` | P0-4 |
+| P2-4 | B | File viewer thumbnails (list/80/120/160) and Maya thumbnail option | Todo | unassigned (B) | Switch a folder to thumbnail mode and see generated thumbnails. | EV-001 §10 P2-4; EV-002 `file_view_list` | `views/files.rs`, `views/thumbnails.rs` | P1-3 |
+| P2-5 | C | DVCS: init/clone/fetch/push dialogs and progress | Todo | unassigned (C) | Clone a repo, fetch, push a changelist from the UI. | EV-001 §10 P2-5 | `workflows/dvcs.rs` | P0-10 |
+| P2-6 | C | Administration integration: launch `p4admin` for the current connection | Todo | unassigned (C) | Tools > Administration opens the admin tool on the active server. | EV-001 §10 P2-6 | `workflows/admin.rs` | P1-7 |
+| P2-7 | A | Theming parity: Light/Dark/system, icon scaling, app/content/log fonts, item counts | In progress | unassigned (A) | Switch theme and icon scale without unexpected restart surprises. | EV-001 §10 P2-7; EV-002 `configure_style`, Display prefs | `theme.rs`, `workflows/preferences.rs`; now `main.rs:9433`, `main.rs:8260` | P0-1 |
+| P2-8 | C | P4 Search and Swarm/Code Review: engine chooser, review actions, status links | Todo | unassigned (C) | Search indexed content; open/add a changelist to a review from the UI. | EV-001 §10 P2-8 | `workflows/swarm.rs` | P1-14 |
+| P2-9 | A | Localisation/encoding/date-time parity: language, charset propagation, server/local time, date formats | Todo | unassigned (A) | Switch language and date format; dates render consistently in all views. | EV-001 §10 P2-9; EV-002 `display_date`, Display prefs | `state/locale.rs`, `theme.rs`; now `main.rs:9667` | P0-1 |
+| P2-10 | A | Update check and analytics toggles with MOTD persistence | Todo | unassigned (A) | Check for Updates reports up-to-date/available and honours the admin version cap. | EV-001 §10 P2-10 | `state/updates.rs` | P1-17 |
+| P2-11 † | A | Help surface: System Info, Debugging Info, What's New, help links | Todo | unassigned (A) | Help menu opens System Info and Debugging Info with copyable diagnostics. | EV-001 §3.1 Help; EV-002 `about_dialog` | `workflows/help.rs`; now `main.rs:8614` | P1-17 |
+| P2-12 † | A | OS integration: Open With, file associations, launch paths, single-instance window reuse | Todo | unassigned (A) | Open With launches the chosen app; opening a second path reuses or adds a window. | EV-001 §3.1 File; EV-002 `open_external` | `shell/os_integration.rs`; now `main.rs:3736` | P1-8 |
+| P2-13 † | C | Context-menu, double-click and drag-drop preference pages that actually alter behaviour | Todo | unassigned (C) | Edit a context menu and a double-click action; persist and observe the changed behaviour. | EV-001 §3.3, §3.4, §6; EV-002 `context_entries` | `workflows/preferences.rs`; now `main.rs:7327` | P0-13 |
+
+---
+
+## 4. Board workflow
+
+1. Pick a row whose dependencies are Done. Assign an owner in the row and in
+   the task file. Move status to `In progress` only when code work starts.
+2. Work strictly inside the file set owned by the row's workstream
+   ([`ORCHESTRATION.md`](ORCHESTRATION.md) §2). Cross-file needs go through a
+   handoff, not a drive-by edit.
+3. Return a handoff packet. The orchestrator reviews the diff, runs the build
+   and the supervised acceptance check, and records evidence.
+4. On success the orchestrator checks every Definition-of-done box in the task
+   file, sets status `Done`, adds the evidence row, and updates §2 counts.
+   On failure the task stays `In progress`; the failure is appended to
+   [`EVIDENCE.md`](EVIDENCE.md).
+5. Never mark Done from a successful compile alone. Acceptance requires live
+   behaviour against a server/workspace, except where the task explicitly says
+   "static/structural".
+
+## 5. Blocked / decision log
+
+Use this section for cross-cutting decisions that stop more than one task.
+None recorded at baseline.
+
+| Date | Decision needed | Blocks | Owner | Resolution |
+|---|---|---|---|---|
+| 2026-11-26 | Filter builder must either filter rows or be visibly disabled; P0-11 cannot start on a facade | P0-11 | B | Open — closes when P0-0.5 is Done |
+
+## 6. Rows added by this board (source-derived gaps)
+
+These are not inventions: each points to an existing roadmap observation that
+had no prioritised row, or to current source that contradicts the roadmap's
+"implemented" column.
+
+| Row | Why it exists | Source anchor |
+|---|---|---|
+| P0-13 | The roadmap notes "most commands unwired"; source has `Action::Noop` and 161 `Noop` occurrences across menu definitions. Dispatch needs one trackable outcome, otherwise every P0 command task leaves dead menu entries behind. | `main.rs:343`, `handle_action` at `main.rs:2222`, `menu_defs` at `main.rs:2417` |
+| P0-14 | Roadmap §4.1 lists required columns; live rows populate only a subset (`Revision`, `Date Modified`, `Size` are blank; changes omit client/stream/files/jobs; branches/labels/jobs always `empty_items_row`). Without a data task, P0/P1 view work has no substrate. | `MainTab::columns` at `main.rs:224`; `table_rows` at `main.rs:5395` |
+| P1-13 | Roadmap §4 marks Stream Graph as placeholder, but no P0/P1 row covered it. | `draw_stream_graph` at `main.rs:4126` |
+| P1-14 | Roadmap §4 marks Find File "partial: a small Find dialog jump, not a query/results view"; no row covered it. | `search_dialog` at `main.rs:8418` |
+| P1-15 | History ships as a main tab but lacks the reference viewer's filters and revision actions; roadmap §4 item 18 records the structural difference. | `history_file_rows` at `main.rs:5681` |
+| P1-16 | Roadmap §9 says tree navigation is partial: local scan only beyond cwd, no per-type restriction or tree toolbars. | `build_live_tree` at `main.rs:10119`; `collect_local_files` at `main.rs:10236` |
+| P1-17 | Roadmap §8.2 lists MOTD/What's New/update notifications; source has no notification surface (dashboard is static, only activity/log exist). Split from P1-12 so dashboard (B) and shell (A) stay disjoint. | `draw_dashboard` at `main.rs:7110`; `draw_activity_popup` at `main.rs:7189` |
+| P2-11 | Roadmap Help menu lists System Info, Debugging Info, What's New; source implements only About. | `about_dialog` at `main.rs:8614` |
+| P2-12 | Roadmap File menu lists Open With and Show In; source only has `open_external` and Show In tree navigation. | `open_external` at `main.rs:3736` |
+| P2-13 | Roadmap §3.3/§3.4/§6 describe user-editable context menus, double-click matrix and drag-drop rules; source hard-codes the first, fixes the second, and has no DnD at all. | `context_entries` at `main.rs:7327`; prefs stubs at `main.rs:8157` |
+| P0-0.1 | The companion audit found `Edit > Delete Stream '<name>'` and toolbar Delete both route to `Action::Delete`, which sends `user-delete` for a file/depot path; `Delete Local File` removes a file with no confirmation. Combined severity warrants a gate, not a normal feature row. | EV-011 §11.1–11.3; `handle_action` at `main.rs:2222` |
+| P0-0.2 | Pending "Edit" opens the Submit dialog from details and the context menu, so a user trying to describe a changelist can submit it. | EV-011 §11.2; `draw_pending_details`, `apply_context_action` |
+| P0-0.3 | `save_settings` truncates and rewrites from the caller's fixed five-key slice; any new preference is silently lost. This blocks P0-1 and every persistence-dependent task. | EV-011 §7.3 |
+| P0-0.4 | New Workspace always writes a fixed `//depot/...` mapping and options through `user-client -i`, so editing an existing workspace can destroy real mappings. | EV-011 §11.5 |
+| P0-0.5 | The filter builder looks functional but field/operator combos never open and no list applies the predicate; the match count can contradict the rows. P0-11 is blocked until the facade is removed or made real. | EV-011 §6 |
+
+## 7. Change log
+
+| Date | Change |
+|---|---|
+| 2026-11-26 | Board created from roadmap P0/P1/P2 plus source-derived gaps; baseline `fe8c38a`. |
+| 2026-11-26 | Linked the independent `SOURCE-AUDIT.md`/CSV inventory as EV-011; folded the audit baseline facts into §2 and introduced the P0-0 safety gate (P0-0.1–P0-0.5), blocking P0-11 on P0-0.5. |

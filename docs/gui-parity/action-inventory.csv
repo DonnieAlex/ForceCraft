@@ -1,0 +1,339 @@
+id,area,menu_path,label,action_variant,wired,status,view,dialog,notes,roadmap_id
+FILE-001,File,File > New,Folder...,Noop,no,stub,Files,,No folder-create dialog or handler,
+FILE-002,File,File > New,Pending Changelist...,NewChange,yes,demo,Pending,Pending Changelist: New,"Dialog opens; Save as Numbered Changelist only closes, no server call",P0-3
+FILE-003,File,File > New,Branch Mapping...,Noop,no,stub,Branches,,No branch spec editor,P1-5
+FILE-004,File,File > New,Label...,Noop,no,stub,Labels,,No label spec editor,P1-5
+FILE-005,File,File > New,Job...,Noop,no,stub,Jobs,,No job spec editor,P1-5
+FILE-006,File,File > New,Stream...,Noop,no,stub,Streams,,No stream spec editor,P1-6
+FILE-007,File,File > Open,Open,Noop,no,disabled,,,item_disabled; never enabled,
+FILE-008,File,File > Open With,Open With,Noop,no,disabled,,Open With,submenu_disabled with no children,
+FILE-009,File,File > Show In,Depot,ShowIn(LeftTab::Depot),yes,live,Depot tree,,Expands depot tree to the selected node,
+FILE-010,File,File > Show In,Workspace,ShowIn(LeftTab::Workspace),yes,live,Workspace tree,,Expands workspace tree to the selected node,
+FILE-011,File,File > Show In,File Browser,ShowInBrowser,yes,live,,,Launches xdg-open/explorer on the parent directory,
+FILE-012,File,File,Export to...,Noop,no,disabled,,,item_disabled,P1-11
+FILE-013,File,File,Open Terminal Window Here,Noop,no,stub,,,No terminal launch or terminal preference,P1-10
+FILE-014,File,File,Print Preview...,Noop,no,disabled,,,item_disabled,P1-11
+FILE-015,File,File,Print...,Noop,no,disabled,,,"item_disabled, shown shortcut Ctrl+P is not handled",P1-11
+FILE-016,File,File,Cancel Operation,Noop,no,disabled,,,item_disabled; no command cancellation plumbing,P0-10
+FILE-017,File,File,Exit,Exit,yes,live,,,Sets exit_requested; update sends ViewportCommand::Close,
+EDIT-001,Edit,Edit,Undo,Noop,no,disabled,,,item_disabled; no edit buffer,
+EDIT-002,Edit,Edit,Redo,Noop,no,disabled,,,item_disabled; no edit buffer,
+EDIT-003,Edit,Edit,Cut,Noop,no,stub,,,No-op; no active text/selection model,
+EDIT-004,Edit,Edit,Copy,Noop,no,stub,,,No-op; tables do not copy cells,
+EDIT-005,Edit,Edit,Paste,Noop,no,stub,,,No-op,
+EDIT-006,Edit,Edit,Select All,Noop,no,stub,,,No-op; no Ctrl+A handling either,P0-9
+EDIT-007,Edit,Edit,Create from Template...,Noop,no,disabled,,,item_disabled,
+EDIT-008,Edit,Edit,Edit / Edit Stream '<name>',Noop,no,stub,Streams,,Dynamic label; enabled only when a stream row is selected; no handler,P1-6
+EDIT-009,Edit,Edit,Delete... / Delete Stream '<name>'...,Delete,yes,miswired,Streams,,"Dynamic label; calls user-delete on selection_path, i.e. file paths not the stream spec",P1-6
+EDIT-010,Edit,Edit,Preferences...,Preferences,yes,live-dialog,,Preferences,"Dialog opens with 24 entries; only Connections, Display, Fonts have live pages",
+SEARCH-001,Search,Search,Find...,Search,yes,partial,Files,Find,"Opens Find dialog; Find writes the text into the address bar and lists files, not a query",P0-11
+SEARCH-002,Search,Search,Find File...,FindFile,yes,partial,Files,Find,Same dialog and same address-jump behaviour as Find...,P1-4
+SEARCH-003,Search,Search,Find in Streams...,Noop,no,stub,Streams,,Displayed Ctrl+Shift+X; no handler; P4 Search/Swarm chooser absent,"P1-6,P2-8"
+SEARCH-004,Search,Search,Go To...,Noop,no,stub,,,Displayed Ctrl+G; no handler,P1-9
+SEARCH-005,Search,Search > Filter Depot,Show Deleted Depot Files,Noop,no,stub,Depot tree,,Painted check state only,P0-11
+SEARCH-006,Search,Search > Filter Depot,Hide Deleted Depot Files,Noop,no,stub,Depot tree,,Painted checked=true; no effect,P0-11
+SEARCH-007,Search,Search > Filter Depot,Tree Restricted to Workspace View,Noop,no,stub,Depot tree,,No effect,P0-11
+SEARCH-008,Search,Search > Filter Depot,Tree Restricted to Depot Type (<type>),DepotType(usize),yes,cosmetic,Depot tree,,Stores depot_type; tree builder never consults it,P0-11
+SEARCH-009,Search,Search > Filter Depot,Tree Restricted to Stream Type,Noop,no,stub,Depot tree,,Eight painted items; no handlers,P0-11
+SEARCH-010,Search,Search > Filter Depot,No Bookmark Folder Filter,Noop,no,stub,Depot tree,,Painted checked=true; no effect,P0-11
+SEARCH-011,Search,Search > Filter Workspace,Show Files Not in Depot,Noop,no,stub,Workspace tree,,Painted check only; local scan always adds untracked files,P0-11
+SEARCH-012,Search,Search > Filter Workspace,Hide Files Not in Depot,Noop,no,stub,Workspace tree,,No effect,P0-11
+SEARCH-013,Search,Search > Filter Workspace,Show Only Files Not in Depot,Noop,no,stub,Workspace tree,,No effect,P0-11
+SEARCH-014,Search,Search > Filter Workspace,Show Hidden Files,Noop,no,stub,Workspace tree,,No effect,P0-11
+SEARCH-015,Search,Search > Filter Workspace,Do Not Show Hidden Files,Noop,no,stub,Workspace tree,,No effect,P0-11
+SEARCH-016,Search,Search > Filter Workspace,Entire Computer,Noop,no,stub,Workspace tree,,No effect; scan is limited to cwd,P0-11
+SEARCH-017,Search,Search > Filter Workspace,Workspace Root,Noop,no,stub,Workspace tree,,Painted check only,P0-11
+SEARCH-018,Search,Search,Save Filter...,Noop,no,disabled,,,item_disabled; no filter store,P0-11
+SEARCH-019,Search,Search,Manage Filters...,Noop,no,stub,,,No handler or dialog,P0-11
+SEARCH-020,Search,Search,Clear Filter,Noop,no,disabled,,,Disabled here; filter-bar button uses ClearFilter,P0-11
+SEARCH-021,Search,Search,Refresh Filter,Noop,no,disabled,,,Disabled here; filter-bar button uses RefreshFilter,P0-11
+SEARCH-022,Search,Search > File Searches,File Searches,Noop,no,stub,,,Empty submenu; saved-filter surface is absent,P0-11
+SEARCH-023,Search,Search > Pending Changelist Filters,Pending Changelist Filters,Noop,no,stub,,,Empty submenu; saved-filter surface is absent,P0-11
+SEARCH-024,Search,Search > Submitted Changelist Filters,Submitted Changelist Filters,Noop,no,stub,,,Empty submenu; saved-filter surface is absent,P0-11
+SEARCH-025,Search,Search > Branch Mapping Filters,Branch Mapping Filters,Noop,no,stub,,,Empty submenu; saved-filter surface is absent,P0-11
+SEARCH-026,Search,Search > Label Filters,Label Filters,Noop,no,stub,,,Empty submenu; saved-filter surface is absent,P0-11
+SEARCH-027,Search,Search > Workspace Filters,Workspace Filters,Noop,no,stub,,,Empty submenu; saved-filter surface is absent,P0-11
+SEARCH-028,Search,Search > Job Filters,Job Filters,Noop,no,stub,,,Empty submenu; saved-filter surface is absent,P0-11
+SEARCH-029,Search,Search > Stream Filters,Stream Filters,Noop,no,stub,,,Empty submenu; saved-filter surface is absent,P0-11
+SEARCH-030,Search,Search > Stream Graph Filters,Stream Graph Filters,Noop,no,stub,,,Empty submenu; saved-filter surface is absent,P0-11
+VIEW-001,View,View,Depot Tree,SelectLeft(LeftTab::Depot),yes,live,Depot tree,,Switches navigation tab; displayed Ctrl+9 is not handled,
+VIEW-002,View,View,Workspace Tree,SelectLeft(LeftTab::Workspace),yes,live,Workspace tree,,Switches navigation tab; displayed Ctrl+0 is not handled,
+VIEW-003,View,View,Files in Folder,SelectTab(MainTab::Files),yes,live,Files,,Live list via user-files,P0-12
+VIEW-004,View,View,History,SelectTab(MainTab::History),yes,live,History,,Live changelist list; file-history mode is a placeholder,P0-12
+VIEW-005,View,View,Pending Changelists,SelectTab(MainTab::Pending),yes,live,Pending,,Live opened list; displayed Ctrl+1 is not handled,P0-12
+VIEW-006,View,View,Submitted Changelists,SelectTab(MainTab::Submitted),yes,live,Submitted,,Live changes list; displayed Ctrl+2 is not handled,P0-12
+VIEW-007,View,View,Branch Mappings,SelectTab(MainTab::Branches),yes,partial,Branches,,Opens an empty shell; no fetch,P1-4
+VIEW-008,View,View,Labels,SelectTab(MainTab::Labels),yes,partial,Labels,,Opens an empty shell; no fetch,P1-4
+VIEW-009,View,View,Workspaces,SelectTab(MainTab::Workspaces),yes,live,Workspaces,,Live user-clients list; owner/host partly fabricated,P0-12
+VIEW-010,View,View,Jobs,SelectTab(MainTab::Jobs),yes,partial,Jobs,,Opens an empty shell; keyword/path filter fields are unused,"P1-4,P2-2"
+VIEW-011,View,View,Streams,SelectTab(MainTab::Streams),yes,live,Streams,,Live user-streams list; no tree grouping,P0-12
+VIEW-012,View,View,Stream Graph,SelectTab(MainTab::StreamGraph),yes,partial,Stream Graph,,Painted placeholder canvas; Apply is inert,P1-6
+VIEW-013,View,View > Unloaded,Task Streams,ShowUnloadedStreams,yes,demo,Streams,Unloaded Streams,Static dialog; always No Items Available,P2-1
+VIEW-014,View,View > Unloaded,Labels,Noop,no,stub,Labels,,No unloaded-labels surface,P2-1
+VIEW-015,View,View > Unloaded,Workspaces,Noop,no,stub,Workspaces,,No unloaded-workspaces surface,P2-1
+VIEW-016,View,View,Dashboard,ShowDashboard,yes,partial,Dashboard,Dashboard pane,Shows the bottom tab; content is static,P1-12
+VIEW-017,View,View,Log,ToggleLog,yes,cosmetic,Log,,Shows/hides the bottom log region,
+VIEW-018,View,View > Sort By,Sort By (<column> / Stream / Ascending / Descending),Noop,no,stub,,,Disabled unless Stream Graph; every entry is a painted check with no handler,P0-1
+VIEW-019,View,View > Show Files As,List,FileViewList,yes,cosmetic,Files,,Sets file_view_list=true; table rendering never branches on it,P2-4
+VIEW-020,View,View > Show Files As,Large Thumbnail (160x160),Noop,no,stub,Files,,No thumbnail mode,P2-4
+VIEW-021,View,View > Show Files As,Medium Thumbnail (120x120),Noop,no,stub,Files,,No thumbnail mode,P2-4
+VIEW-022,View,View > Show Files As,Small Thumbnail (80x80),Noop,no,stub,Files,,No thumbnail mode,P2-4
+VIEW-023,View,View > Show Streams As,List,StreamViewList,yes,cosmetic,Streams,,Sets stream_view_tree=false; table_rows ignores it,P1-6
+VIEW-024,View,View > Show Streams As,Tree,StreamViewTree,yes,cosmetic,Streams,,Sets stream_view_tree=true; table_rows ignores it,P1-6
+VIEW-025,View,View > Show Stream Graph As,Picker,Noop,no,stub,Stream Graph,,Painted check only,P1-6
+VIEW-026,View,View > Show Stream Graph As,Filter,Noop,no,stub,Stream Graph,,No effect,P1-6
+VIEW-027,View,View > Show/Hide,Toolbar,ToggleToolbar,yes,cosmetic,,,Hides/shows toolbar region; not persisted,P0-1
+VIEW-028,View,View > Show/Hide,Address Bar,ToggleAddress,yes,cosmetic,,,Hides/shows address bar; not persisted,P0-1
+VIEW-029,View,View > Show/Hide,Details Pane,ToggleDetailsPane,yes,cosmetic,,,Hides/shows details strip; not persisted,P0-1
+VIEW-030,View,View > Show/Hide,Tab Bars,ToggleTabs,yes,cosmetic,,,Hides/shows main tab strip; not persisted,P0-1
+VIEW-031,View,View > Show/Hide,Tooltips,Noop,no,stub,,,Painted checked=true; no effect,
+VIEW-032,View,View > Show/Hide,Files in Workspace/Depot Tree,ToggleLeft,yes,cosmetic,Trees,,Hides/shows navigation pane; not persisted,P0-1
+VIEW-033,View,View,Jump to Address Bar,Noop,no,stub,,,Displayed Alt+L; no handler,P0-9
+VIEW-034,View,View,Refresh '<name>',Refresh,yes,live,Active tab,,Runs the active tab command for the selected path (dynamic label),P0-10
+VIEW-035,View,View,Refresh All,RefreshAll,yes,partial,Active tab,,"Aliases refresh_active; refreshes only the active tab, not all views",P0-10
+ACTION-001,Actions,Actions,Get Latest Revision,GetLatest,yes,live,Files,,user-sync -f <target>; displayed Ctrl+Shift+G is not handled,P0-2
+ACTION-002,Actions,Actions,Get Revision...,Noop,no,stub,,,No revision picker,P0-2
+ACTION-003,Actions,Actions,Remove from Workspace,Noop,no,disabled,,,item_disabled,P0-2
+ACTION-004,Actions,Actions,Delete Local File,Noop,no,disabled,,,Disabled in the Actions menu; context menus use CtxDeleteLocal,
+ACTION-005,Actions,Actions,Check Out...,Checkout,yes,live,Files,,user-edit <target>; displayed Ctrl+E is not handled,P0-3
+ACTION-006,Actions,Actions,Check Out and Open...,Noop,no,disabled,,,item_disabled,P0-3
+ACTION-007,Actions,Actions,Mark for Add...,Noop,no,disabled,,,Disabled in the menu; only the tree context path works,P0-3
+ACTION-008,Actions,Actions,Mark for Delete...,Noop,no,disabled,,,Disabled in the menu; only the tree context path works,P0-3
+ACTION-009,Actions,Actions,Submit...,SubmitDialog,yes,live-dialog,Pending,Submit,"user-submit -c/-d; description only, no file/job/option list",P0-2
+ACTION-010,Actions,Actions,Revert Unchanged Files,RevertAll,yes,live,Pending,,user-revert -a with no paths; reverts all unchanged opened files,P0-3
+ACTION-011,Actions,Actions,Revert Files,Revert,yes,live,Files/Pending,,user-revert <target>; context version passes the selected path set,P0-3
+ACTION-012,Actions,Actions,Move to Another Changelist...,Noop,no,disabled,,,item_disabled; no changelist move workflow,P0-3
+ACTION-013,Actions,Actions > Resolving,Resolve...,Noop,no,stub,,,No resolve dialog or workflow,P0-6
+ACTION-014,Actions,Actions > Resolving,Re-resolve Previously Resolved Files...,Noop,no,disabled,,,item_disabled,P0-6
+ACTION-015,Actions,Actions,Reconcile Offline Work...,ReconcileDialog,yes,live-dialog,Files,Reconcile Offline Work,user-reconcile [-n]; dialog checkboxes do not alter args,P0-3
+ACTION-016,Actions,Actions > Shelving,Shelve Files...,Noop,no,stub,,,No shelve workflow,P0-5
+ACTION-017,Actions,Actions > Shelving,Unshelve...,Noop,no,disabled,,,item_disabled,P0-5
+ACTION-018,Actions,Actions > Shelving,Delete Shelved...,Noop,no,disabled,,,item_disabled,P0-5
+ACTION-019,Actions,Actions > Shelving,Make Shelf Global,Noop,no,disabled,,,item_disabled,P0-5
+ACTION-020,Actions,Actions,Change Filetype...,Noop,no,disabled,,,item_disabled,P0-8
+ACTION-021,Actions,Actions,Lock,Lock,yes,live,Files,,user-lock <target>; displayed Ctrl+L is not handled,
+ACTION-022,Actions,Actions,Unlock,Unlock,yes,live,Files,,user-unlock <target>; displayed Ctrl+U is not handled,
+ACTION-023,Actions,Actions,Merge/Integrate Files to '<stream>'...,Noop,no,stub,Streams,,Dynamic label; no integrate dialog,P0-6
+ACTION-024,Actions,Actions,Copy Files to '<stream>'...,Noop,no,stub,Streams,,Dynamic label; no copy dialog,P1-6
+ACTION-025,Actions,Actions,Branch Files...,Noop,no,disabled,,,item_disabled,P0-8
+ACTION-026,Actions,Actions,Rename/Move...,Noop,no,stub,,,Displayed F2; no dialog or key handler,P0-8
+ACTION-027,Actions,Actions,Undo Changes...,Noop,no,disabled,,,item_disabled,P0-8
+ACTION-028,Actions,Actions,Clean...,Noop,no,stub,,,No clean dialog,
+ACTION-029,Actions,Actions,Tag with Label...,Noop,no,stub,,,No label-tag dialog,P1-4
+CONNEC-001,Connection,Connection,Open Connection...,OpenConnection,yes,live-dialog,,Open Connection,"Opens dialog; only the Connections dropdown Connect/Login/Trust/Logoff items act, OK merely closes",P1-7
+CONNEC-002,Connection,Connection > Open Recent,Open Recent,Noop,no,stub,,,Empty submenu; recents are not stored,P1-7
+CONNEC-003,Connection,Connection > Favorite Connections,Add Favorite Connection...,Noop,no,stub,,,No handler,P1-7
+CONNEC-004,Connection,Connection > Favorite Connections,Manage Favorites...,Noop,no,stub,,,No handler,P1-7
+CONNEC-005,Connection,Connection,Set Up Connection...,OpenConnection,yes,live-dialog,,Open Connection,Aliases Open Connection,P1-7
+CONNEC-006,Connection,Connection,Close Connection,Noop,no,stub,,,No handler; session is per-command anyway,P1-7
+CONNEC-007,Connection,Connection,Log Off,Logout,yes,live,,,user-logout,P1-7
+CONNEC-008,Connection,Connection,Reconnect,Noop,no,disabled,,,item_disabled,P1-7
+CONNEC-009,Connection,Connection,Choose Character Encoding...,Noop,no,disabled,,,item_disabled; no charset propagation,"P1-7,P2-9"
+CONNEC-010,Connection,Connection,Switch to Workspace...,EditClientSpec,yes,partial,Workspaces,Workspace (client spec),"Opens the raw client-spec text editor, not a workspace picker",P0-7
+CONNEC-011,Connection,Connection,Edit Current Workspace...,EditClientSpec,yes,partial,Workspaces,Workspace (client spec),Same raw spec editor as Switch to Workspace,P0-7
+CONNEC-012,Connection,Connection,New Workspace...,NewWorkspace,yes,live-dialog,Workspaces,New Workspace,Creates root dir and saves a spec with a hardcoded //depot/... view,P0-7
+CONNEC-013,Connection,Connection,Edit Current User...,Noop,no,stub,,,No handler,P1-7
+CONNEC-014,Connection,Connection,Change Password...,Noop,no,stub,,,No handler,P1-7
+TOOLS-001,Tools,Tools,Administration,Noop,no,stub,,,No p4admin/administration launch,P2-6
+TOOLS-002,Tools,Tools,Diff Files Against...,Diff,yes,live-command,Files,,"user-diff; output is streamed to the Log, no viewer",P0-4
+TOOLS-003,Tools,Tools,Revision Graph,Noop,no,stub,,,No graph window,P1-1
+TOOLS-004,Tools,Tools,Time-lapse View,Noop,no,disabled,,,item_disabled,P1-2
+TOOLS-005,Tools,Tools > Bookmarks,Add Bookmark...,Noop,no,stub,,,No bookmark store,P1-9
+TOOLS-006,Tools,Tools > Bookmarks,Manage Bookmarks...,Noop,no,stub,,,No bookmark store,P1-9
+TOOLS-007,Tools,Tools > Manage Tools,Custom Tools...,Noop,no,stub,,,No custom-tool manager,P1-10
+TOOLS-008,Tools,Tools > Manage Tools,HTML Windows...,Noop,no,stub,,,No HTML surface,P1-10
+TOOLS-009,Tools,Tools > Manage Tools,HTML Tabs...,Noop,no,stub,,,No HTML surface,P1-10
+TOOLS-010,Tools,Tools > Manage Tools,HTML Actions...,Noop,no,stub,,,No HTML surface,P1-10
+TOOLS-011,Tools,Tools,SetEnvironment,Noop,no,stub,,,No handler,
+WINDOW-001,Window,Window,Dock Window,Noop,no,disabled,,,Disabled submenu; no docking model,P1-8
+WINDOW-002,Window,Window,Undock Tab,Noop,no,disabled,,,item_disabled,P1-8
+WINDOW-003,Window,Window,Close Tab,CloseTab(MainTab),yes,live,Active tab,,Removes the active tab from open_tabs,P0-12
+WINDOW-004,Window,Window,Tear Off,ToggleTearOff,yes,cosmetic,,,Toggles a bool; no floating window is created,P1-8
+WINDOW-005,Window,Window,<connection title>,Noop,no,stub,,,Painted checked connection entry; no window registry,P1-8
+HELP-001,Help,Help,ForceCraft Help,Noop,no,stub,,,Displayed F1; no help surface,
+HELP-002,Help,Help,System Info,Info,yes,live,,,user-info; output goes to the Log,
+HELP-003,Help,Help,What's New,Noop,no,stub,,,No handler,P1-12
+HELP-004,Help,Help,Show Message of the Day,Noop,no,stub,,,No handler,P1-12
+HELP-005,Help,Help,Check for Updates,Noop,no,stub,,,No handler; status-bar update icon is also inert,P2-10
+HELP-006,Help,Help,About ForceCraft,About,yes,live-dialog,,About ForceCraft,Static product dialog with version,
+TOOLBA-001,Toolbar,Toolbar,Refresh,Refresh,yes,live,Active tab,,Tooltip Refresh all (F5); F5 is not handled,P0-10
+TOOLBA-002,Toolbar,Toolbar,Get Latest,GetLatest,yes,live,Files,,Enabled only with a selection; user-sync -f,P0-2
+TOOLBA-003,Toolbar,Toolbar,Submit,SubmitDialog,yes,live-dialog,Pending,Submit,Enabled unless busy,P0-2
+TOOLBA-004,Toolbar,Toolbar,Checkout,Checkout,yes,live,Files,,user-edit,P0-3
+TOOLBA-005,Toolbar,Toolbar,Add,Add,yes,live-dialog,Files,Add Files,Enabled only for a selected file,P0-3
+TOOLBA-006,Toolbar,Toolbar,Delete,Delete,yes,live,Files,,user-delete on the selected path,P0-3
+TOOLBA-007,Toolbar,Toolbar,Revert,Revert,yes,miswired,Files,,Tooltip says Revert if unchanged but the command omits -a,P0-3
+TOOLBA-008,Toolbar,Toolbar,Diff,Diff,yes,live-command,Files,,user-diff goes to the Log only,P0-4
+TOOLBA-009,Toolbar,Toolbar,Timelapse,Noop,no,stub,Files,,Enabled for files but has no handler,P1-2
+TOOLBA-010,Toolbar,Toolbar,Revgraph,Noop,no,stub,Files,,Enabled for files but has no handler,P1-1
+TOOLBA-011,Toolbar,Toolbar,Cancel,Noop,no,disabled,,,Permanently disabled; no cancellation,P0-10
+CTXTRE-001,CtxTreeFolder,Context: tree folder,Get Latest Revision,GetLatest,yes,live,Depot/Workspace tree,,user-sync -f on the folder,
+CTXTRE-002,CtxTreeFolder,Context: tree folder,Get Revision...,Noop,no,stub,Depot/Workspace tree,,No picker,
+CTXTRE-003,CtxTreeFolder,Context: tree folder,Remove from Workspace,Noop,no,disabled,Depot/Workspace tree,,item_disabled,
+CTXTRE-004,CtxTreeFolder,Context: tree folder,Delete Local File,CtxDeleteLocal,no,disabled,Depot/Workspace tree,,Disabled for folder context,
+CTXTRE-005,CtxTreeFolder,Context: tree folder,Check Out...,CtxCheckout,yes,live,Depot/Workspace tree,,Enabled when tracked,
+CTXTRE-006,CtxTreeFolder,Context: tree folder,Mark for Add...,CtxMarkAdd,yes,live,Depot/Workspace tree,,Enabled when untracked,
+CTXTRE-007,CtxTreeFolder,Context: tree folder,Mark for Delete...,CtxMarkDelete,yes,live,Depot/Workspace tree,,Enabled when tracked,
+CTXTRE-008,CtxTreeFolder,Context: tree folder,Submit...,SubmitDialog,yes,live-dialog,Depot/Workspace tree,,Opens Submit,
+CTXTRE-009,CtxTreeFolder,Context: tree folder,Revert Unchanged Files,RevertAll,yes,live,Depot/Workspace tree,,user-revert -a,
+CTXTRE-010,CtxTreeFolder,Context: tree folder,Revert Files,Revert,yes,live,Depot/Workspace tree,,user-revert <target>,
+CTXTRE-011,CtxTreeFolder,Context: tree folder,Resolve Files...,Noop,no,stub,Depot/Workspace tree,,No resolve workflow,
+CTXTRE-012,CtxTreeFolder,Context: tree folder,Reconcile Offline Work...,ReconcileDialog,yes,live-dialog,Depot/Workspace tree,,Opens Reconcile,
+CTXTRE-013,CtxTreeFolder,Context: tree folder,Shelve Files...,Noop,no,stub,Depot/Workspace tree,,No shelf workflow,
+CTXTRE-014,CtxTreeFolder,Context: tree folder,Files in Folder,SelectTab(MainTab::Files),yes,live,Depot/Workspace tree,,Switches view,
+CTXTRE-015,CtxTreeFolder,Context: tree folder,Folder History,SelectTab(MainTab::History),yes,live,Depot/Workspace tree,,Switches view,
+CTXTRE-016,CtxTreeFolder,Context: tree folder,Diff Files Against...,Diff,yes,live-command,Depot/Workspace tree,,Output to Log,
+CTXTRE-017,CtxTreeFolder,Context: tree folder,Find File...,FindFile,yes,partial,Depot/Workspace tree,,Opens Find dialog,
+CTXTRE-018,CtxTreeFolder,Context: tree folder,Lock,Lock,yes,live,Depot/Workspace tree,,user-lock,
+CTXTRE-019,CtxTreeFolder,Context: tree folder,Unlock,Unlock,yes,live,Depot/Workspace tree,,user-unlock,
+CTXTRE-020,CtxTreeFolder,Context: tree folder,Merge/Integrate Files...,Noop,no,stub,Depot/Workspace tree,,No integrate dialog,
+CTXTRE-021,CtxTreeFolder,Context: tree folder,Copy Files...,Noop,no,stub,Depot/Workspace tree,,No copy dialog,
+CTXTRE-022,CtxTreeFolder,Context: tree folder,Branch File...,Noop,no,disabled,Depot/Workspace tree,,item_disabled,
+CTXTRE-023,CtxTreeFolder,Context: tree folder,Rename/Move...,Noop,no,stub,Depot/Workspace tree,,No dialog,
+CTXTRE-024,CtxTreeFolder,Context: tree folder,Undo Changes...,Noop,no,stub,Depot/Workspace tree,,No handler,
+CTXTRE-025,CtxTreeFolder,Context: tree folder,Clean...,Noop,no,stub,Depot/Workspace tree,,No handler,
+CTXTRE-026,CtxTreeFolder,Context: tree folder,Tag with Label...,Noop,no,stub,Depot/Workspace tree,,No handler,
+CTXTRE-027,CtxTreeFolder,Context: tree folder,New Folder...,Noop,no,stub,Depot/Workspace tree,,No handler,
+CTXTRE-028,CtxTreeFolder,Context: tree folder,Bookmark...,Noop,no,stub,Depot/Workspace tree,,No bookmark store,
+CTXTRE-029,CtxTreeFolder,Context: tree folder,Show In > Depot,ShowIn(LeftTab::Depot),yes,live,Depot/Workspace tree,,Expands depot tree,
+CTXTRE-030,CtxTreeFolder,Context: tree folder,Show In > Workspace,ShowIn(LeftTab::Workspace),yes,live,Depot/Workspace tree,,Expands workspace tree,
+CTXTRE-031,CtxTreeFolder,Context: tree folder,Show In > File Browser,ShowInBrowser,yes,live,Depot/Workspace tree,,Launches file manager,
+CTXTRE-032,CtxTreeFolder,Context: tree folder,Open Terminal Window Here,Noop,no,stub,Depot/Workspace tree,,No terminal launch,
+CTXTRE-033,CtxTreeFolder,Context: tree folder,Refresh '<name>',Refresh,yes,live,Depot/Workspace tree,,Refreshes active view,
+CTXTRE-034,CtxTreeFolder,Context: tree folder,SetEnvironment,Noop,no,stub,Depot/Workspace tree,,No handler,
+CTXTRE-001,CtxTreeFile,Context: tree file,Open,CtxOpen,yes,live,Depot/Workspace tree,,xdg-open/explorer; requires a local file,
+CTXTRE-002,CtxTreeFile,Context: tree file,Open With,Noop,no,disabled,Depot/Workspace tree,,Disabled submenu,
+CTXTRE-003,CtxTreeFile,Context: tree file,Get Latest Revision,GetLatest,yes,live,Depot/Workspace tree,,user-sync -f,
+CTXTRE-004,CtxTreeFile,Context: tree file,Check Out...,CtxCheckout,yes,live,Depot/Workspace tree,,user-edit,
+CTXTRE-005,CtxTreeFile,Context: tree file,Mark for Add...,CtxMarkAdd,yes,live,Depot/Workspace tree,,Enabled when untracked,
+CTXTRE-006,CtxTreeFile,Context: tree file,Mark for Delete...,CtxMarkDelete,yes,live,Depot/Workspace tree,,Enabled when tracked,
+CTXTRE-007,CtxTreeFile,Context: tree file,Delete Local File,CtxDeleteLocal,yes,live,Depot/Workspace tree,,"Raw std::fs::remove_file, no confirmation",
+CTXTRE-008,CtxTreeFile,Context: tree file,Diff Files Against...,Diff,yes,live-command,Depot/Workspace tree,,Output to Log,
+CTXTRE-009,CtxTreeFile,Context: tree file,Bookmark...,Noop,no,stub,Depot/Workspace tree,,No bookmark store,
+CTXTRE-010,CtxTreeFile,Context: tree file,Show In > Depot,ShowIn(LeftTab::Depot),yes,live,Depot/Workspace tree,,Selects node,
+CTXTRE-011,CtxTreeFile,Context: tree file,Show In > Workspace,ShowIn(LeftTab::Workspace),yes,live,Depot/Workspace tree,,Selects node,
+CTXTRE-012,CtxTreeFile,Context: tree file,Show In > File Browser,ShowInBrowser,yes,live,Depot/Workspace tree,,Launches file manager,
+CTXTRE-013,CtxTreeFile,Context: tree file,Open Terminal Window Here,Noop,no,stub,Depot/Workspace tree,,No terminal launch,
+CTXTRE-014,CtxTreeFile,Context: tree file,Refresh '<name>',Refresh,yes,live,Depot/Workspace tree,,Refreshes active view,
+CTXTRE-015,CtxTreeFile,Context: tree file,SetEnvironment,Noop,no,stub,Depot/Workspace tree,,No handler,
+CTXFIL-001,CtxFileRow,Context: Files row,Open,CtxOpen,yes,live,Files,,xdg-open/explorer; requires a local file,
+CTXFIL-002,CtxFileRow,Context: Files row,Open With,Noop,no,disabled,Files,,Disabled submenu,
+CTXFIL-003,CtxFileRow,Context: Files row,Get Latest Revision,GetLatest,yes,live,Files,,user-sync -f,
+CTXFIL-004,CtxFileRow,Context: Files row,Check Out...,CtxCheckout,yes,live,Files,,user-edit,
+CTXFIL-005,CtxFileRow,Context: Files row,Mark for Add...,CtxMarkAdd,yes,live,Files,,Enabled when untracked,
+CTXFIL-006,CtxFileRow,Context: Files row,Mark for Delete...,CtxMarkDelete,yes,live,Files,,Enabled when tracked,
+CTXFIL-007,CtxFileRow,Context: Files row,Delete Local File,CtxDeleteLocal,yes,live,Files,,"Raw std::fs::remove_file, no confirmation",
+CTXFIL-008,CtxFileRow,Context: Files row,Revert Files,CtxRevertSelected,yes,live,Files,,user-revert on selected paths,
+CTXFIL-009,CtxFileRow,Context: Files row,Revert Unchanged Files,CtxRevertUnchangedSelected,yes,live,Files,,user-revert -a on selected paths,
+CTXFIL-010,CtxFileRow,Context: Files row,Diff Files Against...,Diff,yes,live-command,Files,,Output to Log,
+CTXFIL-011,CtxFileRow,Context: Files row,Bookmark...,Noop,no,stub,Files,,No bookmark store,
+CTXFIL-012,CtxFileRow,Context: Files row,Show In > Depot,ShowIn(LeftTab::Depot),yes,live,Files,,Selects node,
+CTXFIL-013,CtxFileRow,Context: Files row,Show In > Workspace,ShowIn(LeftTab::Workspace),yes,live,Files,,Selects node,
+CTXFIL-014,CtxFileRow,Context: Files row,Show In > File Browser,ShowInBrowser,yes,live,Files,,Launches file manager,
+CTXFIL-015,CtxFileRow,Context: Files row,Open Terminal Window Here,Noop,no,stub,Files,,No terminal launch,
+CTXFIL-016,CtxFileRow,Context: Files row,Refresh '<name>',Refresh,yes,live,Files,,Refreshes active view,
+CTXFIL-017,CtxFileRow,Context: Files row,SetEnvironment,Noop,no,stub,Files,,No handler,
+CTXPEN-001,CtxPendingRow,Context: pending changelist row,Submit...,SubmitDialog,yes,live-dialog,Pending,,Opens Submit,
+CTXPEN-002,CtxPendingRow,Context: pending changelist row,View Pending Changelist '<x>',Noop,no,stub,Pending,,No handler,
+CTXPEN-003,CtxPendingRow,Context: pending changelist row,Copy Pending Changelist Number,Noop,no,stub,Pending,,No handler,
+CTXPEN-004,CtxPendingRow,Context: pending changelist row,Revert Unchanged Files,CtxRevertUnchangedSelected,yes,live,Pending,,user-revert -a on all files in the changelist,
+CTXPEN-005,CtxPendingRow,Context: pending changelist row,Revert Files,CtxRevertSelected,yes,live,Pending,,user-revert on all files in the changelist,
+CTXPEN-006,CtxPendingRow,Context: pending changelist row,Re-resolve Previously Resolved Files...,Noop,no,stub,Pending,,No resolve workflow,
+CTXPEN-007,CtxPendingRow,Context: pending changelist row,Move All Files to Another Changelist...,Noop,no,stub,Pending,,No changelist move,
+CTXPEN-008,CtxPendingRow,Context: pending changelist row,Shelve Files...,Noop,no,disabled,Pending,,item_disabled,
+CTXPEN-009,CtxPendingRow,Context: pending changelist row,Diff Files Against Have Revisions,Diff,yes,live-command,Pending,,Output to Log,
+CTXPEN-010,CtxPendingRow,Context: pending changelist row,New Pending Changelist...,NewChange,yes,demo,Pending,,Demo dialog; Save does nothing,
+CTXPEN-011,CtxPendingRow,Context: pending changelist row,Edit Pending Changelist '<x>',SubmitDialog,yes,miswired,Pending,,"Opens the Submit dialog, can submit the changelist",
+CTXPEN-012,CtxPendingRow,Context: pending changelist row,Remove All Jobs,Noop,no,stub,Pending,,No handler,
+CTXPEN-013,CtxPendingRow,Context: pending changelist row,Refresh All Pending Changelists,Refresh,yes,live,Pending,,Refreshes active Pending view only,
+CTXPEN-014,CtxPendingRow,Context: pending changelist row,Refresh Pending Changelist '<x>',Refresh,yes,live,Pending,,Refreshes active Pending view only,
+CTXPEN-015,CtxPendingRow,Context: pending changelist row,SetEnvironment,Noop,no,stub,Pending,,No handler,
+CTXPEN-001,CtxPendingFile,Context: pending file row,Open,CtxOpen,yes,live,Pending,,Opens workspace file,
+CTXPEN-002,CtxPendingFile,Context: pending file row,Revert Files,CtxRevertSelected,yes,live,Pending,,user-revert on selected paths,
+CTXPEN-003,CtxPendingFile,Context: pending file row,Revert Unchanged Files,CtxRevertUnchangedSelected,yes,live,Pending,,user-revert -a,
+CTXPEN-004,CtxPendingFile,Context: pending file row,Diff Files Against Have Revisions,Diff,yes,live-command,Pending,,Output to Log,
+CTXPEN-005,CtxPendingFile,Context: pending file row,Show In > Depot,ShowIn(LeftTab::Depot),yes,live,Pending,,Selects node,
+CTXPEN-006,CtxPendingFile,Context: pending file row,Show In > Workspace,ShowIn(LeftTab::Workspace),yes,live,Pending,,Selects node,
+CTXPEN-007,CtxPendingFile,Context: pending file row,Show In > File Browser,ShowInBrowser,yes,live,Pending,,Launches file manager,
+CTXPEN-008,CtxPendingFile,Context: pending file row,Refresh,Refresh,yes,live,Pending,,Refreshes active view,
+CTXSTR-001,CtxStreamRow,Context: stream row,View Stream '<x>',Noop,no,stub,Streams,,No handler,
+CTXSTR-002,CtxStreamRow,Context: stream row,Show in Stream Graph,Noop,no,stub,Streams,,No handler,
+CTXSTR-003,CtxStreamRow,Context: stream row,Copy Stream Location,Noop,no,stub,Streams,,No handler,
+CTXSTR-004,CtxStreamRow,Context: stream row,Merge/Integrate Files to '<x>'...,Noop,no,stub,Streams,,No integrate dialog,
+CTXSTR-005,CtxStreamRow,Context: stream row,Copy Files to '<x>'...,Noop,no,stub,Streams,,No copy dialog,
+CTXSTR-006,CtxStreamRow,Context: stream row,Branch Files...,Noop,no,disabled,Streams,,item_disabled,
+CTXSTR-007,CtxStreamRow,Context: stream row,Diff Files Against...,Diff,yes,live-command,Streams,,Uses the current selection path,
+CTXSTR-008,CtxStreamRow,Context: stream row,Work in this Stream...,Noop,no,stub,Streams,,No switch-stream workflow,
+CTXSTR-009,CtxStreamRow,Context: stream row,New Workspace...,NewWorkspace,yes,live-dialog,Streams,,Opens New Workspace,
+CTXSTR-010,CtxStreamRow,Context: stream row,Create New Stream from '<x>'...,Noop,no,stub,Streams,,No stream create,
+CTXSTR-011,CtxStreamRow,Context: stream row,Edit Stream '<x>',Noop,no,stub,Streams,,No stream spec editor,
+CTXSTR-012,CtxStreamRow,Context: stream row,Delete Stream '<x>'...,Noop,no,stub,Streams,,"This context item is a no-op, unlike Edit > Delete Stream",
+CTXSTR-013,CtxStreamRow,Context: stream row,Merge Stream Spec to <x>...,Noop,no,stub,Streams,,No handler,
+CTXSTR-014,CtxStreamRow,Context: stream row,Copy Stream Spec to '<x>'...,Noop,no,stub,Streams,,No handler,
+CTXSTR-015,CtxStreamRow,Context: stream row,Diff Stream Against Have Revision...,Noop,no,stub,Streams,,No handler,
+CTXSTR-016,CtxStreamRow,Context: stream row,Stream History,Noop,no,stub,Streams,,No handler,
+CTXSTR-017,CtxStreamRow,Context: stream row,Stream Revision Graph...,Noop,no,stub,Streams,,No handler,
+CTXSTR-018,CtxStreamRow,Context: stream row,Tag with Label...,Noop,no,stub,Streams,,No handler,
+CTXSTR-019,CtxStreamRow,Context: stream row,Show in Depot Tree,Noop,no,stub,Streams,,No handler,
+CTXSTR-020,CtxStreamRow,Context: stream row,Refresh All Streams,Refresh,yes,live,Streams,,Refreshes active Streams view only,
+CTXSTR-021,CtxStreamRow,Context: stream row,Refresh Stream '<x>',Refresh,yes,live,Streams,,Refreshes active Streams view only,
+CTXSTR-022,CtxStreamRow,Context: stream row,SetEnvironment,Noop,no,stub,Streams,,No handler,
+CTXTAB-001,CtxTab,Context: main tab,Undock Tab,Noop,no,disabled,,,item_disabled,P1-8
+CTXTAB-002,CtxTab,Context: main tab,Close Tab,Noop,yes,live,Active tab,,Special-cased in apply_context_action as CloseTab,P0-12
+CTXLOG-001,CtxLogTab,Context: log tab,Undock Tab,Noop,no,disabled,,,item_disabled,P1-8
+CTXLOG-002,CtxLogTab,Context: log tab,Close Tab,CloseLog,yes,live,Log,,Hides the log region,
+CTXLOG-001,CtxLogArea,Context: log body,Copy Log,CopyLog,yes,live,Log,,Copies all log lines to the clipboard,
+CTXLOG-002,CtxLogArea,Context: log body,Clear Log,ClearLog,yes,live,Log,,Clears self.log,
+CTXLOG-003,CtxLogArea,Context: log body,Filter Log...,LogFilterDialog,yes,live-dialog,Log,Filter Log,Opens the log filter dialog,
+CTXHEA-001,CtxHeader,Context: table header,Column list (dynamic checkboxes),Noop,no,cosmetic,All tables,,Renders column inventory; toggling never changes visibility or persists,P0-1
+CTXREV-001,CtxRevision,Context: revision cell,Open,Noop,no,stub,History,,No handler,
+CTXREV-002,CtxRevision,Context: revision cell,Open With,Noop,no,disabled,History,,Disabled submenu,
+CTXREV-003,CtxRevision,Context: revision cell,Get This Revision,Noop,no,stub,History,,No handler,
+CTXREV-004,CtxRevision,Context: revision cell,Revision Graph,Noop,no,stub,History,,No graph window,
+CTXREV-005,CtxRevision,Context: revision cell,Time-lapse View,Noop,no,stub,History,,No TLV,
+CTXREV-006,CtxRevision,Context: revision cell,Diff Against Previous Revision,Noop,no,stub,History,,No diff viewer,
+CTXREV-007,CtxRevision,Context: revision cell,Diff Against Workspace File,Noop,no,stub,History,,No diff viewer,
+CTXREV-008,CtxRevision,Context: revision cell,Diff Files Against...,Noop,no,stub,History,,No diff viewer,
+CTXREV-009,CtxRevision,Context: revision cell,View Changelist,Noop,no,stub,History,,No handler,
+CTXREV-010,CtxRevision,Context: revision cell,Show In > Depot Tree,SelectLeft(LeftTab::Depot),yes,live,History,,Switches navigation,
+CTXREV-011,CtxRevision,Context: revision cell,Show In > Workspace Tree,SelectLeft(LeftTab::Workspace),yes,live,History,,Switches navigation,
+CTXREV-012,CtxRevision,Context: revision cell,Merge/Integrate Files...,Noop,no,stub,History,,No handler,
+CTXREV-013,CtxRevision,Context: revision cell,Copy Files...,Noop,no,stub,History,,No handler,
+CTXREV-014,CtxRevision,Context: revision cell,Branch File...,Noop,no,stub,History,,No handler,
+CTXREV-015,CtxRevision,Context: revision cell,Undo Revision...,Noop,no,stub,History,,No handler,
+CTXREV-016,CtxRevision,Context: revision cell,Tag with Label...,Noop,no,stub,History,,No handler,
+CTXREV-017,CtxRevision,Context: revision cell,SetEnvironment,Noop,no,stub,History,,No handler,
+FILTER-001,FilterBar,Filter bar,Clear filter,ClearFilter,yes,partial,All filtered views,,Clears filter values but rows are never filtered by them,P0-11
+FILTER-002,FilterBar,Filter bar,Apply saved filter,Noop,no,stub,All filtered views,,Tooltip only; no saved-filter store,P0-11
+FILTER-003,FilterBar,Filter bar,Unloaded...,Noop,no,disabled,All filtered views,,Painted disabled,P2-1
+FILTER-004,FilterBar,Filter bar,Refresh filter,RefreshFilter,yes,miswired,All filtered views,,Calls refresh_active instead of re-applying a filter,P0-11
+FILTER-005,FilterBar,Filter bar > Pending,Show only pending changelists with shelved files,ToggleShowShelved,yes,cosmetic,Pending,,Sets a flag that pending_rows never reads,P0-11
+FILTER-006,FilterBar,Filter bar > Pending/Submitted,Show only changelists that [contain/do not contain] a stream,ToggleShowStreamCheck,yes,cosmetic,Pending/Submitted,,Sets a flag that row builders never read; contain combo flips stream_contains directly,P0-11
+FILTER-007,FilterBar,Filter bar > Workspaces,Show only workspaces available for use on this computer,ToggleWorkspaceOnly,yes,cosmetic,Workspaces,,Sets a flag that table_rows never reads,P0-11
+FILTER-008,FilterBar,Filter bar > Workspaces/Branches/Labels,Match case when filtering by name,ToggleMatchCase,yes,cosmetic,Workspaces/Branches/Labels,,Sets a flag; filter_count always lowercases,P0-11
+FILTER-009,FilterBar,Filter bar > Streams,Show deleted streams,ToggleShowDeletedStreams,yes,cosmetic,Streams,,Sets a flag that table_rows never reads,P0-11
+NAVSOR-001,NavSort,Navigation sort popup,Name,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-1
+NAVSOR-002,NavSort,Navigation sort popup,Size,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-1
+NAVSOR-003,NavSort,Navigation sort popup,Date Modified,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-1
+NAVSOR-004,NavSort,Navigation sort popup,Filetype,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-1
+NAVFIL-001,NavFilter,Navigation filter popup,Show Files Not in Depot,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-11
+NAVFIL-002,NavFilter,Navigation filter popup,Hide Files Not in Depot,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-11
+NAVFIL-003,NavFilter,Navigation filter popup,Show Only Files Not in Depot,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-11
+NAVFIL-004,NavFilter,Navigation filter popup,Show Hidden Files,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-11
+NAVFIL-005,NavFilter,Navigation filter popup,Do Not Show Hidden Files,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-11
+NAVFIL-006,NavFilter,Navigation filter popup,Entire Computer,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-11
+NAVFIL-007,NavFilter,Navigation filter popup,Workspace Root,Noop,no,stub,Depot/Workspace tree,,Menu opens but items do nothing,P0-11
+POPUP-001,Popup,Workspace combo,Workspace entry,WorkspaceChoice(usize),yes,live,Workspaces,,"Switches client, persists settings, refreshes",P0-7
+POPUP-002,Popup,Workspace combo,New Workspace...,NewWorkspace,yes,live-dialog,Workspaces,New Workspace,Opens New Workspace,P0-7
+POPUP-003,Popup,Add-tab (+) popup,Branch Mappings,AddTab(MainTab),yes,live,Branch Mappings,,Opens the secondary tab,P0-12
+POPUP-004,Popup,Add-tab (+) popup,Labels,AddTab(MainTab),yes,live,Labels,,Opens the secondary tab,P0-12
+POPUP-005,Popup,Add-tab (+) popup,Jobs,AddTab(MainTab),yes,live,Jobs,,Opens the secondary tab,P0-12
+POPUP-006,Popup,Add-tab (+) popup,Stream Graph,AddTab(MainTab),yes,live,Stream Graph,,Opens the secondary tab,P0-12
+POPUP-007,Popup,View-mode popup,Files in a list or thumbnails (List / Large / Medium / Small),FileViewList/StreamViewList/StreamViewTree/Noop,yes,cosmetic,Active tab,,List modes set booleans; thumbnail and filter entries are no-ops,P2-4
+POPUP-008,Popup,View-mode popup,Streams List/Tree,FileViewList/StreamViewList/StreamViewTree/Noop,yes,cosmetic,Active tab,,List modes set booleans; thumbnail and filter entries are no-ops,P2-4
+POPUP-009,Popup,View-mode popup,Stream Graph Picker/Filter,FileViewList/StreamViewList/StreamViewTree/Noop,yes,cosmetic,Active tab,,List modes set booleans; thumbnail and filter entries are no-ops,P2-4
+POPUP-010,Popup,Address combo,Current path,Noop,no,stub,,,Painted checked entry,
+POPUP-011,Popup,Address combo,<cwd>,Noop,no,stub,,,"Painted entry, no action",
+POPUP-012,Popup,Address combo,<address>,Noop,no,stub,,,"Painted entry, no action",
+DETAIL-001,Details,Details > Pending,Edit,SubmitDialog,yes,miswired,Pending,Submit,The Edit button opens the Submit dialog,P0-3
+DETAIL-002,Details,Details > Submitted/History folder,Edit,Noop,no,disabled,Submitted/History,,"Painted disabled, click has no handler",P0-3

@@ -1,0 +1,83 @@
+id,kind,label,function,data_source,status,notes,roadmap_id
+DV-001,view,Files,MainTab::Files / table_rows / draw_table,self.files from user-files,live-list,Columns File/Revision/Date Modified/Size/Ext/FileType only; no local or depot path columns,P0-12
+DV-002,view,Pending,MainTab::Pending / pending_rows,self.pending from user-opened,live-list-partial,"Rows grouped by changelist; description, date and stream blank",P0-3
+DV-003,view,History,MainTab::History / table_rows,self.changes from user-changes,live-list-partial,Folder mode lists all changes; file mode renders one placeholder root row,P0-12
+DV-004,view,Workspaces,MainTab::Workspaces / table_rows,self.workspaces from user-clients,live-list-partial,"Owner defaults to current user, host to local hostname; root/stream/options missing",P0-7
+DV-005,view,Submitted,MainTab::Submitted / table_rows,self.changes from user-changes,live-list,No client/stream/files/jobs columns and no actions,P0-3
+DV-006,view,Streams,MainTab::Streams / table_rows,self.streams from user-streams,live-list,"Flat list; no tree, owner, date or spec actions",P1-6
+DV-007,view,Branches,MainTab::Branches / empty_items_row(3),none,empty-shell,Always No Items Available; no fetch,P1-4
+DV-008,view,Labels,MainTab::Labels / empty_items_row(3),none,empty-shell,Always No Items Available; no fetch,P1-4
+DV-009,view,Jobs,MainTab::Jobs / empty_items_row(3),none,empty-shell,"Keyword/path fields are painted, never queried",P1-4
+DV-010,view,Stream Graph,draw_stream_graph,none (hardcoded labels),placeholder,Painted toolbar/panel/canvas; Apply button has no click handler,P1-6
+DV-011,bottom-tab,Log,bottom_panel / draw_log_body,self.log (every server line),live,Single text stream with substring filter; no gutters or classification,P0-10
+DV-012,filter-fields,Jobs filter fields,draw_jobs_filter_fields,self.jobs_keyword/self.jobs_paths; +/- painted buttons,stub,Fields accept text but no query is issued and the +/- buttons have no handlers,P2-2
+DV-013,bottom-tab,Dashboard,draw_dashboard,static literals,demo,"Fixed timestamp 2026-11-23T22:18:05, fixed folder status, no counts",P1-12
+DV-014,nav-tab,Depot tree,depot_tree / build_live_tree(depot=true),self.files/self.pending/self.have,live,"Built from flat file list; no dirs command, no per-type restriction",P0-10
+DV-015,nav-tab,Workspace tree,workspace_tree / build_live_tree(depot=false),self.files/self.pending/self.have + local cwd scan,live,Local scan capped at 10k files and only under cwd; ignores client view mapping,P0-10
+DV-016,detail-pane,Files > Details,draw_file_details,selected Files row,live-readonly,"Workspace path is synthesised from the address bar, not the client spec",P0-12
+DV-017,detail-pane,Files > Checked Out By,draw_details_content (generic header),none,stub,"Header row only, no rows",P0-12
+DV-018,detail-pane,Files > Preview,draw_details_content placeholder,none,stub,Always No preview available,P1-3
+DV-019,detail-pane,Pending > Details,draw_pending_details,self.selected_change + pending_change_meta,partial-demo,Description/date/stream blank; user is demo_user; workspace is current client,P0-3
+DV-020,detail-pane,Pending > Open Files (0),draw_details_content (generic header),none,stub,Header only; count is a literal 0,P0-3
+DV-021,detail-pane,Pending > Jobs (0),draw_details_content (generic header),none,stub,Header only,P0-3
+DV-022,detail-pane,Pending > Diff Summary,draw_diff_summary,FilterState whitespace/context_lines,cosmetic,Two painted combo boxes with no click handling,P0-4
+DV-023,detail-pane,History (file) > Details,draw_file_history_details,history_file_rows (one placeholder row),broken,"Requires >=6 cells but the only row has 1, so every field is blank",P0-12
+DV-024,detail-pane,History (file) > Integrations,draw_details_content (generic header),none,stub,Header only,P1-4
+DV-025,detail-pane,History (file) > Labels,draw_details_content (generic header),none,stub,Header only,P1-4
+DV-026,detail-pane,History (file) > Preview,draw_details_content placeholder,none,stub,No preview engine,P1-3
+DV-027,detail-pane,History (file) > Diff Summary,draw_diff_summary,FilterState,cosmetic,Inert combos,P0-4
+DV-028,detail-pane,History (folder) > Details,draw_change_details,selected change row,live-readonly,Access type hardcoded public; stream blank; Edit is disabled,P0-3
+DV-029,detail-pane,History (folder) > Files (0),draw_details_content (generic header),none,stub,Header only,P0-3
+DV-030,detail-pane,History (folder) > Diff Summary,draw_diff_summary,FilterState,cosmetic,Inert combos,P0-4
+DV-031,detail-pane,Workspaces > Details,draw_workspace_details,selected workspace row + literals,partial-demo,Options and submit options are hardcoded; owner/host may be fabricated,P0-7
+DV-032,detail-pane,Submitted > Details,draw_change_details,selected change row,live-readonly,Same hardcoded access type and disabled Edit,P0-3
+DV-033,detail-pane,Submitted > Files (0),draw_details_content (generic header),none,stub,Header only,P0-3
+DV-034,detail-pane,Submitted > Jobs (0),draw_details_content (generic header),none,stub,Header only,P0-3
+DV-035,detail-pane,Submitted > Diff Summary,draw_diff_summary,FilterState,cosmetic,Inert combos,P0-4
+DV-036,detail-pane,Streams > Details,draw_stream_details,selected stream row + literals,partial-demo,"Options allsubmit unlocked, ParentView none and several fields are literal",P1-6
+DV-037,detail-pane,Branches > Details,draw_branch_details,none,empty-shell,All fields blank,P1-4
+DV-038,detail-pane,Labels > Details,draw_label_details,none,empty-shell,All fields blank,P1-4
+DV-039,detail-pane,Labels > Files (0),draw_details_content (generic header),none,stub,Header only,P1-4
+DV-040,detail-pane,Jobs > Details,draw_job_details,none + demo_user,empty-shell,"User field shows the current user, everything else blank",P1-4
+DV-041,dialog,Open Connection,connection_dialog,self.server/user/client; dropdown commands Connect/Login/Trust/Log Off,live-partial,OK only closes; Browse buttons inert; connection actually happens via the dropdown,P1-7
+DV-042,dialog,Preferences,preferences_dialog,pref_* fields (in-memory only),live-shell,"24 page entries; Connections, Display, Fonts live; other 21 show 'not available'",P0-1
+DV-043,pref-page,Connections,pref_connections_page,pref_launch/ip_tickets/logoff/no_expand/auto_updates/usage/reconnect,cosmetic,Controls bind to memory; never persisted or applied to launch/reconnect,P1-7
+DV-044,pref-page,Display,pref_display_page,pref_dates/time/icon_mode/icon_scale/scheme/language/encoding/item_count,cosmetic,"No theme, date, icon or item-count effect; no persistence; locale/encoding/time-zone controls inert","P2-7,P2-9"
+DV-045,pref-page,Fonts,pref_fonts_page,pref_show_fixed_fonts; painted font combos,cosmetic,Font combos are empty egui ComboBoxes; only the fixed-font checkbox mutates memory,P2-7
+DV-046,dialog,Find,search_dialog,self.search_text,partial,Find writes the string into the address bar and refreshes Files,P0-11
+DV-047,dialog,Add Files,add_files_dialog,self.add_path,live,user-add on the typed local path; no wizard or preview,P0-3
+DV-048,dialog,Submit,submit_dialog,self.description + self.selected_change,live-minimal,"Description and optional -c only; no file list, jobs, shelved items, options or progress",P0-2
+DV-049,dialog,Reconcile Offline Work,reconcile_dialog,self.reconcile_preview (ignored),live-minimal,Preview always uses -n; Reconcile always //...; checkboxes do not change args,P0-3
+DV-050,dialog,Workspace (client spec),client_spec_dialog,self.spec_text (user-client -o/-i),live,"Raw text editor; Load/Save work, no structured mapping editor or validation",P0-7
+DV-051,dialog,About ForceCraft,about_dialog,CARGO_PKG_VERSION,live,Static product/version/copyright,
+DV-052,dialog,New Workspace,new_workspace_dialog,self.nw_name/nw_root/nw_switch,live,Creates the root dir and saves a spec with fixed //depot/... mapping and options,P0-7
+DV-053,dialog,Pending Changelist: New,new_change_dialog,self.new_change_description/new_change_job,demo,Painted form; Save as Numbered Changelist only closes; Add/Browse are painted,P0-3
+DV-054,dialog,Unloaded Streams,unloaded_dialog,self.server/self.user + literals,static,Always no matches and No Items Available; controls are painted,P2-1
+DV-055,dialog,Filter Log,log_filter_dialog,self.log_filter,live,Substring filter only,P0-10
+DV-056,overlay,Activity popup,draw_activity_popup,self.log or demo fcc lines,demo,Shows seven hardcoded fcc command lines when the log is empty,P0-10
+DV-057,menu,File menu,menu_defs,static tree + a few dynamic labels,shell,Nine top-level menus; item wiring is in action-inventory.csv,
+DV-058,menu,Edit menu,menu_defs,static tree + a few dynamic labels,shell,Nine top-level menus; item wiring is in action-inventory.csv,
+DV-059,menu,Search menu,menu_defs,static tree + a few dynamic labels,shell,Nine top-level menus; item wiring is in action-inventory.csv,
+DV-060,menu,View menu,menu_defs,static tree + a few dynamic labels,shell,Nine top-level menus; item wiring is in action-inventory.csv,
+DV-061,menu,Actions menu,menu_defs,static tree + a few dynamic labels,shell,Nine top-level menus; item wiring is in action-inventory.csv,
+DV-062,menu,Connection menu,menu_defs,static tree + a few dynamic labels,shell,Nine top-level menus; item wiring is in action-inventory.csv,
+DV-063,menu,Tools menu,menu_defs,static tree + a few dynamic labels,shell,Nine top-level menus; item wiring is in action-inventory.csv,
+DV-064,menu,Window menu,menu_defs,static tree + a few dynamic labels,shell,Nine top-level menus; item wiring is in action-inventory.csv,
+DV-065,menu,Help menu,menu_defs,static tree + a few dynamic labels,shell,Nine top-level menus; item wiring is in action-inventory.csv,
+DV-066,context-menu,TreeFolder context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-067,context-menu,TreeFile context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-068,context-menu,FileRow context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-069,context-menu,PendingRow context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-070,context-menu,PendingFile context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-071,context-menu,StreamRow context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-072,context-menu,Tab context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-073,context-menu,RevisionCell context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-074,context-menu,LogTab context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-075,context-menu,TableHeader context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-076,context-menu,LogArea context menu,context_entries / apply_context_action,selection state + static items,shell,Context item wiring is in action-inventory.csv,
+DV-077,popup,Navigation sort popup,draw_nav_tabs,4 static items,stub,All items are Noop,P0-1
+DV-078,popup,Navigation filter popup,draw_nav_tabs,7 static items,stub,All items are Noop,P0-11
+DV-079,popup,Workspace combo,draw_combo_popups,self.workspaces,live,Lists workspaces and New Workspace,P0-7
+DV-080,popup,Add-tab (+) popup,draw_combo_popups,MainTab::SECONDARY,live,"Opens Branch Mappings, Labels, Jobs, Stream Graph",P0-12
+DV-081,popup,View-mode popup,draw_combo_popups,active tab + booleans,cosmetic,List entries set booleans; thumbnail and filter entries are Noop,P2-4
+DV-082,popup,Address combo,draw_combo_popups,self.address/self.cwd,stub,"Three painted entries, all Noop",
