@@ -78,7 +78,7 @@ build.
 | Priority | Tasks | Todo | In progress | Blocked | Done | Deferred |
 |---|---:|---:|---:|---:|---:|---:|
 | P0-0 gate | 5 | 0 | 5 | 0 | 0 | 0 |
-| P0 | 14 | 8 | 5 | 1 | 0 | 0 |
+| P0 | 14 | 7 | 6 | 1 | 0 | 0 |
 | P1 | 17 | 12 | 5 | 0 | 0 | 0 |
 | P2 | 13 | 11 | 2 | 0 | 0 | 0 |
 | **Total** | **49** | **36** | **12** | **1** | **0** | **0** |
@@ -207,6 +207,8 @@ None recorded at baseline.
 | Date | Decision needed | Blocks | Owner | Resolution |
 |---|---|---|---|---|
 | 2026-11-26 | Filter builder must either filter rows or be visibly disabled; P0-11 cannot start on a facade | P0-11 | B | Open — closes when P0-0.5 is Done |
+
+- 2026-11-26: P0-1 implemented in `Gui/src/main.rs`: tabs/current tab, window size, splitter sizes, per-view column widths, sort and filter state, details state; debounced save and exit flush; malformed values fall back. Settings write-back verified; visual relaunch check pending.
 
 ## 5.2 Ghidra corrections (2026-11-26)
 

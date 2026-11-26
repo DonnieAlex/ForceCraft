@@ -180,6 +180,40 @@ impl MainTab {
         }
     }
 
+    /// Stable key used by the settings store. Never derive persisted state from
+    /// `index()` or the display label: both are allowed to change without
+    /// invalidating a saved layout.
+    fn persist_key(self) -> &'static str {
+        match self {
+            MainTab::Files => "files",
+            MainTab::Pending => "pending",
+            MainTab::History => "history",
+            MainTab::Workspaces => "workspaces",
+            MainTab::Submitted => "submitted",
+            MainTab::Streams => "streams",
+            MainTab::Branches => "branches",
+            MainTab::Labels => "labels",
+            MainTab::Jobs => "jobs",
+            MainTab::StreamGraph => "streamgraph",
+        }
+    }
+
+    fn from_persist_key(key: &str) -> Option<MainTab> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "files" => Some(MainTab::Files),
+            "pending" => Some(MainTab::Pending),
+            "history" => Some(MainTab::History),
+            "workspaces" => Some(MainTab::Workspaces),
+            "submitted" => Some(MainTab::Submitted),
+            "streams" => Some(MainTab::Streams),
+            "branches" => Some(MainTab::Branches),
+            "labels" => Some(MainTab::Labels),
+            "jobs" => Some(MainTab::Jobs),
+            "streamgraph" | "stream_graph" => Some(MainTab::StreamGraph),
+            _ => None,
+        }
+    }
+
     fn icon(self) -> &'static str {
         match self {
             MainTab::Files => "files",
@@ -287,6 +321,11 @@ struct Column {
     width: f32,
     flexible: bool,
 }
+
+// TODO(P0-14): columns carry no visibility/order state yet, so the settings
+// store persists widths keyed by tab only. When a column chooser/visibility
+// model lands, add per-column names and migrate the comma-separated width
+// lists by name (see docs/re/p4v-client/03-views-columns-filters.md §2–3).
 
 fn tab_shortcut(tab: MainTab) -> &'static str {
     match tab {
@@ -526,6 +565,99 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// UI-state encoding (P0-1)
+//
+// The settings file stays a flat `key=value` map. UI state is additive and
+// versioned through `ui.version`; every value is a small self-describing
+// string so a missing/malformed value falls back to the built-in default:
+//
+//   ui.tabs=files,pending,history          open tabs, in display order
+//   ui.current_tab=pending                 stable tab key, validated on load
+//   ui.window_w=2560 / ui.window_h=1391    best-effort inner window size
+//   ui.left_width=789 / ui.bottom_height=273
+//   ui.view.<tab>.cols=343.0,100.0,...     per-view column widths, in order
+//   ui.view.historyfile.cols=...           History's per-file column set
+//   ui.view.<tab>.sort=0:1                 column index + ascending flag
+//   ui.view.<tab>.details=1                details pane expanded
+//   ui.view.<tab>.filter=1;0;1;1;0:0:foo   expanded;flags;ws;ctx;rows
+//
+// Filter rows use `field:op:value` separated by `|`; values escape `\`, `|`
+// and newlines. Unknown keys are preserved by `save_settings`' load-merge-write
+// flow. Column visibility/order is not modelled yet (see the Column TODO).
+// The details pane is a fixed-height expand/collapse, not a splitter, so its
+// height is not a separate value.
+// ---------------------------------------------------------------------------
+
+const UI_VERSION: &str = "1";
+const DEFAULT_WINDOW_SIZE: (f32, f32) = (2560.0, 1391.0);
+
+fn parse_f32_list(text: &str) -> Option<Vec<f32>> {
+    let mut values = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let value: f32 = part.parse().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        // Match the UI's minimum column width and reject runaway values.
+        values.push(value.clamp(50.0, 10000.0));
+    }
+    Some(values)
+}
+
+fn format_f32_list(values: &[f32]) -> String {
+    values
+        .iter()
+        .map(|value| {
+            if value.is_finite() {
+                format!("{:.1}", *value)
+            } else {
+                "0.0".to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_bool(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_sort_state(text: &str) -> Option<(usize, bool)> {
+    let (column, ascending) = text.split_once(':')?;
+    let column = column.trim().parse::<usize>().ok()?;
+    Some((column, parse_bool(ascending)?))
+}
+
+/// Reads the saved inner window size only for a recognised schema version.
+/// Wayland compositors may ignore the requested size; this is best effort.
+fn saved_window_size(settings: &std::collections::HashMap<String, String>) -> (f32, f32) {
+    if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
+        return DEFAULT_WINDOW_SIZE;
+    }
+    let width = settings
+        .get("ui.window_w")
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(DEFAULT_WINDOW_SIZE.0)
+        .clamp(1000.0, 10000.0);
+    let height = settings
+        .get("ui.window_h")
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(DEFAULT_WINDOW_SIZE.1)
+        .clamp(700.0, 10000.0);
+    (width, height)
 }
 
 fn icon_image(name: &str, size: f32) -> egui::Image<'static> {
@@ -1403,6 +1535,127 @@ impl FilterState {
             context_lines: 1,
         }
     }
+
+    /// Boolean filter options packed into one value so a new option is an
+    /// additive bit rather than another settings key.
+    fn flags(&self) -> u32 {
+        (self.show_shelved as u32)
+            | ((self.show_stream_check as u32) << 1)
+            | ((self.stream_contains as u32) << 2)
+            | ((self.workspace_only as u32) << 3)
+            | ((self.match_case as u32) << 4)
+            | ((self.show_deleted as u32) << 5)
+    }
+
+    fn set_flags(&mut self, flags: u32) {
+        self.show_shelved = flags & (1 << 0) != 0;
+        self.show_stream_check = flags & (1 << 1) != 0;
+        self.stream_contains = flags & (1 << 2) != 0;
+        self.workspace_only = flags & (1 << 3) != 0;
+        self.match_case = flags & (1 << 4) != 0;
+        self.show_deleted = flags & (1 << 5) != 0;
+    }
+}
+
+fn escape_filter_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_filter_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Splits filter rows on unescaped `|`, preserving `\|` for the value
+/// unescaper. Plain `str::split` would break values containing the delimiter.
+fn split_filter_rows(text: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            current.push(ch);
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
+        } else if ch == '|' {
+            rows.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    rows.push(current);
+    rows
+}
+
+/// `expanded;flags;whitespace;context;field:op:value|...`
+fn encode_filter_state(state: &FilterState) -> String {
+    let rows = state
+        .rows
+        .iter()
+        .map(|row| format!("{}:{}:{}", row.field, row.op, escape_filter_value(&row.value)))
+        .collect::<Vec<_>>()
+        .join("|");
+    format!(
+        "{};{};{};{};{}",
+        state.expanded as u8,
+        state.flags(),
+        state.whitespace,
+        state.context_lines,
+        rows
+    )
+}
+
+fn decode_filter_state(text: &str) -> Option<FilterState> {
+    let mut parts = text.splitn(5, ';');
+    let expanded = parse_bool(parts.next()?)?;
+    let flags = parts.next()?.trim().parse::<u32>().ok()?;
+    let whitespace = parts.next()?.trim().parse::<usize>().ok()?;
+    let context_lines = parts.next()?.trim().parse::<usize>().ok()?;
+    let rows_text = parts.next()?;
+    let mut rows = Vec::new();
+    if !rows_text.is_empty() {
+        for row in split_filter_rows(rows_text) {
+            if row.is_empty() {
+                continue;
+            }
+            let mut fields = row.splitn(3, ':');
+            let field = fields.next()?.trim().parse::<usize>().ok()?;
+            let op = fields.next()?.trim().parse::<usize>().ok()?;
+            let value = unescape_filter_value(fields.next()?);
+            rows.push(FilterRow { field, op, value });
+        }
+    }
+    let mut state = FilterState::new(MainTab::Files);
+    state.expanded = expanded;
+    state.rows = rows;
+    state.set_flags(flags);
+    state.whitespace = whitespace;
+    state.context_lines = context_lines;
+    Some(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -1514,6 +1767,9 @@ struct App {
     show_log: bool,
     left_width: f32,
     bottom_height: f32,
+    window_size: Vec2,
+    ui_dirty: bool,
+    ui_dirty_since: std::time::Instant,
     exit_requested: bool,
     started: bool,
     startup_tab: Option<MainTab>,
@@ -1586,8 +1842,10 @@ impl App {
         configure_style(&ctx);
         egui_extras::install_image_loaders(&ctx);
         let settings = load_settings();
-        let configured = !settings.is_empty();
+        // UI-only keys must not make an unconfigured install look connected.
+        let configured = settings.keys().any(|key| !key.starts_with("ui."));
         let setting = |key: &str, default: String| settings.get(key).cloned().unwrap_or(default);
+        let (saved_window_w, saved_window_h) = saved_window_size(&settings);
         let filters: [FilterState; 10] = std::array::from_fn(|index| {
             FilterState::new(MainTab::ALL_TABS[index])
         });
@@ -1611,7 +1869,7 @@ impl App {
         if !open_tabs.contains(&initial) {
             open_tabs.push(initial);
         }
-        Self {
+        let mut app = Self {
             server: setting(
                 "server",
                 std::env::var("P4PORT").unwrap_or_else(|_| "localhost:1666".to_string()),
@@ -1742,6 +2000,9 @@ impl App {
             show_log: true,
             left_width: 789.0,
             bottom_height: 273.0,
+            window_size: Vec2::new(saved_window_w, saved_window_h),
+            ui_dirty: false,
+            ui_dirty_since: std::time::Instant::now(),
             exit_requested: false,
             started: false,
             startup_tab: None,
@@ -1770,7 +2031,11 @@ impl App {
             rx: None,
             status: "Ready".to_string(),
             ctx,
-        }
+        };
+        // Load saved layout/tabs/per-view state before the first frame. Missing
+        // or malformed values are ignored, leaving the defaults above intact.
+        app.restore_ui_state(&settings);
+        app
     }
 
     fn demo_mode(&self) -> bool {
@@ -1821,6 +2086,206 @@ impl App {
         match save_settings(&values) {
             Ok(()) => self.status = "Settings saved".to_string(),
             Err(error) => self.push(format!("fcc: {error}"), true),
+        }
+    }
+
+    /// Applies the saved UI snapshot (see the encoding note near
+    /// `load_settings`). Every lookup is optional and every parse is fallible;
+    /// a corrupt value simply leaves the in-memory default in place.
+    fn restore_ui_state(&mut self, settings: &std::collections::HashMap<String, String>) {
+        if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
+            return;
+        }
+
+        // Open tabs in saved order. Unknown/duplicate keys are dropped. If the
+        // whole list is unusable, keep the default tab set.
+        if let Some(raw) = settings.get("ui.tabs") {
+            let mut tabs = Vec::new();
+            for part in raw.split(',') {
+                if let Some(tab) = MainTab::from_persist_key(part) {
+                    if !tabs.contains(&tab) {
+                        tabs.push(tab);
+                    }
+                }
+            }
+            if !tabs.is_empty() {
+                self.open_tabs = tabs;
+            }
+        }
+        // The current tab must be one of the restored tabs.
+        let saved_current = settings
+            .get("ui.current_tab")
+            .and_then(|value| MainTab::from_persist_key(value));
+        match saved_current {
+            Some(tab) if self.open_tabs.contains(&tab) => self.active_tab = tab,
+            _ => {
+                if !self.open_tabs.contains(&self.active_tab) {
+                    if let Some(first) = self.open_tabs.first().copied() {
+                        self.active_tab = first;
+                    }
+                }
+            }
+        }
+
+        // Window/splitter geometry. Details is an expand/collapse pane rather
+        // than a splitter in this model, so only its expanded flag is restored.
+        if let Some(width) = settings
+            .get("ui.left_width")
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+        {
+            self.left_width = width.clamp(300.0, 1400.0);
+        }
+        if let Some(height) = settings
+            .get("ui.bottom_height")
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+        {
+            self.bottom_height = height.clamp(120.0, 620.0);
+        }
+
+        for tab in MainTab::ALL_TABS {
+            let prefix = format!("ui.view.{}", tab.persist_key());
+            // Widths are positional and validated against the current schema;
+            // a length mismatch (columns added/removed) falls back to defaults.
+            if let Some(raw) = settings.get(&format!("{prefix}.cols")) {
+                if let Some(widths) = parse_f32_list(raw) {
+                    if widths.len() == tab.columns().len() {
+                        self.col_widths[tab.index()] = widths;
+                    }
+                }
+            }
+            let column_count = if tab == MainTab::History {
+                // History reuses the same sort state for its folder and
+                // per-file column sets.
+                history_file_columns().len().max(tab.columns().len())
+            } else {
+                tab.columns().len()
+            };
+            if let Some(raw) = settings.get(&format!("{prefix}.sort")) {
+                if let Some((column, ascending)) = parse_sort_state(raw) {
+                    if column < column_count {
+                        self.sort_col[tab.index()] = column;
+                        self.sort_asc[tab.index()] = ascending;
+                    }
+                }
+            }
+            if let Some(raw) = settings.get(&format!("{prefix}.details")) {
+                if let Some(expanded) = parse_bool(raw) {
+                    self.details_expanded[tab.index()] = expanded;
+                }
+            }
+            if let Some(raw) = settings.get(&format!("{prefix}.filter")) {
+                if let Some(mut state) = decode_filter_state(raw) {
+                    // Clamp saved indices to the current field/operator
+                    // vocabulary so an older/newer list cannot index out of
+                    // bounds.
+                    let field_count = fields_for(tab).len().max(1);
+                    let op_count = operators_for(tab).len().max(1);
+                    for row in &mut state.rows {
+                        row.field = row.field.min(field_count - 1);
+                        row.op = row.op.min(op_count - 1);
+                    }
+                    self.filters[tab.index()] = state;
+                }
+            }
+        }
+        // History's per-file column set is a separate width vector.
+        if let Some(raw) = settings.get("ui.view.historyfile.cols") {
+            if let Some(widths) = parse_f32_list(raw) {
+                if widths.len() == history_file_columns().len() {
+                    self.history_file_widths = widths;
+                }
+            }
+        }
+    }
+
+    fn mark_ui_dirty(&mut self) {
+        self.ui_dirty = true;
+        self.ui_dirty_since = std::time::Instant::now();
+    }
+
+    /// Debounced save: meaningful changes only mark dirty, and `update` writes
+    /// once the user has been idle for ~350 ms (or immediately on exit). This
+    /// keeps splitter/filter drags from writing the file on every frame.
+    fn flush_ui_state(&mut self, force: bool) {
+        if !self.ui_dirty {
+            return;
+        }
+        if !force && self.ui_dirty_since.elapsed() < std::time::Duration::from_millis(350) {
+            return;
+        }
+        self.ui_dirty = false;
+        self.persist_ui_state();
+    }
+
+    /// Writes the versioned UI snapshot, merged into the existing settings map
+    /// so unrelated/unknown keys survive. Stays quiet on success because it can
+    /// run often while the user resizes or types in a filter.
+    fn persist_ui_state(&mut self) {
+        let mut values = load_settings();
+        values.insert("ui.version".to_string(), UI_VERSION.to_string());
+        values.insert(
+            "ui.tabs".to_string(),
+            self.open_tabs
+                .iter()
+                .map(|tab| tab.persist_key())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        // During the initial load `active_tab` is temporarily forced to Files;
+        // `startup_tab` holds the tab the user actually wants. Only use it if
+        // the user has not closed that tab in the meantime.
+        let current_tab = match self.startup_tab {
+            Some(tab) if self.open_tabs.contains(&tab) => tab,
+            _ => self.active_tab,
+        };
+        values.insert(
+            "ui.current_tab".to_string(),
+            current_tab.persist_key().to_string(),
+        );
+        values.insert(
+            "ui.window_w".to_string(),
+            format!("{:.0}", self.window_size.x.max(1.0)),
+        );
+        values.insert(
+            "ui.window_h".to_string(),
+            format!("{:.0}", self.window_size.y.max(1.0)),
+        );
+        values.insert("ui.left_width".to_string(), format!("{:.1}", self.left_width));
+        values.insert(
+            "ui.bottom_height".to_string(),
+            format!("{:.1}", self.bottom_height),
+        );
+        for tab in MainTab::ALL_TABS {
+            let prefix = format!("ui.view.{}", tab.persist_key());
+            values.insert(
+                format!("{prefix}.cols"),
+                format_f32_list(&self.col_widths[tab.index()]),
+            );
+            values.insert(
+                format!("{prefix}.sort"),
+                format!(
+                    "{}:{}",
+                    self.sort_col[tab.index()],
+                    self.sort_asc[tab.index()] as u8
+                ),
+            );
+            values.insert(
+                format!("{prefix}.details"),
+                (self.details_expanded[tab.index()] as u8).to_string(),
+            );
+            values.insert(
+                format!("{prefix}.filter"),
+                encode_filter_state(&self.filters[tab.index()]),
+            );
+        }
+        values.insert(
+            "ui.view.historyfile.cols".to_string(),
+            format_f32_list(&self.history_file_widths),
+        );
+        if let Err(error) = save_settings(&values) {
+            self.push(format!("fcc: {error}"), true);
         }
     }
 
@@ -2126,11 +2591,16 @@ impl App {
     }
 
     fn select_tab(&mut self, tab: MainTab) {
-        if !self.open_tabs.contains(&tab) {
+        let added = !self.open_tabs.contains(&tab);
+        let changed = added || self.active_tab != tab;
+        if added {
             self.open_tabs.push(tab);
         }
         self.active_tab = tab;
         self.detail_tab = 0;
+        if changed {
+            self.mark_ui_dirty();
+        }
         if self.demo_mode()
             && tab != MainTab::Files
             && self.selected_row[tab.index()].is_none()
@@ -2236,7 +2706,12 @@ impl App {
     fn handle_action(&mut self, action: Action) {
         match action {
             Action::Noop => {}
-            Action::Exit => self.exit_requested = true,
+            Action::Exit => {
+                // Clean shutdown: write the latest UI snapshot immediately.
+                self.mark_ui_dirty();
+                self.flush_ui_state(true);
+                self.exit_requested = true;
+            }
             Action::OpenConnection => self.connection_open = true,
             Action::Preferences => self.preferences_open = true,
             Action::Search | Action::FindFile => self.search_open = true,
@@ -2256,12 +2731,16 @@ impl App {
                 }
             }
             Action::CloseTab(tab) => {
+                let was_open = self.open_tabs.contains(&tab);
                 self.open_tabs.retain(|candidate| *candidate != tab);
                 if self.active_tab == tab {
                     if let Some(next) = self.open_tabs.first().copied() {
                         self.active_tab = next;
                         self.detail_tab = 0;
                     }
+                }
+                if was_open {
+                    self.mark_ui_dirty();
                 }
             }
             Action::AddTab(tab) => self.select_tab(tab),
@@ -2287,23 +2766,28 @@ impl App {
             Action::ToggleTearOff => self.tear_off = !self.tear_off,
             Action::ToggleShowShelved => {
                 self.filters[MainTab::Pending.index()].show_shelved =
-                    !self.filters[MainTab::Pending.index()].show_shelved
+                    !self.filters[MainTab::Pending.index()].show_shelved;
+                self.mark_ui_dirty();
             }
             Action::ToggleShowStreamCheck => {
                 let index = self.active_tab.index();
                 self.filters[index].show_stream_check = !self.filters[index].show_stream_check;
+                self.mark_ui_dirty();
             }
             Action::ToggleWorkspaceOnly => {
                 self.filters[MainTab::Workspaces.index()].workspace_only =
-                    !self.filters[MainTab::Workspaces.index()].workspace_only
+                    !self.filters[MainTab::Workspaces.index()].workspace_only;
+                self.mark_ui_dirty();
             }
             Action::ToggleMatchCase => {
                 let index = self.active_tab.index();
                 self.filters[index].match_case = !self.filters[index].match_case;
+                self.mark_ui_dirty();
             }
             Action::ToggleShowDeletedStreams => {
                 self.filters[MainTab::Streams.index()].show_deleted =
-                    !self.filters[MainTab::Streams.index()].show_deleted
+                    !self.filters[MainTab::Streams.index()].show_deleted;
+                self.mark_ui_dirty();
             }
             Action::FileViewList => self.file_view_list = true,
             Action::StreamViewList => self.stream_view_tree = false,
@@ -2313,6 +2797,7 @@ impl App {
                 for row in &mut self.filters[index].rows {
                     row.value.clear();
                 }
+                self.mark_ui_dirty();
             }
             Action::RefreshFilter => self.refresh_active(),
             Action::ClearLog => self.log.clear(),
@@ -3435,6 +3920,7 @@ impl App {
                 if response.dragged() {
                     let delta = ui.input(|input| input.pointer.delta().x);
                     self.left_width = (self.left_width + delta).clamp(300.0, 1400.0);
+                    self.mark_ui_dirty();
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 }
             });
@@ -4380,6 +4866,7 @@ impl App {
         );
         if disclosure.clicked() {
             self.filters[index].expanded = !self.filters[index].expanded;
+            self.mark_ui_dirty();
         }
         painter.text(
             Pos2::new(rect.left() + 33.0, header_y + header_height / 2.0),
@@ -4597,6 +5084,7 @@ impl App {
                 let count = fields_for(tab).len().max(1);
                 self.filters[index].rows[row_index].field =
                     (self.filters[index].rows[row_index].field + 1) % count;
+                self.mark_ui_dirty();
                 return;
             }
             field_response.on_hover_text("Click to change field");
@@ -4618,6 +5106,7 @@ impl App {
                 let count = operators_for(tab).len().max(1);
                 self.filters[index].rows[row_index].op =
                     (self.filters[index].rows[row_index].op + 1) % count;
+                self.mark_ui_dirty();
                 return;
             }
             op_response.on_hover_text("Click to change operator");
@@ -4658,6 +5147,7 @@ impl App {
             );
             if value_response.changed() {
                 self.filters[index].rows[row_index].value = value;
+                self.mark_ui_dirty();
             }
             ui.painter().add(egui::Shape::convex_polygon(
                 vec![
@@ -4690,6 +5180,7 @@ impl App {
         }
         if let Some(row) = remove_row {
             self.filters[index].rows.remove(row);
+            self.mark_ui_dirty();
         }
         if add_row {
             self.filters[index].rows.push(FilterRow {
@@ -4697,6 +5188,7 @@ impl App {
                 op: 0,
                 value: String::new(),
             });
+            self.mark_ui_dirty();
         }
         let first_checkbox_y = area.top()
             + match tab {
@@ -4792,6 +5284,7 @@ impl App {
         let response = ui.interact(combo_rect, Id::new(("stream-op-click", index)), Sense::click());
         if response.clicked() {
             self.filters[index].stream_contains = !contains;
+            self.mark_ui_dirty();
         }
     }
 
@@ -5325,6 +5818,7 @@ impl App {
                     self.sort_col[tab.index()] = index;
                     self.sort_asc[tab.index()] = true;
                 }
+                self.mark_ui_dirty();
             }
             if response.secondary_clicked() {
                 let pointer = ui
@@ -5399,6 +5893,7 @@ impl App {
                             &mut self.col_widths[tab.index()][index]
                         };
                         *stored = (*stored + delta).max(50.0);
+                        self.mark_ui_dirty();
                     }
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 }
@@ -5413,6 +5908,7 @@ impl App {
                         &mut self.col_widths[tab.index()][index]
                     };
                     *stored = target.max(60.0);
+                    self.mark_ui_dirty();
                 }
             }
             x += widths[index];
@@ -6023,6 +6519,7 @@ impl App {
         });
         if chevron_response.clicked() {
             self.details_expanded[self.active_tab.index()] = !expanded;
+            self.mark_ui_dirty();
         }
         let labels = self.detail_labels(self.active_tab);
         self.detail_tab = self.detail_tab.min(labels.len().saturating_sub(1));
@@ -7115,6 +7612,7 @@ impl App {
                 if response.dragged() {
                     let delta = ui.input(|input| input.pointer.delta().y);
                     self.bottom_height = (self.bottom_height - delta).clamp(120.0, 620.0);
+                    self.mark_ui_dirty();
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
                 }
             });
@@ -9379,6 +9877,24 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        // Track the real inner size for a best-effort geometry restore. This
+        // is a no-op unless the OS actually resized the window.
+        let (close_requested, inner_size) = ctx.input(|input| {
+            (
+                input.viewport().close_requested(),
+                input.viewport().inner_rect.map(|rect| rect.size()),
+            )
+        });
+        if let Some(size) = inner_size {
+            if size.x > 0.0
+                && size.y > 0.0
+                && ((size.x - self.window_size.x).abs() > 0.5
+                    || (size.y - self.window_size.y).abs() > 0.5)
+            {
+                self.window_size = size;
+                self.mark_ui_dirty();
+            }
+        }
         if !self.started {
             self.started = true;
             if std::env::var("FORCECRAFT_GUI_DETAILS")
@@ -9496,12 +10012,29 @@ impl eframe::App for App {
         if self.busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+        // Closing the window from the title bar is also a clean shutdown.
+        if close_requested {
+            self.mark_ui_dirty();
+        }
+        self.flush_ui_state(close_requested);
+        if self.ui_dirty {
+            // Wake up once the debounce window has elapsed even if the user
+            // stopped interacting (egui otherwise stops repainting).
+            let remaining = std::time::Duration::from_millis(350)
+                .saturating_sub(self.ui_dirty_since.elapsed());
+            ctx.request_repaint_after(remaining);
+        }
     }
 }
 
 fn main() -> eframe::Result<()> {
+    // Window geometry is applied before the native window is created so the
+    // first frame already has the restored size. Position is not persisted
+    // (Wayland compositors may ignore it); this is best effort.
+    let settings = load_settings();
+    let (width, height) = saved_window_size(&settings);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([2560.0, 1391.0])
+        .with_inner_size([width, height])
         .with_min_inner_size([1000.0, 700.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!(
         "../../assets/logo/forcecraft-mark-256.png"
