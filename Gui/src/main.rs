@@ -78,6 +78,14 @@ const SHELVE_DEFAULT_POS: (f32, f32) = (230.0, 130.0);
 const UNSHELVE_DEFAULT_SIZE: (f32, f32) = (720.0, 620.0);
 const UNSHELVE_DEFAULT_POS: (f32, f32) = (250.0, 140.0);
 
+// Resolve workflow (P0-6). The reference uses a two-page wizard (auto +
+// interactive); the window geometry, record/diff splitter, page and auto
+// strategy are persisted with the other UI state keys.
+const RESOLVE_DEFAULT_SIZE: (f32, f32) = (1180.0, 760.0);
+const RESOLVE_DEFAULT_POS: (f32, f32) = (190.0, 100.0);
+const RESOLVE_AUTO_LIMIT: usize = 100;
+const RESOLVE_MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
+
 // Demo/sample content used until a server reply populates the tables. The
 // strings mirror the observations recorded in docs/ui-spec so the shell can be
 // compared with the reference captures.
@@ -140,6 +148,10 @@ enum Job {
     Shelve,
     Unshelve,
     DeleteShelf,
+    ResolvePreview,
+    ResolveApply,
+    ResolveDiff,
+    ResolvePrintSource,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -528,6 +540,8 @@ enum Action {
     Unshelve,
     DeleteShelved,
     MakeShelfGlobal,
+    ResolveDialog,
+    ReResolveDialog,
     ShowIn(LeftTab),
     ShowInBrowser,
 }
@@ -996,6 +1010,343 @@ impl Default for DiffWindow {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Resolve workflow model (P0-6)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResolvePage {
+    Auto,
+    Interactive,
+}
+
+impl ResolvePage {
+    fn label(self) -> &'static str {
+        match self {
+            ResolvePage::Auto => "Auto Resolve",
+            ResolvePage::Interactive => "Interactive",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            ResolvePage::Auto => "auto",
+            ResolvePage::Interactive => "interactive",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" | "automatic" => Some(ResolvePage::Auto),
+            "interactive" => Some(ResolvePage::Interactive),
+            _ => None,
+        }
+    }
+}
+
+/// Auto-resolve strategies exposed by the reference dialog. The flags map to
+/// the classic `p4 resolve` options; a core that does not implement them still
+/// receives the command so the UI and log record the requested action.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResolveStrategy {
+    Safe,
+    AcceptYours,
+    AcceptTheirs,
+    Merge,
+}
+
+impl ResolveStrategy {
+    const ALL: [ResolveStrategy; 4] = [
+        ResolveStrategy::Safe,
+        ResolveStrategy::AcceptYours,
+        ResolveStrategy::AcceptTheirs,
+        ResolveStrategy::Merge,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ResolveStrategy::Safe => "Safe resolve (auto-accept safe merges)",
+            ResolveStrategy::AcceptYours => "Accept yours (target/workspace)",
+            ResolveStrategy::AcceptTheirs => "Accept theirs (source revision)",
+            ResolveStrategy::Merge => "Merge (accept auto-merged result)",
+        }
+    }
+
+    fn short(self) -> &'static str {
+        match self {
+            ResolveStrategy::Safe => "safe",
+            ResolveStrategy::AcceptYours => "yours",
+            ResolveStrategy::AcceptTheirs => "theirs",
+            ResolveStrategy::Merge => "merge",
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            ResolveStrategy::Safe => "-as",
+            ResolveStrategy::AcceptYours => "-ay",
+            ResolveStrategy::AcceptTheirs => "-at",
+            ResolveStrategy::Merge => "-am",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        self.short()
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "safe" | "-as" => Some(ResolveStrategy::Safe),
+            "yours" | "target" | "-ay" => Some(ResolveStrategy::AcceptYours),
+            "theirs" | "source" | "-at" => Some(ResolveStrategy::AcceptTheirs),
+            "merge" | "merged" | "-am" => Some(ResolveStrategy::Merge),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResolveAccept {
+    Source,
+    Target,
+    Merged,
+}
+
+impl ResolveAccept {
+    fn label(self) -> &'static str {
+        match self {
+            ResolveAccept::Source => "Source",
+            ResolveAccept::Target => "Target",
+            ResolveAccept::Merged => "Merged",
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            // `yours` is the workspace/target, `theirs` is the source side.
+            ResolveAccept::Source => "-at",
+            ResolveAccept::Target => "-ay",
+            ResolveAccept::Merged => "-am",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ResolveRecord {
+    depot: String,
+    /// Resolve action or reason text reported by the preview.
+    action: String,
+    /// From-file reported by the preview, when the core provides one.
+    source: String,
+    reason: String,
+    /// True when the core returned no record and this row was inferred from
+    /// the pending changelist (a clearly labelled fallback).
+    synthetic: bool,
+    selected: bool,
+    resolved: bool,
+    resolved_by: String,
+    result: Option<String>,
+    local: String,
+
+    merged: String,
+    merged_dirty: bool,
+    merged_loaded: bool,
+    merged_binary: bool,
+    merged_note: Option<String>,
+
+    source_content: Option<String>,
+
+    diff_loading: bool,
+    diff_error: Option<String>,
+    diff_note: Option<String>,
+    diff_raw: Vec<DiffRow>,
+    diff_rows: Vec<DiffRow>,
+    diff_chunks: Vec<DiffChunk>,
+    diff_added: usize,
+    diff_removed: usize,
+    diff_binary: bool,
+    diff_truncated: bool,
+    diff_chunk: usize,
+    diff_scroll: Option<usize>,
+}
+
+#[derive(Clone)]
+enum ResolveConfirmAction {
+    Auto,
+    Accept { depot: String, side: ResolveAccept },
+    Close,
+}
+
+#[derive(Clone)]
+struct ResolveConfirm {
+    title: String,
+    message: String,
+    warning: Option<String>,
+    action: ResolveConfirmAction,
+}
+
+#[derive(Clone)]
+struct ResolveWindow {
+    open: bool,
+    page: ResolvePage,
+    strategy: ResolveStrategy,
+    save_default: bool,
+    records: Vec<ResolveRecord>,
+    /// Files resolved in this session. Used by Re-resolve… and the resolved
+    /// list; the current client core does not persist resolve records.
+    resolved: Vec<ResolveRecord>,
+    selected: Option<usize>,
+
+    previewing: bool,
+    preview_is_resolved: bool,
+    preview_note: Option<String>,
+    core_unsupported: bool,
+    error: Option<String>,
+
+    requested_paths: Vec<String>,
+    capture: String,
+    capture_truncated: bool,
+    diff_capture: String,
+    diff_capture_truncated: bool,
+    diff_target: Option<String>,
+    source_capture: String,
+    source_oversize: bool,
+    source_target: Option<String>,
+
+    applying: bool,
+    apply_paths: Vec<String>,
+    apply_strategy: Option<ResolveStrategy>,
+    apply_accept: Option<(String, ResolveAccept)>,
+    pending_accept: Option<(String, ResolveAccept)>,
+
+    confirm: Option<ResolveConfirm>,
+    split: f32,
+    diff_split: f32,
+    diff_combined: bool,
+    diff_whitespace: DiffWhitespace,
+    geometry: Option<Rect>,
+}
+
+impl Default for ResolveWindow {
+    fn default() -> Self {
+        Self {
+            open: false,
+            page: ResolvePage::Auto,
+            strategy: ResolveStrategy::Safe,
+            save_default: false,
+            records: Vec::new(),
+            resolved: Vec::new(),
+            selected: None,
+            previewing: false,
+            preview_is_resolved: false,
+            preview_note: None,
+            core_unsupported: false,
+            error: None,
+            requested_paths: Vec::new(),
+            capture: String::new(),
+            capture_truncated: false,
+            diff_capture: String::new(),
+            diff_capture_truncated: false,
+            diff_target: None,
+            source_capture: String::new(),
+            source_oversize: false,
+            source_target: None,
+            applying: false,
+            apply_paths: Vec::new(),
+            apply_strategy: None,
+            apply_accept: None,
+            pending_accept: None,
+            confirm: None,
+            split: 0.30,
+            diff_split: 0.5,
+            diff_combined: true,
+            diff_whitespace: DiffWhitespace::ShowAll,
+            geometry: None,
+        }
+    }
+}
+
+fn resolve_has_unsaved(window: &ResolveWindow) -> bool {
+    window.records.iter().any(|record| record.merged_dirty)
+}
+
+/// Parse one `resolve -n` / `resolved` record. The server implementations in
+/// this tree are stubs, but a compatible core prints lines beginning with the
+/// depot path, so this parser keeps the UI ready without fabricating records.
+fn resolve_candidate_action(action: &str) -> bool {
+    let action = action.to_ascii_lowercase();
+    action.contains("branch")
+        || action.contains("integrate")
+        || action.contains("merge")
+        || action.contains("resolve")
+        || action.contains("move/add")
+        || action.contains("move/delete")
+}
+
+fn parse_resolve_record_line(line: &str) -> Option<ResolveRecord> {
+    let raw = line.trim();
+    let lower = raw.to_ascii_lowercase();
+    if raw.is_empty()
+        || !raw.starts_with("//")
+        || lower.contains("no file(s) to resolve")
+        || lower.contains("no file(s) resolved")
+    {
+        return None;
+    }
+    let token = raw.split_whitespace().next()?;
+    let depot = token.split('#').next()?.to_string();
+    if depot.is_empty() {
+        return None;
+    }
+    let rest = raw[token.len()..].trim();
+    let source = rest
+        .split_whitespace()
+        .find(|part| part.starts_with("//"))
+        .unwrap_or("")
+        .to_string();
+    let rest_lower = rest.to_ascii_lowercase();
+    let action = if rest_lower.contains("merging") || rest_lower.contains("merge") {
+        "merge"
+    } else if rest_lower.contains("branch") {
+        "branch"
+    } else if rest_lower.contains("integrat") {
+        "integrate"
+    } else if rest_lower.contains("yours") {
+        "yours"
+    } else if rest_lower.contains("theirs") {
+        "theirs"
+    } else if rest_lower.contains("resolve") {
+        "resolve"
+    } else {
+        ""
+    };
+    Some(ResolveRecord {
+        depot,
+        action: action.to_string(),
+        source,
+        reason: rest.to_string(),
+        selected: true,
+        ..ResolveRecord::default()
+    })
+}
+
+fn parse_resolve_result_line(line: &str) -> Option<(String, String)> {
+    let raw = line.trim();
+    if !raw.starts_with("//") {
+        return None;
+    }
+    let depot = raw
+        .split_whitespace()
+        .next()?
+        .split('#')
+        .next()?
+        .to_string();
+    if depot.is_empty() {
+        return None;
+    }
+    Some((depot, raw.to_string()))
+}
+
 fn settings_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("FORCECRAFT_GUI_SETTINGS") {
         return std::path::PathBuf::from(path);
@@ -1067,6 +1418,14 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.shelve.x/y/w/h, ui.unshelve.x/y/w/h  shelve/unshelve window geometry
 //   ui.shelve.revert_after=1             revert files after a successful shelve
 //   ui.unshelve.delete_after=1           delete the shelf after unshelving
+//   ui.resolve.x/y/w/h                   resolve window geometry
+//   ui.resolve.split=0.300               record-list/detail splitter
+//   ui.resolve.diff_split=0.500          embedded diff splitter (side-by-side)
+//   ui.resolve.page=auto|interactive     active resolve page
+//   ui.resolve.combined=1                embedded diff combined mode
+//   ui.resolve.whitespace=show_all       embedded diff whitespace mode
+//   ui.resolve.pref=safe|yours|theirs|merge  saved auto-resolve default
+//   ui.resolve.save_default=1            remember the auto-resolve strategy
 //
 // Column entries are stored in display order, so the sequence supplies the
 // order and an explicit `:<order>` field is unnecessary. Names are the stable
@@ -1513,15 +1872,21 @@ fn parse_shelved_action_line(line: &str) -> Option<String> {
     Some(depot.to_string())
 }
 
-fn parse_have_entry(line: &str) -> Option<(String, u32)> {
+fn parse_have_entry_full(line: &str) -> Option<(String, u32, String)> {
     let raw = line.trim();
     if !raw.starts_with("//") {
         return None;
     }
     let (depot, rest) = raw.split_once('#')?;
-    let (rev, _) = rest.split_once(' ')?;
+    let (rev, local) = rest.split_once(' ')?;
     let rev = rev.parse::<u32>().ok()?;
-    Some((depot.to_string(), rev))
+    let local = local
+        .trim()
+        .strip_prefix("- ")
+        .unwrap_or(local.trim())
+        .trim()
+        .to_string();
+    Some((depot.to_string(), rev, local))
 }
 
 fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
@@ -2925,6 +3290,9 @@ struct App {
     pending: Vec<FileEntry>,
     pending_changes: Vec<ChangeEntry>,
     have: BTreeMap<String, u32>,
+    /// Depot -> workspace path from the `have` reply, used to write an accepted
+    /// resolve source back to the local file.
+    have_local: BTreeMap<String, String>,
     changes: Vec<ChangeEntry>,
     workspaces: Vec<WorkspaceEntry>,
     streams: Vec<StreamEntry>,
@@ -2969,6 +3337,7 @@ struct App {
 
     spec_text: String,
     diff: DiffWindow,
+    resolve: ResolveWindow,
 
     submit: Option<SubmitState>,
     submit_stage: SubmitStage,
@@ -2985,6 +3354,7 @@ struct App {
     unshelve: Option<UnshelveDialog>,
     delete_shelf_confirm: Option<DeleteShelfConfirm>,
     refresh_workspace_after_shelf: bool,
+    refresh_workspace_after_resolve: bool,
     shelve_geometry: Option<Rect>,
     unshelve_geometry: Option<Rect>,
     shelve_revert_after: bool,
@@ -3195,6 +3565,7 @@ impl App {
             pending: Vec::new(),
             pending_changes: Vec::new(),
             have: BTreeMap::new(),
+            have_local: BTreeMap::new(),
             changes: Vec::new(),
             workspaces: Vec::new(),
             streams: Vec::new(),
@@ -3247,6 +3618,7 @@ impl App {
             column_chooser: None,
             spec_text: String::new(),
             diff: DiffWindow::default(),
+            resolve: ResolveWindow::default(),
             submit: None,
             submit_stage: SubmitStage::Idle,
             submit_after_save: false,
@@ -3262,6 +3634,7 @@ impl App {
             unshelve: None,
             delete_shelf_confirm: None,
             refresh_workspace_after_shelf: false,
+            refresh_workspace_after_resolve: false,
             shelve_geometry: None,
             unshelve_geometry: None,
             shelve_revert_after: false,
@@ -3490,6 +3863,58 @@ impl App {
             self.diff.show_chunks = chunks;
         }
 
+        // Resolve window geometry, splitters, page and saved auto strategy.
+        // Each key is independent so a malformed value keeps the defaults.
+        let resolve_x = parse_setting_f32(settings, "ui.resolve.x", -10000.0, 10000.0)
+            .unwrap_or(RESOLVE_DEFAULT_POS.0);
+        let resolve_y = parse_setting_f32(settings, "ui.resolve.y", -10000.0, 10000.0)
+            .unwrap_or(RESOLVE_DEFAULT_POS.1);
+        let resolve_w = parse_setting_f32(settings, "ui.resolve.w", 760.0, 5000.0)
+            .unwrap_or(RESOLVE_DEFAULT_SIZE.0);
+        let resolve_h = parse_setting_f32(settings, "ui.resolve.h", 480.0, 4000.0)
+            .unwrap_or(RESOLVE_DEFAULT_SIZE.1);
+        self.resolve.geometry = Some(Rect::from_min_size(
+            Pos2::new(resolve_x, resolve_y),
+            Vec2::new(resolve_w, resolve_h),
+        ));
+        if let Some(split) = parse_setting_f32(settings, "ui.resolve.split", 0.18, 0.55) {
+            self.resolve.split = split;
+        }
+        if let Some(split) = parse_setting_f32(settings, "ui.resolve.diff_split", 0.2, 0.8) {
+            self.resolve.diff_split = split;
+        }
+        if let Some(page) = settings
+            .get("ui.resolve.page")
+            .and_then(|value| ResolvePage::from_key(value))
+        {
+            self.resolve.page = page;
+        }
+        if let Some(combined) = settings
+            .get("ui.resolve.combined")
+            .and_then(|value| parse_bool(value))
+        {
+            self.resolve.diff_combined = combined;
+        }
+        if let Some(mode) = settings
+            .get("ui.resolve.whitespace")
+            .and_then(|value| DiffWhitespace::from_key(value))
+        {
+            self.resolve.diff_whitespace = mode;
+        }
+        let save_default = settings
+            .get("ui.resolve.save_default")
+            .and_then(|value| parse_bool(value))
+            .unwrap_or(false);
+        self.resolve.save_default = save_default;
+        if save_default {
+            if let Some(strategy) = settings
+                .get("ui.resolve.pref")
+                .and_then(|value| ResolveStrategy::from_key(value))
+            {
+                self.resolve.strategy = strategy;
+            }
+        }
+
         let shelve_x = parse_setting_f32(settings, "ui.shelve.x", -10000.0, 10000.0)
             .unwrap_or(SHELVE_DEFAULT_POS.0);
         let shelve_y = parse_setting_f32(settings, "ui.shelve.y", -10000.0, 10000.0)
@@ -3666,6 +4091,54 @@ impl App {
             "ui.diff.chunks".to_string(),
             (self.diff.show_chunks as u8).to_string(),
         );
+        let resolve_rect = self.resolve.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(RESOLVE_DEFAULT_POS.0, RESOLVE_DEFAULT_POS.1),
+                Vec2::new(RESOLVE_DEFAULT_SIZE.0, RESOLVE_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.resolve.x".to_string(), format!("{:.1}", resolve_rect.min.x));
+        values.insert("ui.resolve.y".to_string(), format!("{:.1}", resolve_rect.min.y));
+        values.insert(
+            "ui.resolve.w".to_string(),
+            format!("{:.1}", resolve_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.resolve.h".to_string(),
+            format!("{:.1}", resolve_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.resolve.split".to_string(),
+            format!("{:.3}", self.resolve.split.clamp(0.18, 0.55)),
+        );
+        values.insert(
+            "ui.resolve.diff_split".to_string(),
+            format!("{:.3}", self.resolve.diff_split.clamp(0.2, 0.8)),
+        );
+        values.insert(
+            "ui.resolve.page".to_string(),
+            self.resolve.page.key().to_string(),
+        );
+        values.insert(
+            "ui.resolve.combined".to_string(),
+            (self.resolve.diff_combined as u8).to_string(),
+        );
+        values.insert(
+            "ui.resolve.whitespace".to_string(),
+            self.resolve.diff_whitespace.key().to_string(),
+        );
+        if self.resolve.save_default {
+            values.insert(
+                "ui.resolve.pref".to_string(),
+                self.resolve.strategy.key().to_string(),
+            );
+        } else {
+            values.remove("ui.resolve.pref");
+        }
+        values.insert(
+            "ui.resolve.save_default".to_string(),
+            (self.resolve.save_default as u8).to_string(),
+        );
         let shelve_rect = self.shelve_geometry.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(SHELVE_DEFAULT_POS.0, SHELVE_DEFAULT_POS.1),
@@ -3837,6 +4310,10 @@ impl App {
             Job::Shelve => "Shelving files…",
             Job::Unshelve => "Unshelving files…",
             Job::DeleteShelf => "Deleting shelved files…",
+            Job::ResolvePreview => "Listing unresolved files…",
+            Job::ResolveApply => "Resolving files…",
+            Job::ResolveDiff => "Loading resolve diff…",
+            Job::ResolvePrintSource => "Loading source revision…",
         }
         .to_string();
         match job {
@@ -3850,7 +4327,10 @@ impl App {
                 self.pending.clear();
                 self.selected_change = None;
             }
-            Job::Have => self.have.clear(),
+            Job::Have => {
+                self.have.clear();
+                self.have_local.clear();
+            }
             Job::Changes => {
                 self.changes.clear();
                 self.selected_change_row = None;
@@ -3983,6 +4463,15 @@ impl App {
                         self.shelf_errors.push(text.clone());
                     }
                     match self.busy {
+                        Some(Job::ResolvePreview) | Some(Job::ResolveApply) => {
+                            self.append_resolve_capture(&text);
+                        }
+                        Some(Job::ResolveDiff) => {
+                            self.append_resolve_diff_line(&text);
+                        }
+                        _ => {}
+                    }
+                    match self.busy {
                         Some(Job::Files) => {
                             if let Some(entry) = parse_file_entry(&text) {
                                 self.files.push(entry);
@@ -4000,7 +4489,10 @@ impl App {
                             }
                         }
                         Some(Job::Have) => {
-                            if let Some((depot, rev)) = parse_have_entry(&text) {
+                            if let Some((depot, rev, local)) = parse_have_entry_full(&text) {
+                                if !local.is_empty() {
+                                    self.have_local.insert(depot.clone(), local);
+                                }
                                 self.have.insert(depot, rev);
                             }
                         }
@@ -4136,6 +4628,37 @@ impl App {
                                 ),
                                 false,
                             );
+                        }
+                    } else if self.busy == Some(Job::ResolveDiff) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        self.append_resolve_diff_capture(&text);
+                        if text.len() <= 64 * 1024 {
+                            self.push(text, false);
+                        } else {
+                            self.push(
+                                format!(
+                                    "fcc: resolve diff output ({} lines) captured; see the Resolve window",
+                                    text.lines().count().max(1)
+                                ),
+                                false,
+                            );
+                        }
+                    } else if self.busy == Some(Job::ResolvePrintSource) {
+                        if !self.resolve.source_oversize {
+                            let text = String::from_utf8_lossy(&data).into_owned();
+                            let room = DIFF_MAX_BYTES
+                                .saturating_sub(self.resolve.source_capture.len());
+                            if text.len() > room {
+                                self.resolve.source_oversize = true;
+                                self.resolve.error = Some(format!(
+                                    "The source revision is larger than {} MiB; the in-app \
+                                     resolve view will not load it.",
+                                    DIFF_MAX_BYTES / (1024 * 1024)
+                                ));
+                                self.resolve.source_capture.clear();
+                            } else {
+                                self.resolve.source_capture.push_str(&text);
+                            }
                         }
                     } else {
                         self.push(String::from_utf8_lossy(&data).into_owned(), false);
@@ -4289,6 +4812,18 @@ impl App {
             if job == Job::Diff {
                 self.finish_diff(error);
             }
+            if job == Job::ResolvePreview {
+                self.finish_resolve_preview(error);
+            }
+            if job == Job::ResolveApply {
+                self.finish_resolve_apply(error);
+            }
+            if job == Job::ResolveDiff {
+                self.finish_resolve_diff(error);
+            }
+            if job == Job::ResolvePrintSource {
+                self.finish_resolve_print_source(error);
+            }
             if job == Job::SaveChange && !error && !submit_handled && !shelf_handled {
                 let created = self.created_change.take();
                 if let Some(editor) = self.pending_editor.as_mut() {
@@ -4346,6 +4881,17 @@ impl App {
                 if let Some(number) = self.deferred_editor_spec.take() {
                     self.start_describe_change(number);
                 }
+            }
+            // Resolve changes both the pending changelist and workspace bytes.
+            // Refresh Files after the pending/shelf chain has drained.
+            if self.refresh_workspace_after_resolve && self.busy.is_none() {
+                self.refresh_workspace_after_resolve = false;
+                let address = if self.address.trim().starts_with("//") {
+                    self.address.trim().to_string()
+                } else {
+                    self.depot_target()
+                };
+                self.start(Job::Files, "user-files", vec![address]);
             }
         }
     }
@@ -5099,7 +5645,8 @@ impl App {
             ));
         }
         validation.notes.push(
-            "Pending resolve: not checked — this client core has no resolve-state query."
+            "Pending resolve: not checked automatically — this client core has no resolve-state \
+             query; use Actions > Resolving > Resolve… before submitting."
                 .to_string(),
         );
         validation.notes.push(
@@ -6604,6 +7151,970 @@ impl App {
         self.diff.scroll_to = Some(self.diff.chunks[index].start);
     }
 
+    // -----------------------------------------------------------------------
+    // Resolve workflow (P0-6)
+    // -----------------------------------------------------------------------
+
+    fn resolve_reason(&self) -> Option<String> {
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        let selected = self.selection_paths(self.active_tab);
+        if !selected.is_empty() || !self.resolve_candidate_paths().is_empty() {
+            None
+        } else {
+            Some(
+                "No unresolved files are known. This client core has no resolve-state \
+                 query; merge or integrate a file first."
+                    .to_string(),
+            )
+        }
+    }
+
+    fn re_resolve_reason(&self) -> Option<String> {
+        if self.busy.is_some() {
+            Some("Another operation is running; wait for it to finish.".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn resolve_context_reason(&self, paths: &[String]) -> Option<String> {
+        if self.busy.is_some() {
+            Some("Another operation is running; wait for it to finish.".to_string())
+        } else if paths.is_empty() {
+            Some("Select a file or folder to resolve.".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Files whose pending action normally needs a resolve. The core does not
+    /// expose a resolve-state query, so this is the only local evidence.
+    fn resolve_candidate_paths(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        for file in &self.pending {
+            if resolve_candidate_action(&file.action) && !paths.contains(&file.depot) {
+                paths.push(file.depot.clone());
+            }
+        }
+        paths
+    }
+
+    fn resolve_local_for(&self, depot: &str) -> String {
+        if !depot.starts_with("//") {
+            return depot.to_string();
+        }
+        if let Some(local) = self.have_local.get(depot) {
+            return local.clone();
+        }
+        let name = basename(depot);
+        std::path::Path::new(&self.cwd)
+            .join(name)
+            .display()
+            .to_string()
+    }
+
+    fn resolve_candidate_records(&self) -> Vec<ResolveRecord> {
+        let mut paths = self.resolve.requested_paths.clone();
+        if paths.is_empty() {
+            paths = self.resolve_candidate_paths();
+        }
+        let mut records = Vec::new();
+        for path in paths {
+            let action = self
+                .pending
+                .iter()
+                .find(|file| file.depot == path)
+                .map(|file| file.action.clone())
+                .unwrap_or_default();
+            let reason = if action.is_empty() {
+                "Selected path; the client core returned no resolve record.".to_string()
+            } else {
+                format!(
+                    "Pending action '{action}'; the client core returned no resolve record."
+                )
+            };
+            records.push(ResolveRecord {
+                local: self.resolve_local_for(&path),
+                depot: path,
+                action,
+                reason,
+                synthetic: true,
+                selected: true,
+                ..ResolveRecord::default()
+            });
+        }
+        records
+    }
+
+    /// Single entry point for every Resolve / Re-resolve entry point.
+    fn open_resolve_dialog(&mut self, paths: Vec<String>, automatic: bool, re_resolve: bool) {
+        if let Some(reason) = self.re_resolve_reason() {
+            self.status = reason;
+            return;
+        }
+        let mut requested = Vec::new();
+        for path in paths {
+            let path = path.trim().to_string();
+            if !path.is_empty() && !requested.contains(&path) {
+                requested.push(path);
+            }
+        }
+        self.resolve.open = true;
+        self.resolve.page = if automatic {
+            ResolvePage::Auto
+        } else {
+            ResolvePage::Interactive
+        };
+        self.resolve.requested_paths = requested;
+        self.resolve.preview_note = None;
+        self.resolve.core_unsupported = false;
+        self.resolve.error = None;
+        self.resolve.confirm = None;
+        self.resolve.previewing = false;
+        self.resolve.applying = false;
+        self.resolve.diff_target = None;
+        self.resolve.source_target = None;
+        self.resolve.pending_accept = None;
+        self.resolve.apply_strategy = None;
+        self.resolve.apply_accept = None;
+        self.resolve.capture.clear();
+        self.resolve.capture_truncated = false;
+        self.resolve.diff_capture.clear();
+        self.resolve.diff_capture_truncated = false;
+        self.resolve.source_capture.clear();
+        self.resolve.source_oversize = false;
+        if re_resolve {
+            self.resolve.preview_is_resolved = true;
+            self.resolve.records = self
+                .resolve
+                .resolved
+                .iter()
+                .cloned()
+                .map(|mut record| {
+                    record.resolved = true;
+                    record.merged_loaded = false;
+                    record.merged_dirty = false;
+                    record.diff_rows.clear();
+                    record.diff_chunks.clear();
+                    record.diff_note = None;
+                    record.diff_error = None;
+                    record
+                })
+                .collect();
+            self.resolve.selected = if self.resolve.records.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            let known = self.resolve.records.len();
+            self.resolve.preview_note = Some(if known == 0 {
+                "No resolved files are tracked in this session; querying the client core…"
+                    .to_string()
+            } else {
+                format!(
+                    "Showing {known} resolved file(s) from this session; querying the client core…"
+                )
+            });
+        } else {
+            self.resolve.preview_is_resolved = false;
+            self.resolve.records.clear();
+            self.resolve.selected = None;
+        }
+        self.mark_ui_dirty();
+        self.start_resolve_preview(re_resolve);
+    }
+
+    fn start_resolve_preview(&mut self, resolved: bool) {
+        if self.busy.is_some() {
+            self.resolve.previewing = false;
+            self.resolve.error =
+                Some("Another operation is running; try again when it finishes.".to_string());
+            return;
+        }
+        let mut args = Vec::new();
+        if !resolved {
+            args.push("-n".to_string());
+        }
+        args.extend(self.resolve.requested_paths.iter().cloned());
+        self.resolve.previewing = true;
+        self.resolve.preview_is_resolved = resolved;
+        self.resolve.capture.clear();
+        self.resolve.capture_truncated = false;
+        self.resolve.error = None;
+        let func = if resolved {
+            "user-resolved"
+        } else {
+            "user-resolve"
+        };
+        self.push(format!("fcc: {func} {}", args.join(" ")), false);
+        self.start(Job::ResolvePreview, func, args);
+        if self.busy != Some(Job::ResolvePreview) {
+            self.resolve.previewing = false;
+            self.resolve.error = Some(
+                "Could not start the resolve preview; see the Log pane.".to_string(),
+            );
+        }
+    }
+
+    fn finish_resolve_preview(&mut self, error: bool) {
+        self.resolve.previewing = false;
+        let mut parsed: Vec<ResolveRecord> = Vec::new();
+        for line in self.resolve.capture.lines() {
+            let Some(mut record) = parse_resolve_record_line(line) else {
+                continue;
+            };
+            record.local = self.resolve_local_for(&record.depot);
+            if let Some(existing) = parsed
+                .iter_mut()
+                .find(|existing| existing.depot == record.depot)
+            {
+                if existing.action.is_empty() {
+                    existing.action = record.action;
+                }
+                if existing.source.is_empty() {
+                    existing.source = record.source;
+                }
+                if existing.reason.is_empty() {
+                    existing.reason = record.reason;
+                }
+            } else {
+                parsed.push(record);
+            }
+        }
+        if self.resolve.preview_is_resolved {
+            if !parsed.is_empty() {
+                for record in &mut parsed {
+                    record.resolved = true;
+                    record.resolved_by = "reported".to_string();
+                }
+                self.resolve.preview_note = Some(format!(
+                    "{} resolved file(s) reported by the client core.",
+                    parsed.len()
+                ));
+                self.resolve.resolved = parsed.clone();
+                self.resolve.records = parsed;
+                self.resolve.core_unsupported = false;
+            } else if !self.resolve.resolved.is_empty() {
+                let count = self.resolve.resolved.len();
+                self.resolve.records = self
+                    .resolve
+                    .resolved
+                    .iter()
+                    .cloned()
+                    .map(|mut record| {
+                        record.resolved = true;
+                        record.merged_loaded = false;
+                        record.merged_dirty = false;
+                        record.diff_rows.clear();
+                        record.diff_chunks.clear();
+                        record.diff_note = None;
+                        record.diff_error = None;
+                        record
+                    })
+                    .collect();
+                self.resolve.preview_note = Some(format!(
+                    "The client core returned no resolve records; showing {count} resolved file(s) tracked in this session."
+                ));
+                self.resolve.core_unsupported = true;
+            } else {
+                self.resolve.records.clear();
+                self.resolve.preview_note = Some(
+                    "No resolved files were returned. This client core does not expose a \
+                     resolve-record query (user-resolved is a stub), so the resolved list is \
+                     limited to this session."
+                        .to_string(),
+                );
+                self.resolve.core_unsupported = true;
+            }
+        } else if !parsed.is_empty() {
+            self.resolve.preview_note = Some(format!(
+                "{} unresolved file(s) reported by the client core.",
+                parsed.len()
+            ));
+            self.resolve.records = parsed;
+            self.resolve.core_unsupported = false;
+        } else {
+            let mut candidates = self.resolve.requested_paths.clone();
+            if candidates.is_empty() {
+                candidates = self.resolve_candidate_paths();
+            }
+            if !candidates.is_empty() {
+                self.resolve.requested_paths = candidates;
+                self.resolve.records = self.resolve_candidate_records();
+                let count = self.resolve.records.len();
+                self.resolve.preview_note = Some(format!(
+                    "The client core returned no resolve records; listing {count} candidate file(s) \
+                     from the pending changelist. user-resolve is a stub in this server, so \
+                     per-file resolve state cannot be read back."
+                ));
+                self.resolve.core_unsupported = true;
+            } else {
+                self.resolve.records.clear();
+                self.resolve.preview_note = Some(
+                    "No unresolved files were reported. This client core does not expose a \
+                     resolve-state query, so it cannot distinguish 'no conflicts' from \
+                     'not implemented'."
+                        .to_string(),
+                );
+                self.resolve.core_unsupported = true;
+            }
+        }
+        self.resolve.selected = if self.resolve.records.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        if error && self.resolve.error.is_none() {
+            self.resolve.error = Some(
+                "The resolve preview command reported an error; see the Log pane.".to_string(),
+            );
+        }
+        if self.resolve.page == ResolvePage::Interactive {
+            if let Some(depot) = self
+                .resolve
+                .selected
+                .and_then(|index| self.resolve.records.get(index))
+                .map(|record| record.depot.clone())
+            {
+                self.start_resolve_diff(&depot);
+            }
+        }
+    }
+
+    fn start_resolve_diff(&mut self, depot: &str) {
+        let Some(index) = self
+            .resolve
+            .records
+            .iter()
+            .position(|record| record.depot == depot)
+        else {
+            return;
+        };
+        if self.busy.is_some() {
+            if let Some(record) = self.resolve.records.get_mut(index) {
+                record.diff_loading = false;
+                record.diff_error = Some(
+                    "Another operation is running; reload this record when it finishes."
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        self.resolve.diff_target = Some(depot.to_string());
+        self.resolve.diff_capture.clear();
+        self.resolve.diff_capture_truncated = false;
+        if let Some(record) = self.resolve.records.get_mut(index) {
+            record.diff_loading = true;
+            record.diff_error = None;
+            record.diff_note = None;
+            record.diff_raw.clear();
+            record.diff_rows.clear();
+            record.diff_chunks.clear();
+            record.diff_added = 0;
+            record.diff_removed = 0;
+            record.diff_binary = false;
+            record.diff_truncated = false;
+            record.diff_chunk = 0;
+            record.diff_scroll = Some(0);
+        }
+        let args = vec!["-du".to_string(), depot.to_string()];
+        self.push(format!("fcc: user-diff {}", args.join(" ")), false);
+        self.start(Job::ResolveDiff, "user-diff", args);
+        if self.busy != Some(Job::ResolveDiff) {
+            if let Some(record) = self.resolve.records.get_mut(index) {
+                record.diff_loading = false;
+                record.diff_error =
+                    Some("Could not start the resolve diff; see the Log pane.".to_string());
+            }
+        }
+    }
+
+    fn append_resolve_capture(&mut self, text: &str) {
+        if self.resolve.capture_truncated {
+            return;
+        }
+        let room = DIFF_MAX_BYTES.saturating_sub(self.resolve.capture.len());
+        if room == 0 {
+            self.resolve.capture_truncated = true;
+            return;
+        }
+        let mut line = String::with_capacity(text.len() + 1);
+        line.push_str(text);
+        line.push('\n');
+        if line.len() > room {
+            let cut = floor_char_boundary(&line, room);
+            self.resolve.capture.push_str(&line[..cut]);
+            self.resolve.capture_truncated = true;
+        } else {
+            self.resolve.capture.push_str(&line);
+        }
+    }
+
+    fn append_resolve_diff_capture(&mut self, text: &str) {
+        if self.resolve.diff_capture_truncated {
+            return;
+        }
+        let room = DIFF_MAX_BYTES.saturating_sub(self.resolve.diff_capture.len());
+        if room == 0 {
+            self.resolve.diff_capture_truncated = true;
+            return;
+        }
+        if text.len() > room {
+            let cut = floor_char_boundary(text, room);
+            self.resolve.diff_capture.push_str(&text[..cut]);
+            self.resolve.diff_capture_truncated = true;
+        } else {
+            self.resolve.diff_capture.push_str(text);
+        }
+    }
+
+    fn append_resolve_diff_line(&mut self, text: &str) {
+        let mut line = String::with_capacity(text.len() + 1);
+        line.push_str(text);
+        line.push('\n');
+        self.append_resolve_diff_capture(&line);
+    }
+
+    fn finish_resolve_diff(&mut self, error: bool) {
+        let Some(depot) = self.resolve.diff_target.take() else {
+            return;
+        };
+        let Some(index) = self
+            .resolve
+            .records
+            .iter()
+            .position(|record| record.depot == depot)
+        else {
+            return;
+        };
+        let parsed = parse_diff_text(&self.resolve.diff_capture);
+        let whitespace = self.resolve.diff_whitespace;
+        let (rows, chunks, added, removed) = build_diff_view(&parsed.rows, whitespace);
+        let truncated = parsed.truncated || self.resolve.diff_capture_truncated;
+        if let Some(record) = self.resolve.records.get_mut(index) {
+            record.diff_loading = false;
+            record.diff_raw = parsed.rows;
+            record.diff_rows = rows;
+            record.diff_chunks = chunks;
+            record.diff_added = added;
+            record.diff_removed = removed;
+            record.diff_binary = parsed.binary;
+            record.diff_truncated = truncated;
+            record.diff_note = parsed.note;
+            record.diff_error = if error {
+                Some("The diff command reported an error; see the Log pane.".to_string())
+            } else {
+                None
+            };
+            if record.diff_rows.is_empty()
+                && !record.diff_binary
+                && record.diff_error.is_none()
+                && record.diff_note.is_none()
+            {
+                record.diff_note = Some("No differences.".to_string());
+            }
+            if record.diff_chunks.is_empty() {
+                record.diff_chunk = 0;
+                record.diff_scroll = Some(0);
+            } else {
+                record.diff_chunk = 0;
+                record.diff_scroll = Some(record.diff_chunks[0].start);
+            }
+        }
+    }
+
+    fn ensure_resolve_local(&self, window: &mut ResolveWindow) {
+        let Some(index) = window.selected else {
+            return;
+        };
+        let Some(record) = window.records.get_mut(index) else {
+            return;
+        };
+        if record.merged_loaded || record.merged_dirty {
+            return;
+        }
+        record.merged_loaded = true;
+        let local = if record.local.is_empty() {
+            self.resolve_local_for(&record.depot)
+        } else {
+            record.local.clone()
+        };
+        record.local = local.clone();
+        let path = std::path::Path::new(&local);
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                record.merged_note = Some(format!(
+                    "Workspace file not read ({error}); target/merged actions use the current \
+                     local content if it exists."
+                ));
+                return;
+            }
+        };
+        if !metadata.is_file() {
+            record.merged_note =
+                Some("The workspace path is not a regular file; merged editing is disabled."
+                    .to_string());
+            return;
+        }
+        if metadata.len() > RESOLVE_MAX_EDIT_BYTES {
+            record.merged_binary = true;
+            record.merged_note = Some(format!(
+                "Workspace file is {} bytes; the in-app merged editor is limited to {} bytes.",
+                metadata.len(),
+                RESOLVE_MAX_EDIT_BYTES
+            ));
+            return;
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    record.merged = text;
+                    record.merged_note = None;
+                }
+                Err(_) => {
+                    record.merged_binary = true;
+                    record.merged_note =
+                        Some("Workspace file is not valid UTF-8; merged editing is disabled."
+                            .to_string());
+                }
+            },
+            Err(error) => {
+                record.merged_note = Some(format!("Read workspace file: {error}"));
+            }
+        }
+    }
+
+    fn write_resolve_source(&mut self, depot: &str, content: &str) -> Result<(), String> {
+        let local = self
+            .resolve
+            .records
+            .iter()
+            .find(|record| record.depot == depot)
+            .map(|record| {
+                if record.local.is_empty() {
+                    self.resolve_local_for(&record.depot)
+                } else {
+                    record.local.clone()
+                }
+            })
+            .unwrap_or_else(|| self.resolve_local_for(depot));
+        if local.is_empty() {
+            return Err("No workspace path is known for this file.".to_string());
+        }
+        std::fs::write(&local, content)
+            .map_err(|error| format!("Write {local}: {error}"))?;
+        if let Some(record) = self
+            .resolve
+            .records
+            .iter_mut()
+            .find(|record| record.depot == depot)
+        {
+            record.merged = content.to_string();
+            record.merged_dirty = false;
+            record.merged_loaded = true;
+            record.merged_binary = false;
+            record.merged_note = None;
+        }
+        Ok(())
+    }
+
+    fn start_resolve_print_source(&mut self, depot: &str) {
+        if self.busy.is_some() {
+            self.resolve.applying = false;
+            self.resolve.error =
+                Some("Another operation is running; try again when it finishes.".to_string());
+            return;
+        }
+        let target = self
+            .resolve
+            .records
+            .iter()
+            .find(|record| record.depot == depot)
+            .map(|record| {
+                if record.source.starts_with("//") {
+                    record.source.clone()
+                } else {
+                    record.depot.clone()
+                }
+            })
+            .unwrap_or_else(|| depot.to_string());
+        self.resolve.source_target = Some(depot.to_string());
+        self.resolve.source_capture.clear();
+        self.resolve.source_oversize = false;
+        self.resolve.error = None;
+        let args = vec!["-q".to_string(), target.clone()];
+        self.push(format!("fcc: user-print {}", args.join(" ")), false);
+        self.start(Job::ResolvePrintSource, "user-print", args);
+        if self.busy != Some(Job::ResolvePrintSource) {
+            self.resolve.applying = false;
+            self.resolve.pending_accept = None;
+            self.resolve.error =
+                Some("Could not start the source revision fetch; see the Log pane.".to_string());
+        }
+    }
+
+    fn finish_resolve_print_source(&mut self, error: bool) {
+        let Some(depot) = self.resolve.source_target.take() else {
+            return;
+        };
+        let text = std::mem::take(&mut self.resolve.source_capture);
+        let oversize = self.resolve.source_oversize;
+        self.resolve.source_oversize = false;
+        if error || oversize {
+            self.resolve.error = Some(if oversize {
+                format!(
+                    "The source revision is larger than {} MiB; the in-app resolve view will \
+                     not load it.",
+                    DIFF_MAX_BYTES / (1024 * 1024)
+                )
+            } else {
+                "The source revision content was not returned; see the Log pane for the server \
+                 error."
+                    .to_string()
+            });
+            self.resolve.pending_accept = None;
+            self.resolve.applying = false;
+            if let Some(record) = self
+                .resolve
+                .records
+                .iter_mut()
+                .find(|record| record.depot == depot)
+            {
+                record.result = Some(if oversize {
+                    "Source revision is too large for the in-app resolve view.".to_string()
+                } else {
+                    "Source revision fetch failed.".to_string()
+                });
+            }
+            return;
+        }
+        if text.contains('\0') {
+            self.resolve.error = Some(
+                "The source revision is binary; the text resolve view will not write it."
+                    .to_string(),
+            );
+            self.resolve.pending_accept = None;
+            self.resolve.applying = false;
+            if let Some(record) = self
+                .resolve
+                .records
+                .iter_mut()
+                .find(|record| record.depot == depot)
+            {
+                record.diff_binary = true;
+                record.result = Some("Source revision is binary.".to_string());
+            }
+            return;
+        }
+        if let Some(record) = self
+            .resolve
+            .records
+            .iter_mut()
+            .find(|record| record.depot == depot)
+        {
+            record.source_content = Some(text.clone());
+        }
+        let pending = self.resolve.pending_accept.take();
+        if let Some((path, ResolveAccept::Source)) = pending {
+            if path.as_str() == depot {
+                match self.write_resolve_source(&path, &text) {
+                    Ok(()) => self.start_resolve_accept_command(&path, ResolveAccept::Source),
+                    Err(error) => {
+                        self.resolve.applying = false;
+                        self.resolve.error = Some(error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_resolve_auto(&mut self) {
+        if self.busy.is_some() {
+            self.resolve.error =
+                Some("Another operation is running; try again when it finishes.".to_string());
+            return;
+        }
+        if self.resolve.save_default {
+            self.mark_ui_dirty();
+        }
+        let strategy = self.resolve.strategy;
+        let paths: Vec<String> = self
+            .resolve
+            .records
+            .iter()
+            .filter(|record| record.selected && !record.resolved)
+            .map(|record| record.depot.clone())
+            .collect();
+        if paths.is_empty() {
+            self.resolve.error = Some("Select at least one unresolved file.".to_string());
+            return;
+        }
+        if paths.len() > RESOLVE_AUTO_LIMIT {
+            self.resolve.error = Some(format!(
+                "{} files exceed the auto-resolve limit of {}; use the Interactive page.",
+                paths.len(),
+                RESOLVE_AUTO_LIMIT
+            ));
+            return;
+        }
+        // Write merged buffers for the strategies that consume them. Accept
+        // yours/theirs deliberately leave the workspace target as it is.
+        if matches!(strategy, ResolveStrategy::Safe | ResolveStrategy::Merge) {
+            for path in &paths {
+                let pending_write = self
+                    .resolve
+                    .records
+                    .iter()
+                    .find(|record| record.depot == *path && record.merged_dirty)
+                    .map(|record| (record.merged.clone(), record.merged_binary));
+                if let Some((merged, binary)) = pending_write {
+                    if binary {
+                        self.resolve.error = Some(format!(
+                            "{path} is binary or too large for the in-app merged editor."
+                        ));
+                        return;
+                    }
+                    if let Err(error) = self.write_resolve_source(path, &merged) {
+                        self.resolve.error = Some(error);
+                        return;
+                    }
+                }
+            }
+        }
+        self.resolve.apply_strategy = Some(strategy);
+        self.resolve.apply_accept = None;
+        self.resolve.apply_paths = paths.clone();
+        self.resolve.applying = true;
+        self.resolve.capture.clear();
+        self.resolve.capture_truncated = false;
+        self.resolve.error = None;
+        let mut args = vec![strategy.flag().to_string()];
+        args.extend(paths);
+        self.push(format!("fcc: user-resolve {}", args.join(" ")), false);
+        self.start(Job::ResolveApply, "user-resolve", args);
+        if self.busy != Some(Job::ResolveApply) {
+            self.resolve.applying = false;
+            self.resolve.error =
+                Some("Could not start the resolve command; see the Log pane.".to_string());
+        }
+    }
+
+    fn start_resolve_accept_command(&mut self, depot: &str, side: ResolveAccept) {
+        if self.busy.is_some() {
+            self.resolve.applying = false;
+            self.resolve.error =
+                Some("Another operation is running; try again when it finishes.".to_string());
+            return;
+        }
+        self.resolve.apply_accept = Some((depot.to_string(), side));
+        self.resolve.apply_strategy = None;
+        self.resolve.apply_paths = vec![depot.to_string()];
+        self.resolve.applying = true;
+        self.resolve.capture.clear();
+        self.resolve.capture_truncated = false;
+        self.resolve.error = None;
+        let args = vec![side.flag().to_string(), depot.to_string()];
+        self.push(format!("fcc: user-resolve {}", args.join(" ")), false);
+        self.start(Job::ResolveApply, "user-resolve", args);
+        if self.busy != Some(Job::ResolveApply) {
+            self.resolve.applying = false;
+            self.resolve.error =
+                Some("Could not start the resolve command; see the Log pane.".to_string());
+        }
+    }
+
+    fn apply_resolve_accept(&mut self, depot: &str, side: ResolveAccept) {
+        if self.busy.is_some() {
+            self.resolve.error =
+                Some("Another operation is running; try again when it finishes.".to_string());
+            return;
+        }
+        let Some(record) = self
+            .resolve
+            .records
+            .iter()
+            .find(|record| record.depot == depot)
+            .cloned()
+        else {
+            self.resolve.error = Some("The selected resolve record is no longer present.".to_string());
+            return;
+        };
+        match side {
+            ResolveAccept::Source => {
+                if record.merged_binary || record.diff_binary {
+                    self.resolve.error = Some(
+                        "Binary content cannot be written by the text resolve view.".to_string(),
+                    );
+                    return;
+                }
+                let content = record.source_content.clone();
+                match content {
+                    Some(text) => match self.write_resolve_source(depot, &text) {
+                        Ok(()) => self.start_resolve_accept_command(depot, side),
+                        Err(error) => {
+                            self.resolve.applying = false;
+                            self.resolve.error = Some(error);
+                        }
+                    },
+                    None => {
+                        self.resolve.pending_accept = Some((depot.to_string(), side));
+                        self.start_resolve_print_source(depot);
+                    }
+                }
+            }
+            ResolveAccept::Merged => {
+                if record.merged_binary {
+                    self.resolve.applying = false;
+                    self.resolve.error = Some(
+                        "The workspace file is binary or too large for the in-app merged editor."
+                            .to_string(),
+                    );
+                    return;
+                }
+                if record.merged_dirty {
+                    if let Err(error) = self.write_resolve_source(depot, &record.merged) {
+                        self.resolve.applying = false;
+                        self.resolve.error = Some(error);
+                        return;
+                    }
+                    if let Some(record) = self
+                        .resolve
+                        .records
+                        .iter_mut()
+                        .find(|record| record.depot == depot)
+                    {
+                        record.merged_dirty = false;
+                    }
+                }
+                self.start_resolve_accept_command(depot, side);
+            }
+            ResolveAccept::Target => self.start_resolve_accept_command(depot, side),
+        }
+    }
+
+    fn finish_resolve_apply(&mut self, error: bool) {
+        self.resolve.applying = false;
+        let targets = std::mem::take(&mut self.resolve.apply_paths);
+        let strategy = self.resolve.apply_strategy.take();
+        let accept = self.resolve.apply_accept.take();
+        let mut results = Vec::new();
+        for line in self.resolve.capture.lines() {
+            if let Some(pair) = parse_resolve_result_line(line) {
+                results.push(pair);
+            }
+        }
+        if error {
+            self.resolve.error = Some(
+                "The resolve command reported an error; see the Log pane for the server output."
+                    .to_string(),
+            );
+            for path in &targets {
+                if let Some(record) = self
+                    .resolve
+                    .records
+                    .iter_mut()
+                    .find(|record| record.depot == *path)
+                {
+                    record.result = Some("Resolve command failed.".to_string());
+                }
+            }
+            self.status = "Resolve failed".to_string();
+            return;
+        }
+        let label = accept
+            .as_ref()
+            .map(|(_, side)| side.label().to_string())
+            .or_else(|| strategy.map(|strategy| strategy.short().to_string()))
+            .unwrap_or_else(|| "resolve".to_string());
+        let fallback = if self.resolve.core_unsupported {
+            "Resolve command sent; the client core does not report per-file resolve state."
+                .to_string()
+        } else {
+            "Resolve command completed.".to_string()
+        };
+        let mut resolved_count = 0;
+        for path in &targets {
+            let matched = results
+                .iter()
+                .find(|(depot, _)| {
+                    depot.as_str() == path.as_str()
+                        || path.starts_with(&format!("{depot}#"))
+                        || depot.as_str() == path.split('#').next().unwrap_or(path.as_str())
+                })
+                .map(|(_, text)| text.clone())
+                .unwrap_or_else(|| fallback.clone());
+            if let Some(record) = self
+                .resolve
+                .records
+                .iter_mut()
+                .find(|record| record.depot == *path)
+            {
+                record.resolved = true;
+                record.selected = false;
+                record.resolved_by = label.clone();
+                record.result = Some(matched);
+                resolved_count += 1;
+            }
+        }
+        for path in &targets {
+            let found = self
+                .resolve
+                .records
+                .iter()
+                .find(|record| record.depot == *path)
+                .cloned();
+            if let Some(record) = found {
+                self.resolve.resolved.retain(|done| done.depot != record.depot);
+                self.resolve.resolved.push(record);
+            }
+        }
+        if resolved_count == 0 {
+            self.resolve.error = Some(
+                "The resolve command completed but no requested file matched the current list."
+                    .to_string(),
+            );
+        } else {
+            self.status = format!("Resolved {resolved_count} file(s)");
+        }
+        self.refresh_pending(None);
+        self.refresh_workspace_after_resolve = true;
+        if self.resolve.page == ResolvePage::Interactive {
+            if let Some(index) = self
+                .resolve
+                .records
+                .iter()
+                .position(|record| !record.resolved)
+            {
+                self.resolve.selected = Some(index);
+            }
+        }
+    }
+
+    fn resolve_re_add_risk(&self, window: &ResolveWindow, paths: &[String]) -> bool {
+        paths.iter().any(|path| {
+            let pending_action = self
+                .pending
+                .iter()
+                .find(|file| file.depot == *path)
+                .map(|file| file.action.as_str())
+                .unwrap_or("");
+            let record_action = window
+                .records
+                .iter()
+                .find(|record| record.depot == *path)
+                .map(|record| record.action.as_str())
+                .unwrap_or("");
+            let action = format!("{pending_action} {record_action}").to_ascii_lowercase();
+            action.contains("add")
+                || action.contains("branch")
+                || action.contains("move/add")
+                || action.contains("import")
+        })
+    }
+
     fn open_table_row(&mut self, index: usize, rows: &[TableRow]) {
         let Some(row) = rows.get(index) else {
             return;
@@ -6739,6 +8250,8 @@ impl App {
             || self.shelve.is_some()
             || self.unshelve.is_some()
             || self.delete_shelf_confirm.is_some()
+            || self.resolve.open
+            || self.resolve.confirm.is_some()
             || self.confirm_delete_change.is_some()
             || self.confirm_delete.is_some()
             || self.add_open
@@ -6873,6 +8386,13 @@ impl App {
                 self.status =
                     "Global shelf promotion is not supported by the client core".to_string();
             }
+            Action::ResolveDialog => {
+                let paths = self.selection_paths(self.active_tab);
+                self.open_resolve_dialog(paths, true, false);
+            }
+            Action::ReResolveDialog => {
+                self.open_resolve_dialog(Vec::new(), false, true);
+            }
             Action::NewChange => self.open_pending_editor(None),
             Action::CtxOpen
             | Action::CtxMarkAdd
@@ -6991,6 +8511,8 @@ impl App {
         let shelve_reason = self.shelve_reason();
         let unshelve_reason = self.unshelve_reason();
         let delete_shelved_reason = self.delete_shelved_reason();
+        let resolve_reason = self.resolve_reason();
+        let re_resolve_reason = self.re_resolve_reason();
 
         let file = vec![
             submenu_w(
@@ -7309,10 +8831,20 @@ impl App {
             item_disabled("Move to Another Changelist...", ""),
             submenu_w(
                 "Resolving",
-                290.0,
+                310.0,
                 vec![
-                    item("Resolve...", Action::Noop),
-                    item_disabled("Re-resolve Previously Resolved Files...", ""),
+                    item_sc_reason(
+                        "Resolve…",
+                        "",
+                        Action::ResolveDialog,
+                        resolve_reason,
+                    ),
+                    item_sc_reason(
+                        "Re-resolve Previously Resolved Files…",
+                        "",
+                        Action::ReResolveDialog,
+                        re_resolve_reason,
+                    ),
                 ],
             ),
             item("Reconcile Offline Work...", Action::ReconcileDialog),
@@ -11957,7 +13489,7 @@ impl App {
                 Layout::top_down(Align::Min),
                 |ui| {
                     split_changed =
-                        draw_diff_rows(ui, rows, combined, split, target_row);
+                        draw_diff_rows(ui, rows, combined, split, target_row, "diff");
                 },
             );
         });
@@ -12024,6 +13556,989 @@ impl App {
                 TEXT_SOFT
             },
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Resolve workflow window (P0-6)
+    // -----------------------------------------------------------------------
+
+    fn draw_resolve_window(&mut self, ctx: &egui::Context) {
+        if !self.resolve.open {
+            return;
+        }
+        let mut window = std::mem::take(&mut self.resolve);
+        self.ensure_resolve_local(&mut window);
+
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut request_preview = false;
+        let mut request_resolved_preview = false;
+        let mut request_auto = false;
+        let mut request_accept: Option<(String, ResolveAccept)> = None;
+        let mut request_diff: Option<String> = None;
+        let mut next_selection: Option<usize> = None;
+        let mut mode_changed = false;
+        let mut split_changed = false;
+
+        let geometry = window.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(RESOLVE_DEFAULT_POS.0, RESOLVE_DEFAULT_POS.1),
+                Vec2::new(RESOLVE_DEFAULT_SIZE.0, RESOLVE_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new("Resolve")
+            .id(Id::new("resolve-window"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([760.0, 480.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_min_width(720.0);
+                ui.horizontal(|ui| {
+                    for page in [ResolvePage::Auto, ResolvePage::Interactive] {
+                        if ui
+                            .selectable_label(window.page == page, page.label())
+                            .clicked()
+                            && window.page != page
+                        {
+                            window.page = page;
+                            mode_changed = true;
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            !window.previewing && self.busy.is_none(),
+                            egui::Button::new("Preview"),
+                        )
+                        .on_disabled_hover_text(if window.previewing {
+                            "The resolve preview is already loading."
+                        } else {
+                            "Wait for the current operation to finish."
+                        })
+                        .clicked()
+                    {
+                        request_preview = true;
+                    }
+                    if window.previewing {
+                        ui.spinner();
+                        ui.label(RichText::new("Listing unresolved files…").color(TEXT_DIM));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !window.previewing
+                                    && !window.applying
+                                    && self.busy.is_none(),
+                                egui::Button::new("Re-resolve…"),
+                            )
+                            .on_disabled_hover_text("Wait for the current operation to finish.")
+                            .clicked()
+                        {
+                            request_resolved_preview = true;
+                        }
+                    });
+                });
+                ui.separator();
+
+                if let Some(error) = &window.error {
+                    ui.label(RichText::new(error).color(DIFF_REMOVE));
+                }
+                if let Some(note) = &window.preview_note {
+                    let color = if window.core_unsupported {
+                        Color32::from_rgb(0xE0, 0xB0, 0x40)
+                    } else {
+                        TEXT_DIM
+                    };
+                    ui.label(RichText::new(note).color(color));
+                }
+
+                if window.page == ResolvePage::Auto {
+                    let unresolved = window
+                        .records
+                        .iter()
+                        .filter(|record| !record.resolved)
+                        .count();
+                    let selected = window
+                        .records
+                        .iter()
+                        .filter(|record| record.selected && !record.resolved)
+                        .count();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Files").strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "{unresolved} unresolved; {selected} selected for auto resolve"
+                            ))
+                            .color(TEXT_DIM),
+                        );
+                    });
+                    if window.records.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No unresolved files are listed. Preview with a compatible core, \
+                                 or open the Interactive page after selecting a file.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    } else {
+                        let list_height = (ui.available_height() * 0.36).clamp(120.0, 280.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("resolve-auto-list")
+                            .max_height(list_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for record in &mut window.records {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut record.selected, "");
+                                        let status = if record.resolved {
+                                            format!("resolved ({})", record.resolved_by)
+                                        } else if record.synthetic {
+                                            "candidate".to_string()
+                                        } else if record.action.is_empty() {
+                                            "unresolved".to_string()
+                                        } else {
+                                            record.action.clone()
+                                        };
+                                        ui.label(
+                                            RichText::new(&record.depot)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(if record.resolved {
+                                                    DIFF_ADD
+                                                } else {
+                                                    TEXT_SOFT
+                                                }),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("[{status}]")).size(11.0).color(
+                                                if record.resolved {
+                                                    DIFF_ADD
+                                                } else if record.synthetic {
+                                                    ACCENT
+                                                } else {
+                                                    TEXT_DIM
+                                                },
+                                            ),
+                                        );
+                                        if !record.source.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("from {}", record.source))
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                    });
+                                    if let Some(result) = &record.result {
+                                        ui.label(
+                                            RichText::new(format!("    {result}"))
+                                                .size(10.0)
+                                                .color(if record.resolved {
+                                                    DIFF_ADD
+                                                } else {
+                                                    TEXT_DIM
+                                                }),
+                                        );
+                                    } else if !record.reason.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!("    {}", record.reason))
+                                                .size(10.0)
+                                                .color(TEXT_DIM),
+                                        );
+                                    }
+                                }
+                            });
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Strategy").strong());
+                    let strategy_before = window.strategy;
+                    let save_default_before = window.save_default;
+                    for strategy in ResolveStrategy::ALL {
+                        ui.radio_value(&mut window.strategy, strategy, strategy.label());
+                    }
+                    ui.checkbox(
+                        &mut window.save_default,
+                        "Save this strategy as the default auto-resolve option",
+                    );
+                    if window.strategy != strategy_before
+                        || window.save_default != save_default_before
+                    {
+                        mode_changed = true;
+                    }
+                    let over_limit = selected > RESOLVE_AUTO_LIMIT;
+                    if over_limit {
+                        ui.label(
+                            RichText::new(format!(
+                                "{selected} files exceed the auto-resolve limit of {}; use \
+                                 the Interactive page.",
+                                RESOLVE_AUTO_LIMIT
+                            ))
+                            .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                        );
+                    }
+                    let idle = self.busy.is_none() && !window.previewing && !window.applying;
+                    let risk_paths: Vec<String> = window
+                        .records
+                        .iter()
+                        .filter(|record| record.selected && !record.resolved)
+                        .map(|record| record.depot.clone())
+                        .collect();
+                    if self.resolve_re_add_risk(&window, &risk_paths) {
+                        ui.label(
+                            RichText::new(
+                                "Some selected files are branches/integrates or pending adds; \
+                                 resolving may re-add them to the changelist.",
+                            )
+                            .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                        );
+                    }
+                    if !window.resolved.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new(format!(
+                            "Resolved in this session ({})",
+                            window.resolved.len()
+                        ))
+                        .strong());
+                        for record in &window.resolved {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  [{}]",
+                                    record.depot, record.resolved_by
+                                ))
+                                .monospace()
+                                .size(10.0)
+                                .color(DIFF_ADD),
+                            );
+                        }
+                    }
+                    let disabled_reason = if selected == 0 {
+                        "Select at least one unresolved file."
+                    } else if over_limit {
+                        "Too many files for auto resolve; use Interactive."
+                    } else if !idle {
+                        "Wait for the current operation to finish."
+                    } else {
+                        ""
+                    };
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                idle && selected > 0 && !over_limit,
+                                egui::Button::new("Do Auto Resolve"),
+                            )
+                            .on_disabled_hover_text(disabled_reason)
+                            .clicked()
+                        {
+                            let risk = self.resolve_re_add_risk(&window, &risk_paths);
+                            let warning = if risk {
+                                Some(
+                                    "Resolving these files may re-add them to the pending \
+                                     changelist."
+                                        .to_string(),
+                                )
+                            } else {
+                                None
+                            };
+                            window.confirm = Some(ResolveConfirm {
+                                title: "Auto Resolve".to_string(),
+                                message: format!(
+                                    "Apply '{}' to {selected} selected file(s)?",
+                                    window.strategy.short()
+                                ),
+                                warning,
+                                action: ResolveConfirmAction::Auto,
+                            });
+                        }
+                    });
+                } else {
+                    let unresolved_indices: Vec<usize> = window
+                        .records
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, record)| !record.resolved)
+                        .map(|(index, _)| index)
+                        .collect();
+                    let current_position = unresolved_indices
+                        .iter()
+                        .position(|index| Some(*index) == window.selected);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                current_position
+                                    .map(|position| position > 0)
+                                    .unwrap_or(false),
+                                egui::Button::new("◀ Previous"),
+                            )
+                            .on_hover_text("Previous unresolved file")
+                            .clicked()
+                        {
+                            if let Some(position) = current_position {
+                                if position > 0 {
+                                    next_selection = Some(unresolved_indices[position - 1]);
+                                }
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                current_position
+                                    .map(|position| position + 1 < unresolved_indices.len())
+                                    .unwrap_or(false),
+                                egui::Button::new("Next ▶"),
+                            )
+                            .on_hover_text("Next unresolved file")
+                            .clicked()
+                        {
+                            if let Some(position) = current_position {
+                                if position + 1 < unresolved_indices.len() {
+                                    next_selection = Some(unresolved_indices[position + 1]);
+                                }
+                            }
+                        }
+                        if let Some(position) = current_position {
+                            ui.label(format!(
+                                "Conflict {} of {}",
+                                position + 1,
+                                unresolved_indices.len()
+                            ));
+                        } else if window.records.is_empty() {
+                            ui.label(RichText::new("No resolve records").color(TEXT_DIM));
+                        } else {
+                            ui.label(
+                                RichText::new("All listed files are resolved").color(DIFF_ADD),
+                            );
+                        }
+                        ui.separator();
+                        let combined = window.diff_combined;
+                        if ui.selectable_label(combined, "Combined").clicked() && !combined {
+                            window.diff_combined = true;
+                            mode_changed = true;
+                        }
+                        if ui
+                            .selectable_label(!combined, "Side-by-side")
+                            .clicked()
+                            && combined
+                        {
+                            window.diff_combined = false;
+                            mode_changed = true;
+                        }
+                        let mut whitespace = window.diff_whitespace;
+                        let before = whitespace;
+                        egui::ComboBox::from_id_salt("resolve-whitespace")
+                            .selected_text(whitespace.label())
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for mode in DiffWhitespace::ALL {
+                                    ui.selectable_value(&mut whitespace, mode, mode.label());
+                                }
+                            });
+                        if whitespace != before {
+                            window.diff_whitespace = whitespace;
+                            if let Some(index) = window.selected {
+                                if let Some(record) = window.records.get_mut(index) {
+                                    let (rows, chunks, added, removed) =
+                                        build_diff_view(&record.diff_raw, whitespace);
+                                    record.diff_rows = rows;
+                                    record.diff_chunks = chunks;
+                                    record.diff_added = added;
+                                    record.diff_removed = removed;
+                                }
+                            }
+                            mode_changed = true;
+                        }
+                    });
+
+                    let area = ui.available_rect_before_wrap();
+                    let total_width = area.width().max(300.0);
+                    let height = (ui.available_height() - 4.0).max(220.0);
+                    let left_width = (window.split * total_width).clamp(180.0, 460.0);
+                    let right_width = (total_width - left_width - 6.0).max(200.0);
+                    let start_x = area.left();
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(left_width, height),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.label(RichText::new("Resolve records").strong());
+                                egui::ScrollArea::vertical()
+                                    .id_salt("resolve-record-list")
+                                    .max_height(height - 24.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if window.records.is_empty() {
+                                            ui.label(
+                                                RichText::new(
+                                                    "No records. Preview or merge a file first.",
+                                                )
+                                                .color(TEXT_DIM),
+                                            );
+                                        }
+                                        for (index, record) in
+                                            window.records.iter().enumerate()
+                                        {
+                                            let action = if record.action.is_empty() {
+                                                "?"
+                                            } else {
+                                                record.action.as_str()
+                                            };
+                                            let label = format!(
+                                                "{}  [{action}]{}",
+                                                basename(&record.depot),
+                                                if record.resolved { "  ✓" } else { "" }
+                                            );
+                                            let response = ui.selectable_label(
+                                                window.selected == Some(index),
+                                                RichText::new(label).monospace().size(11.0),
+                                            );
+                                            if response.clicked() {
+                                                next_selection = Some(index);
+                                            }
+                                            if record.synthetic {
+                                                ui.label(
+                                                    RichText::new("  candidate from pending list")
+                                                        .size(9.0)
+                                                        .color(ACCENT),
+                                                );
+                                            }
+                                            if let Some(result) = &record.result {
+                                                ui.label(
+                                                    RichText::new(format!("  {result}"))
+                                                        .size(9.0)
+                                                        .color(if record.resolved {
+                                                            DIFF_ADD
+                                                        } else {
+                                                            TEXT_DIM
+                                                        }),
+                                                );
+                                            }
+                                        }
+                                        if !window.resolved.is_empty() {
+                                            ui.separator();
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Resolved ({})",
+                                                    window.resolved.len()
+                                                ))
+                                                .strong(),
+                                            );
+                                            for record in &window.resolved {
+                                                ui.label(
+                                                    RichText::new(&record.depot)
+                                                        .monospace()
+                                                        .size(9.0)
+                                                        .color(DIFF_ADD),
+                                                );
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+                        let (divider, divider_response) = ui.allocate_exact_size(
+                            Vec2::new(6.0, height),
+                            Sense::drag(),
+                        );
+                        ui.painter().rect_filled(divider, 0.0, DIVIDER);
+                        if divider_response.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        }
+                        if divider_response.dragged() {
+                            if let Some(position) =
+                                ui.input(|input| input.pointer.interact_pos())
+                            {
+                                window.split =
+                                    ((position.x - start_x) / total_width).clamp(0.18, 0.55);
+                                split_changed = true;
+                            }
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(right_width, height),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                let Some(index) = window
+                                    .selected
+                                    .filter(|index| *index < window.records.len())
+                                else {
+                                    ui.label(
+                                        RichText::new(
+                                            "Select a resolve record to see its diff and actions.",
+                                        )
+                                        .color(TEXT_DIM),
+                                    );
+                                    return;
+                                };
+                                let idle = self.busy.is_none()
+                                    && !window.previewing
+                                    && !window.applying;
+                                let combined = window.diff_combined;
+                                let mut diff_split = window.diff_split;
+                                let mut diff_changed = false;
+                                let mut detail_confirm: Option<ResolveConfirm> = None;
+                                let mut detail_request_diff = false;
+                                let re_add_risk = self.resolve_re_add_risk(
+                                    &window,
+                                    &[window.records[index].depot.clone()],
+                                );
+                                {
+                                    let record = &mut window.records[index];
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&record.depot)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(TEXT),
+                                        );
+                                        if record.resolved {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "resolved ({})",
+                                                    record.resolved_by
+                                                ))
+                                                .color(DIFF_ADD),
+                                            );
+                                        }
+                                    });
+                                    if !record.source.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Reported source: {}. The embedded diff uses depot \
+                                                 head vs workspace because the client core cannot \
+                                                 diff an arbitrary from-file against the workspace.",
+                                                record.source
+                                            ))
+                                            .size(10.0)
+                                            .color(TEXT_DIM),
+                                        );
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new("Run Merge Tool"),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "The client core does not expose external merge-tool \
+                                             associations or a resolve-file handoff.",
+                                        );
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new("Additional Actions"),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "No additional resolve actions are exposed by this \
+                                             client core.",
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                idle && !record.diff_loading,
+                                                egui::Button::new("Reload Diff"),
+                                            )
+                                            .on_disabled_hover_text(
+                                                "Wait for the current operation to finish.",
+                                            )
+                                            .clicked()
+                                        {
+                                            detail_request_diff = true;
+                                        }
+                                    });
+                                    let local = if record.local.is_empty() {
+                                        self.resolve_local_for(&record.depot)
+                                    } else {
+                                        record.local.clone()
+                                    };
+                                    let unsaved = record.merged_dirty;
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                idle
+                                                    && !record.merged_binary
+                                                    && !record.diff_binary,
+                                                egui::Button::new("Accept Source"),
+                                            )
+                                            .on_disabled_hover_text(
+                                                if record.merged_binary || record.diff_binary {
+                                                    "Binary content is not written by the text \
+                                                     resolve view."
+                                                } else {
+                                                    "Wait for the current operation to finish."
+                                                },
+                                            )
+                                            .clicked()
+                                        {
+                                            detail_confirm = Some(ResolveConfirm {
+                                                title: "Accept Source".to_string(),
+                                                message: format!(
+                                                    "Replace the workspace file with the source \
+                                                     revision content and mark it resolved?\n\n\
+                                                     {}\n{local}",
+                                                    record.depot
+                                                ),
+                                                warning: if unsaved {
+                                                    Some(
+                                                        "The in-app merged buffer has unsaved \
+                                                         edits that will be discarded."
+                                                            .to_string(),
+                                                    )
+                                                } else {
+                                                    None
+                                                },
+                                                action: ResolveConfirmAction::Accept {
+                                                    depot: record.depot.clone(),
+                                                    side: ResolveAccept::Source,
+                                                },
+                                            });
+                                        }
+                                        if ui
+                                            .add_enabled(idle, egui::Button::new("Accept Target"))
+                                            .on_disabled_hover_text(
+                                                "Wait for the current operation to finish.",
+                                            )
+                                            .clicked()
+                                        {
+                                            detail_confirm = Some(ResolveConfirm {
+                                                title: "Accept Target".to_string(),
+                                                message: format!(
+                                                    "Keep the workspace/target content and mark \
+                                                     this file resolved?\n\n{}",
+                                                    record.depot
+                                                ),
+                                                warning: if unsaved {
+                                                    Some(
+                                                        "The in-app merged buffer has unsaved \
+                                                         edits that will be discarded."
+                                                            .to_string(),
+                                                    )
+                                                } else {
+                                                    None
+                                                },
+                                                action: ResolveConfirmAction::Accept {
+                                                    depot: record.depot.clone(),
+                                                    side: ResolveAccept::Target,
+                                                },
+                                            });
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                idle && !record.merged_binary,
+                                                egui::Button::new("Accept Merged"),
+                                            )
+                                            .on_disabled_hover_text(if record.merged_binary {
+                                                "The workspace file is binary, too large, or not \
+                                                 valid UTF-8."
+                                            } else {
+                                                "Wait for the current operation to finish."
+                                            })
+                                            .clicked()
+                                        {
+                                            detail_confirm = Some(ResolveConfirm {
+                                                title: "Accept Merged".to_string(),
+                                                message: format!(
+                                                    "{} the merged buffer and mark this file \
+                                                     resolved?\n\n{}",
+                                                    if record.merged_dirty {
+                                                        "Write"
+                                                    } else {
+                                                        "Keep the current workspace content as"
+                                                    },
+                                                    record.depot
+                                                ),
+                                                warning: if unsaved {
+                                                    Some(
+                                                        "This confirms the merged content shown \
+                                                         in the editor below."
+                                                            .to_string(),
+                                                    )
+                                                } else {
+                                                    None
+                                                },
+                                                action: ResolveConfirmAction::Accept {
+                                                    depot: record.depot.clone(),
+                                                    side: ResolveAccept::Merged,
+                                                },
+                                            });
+                                        }
+                                    });
+                                    if re_add_risk && !record.resolved {
+                                        ui.label(
+                                            RichText::new(
+                                                "This file is a branch/integrate or pending add; \
+                                                 resolving may re-add it to the changelist.",
+                                            )
+                                            .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                        );
+                                    }
+                                    if record.diff_loading {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Loading source/target diff…")
+                                                    .color(TEXT_DIM),
+                                            );
+                                        });
+                                    }
+                                    if let Some(error) = &record.diff_error {
+                                        ui.label(RichText::new(error).color(DIFF_REMOVE));
+                                    }
+                                    if record.diff_truncated {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Diff truncated at {} lines / {} MiB.",
+                                                DIFF_MAX_LINES,
+                                                DIFF_MAX_BYTES / (1024 * 1024)
+                                            ))
+                                            .color(ACCENT),
+                                        );
+                                    } else if let Some(note) = &record.diff_note {
+                                        ui.label(RichText::new(note).color(TEXT_DIM));
+                                    }
+                                    if record.diff_binary {
+                                        ui.label(
+                                            RichText::new(
+                                                "Binary file: a text resolve diff is not available.",
+                                            )
+                                            .color(TEXT_DIM),
+                                        );
+                                    }
+                                    if !record.diff_rows.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Source (depot) vs Target (workspace)  +{} / −{}",
+                                                record.diff_added, record.diff_removed
+                                            ))
+                                            .size(10.0)
+                                            .color(TEXT_DIM),
+                                        );
+                                        let diff_height =
+                                            (ui.available_height() * 0.48).clamp(120.0, 360.0);
+                                        let diff_target = record.diff_scroll.take();
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), diff_height),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                diff_changed = draw_diff_rows(
+                                                    ui,
+                                                    &record.diff_rows,
+                                                    combined,
+                                                    &mut diff_split,
+                                                    diff_target,
+                                                    "resolve",
+                                                );
+                                            },
+                                        );
+                                    }
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Merged content").strong());
+                                        ui.label(
+                                            RichText::new(
+                                                "editable; Accept Merged writes it to the \
+                                                 workspace",
+                                            )
+                                            .size(10.0)
+                                            .color(TEXT_DIM),
+                                        );
+                                    });
+                                    if record.merged_binary {
+                                        ui.label(
+                                            RichText::new(
+                                                record
+                                                    .merged_note
+                                                    .as_deref()
+                                                    .unwrap_or(
+                                                        "Merged editing is disabled for this file.",
+                                                    ),
+                                            )
+                                            .color(TEXT_DIM),
+                                        );
+                                    } else if let Some(note) = record.merged_note.clone() {
+                                        ui.label(RichText::new(note).color(TEXT_DIM));
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut record.merged)
+                                                .code_editor()
+                                                .desired_rows(6)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        if record.merged_dirty {
+                                            ui.label(
+                                                RichText::new("Unsaved merged edits")
+                                                    .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                                            );
+                                        }
+                                    } else {
+                                        let response = ui.add(
+                                            egui::TextEdit::multiline(&mut record.merged)
+                                                .code_editor()
+                                                .desired_rows(6)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        if response.changed() {
+                                            record.merged_dirty = true;
+                                        }
+                                    }
+                                    if record.diff_rows.is_empty()
+                                        && !record.diff_loading
+                                        && record.diff_note.is_none()
+                                        && record.diff_error.is_none()
+                                        && self.busy.is_none()
+                                    {
+                                        detail_request_diff = true;
+                                    }
+                                }
+                                if diff_changed {
+                                    window.diff_split = diff_split;
+                                    split_changed = true;
+                                }
+                                if let Some(confirm) = detail_confirm {
+                                    window.confirm = Some(confirm);
+                                }
+                                if detail_request_diff {
+                                    if let Some(record) = window.records.get(index) {
+                                        request_diff = Some(record.depot.clone());
+                                    }
+                                }
+                            },
+                        );
+                    });
+                }
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        if !open {
+            let resolve_busy = matches!(
+                self.busy,
+                Some(Job::ResolvePreview)
+                    | Some(Job::ResolveApply)
+                    | Some(Job::ResolveDiff)
+                    | Some(Job::ResolvePrintSource)
+            );
+            if resolve_busy || window.previewing || window.applying {
+                window.open = true;
+                window.error = Some(
+                    "An operation is running; wait for it to finish before closing.".to_string(),
+                );
+            } else if window.confirm.is_some() {
+                window.open = true;
+            } else if resolve_has_unsaved(&window) {
+                window.open = true;
+                window.confirm = Some(ResolveConfirm {
+                    title: "Discard merged edits?".to_string(),
+                    message:
+                        "The merged editor contains edits that have not been accepted. Close the \
+                         Resolve window and discard them?"
+                            .to_string(),
+                    warning: None,
+                    action: ResolveConfirmAction::Close,
+                });
+            } else {
+                window.open = false;
+            }
+        } else {
+            window.open = true;
+        }
+
+        if let Some(confirm) = window.confirm.take() {
+            let mut apply = false;
+            let mut cancel = false;
+            egui::Window::new(confirm.title.clone())
+                .id(Id::new("resolve-confirm"))
+                .collapsible(false)
+                .resizable(false)
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    ui.label(confirm.message.as_str());
+                    if let Some(warning) = &confirm.warning {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(warning)
+                                .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            apply = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if apply {
+                match confirm.action {
+                    ResolveConfirmAction::Auto => request_auto = true,
+                    ResolveConfirmAction::Accept { depot, side } => {
+                        request_accept = Some((depot, side));
+                    }
+                    ResolveConfirmAction::Close => {
+                        window.open = false;
+                    }
+                }
+            } else if !cancel {
+                window.confirm = Some(confirm);
+            }
+        }
+
+        let geometry_changed = response
+            .map(|inner| {
+                let rect = inner.response.rect;
+                let changed = window
+                    .geometry
+                    .map(|old| {
+                        (old.min - rect.min).length() > 0.5
+                            || (old.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true);
+                if changed {
+                    window.geometry = Some(rect);
+                }
+                changed
+            })
+            .unwrap_or(false);
+
+        let keep_open = window.open;
+        self.resolve = window;
+        if mode_changed || split_changed || geometry_changed {
+            self.mark_ui_dirty();
+        }
+        if !keep_open {
+            return;
+        }
+        if let Some(index) = next_selection {
+            if index < self.resolve.records.len() {
+                self.resolve.selected = Some(index);
+                let depot = self.resolve.records[index].depot.clone();
+                self.start_resolve_diff(&depot);
+            }
+        }
+        if request_preview {
+            self.start_resolve_preview(false);
+        }
+        if request_resolved_preview {
+            if self.resolve.page != ResolvePage::Interactive {
+                self.resolve.page = ResolvePage::Interactive;
+                self.mark_ui_dirty();
+            }
+            self.start_resolve_preview(true);
+        }
+        if let Some((depot, side)) = request_accept {
+            self.apply_resolve_accept(&depot, side);
+        }
+        if request_auto {
+            self.apply_resolve_auto();
+        }
+        if next_selection.is_none() {
+            if let Some(depot) = request_diff {
+                self.start_resolve_diff(&depot);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -12631,6 +15146,19 @@ impl App {
         {
             context_paths.push(menu.depot_path.clone());
         }
+        let resolve_context_paths = if context_paths.is_empty() {
+            if !menu.depot_path.is_empty() {
+                vec![menu.depot_path.clone()]
+            } else if !menu.workspace_path.is_empty() {
+                vec![menu.workspace_path.clone()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            context_paths.clone()
+        };
+        let resolve_context_reason = self.resolve_context_reason(&resolve_context_paths);
+        let re_resolve_context_reason = self.re_resolve_reason();
         let shelve_context_reason = if menu.kind == CtxKind::TreeFolder {
             self.shelve_reason()
         } else {
@@ -12665,7 +15193,18 @@ impl App {
                 item("Revert Unchanged Files", Action::RevertAll),
                 item_sc("Revert Files", "Ctrl+R", Action::Revert),
                 separator(),
-                item("Resolve Files...", Action::Noop),
+                item_sc_reason(
+                    "Resolve Files…",
+                    "",
+                    Action::ResolveDialog,
+                    resolve_context_reason.clone(),
+                ),
+                item_sc_reason(
+                    "Re-resolve Previously Resolved Files…",
+                    "",
+                    Action::ReResolveDialog,
+                    re_resolve_context_reason.clone(),
+                ),
                 item("Reconcile Offline Work...", Action::ReconcileDialog),
                 item_sc_reason(
                     "Shelve Files...",
@@ -12721,6 +15260,18 @@ impl App {
                 item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item_sc_reason(
+                    "Resolve Files…",
+                    "",
+                    Action::ResolveDialog,
+                    resolve_context_reason.clone(),
+                ),
+                item_sc_reason(
+                    "Re-resolve Previously Resolved Files…",
+                    "",
+                    Action::ReResolveDialog,
+                    re_resolve_context_reason.clone(),
+                ),
+                item_sc_reason(
                     "Shelve Files...",
                     "",
                     Action::ShelveFiles,
@@ -12757,6 +15308,18 @@ impl App {
                 item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item_sc_reason(
+                    "Resolve Files…",
+                    "",
+                    Action::ResolveDialog,
+                    resolve_context_reason.clone(),
+                ),
+                item_sc_reason(
+                    "Re-resolve Previously Resolved Files…",
+                    "",
+                    Action::ReResolveDialog,
+                    re_resolve_context_reason.clone(),
+                ),
+                item_sc_reason(
                     "Shelve Files...",
                     "",
                     Action::ShelveFiles,
@@ -12790,6 +15353,13 @@ impl App {
                 } else {
                     Some("This changelist has no open files to shelve.".to_string())
                 };
+                let row_resolve_reason = if !idle {
+                    Some("Another operation is running; wait for it to finish.".to_string())
+                } else if !has_files {
+                    Some("This changelist has no open files to resolve.".to_string())
+                } else {
+                    resolve_context_reason.clone()
+                };
                 vec![
                     item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
                     item(format!("View Pending Changelist '{}'", menu.name), Action::Noop),
@@ -12798,7 +15368,18 @@ impl App {
                     item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
                     item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
                     separator(),
-                    item("Re-resolve Previously Resolved Files...", Action::Noop),
+                    item_sc_reason(
+                        "Resolve Files…",
+                        "",
+                        Action::ResolveDialog,
+                        row_resolve_reason,
+                    ),
+                    item_sc_reason(
+                        "Re-resolve Previously Resolved Files…",
+                        "",
+                        Action::ReResolveDialog,
+                        re_resolve_context_reason.clone(),
+                    ),
                     item_sc_state(
                         "Move All Files to Another Changelist...",
                         "",
@@ -12859,6 +15440,13 @@ impl App {
                 } else {
                     Some("No open file is selected to shelve.".to_string())
                 };
+                let file_resolve_reason = if !idle {
+                    Some("Another operation is running; wait for it to finish.".to_string())
+                } else if !has_paths {
+                    Some("No open file is selected to resolve.".to_string())
+                } else {
+                    resolve_context_reason.clone()
+                };
                 vec![
                     item("Open", Action::CtxOpen),
                     separator(),
@@ -12898,6 +15486,18 @@ impl App {
                     ),
                     separator(),
                     item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
+                    item_sc_reason(
+                        "Resolve Files…",
+                        "",
+                        Action::ResolveDialog,
+                        file_resolve_reason,
+                    ),
+                    item_sc_reason(
+                        "Re-resolve Previously Resolved Files…",
+                        "",
+                        Action::ReResolveDialog,
+                        re_resolve_context_reason.clone(),
+                    ),
                     submenu_w(
                         "Show In",
                         180.0,
@@ -13044,6 +15644,20 @@ impl App {
                 if menu.tracked || !menu.workspace_path.is_empty() {
                     self.open_external(&menu.workspace_path);
                 }
+            }
+            Action::ResolveDialog => {
+                let mut paths = menu.paths.clone();
+                if paths.is_empty() {
+                    if !menu.depot_path.is_empty() {
+                        paths.push(menu.depot_path.clone());
+                    } else if !menu.workspace_path.is_empty() {
+                        paths.push(menu.workspace_path.clone());
+                    }
+                }
+                self.open_resolve_dialog(paths, true, false);
+            }
+            Action::ReResolveDialog => {
+                self.open_resolve_dialog(Vec::new(), false, true);
             }
             Action::CtxMarkAdd => {
                 let path = if !menu.workspace_path.is_empty() {
@@ -16027,6 +18641,7 @@ impl eframe::App for App {
         self.unloaded_dialog(ctx);
         self.log_filter_dialog(ctx);
         self.draw_diff_window(ctx);
+        self.draw_resolve_window(ctx);
 
         // Popups are drawn last so they sit above every panel.
         self.draw_main_menu(ctx);
@@ -16288,6 +18903,7 @@ fn draw_diff_rows(
     combined: bool,
     split: &mut f32,
     target: Option<usize>,
+    salt: &'static str,
 ) -> bool {
     if rows.is_empty() {
         return false;
@@ -16303,7 +18919,7 @@ fn draw_diff_rows(
             Pos2::new(x - 2.0, clip.top()),
             Pos2::new(x + 2.0, clip.bottom()),
         );
-        let response = ui.interact(divider, Id::new("diff-splitter"), Sense::drag());
+        let response = ui.interact(divider, Id::new(("diff-splitter", salt)), Sense::drag());
         if response.dragged() {
             if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
                 *split = ((pos.x - left) / width).clamp(0.2, 0.8);
@@ -16316,7 +18932,7 @@ fn draw_diff_rows(
     }
 
     let mut area = egui::ScrollArea::vertical()
-        .id_salt("diff-rows")
+        .id_salt(("diff-rows", salt))
         .auto_shrink([false, false]);
     if let Some(row) = target {
         let offset = (row as f32 * row_height - row_height * 2.0).max(0.0);
