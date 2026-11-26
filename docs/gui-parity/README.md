@@ -208,6 +208,21 @@ None recorded at baseline.
 |---|---|---|---|---|
 | 2026-11-26 | Filter builder must either filter rows or be visibly disabled; P0-11 cannot start on a facade | P0-11 | B | Open — closes when P0-0.5 is Done |
 
+## 5.2 Ghidra corrections (2026-11-26)
+
+The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
+
+1. The per-connection window is `UIWorkspace2`; menu bar, toolbar, address bar, status bar, nav pane and tab widgets are built there. Plan ownership around it, not `Gui::MainWindow`.
+2. Tab shortcuts: Ctrl+0…9 = views; Alt+7/8/9 = Stream Graph/Repos/Git refs; Ctrl+Shift+1…9 = bookmarks; Ctrl+Alt+1…9 = favourite connections. Remap P0-9 accordingly.
+3. Undock floats the same page instance (`FloatingTabs`); Tear Off opens a new viewer for the selected object and leaves the tab. P1-8 needs both.
+4. The navigation pane is a two-page tab widget with per-page toolbars and restored state.
+5. Per-tab toolbars are a corner-widget swap (one toolbar visible at a time).
+6. Column persistence is name-based (`VisibleProperties`, `ShownPropertiesHidden`, `HeaderState`) with schema migration — use it for P0-1.
+7. The details strip is mask-driven (object type × feature × diff state) with a details-scoped quick filter.
+8. Submit is a validation state machine (sync/resolve/lock/moved/deleted, Swarm blockers, save-only path, recoverable failure). P0-2 must model the states, not one form.
+9. Resolve is a two-page wizard (auto strategies + interactive embedded diff), not a single dialog.
+10. Saved filters are keyed by object type × kind, with a separate P4 Search store and per-field remembered values.
+
 ## 6. Rows added by this board (source-derived gaps)
 
 These are not inventions: each points to an existing roadmap observation that
