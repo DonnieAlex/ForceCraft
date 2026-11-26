@@ -236,6 +236,8 @@ None recorded at baseline.
 
 - 2026-11-26: P1-3 implemented: Preview tab with async local/depot fetch, text line numbers/truncation, dependency-free Markdown rendering, PNG preview with fit/zoom (other image formats show dimensions), binary fallback, cache, and populated Diff Summary. Build clean; live visual check pending.
 
+- 2026-11-26: P1-5 implemented: generic spec editor for label/job/branch/stream/depot/user/group (field descriptors, text/list editors, validation, save/delete, raw mode, field preservation), File > New / Open Spec / row edit-delete wiring, live Branches/Labels/Jobs lists. Build clean; live round-trip pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:

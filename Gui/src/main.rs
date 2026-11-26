@@ -158,6 +158,417 @@ const DEPOT_TYPES: [&str; 6] = [
     "Graph",
 ];
 
+// Generic spec editor (P1-5). The seven standard server forms share one
+// descriptor-driven window: label, job, branch, stream, depot, user and group.
+// Geometry and section expansion are persisted per type.
+const SPEC_DEFAULT_SIZE: (f32, f32) = (780.0, 660.0);
+const SPEC_DEFAULT_POS: (f32, f32) = (210.0, 100.0);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum SpecType {
+    Label,
+    Job,
+    Branch,
+    Stream,
+    Depot,
+    User,
+    Group,
+}
+
+impl SpecType {
+    const ALL: [SpecType; 7] = [
+        SpecType::Label,
+        SpecType::Job,
+        SpecType::Branch,
+        SpecType::Stream,
+        SpecType::Depot,
+        SpecType::User,
+        SpecType::Group,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            SpecType::Label => "label",
+            SpecType::Job => "job",
+            SpecType::Branch => "branch",
+            SpecType::Stream => "stream",
+            SpecType::Depot => "depot",
+            SpecType::User => "user",
+            SpecType::Group => "group",
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            SpecType::Label => "user-label",
+            SpecType::Job => "user-job",
+            SpecType::Branch => "user-branch",
+            SpecType::Stream => "user-stream",
+            SpecType::Depot => "user-depot",
+            SpecType::User => "user-user",
+            SpecType::Group => "user-group",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SpecType::Label => "Label",
+            SpecType::Job => "Job",
+            SpecType::Branch => "Branch",
+            SpecType::Stream => "Stream",
+            SpecType::Depot => "Depot",
+            SpecType::User => "User",
+            SpecType::Group => "Group",
+        }
+    }
+
+    fn name_key(self) -> &'static str {
+        match self {
+            SpecType::Label => "Label",
+            SpecType::Job => "Job",
+            SpecType::Branch => "Branch",
+            SpecType::Stream => "Stream",
+            SpecType::Depot => "Depot",
+            SpecType::User => "User",
+            SpecType::Group => "Group",
+        }
+    }
+
+    /// Template name passed to `user-<type> -o` for a new spec. The server
+    /// supplies the defaults; editing the identity field creates the chosen
+    /// name on save.
+    fn default_name(self, user: &str) -> String {
+        match self {
+            SpecType::Label => "newlabel".to_string(),
+            SpecType::Job => "new".to_string(),
+            SpecType::Branch => "newbranch".to_string(),
+            // A `//depot/...` template can be rejected before the editor opens
+            // when that depot is not a stream depot. Use a plain placeholder;
+            // the editor validates the full stream path before saving.
+            SpecType::Stream => "newstream".to_string(),
+            SpecType::Depot => "newdepot".to_string(),
+            SpecType::User => {
+                if user.trim().is_empty() {
+                    "newuser".to_string()
+                } else {
+                    user.trim().to_string()
+                }
+            }
+            SpecType::Group => "newgroup".to_string(),
+        }
+    }
+
+    fn fields(self) -> &'static [SpecField] {
+        match self {
+            SpecType::Label => &LABEL_FIELDS,
+            SpecType::Job => &JOB_FIELDS,
+            SpecType::Branch => &BRANCH_FIELDS,
+            SpecType::Stream => &STREAM_FIELDS,
+            SpecType::Depot => &DEPOT_FIELDS,
+            SpecType::User => &USER_FIELDS,
+            SpecType::Group => &GROUP_FIELDS,
+        }
+    }
+}
+
+fn default_spec_geometry(spec: SpecType) -> Rect {
+    let ordinal = SpecType::ALL
+        .iter()
+        .position(|entry| *entry == spec)
+        .unwrap_or(0) as f32;
+    Rect::from_min_size(
+        Pos2::new(
+            SPEC_DEFAULT_POS.0 + ordinal * 14.0,
+            SPEC_DEFAULT_POS.1 + ordinal * 14.0,
+        ),
+        Vec2::new(SPEC_DEFAULT_SIZE.0, SPEC_DEFAULT_SIZE.1),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecFieldKind {
+    Scalar,
+    Text,
+    List,
+}
+
+#[derive(Clone, Copy)]
+struct SpecField {
+    key: &'static str,
+    label: &'static str,
+    kind: SpecFieldKind,
+    read_only: bool,
+    required: bool,
+    default: &'static str,
+    help: &'static str,
+}
+
+const fn spec_field(
+    key: &'static str,
+    label: &'static str,
+    default: &'static str,
+    help: &'static str,
+) -> SpecField {
+    SpecField {
+        key,
+        label,
+        kind: SpecFieldKind::Scalar,
+        read_only: false,
+        required: false,
+        default,
+        help,
+    }
+}
+
+const fn spec_required(key: &'static str, label: &'static str, default: &'static str) -> SpecField {
+    SpecField {
+        key,
+        label,
+        kind: SpecFieldKind::Scalar,
+        read_only: false,
+        required: true,
+        default,
+        help: "",
+    }
+}
+
+const fn spec_read_only(key: &'static str, label: &'static str, help: &'static str) -> SpecField {
+    SpecField {
+        key,
+        label,
+        kind: SpecFieldKind::Scalar,
+        read_only: true,
+        required: false,
+        default: "",
+        help,
+    }
+}
+
+const fn spec_text(key: &'static str, label: &'static str, required: bool) -> SpecField {
+    SpecField {
+        key,
+        label,
+        kind: SpecFieldKind::Text,
+        read_only: false,
+        required,
+        default: "",
+        help: "Free-form text; one line per editor row.",
+    }
+}
+
+const fn spec_list(key: &'static str, label: &'static str, required: bool, help: &'static str) -> SpecField {
+    SpecField {
+        key,
+        label,
+        kind: SpecFieldKind::List,
+        read_only: false,
+        required,
+        default: "",
+        help,
+    }
+}
+
+static LABEL_FIELDS: [SpecField; 9] = [
+    spec_required("Label", "Label", "newlabel"),
+    spec_read_only("Update", "Update", "Last modification date (server)."),
+    spec_read_only("Access", "Access", "Last labelsync date (server)."),
+    spec_field("Owner", "Owner", "", "User who created the label."),
+    spec_text("Description", "Description", false),
+    spec_field("Options", "Options", "unlocked noautoreload", "[un]locked, [no]autoreload."),
+    spec_field("Revision", "Revision", "", "Optional revision spec for an automatic label."),
+    spec_field("ServerID", "ServerID", "", "Restrict to another server id (optional)."),
+    spec_list(
+        "View",
+        "View",
+        false,
+        "One depot path per line; prefix - to exclude a path.",
+    ),
+];
+
+static JOB_FIELDS: [SpecField; 5] = [
+    spec_required("Job", "Job", "new"),
+    spec_field(
+        "Status",
+        "Status",
+        "open",
+        "open, closed or suspended.",
+    ),
+    spec_field("User", "User", "", "User who created the job."),
+    spec_read_only("Date", "Date", "Last modification date (server)."),
+    spec_text("Description", "Description", true),
+];
+
+static BRANCH_FIELDS: [SpecField; 7] = [
+    spec_required("Branch", "Branch", "newbranch"),
+    spec_read_only("Update", "Update", "Last modification date (server)."),
+    spec_read_only("Access", "Access", "Last integrate date (server)."),
+    spec_field("Owner", "Owner", "", "User who created the branch."),
+    spec_text("Description", "Description", false),
+    spec_field("Options", "Options", "unlocked", "[un]locked."),
+    spec_list(
+        "View",
+        "View",
+        false,
+        "One mapping per line: source depot path followed by target depot path.",
+    ),
+];
+
+static STREAM_FIELDS: [SpecField; 11] = [
+    spec_required("Stream", "Stream", "newstream"),
+    spec_read_only("Update", "Update", "Last modification date (server)."),
+    spec_read_only("Access", "Access", "Last access date (server)."),
+    spec_field("Owner", "Owner", "", "User who owns the stream."),
+    spec_field("Name", "Name", "", "Short stream name."),
+    spec_field("Parent", "Parent", "none", "Parent stream path, or none."),
+    spec_field("Type", "Type", "development", "mainline, development, release or task."),
+    spec_text("Description", "Description", false),
+    spec_field(
+        "Options",
+        "Options",
+        "",
+        "allsubmit/requiresubmit, unlocked/locked, toparent/notoparent, ...",
+    ),
+    spec_field("ParentView", "ParentView", "inherit", "inherit or noinherit."),
+    spec_list(
+        "Paths",
+        "Paths",
+        false,
+        "One rule per line: share|isolate|import|exclude <depot path>.",
+    ),
+];
+
+static DEPOT_FIELDS: [SpecField; 10] = [
+    spec_required("Depot", "Depot", "newdepot"),
+    spec_field("Owner", "Owner", "", "User who created the depot."),
+    spec_read_only("Date", "Date", "Last modification date (server)."),
+    spec_text("Description", "Description", false),
+    spec_field("Type", "Type", "local", "local, remote, stream, spec, archive, ..."),
+    spec_field("Address", "Address", "", "Connection address (remote depots)."),
+    spec_field("Suffix", "Suffix", "", "Saved-spec suffix (spec depot only)."),
+    spec_field("StreamDepth", "StreamDepth", "", "Depth for streams (stream depots only)."),
+    spec_list(
+        "Map",
+        "Map",
+        true,
+        "Path translation; each line must contain ...",
+    ),
+    spec_list(
+        "SpecMap",
+        "SpecMap",
+        false,
+        "Specs recorded by a spec depot (optional).",
+    ),
+];
+
+static USER_FIELDS: [SpecField; 10] = [
+    spec_required("User", "User", ""),
+    spec_read_only("Type", "Type", "service, operator or standard (read only)."),
+    spec_field("Email", "Email", "", "Email address used for review mail."),
+    spec_read_only("Update", "Update", "Last modification date (server)."),
+    spec_read_only("Access", "Access", "Last active date (server)."),
+    spec_field("FullName", "FullName", "", "Real name."),
+    spec_field("JobView", "JobView", "", "Job filter used when creating changelists."),
+    spec_field("Password", "Password", "", "Password (write only where supported)."),
+    spec_field(
+        "AuthMethod",
+        "AuthMethod",
+        "",
+        "perforce or ldap; append +2fa for multi-factor.",
+    ),
+    spec_list(
+        "Reviews",
+        "Reviews",
+        false,
+        "One depot file per line to include in the user's review list.",
+    ),
+];
+
+static GROUP_FIELDS: [SpecField; 17] = [
+    spec_required("Group", "Group", "newgroup"),
+    spec_text("Description", "Description", false),
+    spec_field("MaxResults", "MaxResults", "unset", "unlimited, unset or a row limit."),
+    spec_field("MaxScanRows", "MaxScanRows", "unset", "unlimited, unset or a row limit."),
+    spec_field("MaxLockTime", "MaxLockTime", "unset", "Milliseconds, unlimited or unset."),
+    spec_field("MaxOpenFiles", "MaxOpenFiles", "unset", "unlimited, unset or a file limit."),
+    spec_field("MaxMemory", "MaxMemory", "unset", "Megabytes, unlimited or unset."),
+    spec_field("Timeout", "Timeout", "43200", "Login ticket lifetime in seconds."),
+    spec_field("IdleTimeout", "IdleTimeout", "unset", "Ticket idle timeout in seconds."),
+    spec_field("PasswordTimeout", "PasswordTimeout", "unset", "Password lifetime in seconds."),
+    spec_field("LdapConfig", "LdapConfig", "", "LDAP configuration name."),
+    spec_field("LdapSearchQuery", "LdapSearchQuery", "", "LDAP query for group members."),
+    spec_field("LdapUserAttribute", "LdapUserAttribute", "", "LDAP username attribute."),
+    spec_field(
+        "LdapUserDNAttribute",
+        "LdapUserDNAttribute",
+        "",
+        "Group attribute holding the user DN.",
+    ),
+    spec_list("Subgroups", "Subgroups", false, "One group name per line."),
+    spec_list("Owners", "Owners", false, "One user name per line."),
+    spec_list("Users", "Users", false, "One user name per line."),
+];
+
+#[derive(Clone, Default)]
+struct SpecForm {
+    /// Server body with the leading help block removed. Unknown fields and
+    /// user comments stay in this text and are copied through on save.
+    raw: String,
+    values: BTreeMap<String, String>,
+    /// Fields that were present in the loaded form; required/present fields are
+    /// emitted even when their value is empty.
+    present: BTreeSet<String>,
+    errors: Vec<String>,
+    field_errors: BTreeMap<String, String>,
+    notice: Option<String>,
+}
+
+#[derive(Clone)]
+struct SpecEditor {
+    spec_type: SpecType,
+    form: SpecForm,
+    editing_name: String,
+    is_new: bool,
+    loading: bool,
+    saving: bool,
+    deleting: bool,
+    confirm_delete: bool,
+    load_error: Option<String>,
+    server_error: Option<String>,
+    advanced: bool,
+}
+
+#[derive(Clone, Default)]
+struct SpecNameDialog {
+    spec: Option<SpecType>,
+    name: String,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct SpecSections {
+    fields: bool,
+    lists: bool,
+    advanced: bool,
+}
+
+impl Default for SpecSections {
+    fn default() -> Self {
+        Self {
+            fields: true,
+            lists: true,
+            advanced: false,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SpecListEntry {
+    name: String,
+    description: String,
+    date: String,
+    owner: String,
+    kind: String,
+}
 
 // ---------------------------------------------------------------------------
 // Commands / worker plumbing (unchanged architecture)
@@ -211,6 +622,10 @@ enum Job {
     ResolvePrintSource,
     PreviewFetch,
     DiffSummary,
+    GetSpec(SpecType),
+    SaveSpec(SpecType),
+    DeleteSpec(SpecType),
+    ListSpec(SpecType),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -587,6 +1002,10 @@ enum Action {
     ShowDashboard,
     ErrorWindow,
     NewWorkspace,
+    NewSpec(SpecType),
+    OpenSpec(SpecType),
+    EditSpec(SpecType),
+    DeleteSpec(SpecType),
     ShowUnloadedStreams,
     NewChange,
     CtxOpen,
@@ -594,7 +1013,6 @@ enum Action {
     CtxMarkDelete,
     CtxCheckout,
     CtxDeleteLocal,
-    DeleteStreamSpec,
     EditPendingChange,
     PendingMoveFiles,
     PendingRemoveFiles,
@@ -773,7 +1191,12 @@ fn command_text(func: &str, args: &[String]) -> String {
 fn is_refresh_job(job: Job) -> bool {
     matches!(
         job,
-        Job::Files | Job::Opened | Job::Changes | Job::Clients | Job::Streams
+        Job::Files
+            | Job::Opened
+            | Job::Changes
+            | Job::Clients
+            | Job::Streams
+            | Job::ListSpec(_)
     )
 }
 
@@ -3128,6 +3551,411 @@ fn client_spec_body(text: &str) -> String {
     body
 }
 
+/// Strip the reference help block. The server prefixes every spec form with a
+/// `# A Perforce ...` (or ForceCraft) comment block; it is documentation, not
+/// spec data, so the editor stores only the body and never echoes it back on
+/// save. User comments after the first field are preserved.
+fn spec_body(text: &str) -> String {
+    let header = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    if !header.starts_with("# A Perforce ") && !header.starts_with("# A ForceCraft ") {
+        return text.to_string();
+    }
+    let mut out = Vec::new();
+    let mut skipping = true;
+    for line in text.lines() {
+        if skipping {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            skipping = false;
+        }
+        out.push(line);
+    }
+    let mut body = out.join("\n");
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body
+}
+
+/// A field key is a non-indented `Key:` line. Continuation lines start with a
+/// tab (or four spaces), matching the reference form writer.
+fn spec_key(line: &str) -> Option<&str> {
+    if line.is_empty() || line.starts_with([' ', '\t', '#']) {
+        return None;
+    }
+    let (key, _) = line.split_once(':')?;
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(key)
+}
+
+fn parse_spec_form(raw: &str, spec_type: SpecType, is_new: bool) -> SpecForm {
+    let body = spec_body(raw);
+    let mut values = BTreeMap::new();
+    let mut present = BTreeSet::new();
+    for field in spec_type.fields() {
+        if let Some(value) = spec_value(&body, field.key) {
+            present.insert(field.key.to_string());
+            values.insert(field.key.to_string(), value);
+        } else if is_new && !field.default.is_empty() {
+            values.insert(field.key.to_string(), field.default.to_string());
+        }
+    }
+    SpecForm {
+        raw: body,
+        values,
+        present,
+        ..SpecForm::default()
+    }
+}
+
+fn list_rows(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        vec![String::new()]
+    } else {
+        text.split('\n').map(str::to_string).collect()
+    }
+}
+
+fn emit_spec_field(field: &SpecField, form: &SpecForm, out: &mut Vec<String>) {
+    let value = form.values.get(field.key).map(String::as_str).unwrap_or("");
+    let present = form.present.contains(field.key);
+    match field.kind {
+        SpecFieldKind::Scalar => {
+            let value = value.trim();
+            if value.is_empty() && !present && !field.required {
+                return;
+            }
+            out.push(format!("{}:\t{}", field.key, value));
+        }
+        SpecFieldKind::Text | SpecFieldKind::List => {
+            if value.trim().is_empty() && !present && !field.required {
+                return;
+            }
+            out.push(format!("{}:", field.key));
+            let mut wrote = false;
+            for line in value.lines() {
+                out.push(format!("\t{}", line.trim_end()));
+                wrote = true;
+            }
+            if !wrote {
+                out.push("\t".to_string());
+            }
+        }
+    }
+}
+
+/// Rewrite only the descriptor fields. Everything else (server-added fields,
+/// comments, unknown fields) is copied verbatim, including indented
+/// continuation lines.
+fn render_spec_form(editor: &SpecEditor) -> String {
+    if editor.advanced {
+        let mut text = editor.form.raw.clone();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        return text;
+    }
+    let spec_type = editor.spec_type;
+    let fields = spec_type.fields();
+    let mut known: BTreeSet<String> = BTreeSet::new();
+    for field in fields {
+        known.insert(field.key.to_string());
+    }
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut lines = editor.form.raw.lines().peekable();
+    while let Some(line) = lines.next() {
+        if let Some(key) = spec_key(line) {
+            if known.contains(key) {
+                while lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with('\t') || next.starts_with("    "))
+                {
+                    lines.next();
+                }
+                if seen.insert(key.to_string()) {
+                    if let Some(field) = fields.iter().find(|field| field.key == key) {
+                        emit_spec_field(field, &editor.form, &mut out);
+                    }
+                }
+            } else {
+                out.push(line.to_string());
+                while lines
+                    .peek()
+                    .is_some_and(|next| next.starts_with('\t') || next.starts_with("    "))
+                {
+                    if let Some(next) = lines.next() {
+                        out.push(next.to_string());
+                    }
+                }
+            }
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    for field in fields {
+        if !seen.contains(field.key) {
+            emit_spec_field(field, &editor.form, &mut out);
+        }
+    }
+    let mut text = out.join("\n");
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+fn spec_field_error(form: &mut SpecForm, key: &str, message: impl Into<String>) {
+    let message = message.into();
+    form.field_errors
+        .entry(key.to_string())
+        .or_insert_with(|| message.clone());
+    form.errors.push(message);
+}
+
+fn spec_list_lines(value: &str) -> Vec<&str> {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn validate_spec_form(
+    spec_type: SpecType,
+    form: &mut SpecForm,
+    is_new: bool,
+    existing: &[String],
+) {
+    form.errors.clear();
+    form.field_errors.clear();
+    let name_key = spec_type.name_key();
+    let name = form
+        .values
+        .get(name_key)
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    for field in spec_type.fields() {
+        let value = form.values.get(field.key).cloned().unwrap_or_default();
+        if field.required && value.trim().is_empty() {
+            spec_field_error(form, field.key, format!("{} is required.", field.label));
+        }
+    }
+    if name.is_empty() {
+        if !form.field_errors.contains_key(name_key) {
+            spec_field_error(form, name_key, format!("{} name is required.", spec_type.label()));
+        }
+    } else if name.chars().any(char::is_whitespace) {
+        spec_field_error(
+            form,
+            name_key,
+            format!("{} name cannot contain whitespace.", spec_type.label()),
+        );
+    } else {
+        match spec_type {
+            SpecType::Depot => {
+                if name.contains('/') || name.contains('#') {
+                    spec_field_error(
+                        form,
+                        name_key,
+                        "Depot name cannot contain '/' or '#'.".to_string(),
+                    );
+                }
+            }
+            SpecType::Stream => {
+                if !name.starts_with("//") {
+                    spec_field_error(
+                        form,
+                        name_key,
+                        "Stream path must start with //.".to_string(),
+                    );
+                }
+            }
+            SpecType::Label | SpecType::Job | SpecType::Branch | SpecType::User | SpecType::Group => {
+                if name.contains('/') {
+                    spec_field_error(
+                        form,
+                        name_key,
+                        format!("{} name cannot contain '/'.", spec_type.label()),
+                    );
+                }
+            }
+        }
+        if is_new
+            && existing
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(name.trim()))
+        {
+            spec_field_error(
+                form,
+                name_key,
+                format!(
+                    "A {} named '{}' already exists. Open it to edit instead.",
+                    spec_type.label().to_lowercase(),
+                    name.trim()
+                ),
+            );
+        }
+    }
+    if spec_type == SpecType::Job {
+        let status = form
+            .values
+            .get("Status")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !status.is_empty() && !matches!(status.as_str(), "open" | "closed" | "suspended") {
+            spec_field_error(
+                form,
+                "Status",
+                "Status must be open, closed or suspended.".to_string(),
+            );
+        }
+    }
+    for field in spec_type.fields() {
+        if field.kind != SpecFieldKind::List {
+            continue;
+        }
+        let value = form.values.get(field.key).cloned().unwrap_or_default();
+        let lines = spec_list_lines(&value);
+        match (spec_type, field.key) {
+            (SpecType::Branch, "View") => {
+                for (index, line) in lines.iter().enumerate() {
+                    if line.split_whitespace().count() != 2 {
+                        spec_field_error(
+                            form,
+                            field.key,
+                            format!(
+                                "View line {} must contain a source and a target depot path.",
+                                index + 1
+                            ),
+                        );
+                    }
+                }
+            }
+            (SpecType::Label, "View") => {
+                for (index, line) in lines.iter().enumerate() {
+                    let count = line.split_whitespace().count();
+                    if count != 1 && count != 2 {
+                        spec_field_error(
+                            form,
+                            field.key,
+                            format!(
+                                "View line {} must be a depot path or a source/target pair.",
+                                index + 1
+                            ),
+                        );
+                    }
+                }
+            }
+            (SpecType::Depot, "Map") => {
+                for (index, line) in lines.iter().enumerate() {
+                    if !line.contains("...") {
+                        spec_field_error(
+                            form,
+                            field.key,
+                            format!("Map line {} must contain '...'.", index + 1),
+                        );
+                    }
+                }
+            }
+            (SpecType::Stream, "Paths") => {
+                for (index, line) in lines.iter().enumerate() {
+                    let mut parts = line.split_whitespace();
+                    let kind = parts.next().unwrap_or("");
+                    if !matches!(kind, "share" | "isolate" | "import" | "exclude")
+                        || parts.next().is_none()
+                    {
+                        spec_field_error(
+                            form,
+                            field.key,
+                            format!(
+                                "Paths line {} must be 'share|isolate|import|exclude <path>'.",
+                                index + 1
+                            ),
+                        );
+                    }
+                }
+            }
+            (SpecType::Group, "Subgroups" | "Owners" | "Users") => {
+                for (index, line) in lines.iter().enumerate() {
+                    if line.split_whitespace().count() != 1 {
+                        spec_field_error(
+                            form,
+                            field.key,
+                            format!("{} line {} must contain one name.", field.label, index + 1),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parse the list rows printed by `user-branches`, `user-labels` and
+/// `user-jobs`. The first three share `Kind name date 'description'`.
+fn parse_spec_list_entry(line: &str, kind: &str) -> Option<SpecListEntry> {
+    let line = line.trim();
+    let rest = line.strip_prefix(kind)?.trim_start();
+    let mut parts = rest.splitn(3, ' ');
+    let name = parts.next()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let date = parts.next().unwrap_or("").trim().to_string();
+    let description = parts
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('\'')
+        .trim()
+        .to_string();
+    Some(SpecListEntry {
+        name,
+        description,
+        date,
+        owner: String::new(),
+        kind: kind.to_string(),
+    })
+}
+
+fn parse_job_list_entry(line: &str) -> Option<SpecListEntry> {
+    let mut entry = SpecListEntry {
+        kind: "Job".to_string(),
+        ..SpecListEntry::default()
+    };
+    let rest = line.trim();
+    entry.name = rest.split_whitespace().next()?.to_string();
+    if entry.name.is_empty() {
+        return None;
+    }
+    if let Some((_, after)) = rest.split_once(" on ") {
+        entry.date = after.split(" by ").next().unwrap_or("").trim().to_string();
+    }
+    if let Some((_, after)) = rest.split_once(" by ") {
+        let user = after.split(" *").next().unwrap_or("").trim();
+        entry.owner = user.to_string();
+    }
+    if let Some(start) = rest.find('*') {
+        if let Some(end) = rest[start + 1..].find('*') {
+            entry.kind = rest[start + 1..start + 1 + end].to_string();
+        }
+    }
+    if let Some(start) = rest.find('\'') {
+        if let Some(end) = rest[start + 1..].rfind('\'') {
+            entry.description = rest[start + 1..start + 1 + end].trim().to_string();
+        }
+    }
+    Some(entry)
+}
+
 fn parse_client_spec(raw: &str) -> ClientSpecForm {
     ClientSpecForm {
         raw: raw.to_string(),
@@ -5280,6 +6108,13 @@ struct App {
     workspace_editor: Option<WorkspaceEditor>,
     workspace_geometry: Option<Rect>,
     workspace_sections: WorkspaceSections,
+    spec_editor: Option<SpecEditor>,
+    spec_name_dialog: Option<SpecNameDialog>,
+    spec_geometry: BTreeMap<SpecType, Rect>,
+    spec_sections: BTreeMap<SpecType, SpecSections>,
+    branches: Vec<SpecListEntry>,
+    labels: Vec<SpecListEntry>,
+    jobs: Vec<SpecListEntry>,
     diff: DiffWindow,
     resolve: ResolveWindow,
     preview: PreviewState,
@@ -5446,6 +6281,7 @@ enum CtxKind {
     PendingFile,
     StreamRow,
     WorkspaceRow,
+    SpecRow(SpecType),
     Tab,
     RevisionCell,
     LogTab,
@@ -5607,6 +6443,13 @@ impl App {
             workspace_editor: None,
             workspace_geometry: None,
             workspace_sections: WorkspaceSections::default(),
+            spec_editor: None,
+            spec_name_dialog: None,
+            spec_geometry: BTreeMap::new(),
+            spec_sections: BTreeMap::new(),
+            branches: Vec::new(),
+            labels: Vec::new(),
+            jobs: Vec::new(),
             diff: DiffWindow::default(),
             resolve: ResolveWindow::default(),
             preview: PreviewState::default(),
@@ -6098,6 +6941,46 @@ impl App {
             self.workspace_sections.advanced = value;
         }
 
+        // Generic spec editor geometry and expansion (P1-5). Each spec type has
+        // its own key so opening a label after a stream restores the label
+        // window. Malformed values fall back to the descriptor defaults.
+        for spec in SpecType::ALL {
+            let prefix = format!("ui.spec.{}", spec.key());
+            let default = default_spec_geometry(spec);
+            let x = parse_setting_f32(settings, &format!("{prefix}.x"), -10000.0, 10000.0)
+                .unwrap_or(default.min.x);
+            let y = parse_setting_f32(settings, &format!("{prefix}.y"), -10000.0, 10000.0)
+                .unwrap_or(default.min.y);
+            let w = parse_setting_f32(settings, &format!("{prefix}.w"), 480.0, 5000.0)
+                .unwrap_or(default.width());
+            let h = parse_setting_f32(settings, &format!("{prefix}.h"), 320.0, 4000.0)
+                .unwrap_or(default.height());
+            self.spec_geometry.insert(
+                spec,
+                Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)),
+            );
+            let mut sections = SpecSections::default();
+            if let Some(value) = settings
+                .get(&format!("{prefix}.fields"))
+                .and_then(|value| parse_bool(value))
+            {
+                sections.fields = value;
+            }
+            if let Some(value) = settings
+                .get(&format!("{prefix}.lists"))
+                .and_then(|value| parse_bool(value))
+            {
+                sections.lists = value;
+            }
+            if let Some(value) = settings
+                .get(&format!("{prefix}.advanced"))
+                .and_then(|value| parse_bool(value))
+            {
+                sections.advanced = value;
+            }
+            self.spec_sections.insert(spec, sections);
+        }
+
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             // Column state was reconciled in `App::new` before the table can
@@ -6461,6 +7344,35 @@ impl App {
             "ui.workspace.advanced".to_string(),
             (self.workspace_sections.advanced as u8).to_string(),
         );
+        for spec in SpecType::ALL {
+            let prefix = format!("ui.spec.{}", spec.key());
+            let rect = self
+                .spec_geometry
+                .get(&spec)
+                .copied()
+                .unwrap_or_else(|| default_spec_geometry(spec));
+            let sections = self
+                .spec_sections
+                .get(&spec)
+                .copied()
+                .unwrap_or_default();
+            values.insert(format!("{prefix}.x"), format!("{:.1}", rect.min.x));
+            values.insert(format!("{prefix}.y"), format!("{:.1}", rect.min.y));
+            values.insert(format!("{prefix}.w"), format!("{:.1}", rect.width().max(1.0)));
+            values.insert(format!("{prefix}.h"), format!("{:.1}", rect.height().max(1.0)));
+            values.insert(
+                format!("{prefix}.fields"),
+                (sections.fields as u8).to_string(),
+            );
+            values.insert(
+                format!("{prefix}.lists"),
+                (sections.lists as u8).to_string(),
+            );
+            values.insert(
+                format!("{prefix}.advanced"),
+                (sections.advanced as u8).to_string(),
+            );
+        }
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             values.insert(
@@ -6729,6 +7641,10 @@ impl App {
             Job::ResolvePrintSource => "Loading source revision…",
             Job::PreviewFetch => "Loading file preview…",
             Job::DiffSummary => "Summarizing differences…",
+            Job::GetSpec(_) => "Loading specification…",
+            Job::SaveSpec(_) => "Saving specification…",
+            Job::DeleteSpec(_) => "Deleting specification…",
+            Job::ListSpec(_) => "Listing specifications…",
         }
         .to_string();
         match job {
@@ -6767,6 +7683,21 @@ impl App {
             }
             Job::Streams => {
                 self.streams.clear();
+            }
+            Job::ListSpec(spec) => match spec {
+                SpecType::Branch => self.branches.clear(),
+                SpecType::Label => self.labels.clear(),
+                SpecType::Job => self.jobs.clear(),
+                _ => {}
+            },
+            Job::GetSpec(spec) => {
+                if let Some(editor) = self.spec_editor.as_mut() {
+                    if editor.spec_type == spec {
+                        editor.loading = true;
+                        editor.load_error = None;
+                        editor.server_error = None;
+                    }
+                }
             }
             Job::GetClientSpec => {
                 if let Some(editor) = self.workspace_editor.as_mut() {
@@ -7249,6 +8180,27 @@ impl App {
                                 self.streams.push(entry);
                             }
                         }
+                        Some(Job::ListSpec(spec)) => {
+                            let entry = match spec {
+                                SpecType::Branch => parse_spec_list_entry(&text, "Branch"),
+                                SpecType::Label => parse_spec_list_entry(&text, "Label"),
+                                SpecType::Job => parse_job_list_entry(&text),
+                                _ => None,
+                            };
+                            if let Some(entry) = entry {
+                                match spec {
+                                    SpecType::Branch => self.branches.push(entry),
+                                    SpecType::Label => self.labels.push(entry),
+                                    SpecType::Job => self.jobs.push(entry),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(Job::SaveSpec(_)) | Some(Job::DeleteSpec(_)) if error => {
+                            if let Some(editor) = self.spec_editor.as_mut() {
+                                editor.server_error = Some(text.clone());
+                            }
+                        }
                         _ => {}
                     }
                     if self.busy == Some(Job::Diff) && !error {
@@ -7272,6 +8224,28 @@ impl App {
                                 editor.form = parse_client_spec(&text);
                                 editor.loading = false;
                                 editor.load_error = None;
+                            }
+                        }
+                    } else if let Some(spec_type) = match self.busy {
+                        Some(Job::GetSpec(spec)) => Some(spec),
+                        _ => None,
+                    } {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(editor) = self.spec_editor.as_mut() {
+                            if editor.spec_type == spec_type {
+                                if text.trim().is_empty() {
+                                    editor.load_error = Some(format!(
+                                        "The server returned an empty {} spec.",
+                                        spec_type.label().to_lowercase()
+                                    ));
+                                    editor.loading = false;
+                                } else {
+                                    let is_new = editor.is_new;
+                                    let parsed = parse_spec_form(&text, spec_type, is_new);
+                                    editor.form = parsed;
+                                    editor.loading = false;
+                                    editor.load_error = None;
+                                }
                             }
                         }
                     } else if self.busy == Some(Job::DescribeChange) {
@@ -7395,6 +8369,7 @@ impl App {
                         | Job::Streams
                         | Job::PendingChanges
                         | Job::Shelves
+                        | Job::ListSpec(_)
                 ) {
                     self.live_data = true;
                 }
@@ -7600,6 +8575,63 @@ impl App {
                 }
                 self.refresh_pending(number.or(self.selected_change));
             }
+            if let Job::GetSpec(spec) = job {
+                if let Some(editor) = self.spec_editor.as_mut() {
+                    if editor.spec_type == spec {
+                        editor.loading = false;
+                        if error {
+                            editor.load_error = Some(format!(
+                                "Could not load the {} spec. The server error is shown in the Log.",
+                                spec.label().to_lowercase()
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Job::SaveSpec(spec) = job {
+                if !error {
+                    if let Some(editor) = self.spec_editor.take() {
+                        let name = editor
+                            .form
+                            .values
+                            .get(spec.name_key())
+                            .map(|value| value.trim().to_string())
+                            .unwrap_or_else(|| editor.editing_name.clone());
+                        self.push(
+                            format!("{} '{}' saved.", spec.label(), name),
+                            false,
+                        );
+                    }
+                    self.refresh_spec_view(spec);
+                } else if let Some(editor) = self.spec_editor.as_mut() {
+                    editor.saving = false;
+                    editor.form.notice = Some(
+                        "Save failed. The server error is shown above and in the Log; the editor keeps your changes."
+                            .to_string(),
+                    );
+                }
+            }
+            if let Job::DeleteSpec(spec) = job {
+                if !error {
+                    if let Some(editor) = self.spec_editor.take() {
+                        self.push(
+                            format!(
+                                "{} '{}' deleted.",
+                                spec.label(),
+                                editor.editing_name.trim()
+                            ),
+                            false,
+                        );
+                    }
+                    self.refresh_spec_view(spec);
+                } else if let Some(editor) = self.spec_editor.as_mut() {
+                    editor.deleting = false;
+                    editor.form.notice = Some(
+                        "Delete failed. The server error is shown above and in the Log; the editor stays open."
+                            .to_string(),
+                    );
+                }
+            }
             if job == Job::GetClientSpec {
                 if let Some(editor) = self.workspace_editor.as_mut() {
                     editor.loading = false;
@@ -7697,10 +8729,34 @@ impl App {
             }
             MainTab::Workspaces => self.start(Job::Clients, "user-clients", vec![]),
             MainTab::Streams => self.start(Job::Streams, "user-streams", vec![]),
-            MainTab::Branches
-            | MainTab::Labels
-            | MainTab::Jobs
-            | MainTab::StreamGraph => {}
+            MainTab::Branches => {
+                self.start(Job::ListSpec(SpecType::Branch), "user-branches", vec![])
+            }
+            MainTab::Labels => {
+                self.start(Job::ListSpec(SpecType::Label), "user-labels", vec![])
+            }
+            MainTab::Jobs => self.start(Job::ListSpec(SpecType::Job), "user-jobs", vec![]),
+            MainTab::StreamGraph => {}
+        }
+    }
+
+    /// Refresh the view that owns a spec after create/edit/delete. The other
+    /// spec types have no list tab, so their editor simply closes.
+    fn refresh_spec_view(&mut self, spec: SpecType) {
+        match (spec, self.active_tab) {
+            (SpecType::Stream, MainTab::Streams) => {
+                self.start(Job::Streams, "user-streams", vec![])
+            }
+            (SpecType::Branch, MainTab::Branches) => {
+                self.start(Job::ListSpec(SpecType::Branch), "user-branches", vec![])
+            }
+            (SpecType::Label, MainTab::Labels) => {
+                self.start(Job::ListSpec(SpecType::Label), "user-labels", vec![])
+            }
+            (SpecType::Job, MainTab::Jobs) => {
+                self.start(Job::ListSpec(SpecType::Job), "user-jobs", vec![])
+            }
+            _ => {}
         }
     }
 
@@ -11987,6 +13043,27 @@ impl App {
                 return;
             }
         }
+        let spec_row = match self.active_tab {
+            MainTab::Branches => Some(SpecType::Branch),
+            MainTab::Labels => Some(SpecType::Label),
+            MainTab::Jobs => Some(SpecType::Job),
+            MainTab::Streams => Some(SpecType::Stream),
+            _ => None,
+        };
+        if let Some(spec_type) = spec_row {
+            let name = if row.span_all {
+                String::new()
+            } else {
+                row.cells
+                    .first()
+                    .map(|cell| cell.text.trim().to_string())
+                    .unwrap_or_default()
+            };
+            if !name.is_empty() {
+                self.open_spec_editor(spec_type, Some(name), false);
+                return;
+            }
+        }
         if let Some(path) = row.path.clone() {
             self.open_external(&path);
         } else if row.expandable {
@@ -12132,6 +13209,8 @@ impl App {
             || self.add_open
             || self.reconcile_open
             || self.workspace_editor.is_some()
+            || self.spec_editor.is_some()
+            || self.spec_name_dialog.is_some()
             || self.about_open
             || self.log_filter_open
             || self.filter_dialog.is_some()
@@ -12313,6 +13392,34 @@ impl App {
             Action::NewWorkspace => {
                 self.open_workspace_editor(None, true);
             }
+            Action::NewSpec(spec) => self.open_spec_editor(spec, None, true),
+            Action::OpenSpec(spec) => {
+                self.spec_name_dialog = Some(SpecNameDialog {
+                    spec: Some(spec),
+                    name: String::new(),
+                    error: None,
+                });
+            }
+            Action::EditSpec(spec) => {
+                if let Some((_, name)) = self
+                    .selected_spec_row()
+                    .filter(|(selected, _)| *selected == spec)
+                {
+                    self.open_spec_editor(spec, Some(name), false);
+                } else {
+                    self.status = format!("Select a {} row first", spec.label().to_lowercase());
+                }
+            }
+            Action::DeleteSpec(spec) => {
+                if let Some((_, name)) = self
+                    .selected_spec_row()
+                    .filter(|(selected, _)| *selected == spec)
+                {
+                    self.open_spec_delete(spec, name);
+                } else {
+                    self.status = format!("Select a {} row first", spec.label().to_lowercase());
+                }
+            }
             Action::ShowUnloadedStreams => self.unloaded_open = true,
             Action::Checkout => {
                 self.start_selected_paths(Job::Edit, "user-edit", &[]);
@@ -12328,17 +13435,6 @@ impl App {
             }
             Action::Delete => {
                 self.start_selected_paths(Job::Delete, "user-delete", &[]);
-            }
-            Action::DeleteStreamSpec => {
-                if let Some(name) = self.selected_stream_name() {
-                    self.start(
-                        Job::Delete,
-                        "user-stream",
-                        vec!["-d".to_string(), name],
-                    );
-                } else {
-                    self.status = "Select a stream to delete".to_string();
-                }
             }
             Action::EditPendingChange => {
                 let change = self.selected_change.or_else(|| {
@@ -12384,13 +13480,14 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn menu_defs(&self) -> Vec<(&'static str, Vec<MenuNode>)> {
-        let dynamic_edit = self
-            .selected_stream_name()
-            .map(|name| format!("Edit Stream '{name}'"))
+        let selected_spec = self.selected_spec_row();
+        let dynamic_edit = selected_spec
+            .as_ref()
+            .map(|(spec, name)| format!("Edit {} '{}'", spec.label(), name))
             .unwrap_or_else(|| "Edit".to_string());
-        let dynamic_delete = self
-            .selected_stream_name()
-            .map(|name| format!("Delete Stream '{name}'…"))
+        let dynamic_delete = selected_spec
+            .as_ref()
+            .map(|(spec, name)| format!("Delete {} '{}'…", spec.label(), name))
             .unwrap_or_else(|| "Delete…".to_string());
         let stream_name = self.selected_stream_name().unwrap_or_default();
         let refresh_name = self
@@ -12415,10 +13512,42 @@ impl App {
                     item("Folder...", Action::Noop),
                     separator(),
                     item_icon("Pending Changelist...", "pending", Action::NewChange),
-                    item_icon("Branch Mapping...", "branch", Action::Noop),
-                    item_icon("Label...", "label", Action::Noop),
-                    item_icon("Job...", "job", Action::Noop),
-                    item_icon("Stream...", "streams", Action::Noop),
+                    item_icon(
+                        "Branch Mapping...",
+                        "branch",
+                        Action::NewSpec(SpecType::Branch),
+                    ),
+                    item_icon("Label...", "label", Action::NewSpec(SpecType::Label)),
+                    item_icon("Job...", "job", Action::NewSpec(SpecType::Job)),
+                    item_icon(
+                        "Stream...",
+                        "streams",
+                        Action::NewSpec(SpecType::Stream),
+                    ),
+                    item_icon("Depot...", "depot", Action::NewSpec(SpecType::Depot)),
+                    item_icon(
+                        "User...",
+                        "workspace",
+                        Action::NewSpec(SpecType::User),
+                    ),
+                    item_icon(
+                        "Group...",
+                        "workspaces",
+                        Action::NewSpec(SpecType::Group),
+                    ),
+                ],
+            ),
+            submenu_w(
+                "Open Spec",
+                190.0,
+                vec![
+                    item("Label...", Action::OpenSpec(SpecType::Label)),
+                    item("Branch Mapping...", Action::OpenSpec(SpecType::Branch)),
+                    item("Job...", Action::OpenSpec(SpecType::Job)),
+                    item("Stream...", Action::OpenSpec(SpecType::Stream)),
+                    item("Depot...", Action::OpenSpec(SpecType::Depot)),
+                    item("User...", Action::OpenSpec(SpecType::User)),
+                    item("Group...", Action::OpenSpec(SpecType::Group)),
                 ],
             ),
             item_disabled("Open", ""),
@@ -12456,24 +13585,30 @@ impl App {
             MenuNode::Item {
                 label: dynamic_edit,
                 shortcut: "",
-                enabled: self.selected_stream_name().is_some(),
+                enabled: selected_spec.is_some(),
                 checked: false,
                 icon: None,
-                action: Action::Noop,
-                reason: None,
+                action: selected_spec
+                    .as_ref()
+                    .map(|(spec, _)| Action::EditSpec(*spec))
+                    .unwrap_or(Action::Noop),
+                reason: selected_spec
+                    .is_none()
+                    .then(|| "Select a stream, branch, label or job row first.".to_string()),
             },
             MenuNode::Item {
                 label: dynamic_delete,
                 shortcut: "",
-                enabled: self.selected_stream_name().is_some(),
+                enabled: selected_spec.is_some(),
                 checked: false,
                 icon: None,
-                action: if self.selected_stream_name().is_some() {
-                    Action::DeleteStreamSpec
-                } else {
-                    Action::Delete
-                },
-                reason: None,
+                action: selected_spec
+                    .as_ref()
+                    .map(|(spec, _)| Action::DeleteSpec(*spec))
+                    .unwrap_or(Action::Noop),
+                reason: selected_spec
+                    .is_none()
+                    .then(|| "Select a stream, branch, label or job row first.".to_string()),
             },
             separator(),
             item("Preferences...", Action::Preferences),
@@ -12960,6 +14095,22 @@ impl App {
         rows.get(row)
             .and_then(|entry| entry.cells.first())
             .map(|cell| cell.text.clone())
+    }
+
+    fn selected_spec_row(&self) -> Option<(SpecType, String)> {
+        let spec = match self.active_tab {
+            MainTab::Streams => SpecType::Stream,
+            MainTab::Branches => SpecType::Branch,
+            MainTab::Labels => SpecType::Label,
+            MainTab::Jobs => SpecType::Job,
+            _ => return None,
+        };
+        let row = self.selected_row[self.active_tab.index()]?;
+        let rows = self.table_rows(self.active_tab);
+        rows.get(row)
+            .filter(|entry| !entry.span_all)
+            .and_then(|entry| entry.cells.first())
+            .map(|cell| (spec, cell.text.clone()))
     }
 
     // -----------------------------------------------------------------------
@@ -15379,9 +16530,6 @@ impl App {
         if !filter_bar_supported(tab) {
             return None;
         }
-        if matches!(tab, MainTab::Branches | MainTab::Labels | MainTab::Jobs) {
-            return Some(0);
-        }
         // Derive the count from the same filtered row model the table draws so
         // the summary and the visible list cannot disagree.
         let rows = self.table_rows(tab);
@@ -15673,8 +16821,27 @@ impl App {
                             CtxKind::PendingRow
                         }
                     }
-                    MainTab::Streams => CtxKind::StreamRow,
+                    MainTab::Streams
+                        if row.as_ref().map(|row| !row.span_all).unwrap_or(false) =>
+                    {
+                        CtxKind::StreamRow
+                    }
                     MainTab::Workspaces => CtxKind::WorkspaceRow,
+                    MainTab::Branches
+                        if row.as_ref().map(|row| !row.span_all).unwrap_or(false) =>
+                    {
+                        CtxKind::SpecRow(SpecType::Branch)
+                    }
+                    MainTab::Labels
+                        if row.as_ref().map(|row| !row.span_all).unwrap_or(false) =>
+                    {
+                        CtxKind::SpecRow(SpecType::Label)
+                    }
+                    MainTab::Jobs
+                        if row.as_ref().map(|row| !row.span_all).unwrap_or(false) =>
+                    {
+                        CtxKind::SpecRow(SpecType::Job)
+                    }
                     _ => CtxKind::TableHeader,
                 }
             };
@@ -16153,8 +17320,62 @@ impl App {
                     })
                     .collect()
             }
-            MainTab::Branches | MainTab::Labels | MainTab::Jobs => {
-                empty_items_row(tab.columns().len())
+            MainTab::Branches => {
+                let columns = self.columns_for(tab);
+                self.branches
+                    .iter()
+                    .map(|entry| {
+                        TableRow::new(
+                            cells_for(
+                                &columns,
+                                &[
+                                    ("branch_mapping", cell(&entry.name)),
+                                    ("date_accessed", cell(display_date(&entry.date))),
+                                    ("owner", cell(&entry.owner)),
+                                ],
+                            ),
+                            Some("branch"),
+                        )
+                    })
+                    .collect()
+            }
+            MainTab::Labels => {
+                let columns = self.columns_for(tab);
+                self.labels
+                    .iter()
+                    .map(|entry| {
+                        TableRow::new(
+                            cells_for(
+                                &columns,
+                                &[
+                                    ("label", cell(&entry.name)),
+                                    ("date_accessed", cell(display_date(&entry.date))),
+                                    ("owner", cell(&entry.owner)),
+                                ],
+                            ),
+                            Some("label"),
+                        )
+                    })
+                    .collect()
+            }
+            MainTab::Jobs => {
+                let columns = self.columns_for(tab);
+                self.jobs
+                    .iter()
+                    .map(|entry| {
+                        TableRow::new(
+                            cells_for(
+                                &columns,
+                                &[
+                                    ("job", cell(&entry.name)),
+                                    ("status", cell(&entry.kind)),
+                                    ("description", cell(&entry.description)),
+                                ],
+                            ),
+                            Some("job"),
+                        )
+                    })
+                    .collect()
             }
             MainTab::StreamGraph => Vec::new(),
         }
@@ -20527,6 +21748,10 @@ impl App {
             CtxKind::PendingFile => 300.0,
             CtxKind::StreamRow => 362.0,
             CtxKind::WorkspaceRow => 300.0,
+            CtxKind::SpecRow(spec) => match spec {
+                SpecType::Branch | SpecType::Label | SpecType::Job => 250.0,
+                _ => 300.0,
+            },
             CtxKind::Tab => 160.0,
             CtxKind::RevisionCell => 360.0,
             CtxKind::LogTab => 160.0,
@@ -21138,8 +22363,14 @@ impl App {
                     format!("Create New Stream from '{}'...", menu.name),
                     Action::Noop,
                 ),
-                item(format!("Edit Stream '{}'", menu.name), Action::Noop),
-                item(format!("Delete Stream '{}'…", menu.name), Action::DeleteStreamSpec),
+                item(
+                    format!("Edit Stream '{}'", menu.name),
+                    Action::EditSpec(SpecType::Stream),
+                ),
+                item(
+                    format!("Delete Stream '{}'…", menu.name),
+                    Action::DeleteSpec(SpecType::Stream),
+                ),
                 item(
                     format!("Merge Stream Spec to {}...", menu.name),
                     Action::Noop,
@@ -21174,12 +22405,29 @@ impl App {
                 separator(),
                 item("Refresh", Action::Refresh),
             ],
+            CtxKind::SpecRow(spec) => vec![
+                item(
+                    format!("Edit {} '{}'...", spec.label(), menu.name),
+                    Action::EditSpec(spec),
+                ),
+                item(
+                    format!("Delete {} '{}'…", spec.label(), menu.name),
+                    Action::DeleteSpec(spec),
+                ),
+                separator(),
+                item(
+                    format!("New {}...", spec.label()),
+                    Action::NewSpec(spec),
+                ),
+                separator(),
+                item("Refresh", Action::Refresh),
+            ],
             CtxKind::Tab => {
                 let tab = MainTab::ALL_TABS
                     .iter()
                     .copied()
                     .find(|tab| tab.label() == menu.target);
-                vec![
+                let mut entries = vec![
                     item_disabled("Undock Tab", ""),
                     item_sc_state(
                         "Close Tab",
@@ -21187,7 +22435,22 @@ impl App {
                         tab.is_some(),
                         tab.map(Action::CloseTab).unwrap_or(Action::Noop),
                     ),
-                ]
+                ];
+                let spec = match tab {
+                    Some(MainTab::Streams) => Some(SpecType::Stream),
+                    Some(MainTab::Branches) => Some(SpecType::Branch),
+                    Some(MainTab::Labels) => Some(SpecType::Label),
+                    Some(MainTab::Jobs) => Some(SpecType::Job),
+                    _ => None,
+                };
+                if let Some(spec) = spec {
+                    entries.push(separator());
+                    entries.push(item(
+                        format!("New {}...", spec.label()),
+                        Action::NewSpec(spec),
+                    ));
+                }
+                entries
             }
             CtxKind::LogTab => vec![
                 item_disabled("Undock Tab", ""),
@@ -21374,6 +22637,27 @@ impl App {
                     self.status = "Select a workspace first".to_string();
                 } else {
                     self.open_workspace_editor(Some(menu.name.clone()), false);
+                }
+            }
+            Action::NewSpec(spec) => self.open_spec_editor(spec, None, true),
+            Action::EditSpec(spec) => {
+                if menu.name.trim().is_empty() {
+                    self.status = format!(
+                        "Select a {} row first",
+                        spec.label().to_lowercase()
+                    );
+                } else {
+                    self.open_spec_editor(spec, Some(menu.name.clone()), false);
+                }
+            }
+            Action::DeleteSpec(spec) => {
+                if menu.name.trim().is_empty() {
+                    self.status = format!(
+                        "Select a {} row first",
+                        spec.label().to_lowercase()
+                    );
+                } else {
+                    self.open_spec_delete(spec, menu.name.clone());
                 }
             }
             Action::Diff | Action::DiffPrevious => {
@@ -24368,6 +25652,739 @@ impl App {
         self.reconcile_open = open && self.reconcile_open;
     }
 
+    fn existing_spec_names(&self, spec: SpecType) -> Vec<String> {
+        match spec {
+            SpecType::Branch => self.branches.iter().map(|entry| entry.name.clone()).collect(),
+            SpecType::Label => self.labels.iter().map(|entry| entry.name.clone()).collect(),
+            SpecType::Job => self.jobs.iter().map(|entry| entry.name.clone()).collect(),
+            SpecType::Stream => self.streams.iter().map(|entry| entry.name.clone()).collect(),
+            SpecType::Depot | SpecType::User | SpecType::Group => Vec::new(),
+        }
+    }
+
+    fn spec_command_started(&self) -> bool {
+        self.busy.is_some() || !self.queued.is_empty()
+    }
+
+    fn clear_spec_start_failure(&mut self, message: &str) {
+        if self.spec_command_started() {
+            return;
+        }
+        if let Some(editor) = self.spec_editor.as_mut() {
+            editor.loading = false;
+            editor.saving = false;
+            editor.deleting = false;
+            editor.server_error = Some(message.to_string());
+        }
+    }
+
+    /// Open the generic spec editor. New specs are loaded from the server's
+    /// `-o` template so defaults and field layout come from the core; existing
+    /// specs are loaded by name with the same command.
+    fn open_spec_editor(&mut self, spec_type: SpecType, name: Option<String>, is_new: bool) {
+        let requested = name
+            .unwrap_or_else(|| spec_type.default_name(&self.user))
+            .trim()
+            .to_string();
+        if requested.is_empty() {
+            self.status = format!("Enter a {} name first", spec_type.label().to_lowercase());
+            return;
+        }
+        let advanced = self
+            .spec_sections
+            .get(&spec_type)
+            .copied()
+            .unwrap_or_default()
+            .advanced;
+        self.spec_editor = Some(SpecEditor {
+            spec_type,
+            form: SpecForm::default(),
+            editing_name: if is_new { String::new() } else { requested.clone() },
+            is_new,
+            loading: true,
+            saving: false,
+            deleting: false,
+            confirm_delete: false,
+            load_error: None,
+            server_error: None,
+            advanced,
+        });
+        self.start(
+            Job::GetSpec(spec_type),
+            spec_type.command(),
+            vec!["-o".to_string(), requested],
+        );
+        self.clear_spec_start_failure(
+            "Could not start the specification load; check the server/workspace connection.",
+        );
+    }
+
+    fn open_spec_delete(&mut self, spec_type: SpecType, name: String) {
+        self.open_spec_editor(spec_type, Some(name), false);
+        if let Some(editor) = self.spec_editor.as_mut() {
+            editor.confirm_delete = true;
+        }
+    }
+
+    fn reload_spec_editor(&mut self) {
+        let Some(editor) = self.spec_editor.as_ref() else {
+            return;
+        };
+        if editor.is_new || editor.loading || editor.saving || editor.deleting {
+            return;
+        }
+        let spec_type = editor.spec_type;
+        let name = editor.editing_name.clone();
+        if let Some(editor) = self.spec_editor.as_mut() {
+            editor.loading = true;
+            editor.load_error = None;
+            editor.server_error = None;
+            editor.form.errors.clear();
+            editor.form.field_errors.clear();
+            editor.form.notice = None;
+        }
+        self.start(
+            Job::GetSpec(spec_type),
+            spec_type.command(),
+            vec!["-o".to_string(), name],
+        );
+        self.clear_spec_start_failure(
+            "Could not start the specification reload; check the server/workspace connection.",
+        );
+    }
+
+    fn save_spec_editor(&mut self) {
+        let Some(mut editor) = self.spec_editor.take() else {
+            return;
+        };
+        if editor.loading || editor.saving || editor.deleting {
+            self.spec_editor = Some(editor);
+            return;
+        }
+        editor.server_error = None;
+        editor.form.notice = None;
+        let spec_type = editor.spec_type;
+        let name_key = spec_type.name_key();
+        if editor.advanced {
+            let name = spec_value(&editor.form.raw, name_key)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                editor.form.errors = vec![format!(
+                    "Advanced spec has no {name_key}: field; add one before saving."
+                )];
+                self.spec_editor = Some(editor);
+                return;
+            }
+            if !editor.is_new && name != editor.editing_name {
+                editor.form.errors = vec![format!(
+                    "The {name_key} field cannot be changed while editing '{}'. Use New to create another spec.",
+                    editor.editing_name
+                )];
+                self.spec_editor = Some(editor);
+                return;
+            }
+            let mut spec = editor.form.raw.clone();
+            if !spec.ends_with('\n') {
+                spec.push('\n');
+            }
+            editor.form.raw = spec.clone();
+            editor.saving = true;
+            self.spec_editor = Some(editor);
+            self.start_with(
+                Job::SaveSpec(spec_type),
+                spec_type.command(),
+                vec!["-i".to_string()],
+                Some(spec),
+            );
+            self.clear_spec_start_failure(
+                "Could not start the specification save; check the server/workspace connection.",
+            );
+            return;
+        }
+        let existing = self.existing_spec_names(spec_type);
+        validate_spec_form(spec_type, &mut editor.form, editor.is_new, &existing);
+        let name = editor
+            .form
+            .values
+            .get(name_key)
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default();
+        if !editor.is_new && name != editor.editing_name {
+            editor.form.errors.push(format!(
+                "The {name_key} field cannot be changed while editing '{}'. Use New to create another spec.",
+                editor.editing_name
+            ));
+        }
+        if !editor.form.errors.is_empty() {
+            self.spec_editor = Some(editor);
+            return;
+        }
+        let spec = render_spec_form(&editor);
+        editor.form.raw = spec.clone();
+        editor.saving = true;
+        self.spec_editor = Some(editor);
+        self.start_with(
+            Job::SaveSpec(spec_type),
+            spec_type.command(),
+            vec!["-i".to_string()],
+            Some(spec),
+        );
+    }
+
+    fn delete_spec_editor(&mut self) {
+        let Some(mut editor) = self.spec_editor.take() else {
+            return;
+        };
+        if editor.is_new || editor.loading || editor.saving || editor.deleting {
+            self.spec_editor = Some(editor);
+            return;
+        }
+        let name = if !editor.editing_name.trim().is_empty() {
+            editor.editing_name.trim().to_string()
+        } else {
+            editor
+                .form
+                .values
+                .get(editor.spec_type.name_key())
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        };
+        if name.is_empty() {
+            editor.form.errors = vec!["No spec name to delete.".to_string()];
+            self.spec_editor = Some(editor);
+            return;
+        }
+        editor.confirm_delete = false;
+        editor.deleting = true;
+        editor.server_error = None;
+        let spec_type = editor.spec_type;
+        self.spec_editor = Some(editor);
+        self.start(
+            Job::DeleteSpec(spec_type),
+            spec_type.command(),
+            vec!["-d".to_string(), name],
+        );
+        self.clear_spec_start_failure(
+            "Could not start the specification delete; check the server/workspace connection.",
+        );
+    }
+
+    fn draw_spec_name_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.spec_name_dialog.take() else {
+            return;
+        };
+        let Some(spec_type) = dialog.spec else {
+            self.spec_name_dialog = None;
+            return;
+        };
+        let mut open = true;
+        let mut submit = false;
+        let mut close = false;
+        egui::Window::new(format!("Open {} Spec", spec_type.label()))
+            .open(&mut open)
+            .fixed_size([420.0, 160.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Enter the {} name to load with {} -o.",
+                        spec_type.label().to_lowercase(),
+                        spec_type.command()
+                    ))
+                    .color(TEXT_DIM),
+                );
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut dialog.name)
+                        .desired_width(390.0)
+                        .hint_text(format!("{} name", spec_type.label())),
+                );
+                if response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    submit = true;
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Open").clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            open = false;
+        }
+        if submit {
+            let name = dialog.name.trim().to_string();
+            if name.is_empty() {
+                dialog.error = Some("Enter a name.".to_string());
+                self.spec_name_dialog = Some(dialog);
+            } else {
+                self.spec_name_dialog = None;
+                self.open_spec_editor(spec_type, Some(name), false);
+            }
+            return;
+        }
+        if open {
+            self.spec_name_dialog = Some(dialog);
+        } else {
+            self.spec_name_dialog = None;
+        }
+    }
+
+    fn spec_editor_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.spec_editor.take() else {
+            return;
+        };
+        let spec_type = editor.spec_type;
+        let mut sections = self
+            .spec_sections
+            .get(&spec_type)
+            .copied()
+            .unwrap_or_default();
+        let geometry = self
+            .spec_geometry
+            .get(&spec_type)
+            .copied()
+            .unwrap_or_else(|| default_spec_geometry(spec_type));
+        if !editor.loading && !editor.saving && !editor.deleting && !editor.advanced {
+            let existing = self.existing_spec_names(spec_type);
+            validate_spec_form(spec_type, &mut editor.form, editor.is_new, &existing);
+        }
+        let title = if editor.is_new {
+            format!("New {} Spec", spec_type.label())
+        } else {
+            format!("{} Spec: {}", spec_type.label(), editor.editing_name)
+        };
+        let mut open = true;
+        let mut close_requested = false;
+        let mut reload_requested = false;
+        let mut save_requested = false;
+        let mut delete_requested = false;
+        let enabled = !editor.loading && !editor.saving && !editor.deleting;
+        let response = egui::Window::new(title)
+            .id(Id::new(("spec-editor", spec_type.key())))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([560.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if editor.is_new {
+                            "Template loaded with user-<type> -o; edit the identity field to name the new spec."
+                        } else {
+                            "Loaded from the server; unedited and unknown fields are preserved on save."
+                        })
+                        .color(TEXT_DIM),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !editor.is_new && enabled,
+                                egui::Button::new("Reload"),
+                            )
+                            .on_hover_text("Discard edits and load the spec again")
+                            .clicked()
+                        {
+                            reload_requested = true;
+                        }
+                    });
+                });
+                if editor.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!(
+                                "Loading {} spec…",
+                                spec_type.label().to_lowercase()
+                            ))
+                            .color(TEXT_DIM),
+                        );
+                    });
+                }
+                if let Some(error) = &editor.load_error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                if let Some(error) = &editor.server_error {
+                    egui::Frame::none()
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(1.0_f32, RED))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(RED));
+                        });
+                }
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(430.0)
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            collapsed_section(
+                                ui,
+                                &format!("spec-{}-fields", spec_type.key()),
+                                "Fields",
+                                &mut sections.fields,
+                                |ui| {
+                                    egui::Grid::new(format!(
+                                        "spec-{}-field-grid",
+                                        spec_type.key()
+                                    ))
+                                    .num_columns(2)
+                                    .spacing([10.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for field in spec_type
+                                            .fields()
+                                            .iter()
+                                            .filter(|field| field.kind != SpecFieldKind::List)
+                                        {
+                                            let label = if field.required {
+                                                format!("{} *", field.label)
+                                            } else {
+                                                field.label.to_string()
+                                            };
+                                            let label_response = ui.label(
+                                                RichText::new(label).color(TEXT_SOFT),
+                                            );
+                                            if !field.help.is_empty() {
+                                                label_response.on_hover_text(field.help);
+                                            }
+                                            let value = editor
+                                                .form
+                                                .values
+                                                .entry(field.key.to_string())
+                                                .or_default();
+                                            if field.read_only
+                                                || (field.key == spec_type.name_key()
+                                                    && !editor.is_new)
+                                            {
+                                                ui.label(
+                                                    RichText::new(value.as_str())
+                                                        .color(TEXT_DIM),
+                                                );
+                                            } else if field.kind == SpecFieldKind::Text {
+                                                ui.add(
+                                                    egui::TextEdit::multiline(value)
+                                                        .desired_width(470.0)
+                                                        .desired_rows(3),
+                                                );
+                                            } else {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(value)
+                                                        .desired_width(470.0),
+                                                );
+                                            }
+                                            if let Some(error) =
+                                                editor.form.field_errors.get(field.key)
+                                            {
+                                                ui.label(RichText::new(error).color(RED));
+                                            } else {
+                                                ui.label("");
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                },
+                            );
+                            let has_lists = spec_type
+                                .fields()
+                                .iter()
+                                .any(|field| field.kind == SpecFieldKind::List);
+                            if has_lists {
+                                collapsed_section(
+                                    ui,
+                                    &format!("spec-{}-lists", spec_type.key()),
+                                    "Lists",
+                                    &mut sections.lists,
+                                    |ui| {
+                                        for field in spec_type
+                                            .fields()
+                                            .iter()
+                                            .filter(|field| field.kind == SpecFieldKind::List)
+                                        {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(field.label)
+                                                        .strong()
+                                                        .color(TEXT),
+                                                );
+                                                if field.required {
+                                                    ui.label(
+                                                        RichText::new("* required")
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                }
+                                                if !field.help.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(field.help)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                }
+                                            });
+                                            let mut rows = list_rows(
+                                                editor
+                                                    .form
+                                                    .values
+                                                    .get(field.key)
+                                                    .map(String::as_str)
+                                                    .unwrap_or(""),
+                                            );
+                                            let mut remove = None;
+                                            egui::Grid::new(format!(
+                                                "spec-{}-{}-rows",
+                                                spec_type.key(),
+                                                field.key
+                                            ))
+                                            .num_columns(3)
+                                            .striped(true)
+                                            .spacing([8.0, 4.0])
+                                            .show(ui, |ui| {
+                                                for (index, row) in
+                                                    rows.iter_mut().enumerate()
+                                                {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}.",
+                                                            index + 1
+                                                        ))
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(row)
+                                                            .desired_width(430.0),
+                                                    );
+                                                    if ui.small_button("Remove").clicked() {
+                                                        remove = Some(index);
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                            if let Some(index) = remove {
+                                                if index < rows.len() {
+                                                    rows.remove(index);
+                                                    if rows.is_empty() {
+                                                        rows.push(String::new());
+                                                    }
+                                                }
+                                            }
+                                            if ui.button("Add row").clicked() {
+                                                rows.push(String::new());
+                                            }
+                                            let was_present = editor
+                                                .form
+                                                .present
+                                                .contains(field.key);
+                                            let has_content = rows
+                                                .iter()
+                                                .any(|row| !row.trim().is_empty());
+                                            editor.form.values.insert(
+                                                field.key.to_string(),
+                                                rows.join("\n"),
+                                            );
+                                            if was_present || has_content {
+                                                editor
+                                                    .form
+                                                    .present
+                                                    .insert(field.key.to_string());
+                                            }
+                                            if let Some(error) =
+                                                editor.form.field_errors.get(field.key)
+                                            {
+                                                ui.label(
+                                                    RichText::new(error).color(RED),
+                                                );
+                                            }
+                                            ui.separator();
+                                        }
+                                    },
+                                );
+                            }
+                            ui.separator();
+                            let mut advanced = editor.advanced;
+                            if ui
+                                .checkbox(
+                                    &mut advanced,
+                                    "Advanced: edit the raw spec text",
+                                )
+                                .on_hover_text(
+                                    "Fields not in this form and comments are preserved in both modes.",
+                                )
+                                .changed()
+                            {
+                                if advanced {
+                                    let rendered = render_spec_form(&editor);
+                                    editor.form.raw = rendered;
+                                } else {
+                                    let parsed = parse_spec_form(
+                                        &editor.form.raw,
+                                        spec_type,
+                                        editor.is_new,
+                                    );
+                                    editor.form = parsed;
+                                }
+                                editor.advanced = advanced;
+                            }
+                            if editor.advanced {
+                                ui.label(
+                                    RichText::new(
+                                        "Raw mode saves this text as-is. Switching back parses the descriptor fields above.",
+                                    )
+                                    .color(TEXT_DIM),
+                                );
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut editor.form.raw)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(12),
+                                );
+                            }
+                        });
+                    });
+                ui.separator();
+                if !editor.form.errors.is_empty() {
+                    egui::Frame::none()
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(1.0_f32, RED))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            for error in &editor.form.errors {
+                                ui.label(RichText::new(format!("✖ {error}")).color(RED));
+                            }
+                        });
+                }
+                if let Some(notice) = &editor.form.notice {
+                    ui.label(RichText::new(notice).color(TEXT_DIM));
+                }
+                if editor.confirm_delete {
+                    egui::Frame::none()
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgb(0xE0, 0xB0, 0x40),
+                        ))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Delete {} '{}'? This cannot be undone.",
+                                    spec_type.label().to_lowercase(),
+                                    editor.editing_name
+                                ))
+                                .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Delete").clicked() {
+                                    delete_requested = true;
+                                }
+                                if ui.button("Keep").clicked() {
+                                    editor.confirm_delete = false;
+                                }
+                            });
+                        });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!editor.saving && !editor.deleting, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            close_requested = true;
+                        }
+                        let can_save = enabled && !editor.confirm_delete;
+                        let save_label = if editor.is_new { "Create" } else { "Save" };
+                        if ui
+                            .add_enabled(can_save, egui::Button::new(save_label))
+                            .clicked()
+                        {
+                            save_requested = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !editor.is_new
+                                    && enabled
+                                    && !editor.confirm_delete,
+                                egui::Button::new("Delete…"),
+                            )
+                            .clicked()
+                        {
+                            editor.confirm_delete = true;
+                        }
+                        if editor.deleting {
+                            ui.spinner();
+                            ui.label(RichText::new("Deleting…").color(TEXT_DIM));
+                        } else if editor.saving {
+                            ui.spinner();
+                            ui.label(RichText::new("Saving…").color(TEXT_DIM));
+                        }
+                    });
+                });
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .spec_geometry
+                .get(&spec_type)
+                .map(|saved| *saved != rect)
+                .unwrap_or(true);
+            if changed {
+                self.spec_geometry.insert(spec_type, rect);
+                self.mark_ui_dirty();
+            }
+        }
+        sections.advanced = editor.advanced;
+        if self
+            .spec_sections
+            .get(&spec_type)
+            .map(|saved| {
+                saved.fields != sections.fields
+                    || saved.lists != sections.lists
+                    || saved.advanced != sections.advanced
+            })
+            .unwrap_or(true)
+        {
+            self.spec_sections.insert(spec_type, sections);
+            self.mark_ui_dirty();
+        }
+        if reload_requested {
+            self.spec_editor = Some(editor);
+            self.reload_spec_editor();
+            return;
+        }
+        if delete_requested {
+            self.spec_editor = Some(editor);
+            self.delete_spec_editor();
+            return;
+        }
+        if save_requested {
+            self.spec_editor = Some(editor);
+            self.save_spec_editor();
+            return;
+        }
+        if close_requested || !open {
+            if !editor.saving && !editor.deleting {
+                self.spec_editor = None;
+                self.mark_ui_dirty();
+            } else {
+                self.spec_editor = Some(editor);
+            }
+            return;
+        }
+        self.spec_editor = Some(editor);
+    }
+
     /// Open a structured spec editor. A new workspace starts empty (no fixed
     /// `//depot/...` mapping); an existing workspace is fetched by name using a
     /// per-command client override so it does not disturb the current one.
@@ -25734,6 +27751,8 @@ impl eframe::App for App {
         self.reconcile_dialog(ctx);
         self.new_workspace_dialog(ctx);
         self.client_spec_dialog(ctx);
+        self.spec_editor_dialog(ctx);
+        self.draw_spec_name_dialog(ctx);
         self.about_dialog(ctx);
         self.unloaded_dialog(ctx);
         self.log_filter_dialog(ctx);
