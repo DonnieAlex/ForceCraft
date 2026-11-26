@@ -273,6 +273,7 @@ None recorded at baseline.
 
 - 2026-11-26: P1-2 implemented: text TLV (filelog + per-revision print, LCS line attribution, age/lifetime/user modes, bounds/slider, whitespace/line-ending toggles, line details + diff), PNG image TLV where supported; deep mode and non-PNG images disabled with reasons; persisted state. Build clean; live check pending.
 
+- 2026-11-26: P1-7 implemented: recent/favourite connection profiles with persistence and menus, richer connection/environment dialogs, password change, real reconnect/close/log-off with auto-reconnect status, disabled charset/MFA/SSL with reasons. Build clean; live check pending.
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/reference-client/06-mechanics-index.md`](../re/reference-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
@@ -291,6 +292,9 @@ The deep Ghidra pass (see [`../re/reference-client/06-mechanics-index.md`](../re
 ### Decision log
 
 - 2026-11-26: P0-13 (command registry) is **deferred until the Phase 0 module split**. A registry rewrite across the still-single 12k-line `main.rs` would collide with every remaining feature stream; the P0-0 routing fixes already removed the destructive silent paths. Revisit immediately after modularisation.
+
+
+- 2026-11-26: P1-8 (multi-window docking/tear-off) deferred until the module split/modular multi-viewport architecture; a cosmetic floating window would not meet the acceptance check. Proceed to P1-9 bookmarks.
 
 ## 6. Rows added by this board (source-derived gaps)
 

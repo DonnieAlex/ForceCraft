@@ -645,6 +645,7 @@ enum Job {
     Sync,
     Login,
     Logout,
+    Passwd,
     Trust,
     Diff,
     Filelog,
@@ -1085,6 +1086,15 @@ enum Action {
     Noop,
     Exit,
     OpenConnection,
+    OpenRecent(usize),
+    OpenFavorite(usize),
+    AddFavoriteConnection,
+    ManageFavorites,
+    ClearRecentConnections,
+    ConnectionEnvironment,
+    Reconnect,
+    CloseConnection,
+    ChangePassword,
     Preferences,
     Search,
     FindFile,
@@ -7240,6 +7250,229 @@ struct FilterDialog {
 }
 
 // ---------------------------------------------------------------------------
+// Connection manager (P1-7)
+//
+// A connection profile is the small, non-secret part of a connection: the
+// server, user, workspace, workspace root, the encoding the core actually
+// negotiates, and whether the user explicitly asked to bypass TLS pinning.
+// Passwords and tickets never enter this store; they stay in the existing
+// in-memory password field and the core's ticket/trust files.
+//
+// Recents and favourites are additive `conn.*` keys in the same flat settings
+// file. Every field is percent-encoded so `|`/`;` can delimit records without a
+// value being able to forge one. A malformed or unknown-version value is
+// ignored as a whole rather than partially reconstructing a connection.
+// ---------------------------------------------------------------------------
+
+const RECENT_STORE_KEY: &str = "conn.recent.v1";
+const FAVORITE_STORE_KEY: &str = "conn.favorites.v1";
+const MAX_RECENT_CONNECTIONS: usize = 10;
+const MAX_FAVORITE_CONNECTIONS: usize = 30;
+const MAX_CONNECTION_NAME_CHARS: usize = 80;
+const CLIENT_CORE_CHARSET: &str = "UTF-8";
+const CHARSET_UNAVAILABLE: &str =
+    "The bundled client core always negotiates UTF-8 (charset=1); it has no \
+     per-connection character-encoding switch.";
+const MFA_UNAVAILABLE: &str =
+    "The bundled client core has no multi-factor challenge handling; MFA \
+     prompts are not implemented rather than guessed at.";
+const SSL_UNAVAILABLE: &str =
+    "TLS is selected by the ssl: server prefix. The core exposes certificate \
+     pinning through Trust Certificate, but no other SSL settings.";
+
+#[derive(Clone, Debug, PartialEq)]
+struct ConnectionProfile {
+    name: String,
+    server: String,
+    user: String,
+    client: String,
+    cwd: String,
+    charset: String,
+    insecure: bool,
+}
+
+impl ConnectionProfile {
+    fn label(&self) -> String {
+        let mut label = format!("{} @ {}", self.user, self.server);
+        if !self.client.trim().is_empty() {
+            label.push_str(" / ");
+            label.push_str(self.client.trim());
+        }
+        label
+    }
+}
+
+fn connection_profile_name(server: &str, user: &str, client: &str) -> String {
+    let mut name = format!("{} @ {}", user.trim(), server.trim());
+    if !client.trim().is_empty() {
+        name.push_str(" / ");
+        name.push_str(client.trim());
+    }
+    name
+}
+
+fn valid_connection_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.trim() == name
+        && name.chars().count() <= MAX_CONNECTION_NAME_CHARS
+        && !name.chars().any(char::is_control)
+}
+
+fn encode_connection_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'/' | b'\\' | b':') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", *byte));
+        }
+    }
+    out
+}
+
+fn decode_connection_field(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = (*bytes.get(index + 1)? as char).to_digit(16)?;
+            let low = (*bytes.get(index + 2)? as char).to_digit(16)?;
+            out.push((high * 16 + low) as u8);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn encode_connection_profiles(profiles: &[ConnectionProfile]) -> String {
+    profiles
+        .iter()
+        .map(|profile| {
+            [
+                profile.name.as_str(),
+                profile.server.as_str(),
+                profile.user.as_str(),
+                profile.client.as_str(),
+                profile.cwd.as_str(),
+                profile.charset.as_str(),
+                if profile.insecure { "1" } else { "0" },
+            ]
+            .iter()
+            .map(|field| encode_connection_field(*field))
+            .collect::<Vec<_>>()
+            .join("|")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn decode_connection_profiles(raw: &str) -> Vec<ConnectionProfile> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut profiles = Vec::new();
+    for record in raw.split(';') {
+        if record.is_empty() {
+            continue;
+        }
+        let parts = record.split('|').collect::<Vec<_>>();
+        if parts.len() != 7 {
+            return Vec::new();
+        }
+        let mut fields = Vec::with_capacity(7);
+        for part in &parts {
+            let Some(value) = decode_connection_field(*part) else {
+                return Vec::new();
+            };
+            fields.push(value);
+        }
+        let insecure = match fields[6].as_str() {
+            "0" => false,
+            "1" => true,
+            _ => return Vec::new(),
+        };
+        let profile = ConnectionProfile {
+            name: fields[0].clone(),
+            server: fields[1].clone(),
+            user: fields[2].clone(),
+            client: fields[3].clone(),
+            cwd: fields[4].clone(),
+            charset: if fields[5].trim().is_empty() {
+                CLIENT_CORE_CHARSET.to_string()
+            } else {
+                fields[5].clone()
+            },
+            insecure,
+        };
+        if profile.name.trim().is_empty()
+            || profile.server.trim().is_empty()
+            || profile.user.trim().is_empty()
+            || net::ServerAddr::parse(profile.server.as_str()).is_err()
+        {
+            return Vec::new();
+        }
+        profiles.push(profile);
+    }
+    profiles
+}
+
+fn looks_like_connection_failure(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if !lower.starts_with("fcc:") {
+        return false;
+    }
+    [
+        "server closed the connection",
+        "connection refused",
+        "connection reset",
+        "failed to connect",
+        "connect to ",
+        "read from server",
+        "send to server",
+        "timed out",
+        "broken pipe",
+        "unexpected end of file",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn connection_source_label(
+    saved: &std::collections::HashMap<String, String>,
+    key: &str,
+    env_keys: &[&str],
+    default_value: &str,
+    current: &str,
+) -> String {
+    if saved
+        .get(key)
+        .map(|value| value.as_str() == current)
+        .unwrap_or(false)
+    {
+        return "saved setting".to_string();
+    }
+    for env_key in env_keys {
+        if std::env::var(*env_key)
+            .ok()
+            .as_deref()
+            .is_some_and(|value| value == current)
+        {
+            return format!("environment ({})", *env_key);
+        }
+    }
+    if current == default_value {
+        "default".to_string()
+    } else {
+        "session".to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
 
@@ -7392,6 +7625,25 @@ struct App {
     add_open: bool,
     add_path: String,
     connection_open: bool,
+    connection_error: Option<String>,
+    recents: Vec<ConnectionProfile>,
+    favorites: Vec<ConnectionProfile>,
+    manage_favorites_open: bool,
+    favorites_selected: Option<usize>,
+    favorite_name: String,
+    favorite_error: Option<String>,
+    environment_open: bool,
+    password_open: bool,
+    password_current: String,
+    password_new: String,
+    password_confirm: String,
+    password_error: Option<String>,
+    pending_password_new: Option<String>,
+    pending_connection_record: bool,
+    reconnect_pending: bool,
+    connection_lost: bool,
+    next_reconnect: Option<Instant>,
+    reconnect_attempts: u32,
     preferences_open: bool,
     search_open: bool,
     search_text: String,
@@ -7530,7 +7782,11 @@ impl App {
         egui_extras::install_image_loaders(&ctx);
         let settings = load_settings();
         // UI-only keys must not make an unconfigured install look connected.
-        let configured = settings.keys().any(|key| !key.starts_with("ui."));
+        // Connection-manager recents/favourites are metadata, not a profile:
+        // they must not trigger an automatic connection on first launch.
+        let configured = settings
+            .keys()
+            .any(|key| !key.starts_with("ui.") && !key.starts_with("conn."));
         let setting = |key: &str, default: String| settings.get(key).cloned().unwrap_or(default);
         let (saved_window_w, saved_window_h) = saved_window_size(&settings);
         let refresh_interval_secs = settings
@@ -7732,6 +7988,25 @@ impl App {
             add_open: false,
             add_path: String::new(),
             connection_open: !configured,
+            connection_error: None,
+            recents: Vec::new(),
+            favorites: Vec::new(),
+            manage_favorites_open: false,
+            favorites_selected: None,
+            favorite_name: String::new(),
+            favorite_error: None,
+            environment_open: false,
+            password_open: false,
+            password_current: String::new(),
+            password_new: String::new(),
+            password_confirm: String::new(),
+            password_error: None,
+            pending_password_new: None,
+            pending_connection_record: false,
+            reconnect_pending: false,
+            connection_lost: false,
+            next_reconnect: None,
+            reconnect_attempts: 0,
             preferences_open: false,
             search_open: false,
             search_text: String::new(),
@@ -7891,6 +8166,16 @@ impl App {
                     true,
                 );
             }
+        }
+        // Connection recents/favourites have their own additive schema and are
+        // restored even if the general UI snapshot is from an older version.
+        if let Some(raw) = settings.get(RECENT_STORE_KEY) {
+            self.recents = decode_connection_profiles(raw);
+            self.recents.truncate(MAX_RECENT_CONNECTIONS);
+        }
+        if let Some(raw) = settings.get(FAVORITE_STORE_KEY) {
+            self.favorites = decode_connection_profiles(raw);
+            self.favorites.truncate(MAX_FAVORITE_CONNECTIONS);
         }
         if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
             return;
@@ -8502,6 +8787,14 @@ impl App {
             "ui.refresh.interval".to_string(),
             self.refresh_interval_secs.min(MAX_REFRESH_SECS).to_string(),
         );
+        values.insert(
+            RECENT_STORE_KEY.to_string(),
+            encode_connection_profiles(&self.recents),
+        );
+        values.insert(
+            FAVORITE_STORE_KEY.to_string(),
+            encode_connection_profiles(&self.favorites),
+        );
         let error_rect = self.errors.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(ERROR_DEFAULT_POS.0, ERROR_DEFAULT_POS.1),
@@ -9039,6 +9332,657 @@ impl App {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Connection manager (P1-7)
+    // -----------------------------------------------------------------------
+
+    fn current_connection_profile(&self, name: String) -> ConnectionProfile {
+        ConnectionProfile {
+            name,
+            server: self.server.trim().to_string(),
+            user: self.user.trim().to_string(),
+            client: self.client.trim().to_string(),
+            cwd: self.cwd.clone(),
+            charset: CLIENT_CORE_CHARSET.to_string(),
+            insecure: self.insecure,
+        }
+    }
+
+    fn connection_display_name(&self) -> String {
+        connection_profile_name(&self.server, &self.user, &self.client)
+    }
+
+    fn validate_connection_fields(&self) -> Result<(), String> {
+        let server = self.server.trim();
+        if server.is_empty() {
+            return Err("Server address is required.".to_string());
+        }
+        net::ServerAddr::parse(server)
+            .map_err(|error| format!("Server address: {error}"))?;
+        if self.user.trim().is_empty() {
+            return Err("User is required.".to_string());
+        }
+        if self.user.chars().any(char::is_control) {
+            return Err("User contains control characters.".to_string());
+        }
+        if self.client.chars().any(char::is_control) {
+            return Err("Workspace contains control characters.".to_string());
+        }
+        Ok(())
+    }
+
+    fn apply_connection_profile(&mut self, profile: &ConnectionProfile) {
+        self.server = profile.server.clone();
+        self.user = profile.user.clone();
+        self.client = profile.client.clone();
+        if !profile.cwd.trim().is_empty() {
+            self.cwd = profile.cwd.clone();
+        }
+        self.insecure = profile.insecure;
+        // The core has one negotiated encoding (UTF-8). Profiles keep the field
+        // for forward compatibility but must not imply a switch that the core
+        // cannot perform.
+        self.connection_error = None;
+    }
+
+    fn connect_current(&mut self) -> bool {
+        if let Err(error) = self.validate_connection_fields() {
+            self.connection_error = Some(error);
+            return false;
+        }
+        if self.busy.is_some() || self.rx.is_some() {
+            self.connection_error =
+                Some("Another operation is running; wait for it to finish.".to_string());
+            return false;
+        }
+        self.connection_error = None;
+        self.persist_settings();
+        self.configured = true;
+        self.live_data = true;
+        self.connected = false;
+        self.connection_lost = false;
+        self.next_reconnect = None;
+        self.reconnect_attempts = 0;
+        self.reconnect_pending = false;
+        self.pending_connection_record = true;
+        self.connection_open = false;
+        self.begin_initial_load();
+        true
+    }
+
+    fn open_connection_profile(&mut self, profile: &ConnectionProfile) {
+        if self.busy.is_some() || self.rx.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        self.apply_connection_profile(profile);
+        if !self.connect_current() {
+            self.connection_open = true;
+        }
+    }
+
+    fn record_recent_connection(&mut self) {
+        if self.validate_connection_fields().is_err() {
+            return;
+        }
+        let profile = self.current_connection_profile(self.connection_display_name());
+        self.push_recent_connection(profile);
+    }
+
+    fn push_recent_connection(&mut self, profile: ConnectionProfile) {
+        let server = profile.server.clone();
+        let user = profile.user.clone();
+        let client = profile.client.clone();
+        self.recents
+            .retain(|other| !(other.server == server && other.user == user && other.client == client));
+        self.recents.insert(0, profile);
+        self.recents.truncate(MAX_RECENT_CONNECTIONS);
+        self.mark_ui_dirty();
+    }
+
+    fn clear_recent_connections(&mut self) {
+        if self.recents.is_empty() {
+            self.status = "There are no recent connections to clear".to_string();
+            return;
+        }
+        self.recents.clear();
+        self.mark_ui_dirty();
+        self.status = "Cleared recent connections".to_string();
+    }
+
+    fn recent_menu_children(&self) -> Vec<MenuNode> {
+        if self.recents.is_empty() {
+            return vec![item_disabled("(No recent connections)", "")];
+        }
+        let mut children = self
+            .recents
+            .iter()
+            .enumerate()
+            .map(|(index, profile)| item(profile.label(), Action::OpenRecent(index)))
+            .collect::<Vec<_>>();
+        children.push(separator());
+        children.push(item(
+            "Clear Recent Connections",
+            Action::ClearRecentConnections,
+        ));
+        children
+    }
+
+    fn favorite_menu_children(&self) -> Vec<MenuNode> {
+        let mut children = self
+            .favorites
+            .iter()
+            .enumerate()
+            .map(|(index, favorite)| item(favorite.name.clone(), Action::OpenFavorite(index)))
+            .collect::<Vec<_>>();
+        if !children.is_empty() {
+            children.push(separator());
+        }
+        children.push(item(
+            "Add Favorite Connection...",
+            Action::AddFavoriteConnection,
+        ));
+        children.push(item("Manage Favorites...", Action::ManageFavorites));
+        children
+    }
+
+    fn open_manage_favorites(&mut self, add_current: bool) {
+        self.manage_favorites_open = true;
+        self.favorite_error = None;
+        if !add_current && !self.favorites.is_empty() {
+            self.favorites_selected = Some(0);
+            self.favorite_name = self.favorites[0].name.clone();
+        } else {
+            self.favorites_selected = None;
+            self.favorite_name = self.connection_display_name();
+        }
+    }
+
+    fn add_current_favorite(&mut self) {
+        let mut name = if self.favorite_name.trim().is_empty() {
+            self.connection_display_name()
+        } else {
+            self.favorite_name.trim().to_string()
+        };
+        if self
+            .favorites_selected
+            .and_then(|index| self.favorites.get(index))
+            .is_some_and(|favorite| favorite.name.as_str() == name.as_str())
+        {
+            // "Add Current" is a create action; do not silently try to use the
+            // selected favorite's name when the field still shows that name.
+            name = self.connection_display_name();
+        }
+        if !valid_connection_name(&name) {
+            self.favorite_error = Some(format!(
+                "A favorite name must be 1-{MAX_CONNECTION_NAME_CHARS} characters, \
+                 have no surrounding spaces and no control characters."
+            ));
+            return;
+        }
+        if self
+            .favorites
+            .iter()
+            .any(|favorite| favorite.name.eq_ignore_ascii_case(&name))
+        {
+            self.favorite_error = Some(format!("A favorite named '{name}' already exists."));
+            return;
+        }
+        if let Err(error) = self.validate_connection_fields() {
+            self.favorite_error = Some(error);
+            return;
+        }
+        if self.favorites.len() >= MAX_FAVORITE_CONNECTIONS {
+            self.favorite_error = Some(format!(
+                "At most {MAX_FAVORITE_CONNECTIONS} favorite connections can be stored."
+            ));
+            return;
+        }
+        let profile = self.current_connection_profile(name.clone());
+        self.favorites.push(profile);
+        self.favorites_selected = self.favorites.len().checked_sub(1);
+        self.favorite_name = name.clone();
+        self.favorite_error = None;
+        self.mark_ui_dirty();
+        self.status = format!("Added favorite '{name}'");
+    }
+
+    fn rename_favorite(&mut self) {
+        let Some(index) = self.favorites_selected else {
+            self.favorite_error = Some("Select a favorite to rename.".to_string());
+            return;
+        };
+        let name = self.favorite_name.trim().to_string();
+        if !valid_connection_name(&name) {
+            self.favorite_error = Some(format!(
+                "A favorite name must be 1-{MAX_CONNECTION_NAME_CHARS} characters, \
+                 have no surrounding spaces and no control characters."
+            ));
+            return;
+        }
+        if self
+            .favorites
+            .iter()
+            .enumerate()
+            .any(|(other, favorite)| other != index && favorite.name.eq_ignore_ascii_case(&name))
+        {
+            self.favorite_error = Some(format!("A favorite named '{name}' already exists."));
+            return;
+        }
+        let Some(favorite) = self.favorites.get_mut(index) else {
+            self.favorite_error = Some("The selected favorite no longer exists.".to_string());
+            return;
+        };
+        favorite.name = name.clone();
+        self.favorite_error = None;
+        self.mark_ui_dirty();
+        self.status = format!("Renamed favorite to '{name}'");
+    }
+
+    fn remove_favorite(&mut self) {
+        let Some(index) = self.favorites_selected else {
+            self.favorite_error = Some("Select a favorite to remove.".to_string());
+            return;
+        };
+        if index >= self.favorites.len() {
+            self.favorite_error = Some("The selected favorite no longer exists.".to_string());
+            return;
+        }
+        let removed = self.favorites.remove(index);
+        self.favorites_selected = if self.favorites.is_empty() {
+            None
+        } else {
+            Some(index.min(self.favorites.len() - 1))
+        };
+        self.favorite_name = self
+            .favorites_selected
+            .and_then(|index| self.favorites.get(index))
+            .map(|favorite| favorite.name.clone())
+            .unwrap_or_default();
+        self.favorite_error = None;
+        self.mark_ui_dirty();
+        self.status = format!("Removed favorite '{}'", removed.name);
+    }
+
+    fn open_selected_favorite(&mut self) {
+        let Some(profile) = self
+            .favorites_selected
+            .and_then(|index| self.favorites.get(index))
+            .cloned()
+        else {
+            self.favorite_error = Some("Select a favorite to open.".to_string());
+            return;
+        };
+        if self.busy.is_some() || self.rx.is_some() {
+            self.favorite_error =
+                Some("Another operation is running; wait for it to finish.".to_string());
+            return;
+        }
+        self.manage_favorites_open = false;
+        self.open_connection_profile(&profile);
+    }
+
+    fn connection_source_summary(&self) -> String {
+        let saved = load_settings();
+        let server_default = "localhost:1666";
+        let user_default = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "user".to_string());
+        let client_default = "workspace";
+        let server_source = connection_source_label(
+            &saved,
+            "server",
+            &["P4PORT"],
+            server_default,
+            self.server.trim(),
+        );
+        let user_source = connection_source_label(
+            &saved,
+            "user",
+            &["P4USER", "USER", "USERNAME"],
+            user_default.as_str(),
+            self.user.trim(),
+        );
+        let client_source = connection_source_label(
+            &saved,
+            "client",
+            &["P4CLIENT"],
+            client_default,
+            self.client.trim(),
+        );
+        format!(
+            "Sources — server: {server_source}; user: {user_source}; workspace: {client_source}"
+        )
+    }
+
+    fn connection_environment_rows(&self) -> Vec<(String, String, String)> {
+        let saved = load_settings();
+        let server_default = "localhost:1666";
+        let user_default = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "user".to_string());
+        let cwd_default = std::env::current_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| ".".to_string());
+        let server_source = connection_source_label(
+            &saved,
+            "server",
+            &["P4PORT"],
+            server_default,
+            self.server.trim(),
+        );
+        let user_source = connection_source_label(
+            &saved,
+            "user",
+            &["P4USER", "USER", "USERNAME"],
+            user_default.as_str(),
+            self.user.trim(),
+        );
+        let client_source = connection_source_label(
+            &saved,
+            "client",
+            &["P4CLIENT"],
+            "workspace",
+            self.client.trim(),
+        );
+        let cwd_source = connection_source_label(
+            &saved,
+            "cwd",
+            &[],
+            cwd_default.as_str(),
+            self.cwd.trim(),
+        );
+        let insecure_value = if self.insecure { "1" } else { "0" };
+        let insecure_source = connection_source_label(
+            &saved,
+            "insecure",
+            &[],
+            "0",
+            insecure_value,
+        );
+        let tls = net::ServerAddr::parse(self.server.trim())
+            .map(|address| if address.tls { "TLS (ssl:)" } else { "plain TCP" })
+            .unwrap_or("invalid server address");
+        let trust_policy = if self.insecure {
+            "accept any certificate (insecure)"
+        } else {
+            "verify pinned certificate"
+        };
+        let ticket_source = if std::env::var_os("P4TICKETS").is_some() {
+            "environment (P4TICKETS)"
+        } else if std::env::var_os("FORCECRAFT_TICKETS").is_some() {
+            "environment (FORCECRAFT_TICKETS)"
+        } else {
+            "default"
+        };
+        let trust_source = if std::env::var_os("FORCECRAFT_TRUST").is_some() {
+            "environment (FORCECRAFT_TRUST)"
+        } else if std::env::var_os("P4TRUST").is_some() {
+            "environment (P4TRUST)"
+        } else {
+            "default"
+        };
+        let state = if self.connection_lost {
+            "disconnected (link lost)"
+        } else if self.connected {
+            "connected"
+        } else if self.configured {
+            "not connected"
+        } else {
+            "not configured"
+        };
+        let password = if self.password.is_empty() {
+            ("not set".to_string(), "session / ticket store".to_string())
+        } else {
+            (
+                "configured (value not displayed)".to_string(),
+                "in-memory password / ticket store".to_string(),
+            )
+        };
+        vec![
+            ("Server".to_string(), self.server.clone(), server_source),
+            ("User".to_string(), self.user.clone(), user_source),
+            ("Workspace".to_string(), self.client.clone(), client_source),
+            ("Workspace root (cwd)".to_string(), self.cwd.clone(), cwd_source),
+            (
+                "Character encoding".to_string(),
+                format!("{CLIENT_CORE_CHARSET} (wire charset=1)"),
+                "client core (fixed; no per-connection switch)".to_string(),
+            ),
+            (
+                "Tickets file".to_string(),
+                net::tickets_path().display().to_string(),
+                ticket_source.to_string(),
+            ),
+            (
+                "Trust file".to_string(),
+                net::trust_path().display().to_string(),
+                trust_source.to_string(),
+            ),
+            (
+                "TLS / trust".to_string(),
+                format!("{tls}; {trust_policy}"),
+                insecure_source,
+            ),
+            ("Password".to_string(), password.0, password.1),
+            (
+                "Multi-factor authentication".to_string(),
+                "not supported".to_string(),
+                "client core gap (no MFA challenge handling)".to_string(),
+            ),
+            (
+                "Connection state".to_string(),
+                state.to_string(),
+                "current session".to_string(),
+            ),
+            (
+                "Connection profiles".to_string(),
+                format!(
+                    "{} recent, {} favorite",
+                    self.recents.len(),
+                    self.favorites.len()
+                ),
+                "saved setting".to_string(),
+            ),
+        ]
+    }
+
+    fn reconnect_delay_secs(&self) -> u64 {
+        let base = self
+            .pref_reconnect_secs
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(30)
+            .clamp(5, 3600);
+        let factor = 1u64 << self.reconnect_attempts.min(4);
+        base.saturating_mul(factor).min(3600)
+    }
+
+    fn note_connection_lost(&mut self) {
+        if !self.configured {
+            return;
+        }
+        self.connected = false;
+        self.live_data = false;
+        self.connection_lost = true;
+        self.pending_connection_record = false;
+        self.reconnect_pending = false;
+        let delay = self.reconnect_delay_secs();
+        self.next_reconnect = Some(Instant::now() + Duration::from_secs(delay));
+        self.reconnect_attempts = self.reconnect_attempts.saturating_add(1).min(6);
+        self.status = if self.pref_autoreconnect {
+            format!("Connection lost; retrying in {delay}s")
+        } else {
+            "Connection lost; use Connection > Reconnect".to_string()
+        };
+    }
+
+    fn maybe_auto_reconnect(&mut self) {
+        if !self.connection_lost
+            || !self.pref_autoreconnect
+            || self.busy.is_some()
+            || self.rx.is_some()
+        {
+            return;
+        }
+        if let Some(next) = self.next_reconnect {
+            if Instant::now() < next {
+                return;
+            }
+        }
+        self.reconnect();
+    }
+
+    fn reconnect(&mut self) {
+        if self.busy.is_some() || self.rx.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        if let Err(error) = self.validate_connection_fields() {
+            self.connection_error = Some(error.clone());
+            self.connection_lost = false;
+            self.next_reconnect = None;
+            self.push(format!("fcc: {error}"), true);
+            return;
+        }
+        self.persist_settings();
+        self.connection_error = None;
+        self.connected = false;
+        self.live_data = false;
+        self.connection_lost = false;
+        self.next_reconnect = None;
+        self.reconnect_pending = true;
+        self.pending_connection_record = true;
+        self.status = "Reconnecting…".to_string();
+        self.start(Job::Info, "user-info", vec![]);
+    }
+
+    fn close_connection(&mut self) {
+        if self.busy.is_some() || self.rx.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        self.connected = false;
+        self.live_data = false;
+        self.connection_lost = false;
+        self.next_reconnect = None;
+        self.reconnect_pending = false;
+        self.pending_connection_record = false;
+        if self.pref_logoff_close {
+            self.log_off();
+        } else {
+            self.status = "Connection closed; settings kept".to_string();
+        }
+    }
+
+    fn log_off(&mut self) {
+        if self.busy.is_some() || self.rx.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        self.connection_lost = false;
+        self.next_reconnect = None;
+        self.reconnect_pending = false;
+        self.pending_connection_record = false;
+        self.start(Job::Logout, "user-logout", vec![]);
+    }
+
+    fn submit_password_change(&mut self) {
+        if self.password_new.len() < 8 {
+            self.password_error =
+                Some("The new password must be at least 8 characters.".to_string());
+            return;
+        }
+        if self.password_new != self.password_confirm {
+            self.password_error = Some("The new passwords do not match.".to_string());
+            return;
+        }
+        if self.busy.is_some() || self.rx.is_some() {
+            self.password_error =
+                Some("Another operation is running; wait for it to finish.".to_string());
+            return;
+        }
+        let current = self.password_current.clone();
+        let new = self.password_new.clone();
+        let mut login_cfg = match self.config(None) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                self.password_error = Some(error);
+                return;
+            }
+        };
+        let mut passwd_cfg = match self.config(None) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                self.password_error = Some(error);
+                return;
+            }
+        };
+        login_cfg.password = if current.trim().is_empty() {
+            None
+        } else {
+            Some(current)
+        };
+        passwd_cfg.password = Some(new.clone());
+        self.password_error = None;
+        self.password_open = false;
+        self.password_current.clear();
+        self.password_new.clear();
+        self.password_confirm.clear();
+        self.pending_password_new = Some(new);
+        self.status = "Changing password…".to_string();
+        let command = "fcc passwd".to_string();
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        self.busy = Some(Job::Passwd);
+        self.begin_activity(command);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let tx_events = tx.clone();
+            let mut ui = ChannelUi { tx: tx_events };
+            let mut error = false;
+            // A non-empty current password is verified with `user-login` first.
+            // The resulting ticket authenticates the `user-passwd` connection,
+            // whose two prompts can then both carry the new password. Leaving
+            // the current field empty supports a first-time password on a
+            // server that allows `setinitialpasswd`.
+            if login_cfg.password.is_some() {
+                let outcome = Session::open(&login_cfg, &mut ui)
+                    .and_then(|session| session.run("user-login", &[]));
+                match outcome {
+                    Ok(outcome) => error = outcome.error,
+                    Err(message) => {
+                        ui.line(&format!("fcc: {message}"), true);
+                        error = true;
+                    }
+                }
+            }
+            if !error {
+                let outcome = Session::open(&passwd_cfg, &mut ui)
+                    .and_then(|session| session.run("user-passwd", &[]));
+                match outcome {
+                    Ok(outcome) => error = outcome.error,
+                    Err(message) => {
+                        ui.line(&format!("fcc: {message}"), true);
+                        error = true;
+                    }
+                }
+                if !error {
+                    // The server invalidates its tickets when the password
+                    // changes. Drop the stale local ticket so the next command
+                    // uses the new in-memory password instead of a dead ticket.
+                    let mut store = net::TicketStore::load_from(&passwd_cfg.tickets);
+                    store.remove(&passwd_cfg.addr.key(), &passwd_cfg.user);
+                }
+            }
+            let _ = tx.send(UiEvent::Finished {
+                job: Job::Passwd,
+                error,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     fn start(&mut self, job: Job, func: &str, args: Vec<String>) {
         self.start_with(job, func, args, None);
     }
@@ -9192,6 +10136,7 @@ impl App {
             Job::Sync => "Synchronizing…",
             Job::Login => "Logging in…",
             Job::Logout => "Logging out…",
+            Job::Passwd => "Changing password…",
             Job::Diff => "Comparing file…",
             Job::Filelog => "Reading file history…",
             Job::TlvFilelog => "Reading time-lapse history…",
@@ -9907,6 +10852,12 @@ impl App {
                     if self.busy == Some(Job::DiffSummary) && !error {
                         self.append_summary_capture(&format!("{text}\n"));
                     }
+                    if error
+                        && !matches!(self.busy, Some(Job::Trust) | Some(Job::Logout))
+                        && looks_like_connection_failure(&text)
+                    {
+                        self.note_connection_lost();
+                    }
                     self.push(text, error);
                 }
                 UiEvent::Text(data) => {
@@ -10101,10 +11052,24 @@ impl App {
             let mut shelf_handled = false;
             let mut rename_handled = false;
             if error {
-                self.status = format!("{job:?} failed");
+                if !self.connection_lost {
+                    self.status = format!("{job:?} failed");
+                }
             } else {
                 self.status = format!("{job:?} complete");
-                self.connected = true;
+                if job == Job::Logout {
+                    self.connected = false;
+                    self.live_data = false;
+                    self.connection_lost = false;
+                    self.next_reconnect = None;
+                    self.reconnect_attempts = 0;
+                    self.status = "Logged off".to_string();
+                } else if job != Job::Trust {
+                    self.connected = true;
+                    self.connection_lost = false;
+                    self.next_reconnect = None;
+                    self.reconnect_attempts = 0;
+                }
                 if is_refresh_job(job) {
                     self.last_refresh = Some(Instant::now());
                     self.reset_refresh_timer();
@@ -10123,6 +11088,33 @@ impl App {
                         | Job::ListRepos
                 ) {
                     self.live_data = true;
+                }
+            }
+            if matches!(job, Job::Info | Job::Login | Job::Clients) {
+                if error {
+                    self.pending_connection_record = false;
+                } else if self.pending_connection_record {
+                    self.pending_connection_record = false;
+                    self.record_recent_connection();
+                }
+            }
+            if job == Job::Info && self.reconnect_pending {
+                self.reconnect_pending = false;
+                if !error {
+                    self.live_data = true;
+                    self.status = "Reconnected".to_string();
+                    self.refresh_active();
+                }
+            }
+            if job == Job::Passwd {
+                if error {
+                    self.pending_password_new = None;
+                } else if let Some(new) = self.pending_password_new.take() {
+                    // Keep the new secret only in memory for the rest of this
+                    // session; never write it to the settings file.
+                    self.password = new;
+                    self.status =
+                        "Password updated; log in again if the server asks".to_string();
                 }
             }
             if job == Job::Edit
@@ -10177,16 +11169,18 @@ impl App {
             }
             if job == Job::Clients && self.workspace_check {
                 self.workspace_check = false;
-                if self.workspaces.iter().any(|workspace| workspace.name == self.client) {
-                    self.refresh_active();
-                } else {
-                    self.active_tab = MainTab::Files;
-                    self.new_workspace_open = true;
-                    self.nw_name = self.client.clone();
-                    self.status = format!(
-                        "Workspace '{}' does not exist on this server; create it first.",
-                        self.client
-                    );
+                if !error {
+                    if self.workspaces.iter().any(|workspace| workspace.name == self.client) {
+                        self.refresh_active();
+                    } else {
+                        self.active_tab = MainTab::Files;
+                        self.new_workspace_open = true;
+                        self.nw_name = self.client.clone();
+                        self.status = format!(
+                            "Workspace '{}' does not exist on this server; create it first.",
+                            self.client
+                        );
+                    }
                 }
             }
             if job == Job::Files {
@@ -15760,6 +16754,9 @@ impl App {
             || self.view_mode_open
             || self.activity_open
             || self.connection_open
+            || self.manage_favorites_open
+            || self.environment_open
+            || self.password_open
             || self.preferences_open
             || self.search_open
             || self.submit.is_some()
@@ -15799,7 +16796,33 @@ impl App {
                 self.flush_ui_state(true);
                 self.exit_requested = true;
             }
-            Action::OpenConnection => self.connection_open = true,
+            Action::OpenConnection => {
+                self.connection_open = true;
+                self.connection_error = None;
+            }
+            Action::OpenRecent(index) => {
+                if let Some(profile) = self.recents.get(index).cloned() {
+                    self.open_connection_profile(&profile);
+                }
+            }
+            Action::OpenFavorite(index) => {
+                if let Some(profile) = self.favorites.get(index).cloned() {
+                    self.open_connection_profile(&profile);
+                }
+            }
+            Action::AddFavoriteConnection => self.open_manage_favorites(true),
+            Action::ManageFavorites => self.open_manage_favorites(false),
+            Action::ClearRecentConnections => self.clear_recent_connections(),
+            Action::ConnectionEnvironment => self.environment_open = true,
+            Action::Reconnect => self.reconnect(),
+            Action::CloseConnection => self.close_connection(),
+            Action::ChangePassword => {
+                self.password_open = true;
+                self.password_error = None;
+                self.password_current.clear();
+                self.password_new.clear();
+                self.password_confirm.clear();
+            }
             Action::Preferences => self.preferences_open = true,
             Action::Search | Action::FindFile => self.search_open = true,
             Action::About => self.about_open = true,
@@ -16076,7 +17099,7 @@ impl App {
             }
             Action::ReconcileDialog => self.reconcile_open = true,
             Action::RevertAll => self.start(Job::RevertAll, "user-revert", vec!["-a".into()]),
-            Action::Logout => self.start(Job::Logout, "user-logout", vec![]),
+            Action::Logout => self.log_off(),
             Action::EditClientSpec => {
                 self.open_workspace_editor(None, false);
             }
@@ -16650,26 +17673,41 @@ impl App {
         ];
         let connection = vec![
             item_sc("Open Connection...", "Ctrl+O", Action::OpenConnection),
-            submenu("Open Recent", Vec::new()),
-            submenu(
-                "Favorite Connections",
-                vec![
-                    item("Add Favorite Connection...", Action::Noop),
-                    item("Manage Favorites...", Action::Noop),
-                ],
-            ),
+            submenu("Open Recent", self.recent_menu_children()),
+            submenu("Favorite Connections", self.favorite_menu_children()),
             item("Set Up Connection...", Action::OpenConnection),
-            item("Close Connection", Action::Noop),
+            item("Close Connection", Action::CloseConnection),
             item("Log Off", Action::Logout),
-            item_disabled("Reconnect", ""),
-            item_disabled("Choose Character Encoding...", ""),
+            item("Reconnect", Action::Reconnect),
+            item(
+                "Environment...",
+                Action::ConnectionEnvironment,
+            ),
+            item_sc_reason(
+                "Choose Character Encoding...",
+                "",
+                Action::Noop,
+                Some(CHARSET_UNAVAILABLE.to_string()),
+            ),
+            item_sc_reason(
+                "SSL Settings...",
+                "",
+                Action::Noop,
+                Some(SSL_UNAVAILABLE.to_string()),
+            ),
+            item_sc_reason(
+                "Multi-Factor Authentication...",
+                "",
+                Action::Noop,
+                Some(MFA_UNAVAILABLE.to_string()),
+            ),
             separator(),
             item("Switch to Workspace...", Action::EditClientSpec),
             item("Edit Current Workspace...", Action::EditClientSpec),
             item("New Workspace...", Action::NewWorkspace),
             separator(),
             item("Edit Current User...", Action::Noop),
-            item("Change Password...", Action::Noop),
+            item("Change Password...", Action::ChangePassword),
         ];
         let tools = vec![
             item_sc("Administration", "Ctrl+Shift+A", Action::Noop),
@@ -17248,9 +18286,30 @@ impl App {
                 painter.text(
                     Pos2::new(rect.left() + 10.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    truncate_text(ctx, &path, 12.0, (rect.width() - 370.0).max(80.0)),
+                    truncate_text(ctx, &path, 12.0, (rect.width() - 540.0).max(80.0)),
                     FontId::proportional(12.0),
                     TEXT_DIM,
+                );
+
+                // Connection state is always visible: a lost link is the one
+                // condition that makes every other view stale.
+                let (connection_text, connection_color) = if self.connection_lost {
+                    ("Connection lost", RED)
+                } else if self.reconnect_pending {
+                    ("Reconnecting", TEXT_DIM)
+                } else if self.connected {
+                    ("Connected", TEXT_SOFT)
+                } else if self.configured {
+                    ("Not connected", TEXT_MUTED)
+                } else {
+                    ("No connection", TEXT_MUTED)
+                };
+                painter.text(
+                    Pos2::new(rect.right() - 320.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    truncate_text(ctx, connection_text, 11.0, 170.0),
+                    FontId::proportional(11.0),
+                    connection_color,
                 );
 
                 // Last successful refresh, kept next to the activity/error
@@ -28143,9 +29202,15 @@ impl App {
         let mut open = true;
         let mut close = false;
         let mut command: Option<u8> = None;
+        let mut selected_recent: Option<usize> = None;
+        let mut selected_favorite: Option<usize> = None;
+        let mut clear_recent = false;
+        let mut manage_favorites = false;
+        let mut show_environment = false;
+        let source_summary = self.connection_source_summary();
         egui::Window::new("Open Connection")
             .open(&mut open)
-            .fixed_size([880.0, 376.0])
+            .fixed_size([960.0, 548.0])
             .resizable(false)
             .collapsible(false)
             .frame(dialog_frame(ctx))
@@ -28163,10 +29228,50 @@ impl App {
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.label("Recent:");
+                    egui::ComboBox::from_id_salt("connection_recent_choices")
+                        .width(300.0)
+                        .selected_text("Choose recent connection")
+                        .show_ui(ui, |ui| {
+                            if self.recents.is_empty() {
+                                ui.label(RichText::new("No recent connections").color(TEXT_DIM));
+                            }
+                            for (index, profile) in self.recents.iter().enumerate() {
+                                if ui.selectable_label(false, profile.label()).clicked() {
+                                    selected_recent = Some(index);
+                                }
+                            }
+                            if !self.recents.is_empty() {
+                                ui.separator();
+                                if ui.button("Clear Recent Connections").clicked() {
+                                    clear_recent = true;
+                                }
+                            }
+                        });
+                    ui.label("Favorite:");
+                    egui::ComboBox::from_id_salt("connection_favorite_choices")
+                        .width(260.0)
+                        .selected_text("Choose favorite connection")
+                        .show_ui(ui, |ui| {
+                            if self.favorites.is_empty() {
+                                ui.label(RichText::new("No favorite connections").color(TEXT_DIM));
+                            }
+                            for (index, favorite) in self.favorites.iter().enumerate() {
+                                if ui.selectable_label(false, favorite.name.clone()).clicked() {
+                                    selected_favorite = Some(index);
+                                }
+                            }
+                        });
+                    if ui.button("Manage Favorites...").clicked() {
+                        manage_favorites = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     ui.label("Type in connection settings or choose a recent or favorite connection:");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("connection_choices")
-                            .width(140.0)
+                            .width(160.0)
                             .selected_text("Connections")
                             .show_ui(ui, |ui| {
                                 if ui.selectable_label(false, "Connect").clicked() {
@@ -28202,7 +29307,7 @@ impl App {
                             .show(ui, |ui| {
                                 ui.label("Server:");
                                 ui.add_sized(
-                                    [530.0, 25.0],
+                                    [610.0, 25.0],
                                     egui::TextEdit::singleline(&mut self.server),
                                 );
                                 ui.label("");
@@ -28210,7 +29315,7 @@ impl App {
                                 ui.end_row();
                                 ui.label("User:");
                                 ui.add_sized(
-                                    [530.0, 25.0],
+                                    [610.0, 25.0],
                                     egui::TextEdit::singleline(&mut self.user),
                                 );
                                 let _ = ui.add_sized([72.0, 25.0], egui::Button::new("Browse..."));
@@ -28218,7 +29323,7 @@ impl App {
                                 ui.end_row();
                                 ui.label("Workspace:");
                                 ui.add_sized(
-                                    [530.0, 25.0],
+                                    [610.0, 25.0],
                                     egui::TextEdit::singleline(&mut self.client),
                                 );
                                 let _ = ui.add_sized([72.0, 25.0], egui::Button::new("Browse..."));
@@ -28235,19 +29340,36 @@ impl App {
                                 }
                                 ui.end_row();
                             });
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.insecure,
+                            "Accept any TLS certificate (insecure; test servers only)",
+                        )
+                        .on_hover_text(
+                            "The core verifies pinned certificates by default. This bypasses the \
+                             pin for the current connection; it is not a trust shortcut for \
+                             production servers.",
+                        );
                     });
-                ui.add_space(10.0);
+                ui.add_space(4.0);
+                ui.label(RichText::new(source_summary).size(11.0).color(TEXT_DIM));
+                if let Some(error) = &self.connection_error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button("Help").clicked() {}
+                    if ui.button("Environment...").clicked() {
+                        show_environment = true;
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Cancel").clicked() {
                             close = true;
                         }
                         if ui.button("OK").clicked() {
-                            close = true;
+                            command = Some(0);
                         }
-                    },
-                    );
+                    });
                 });
                 ui.add_space(6.0);
                 ui.label(
@@ -28256,21 +29378,345 @@ impl App {
                 );
             });
         self.connection_open = open && !close;
+        if let Some(index) = selected_recent {
+            if let Some(profile) = self.recents.get(index).cloned() {
+                self.apply_connection_profile(&profile);
+            }
+        }
+        if let Some(index) = selected_favorite {
+            if let Some(profile) = self.favorites.get(index).cloned() {
+                self.apply_connection_profile(&profile);
+            }
+        }
+        if clear_recent {
+            self.clear_recent_connections();
+        }
+        if manage_favorites {
+            self.open_manage_favorites(false);
+        }
+        if show_environment {
+            self.environment_open = true;
+        }
         match command {
             Some(0) => {
-                self.persist_settings();
-                self.configured = true;
-                self.live_data = true;
-                self.connection_open = false;
-                self.begin_initial_load();
+                self.connect_current();
             }
             Some(1) => {
-                self.persist_settings();
-                self.start(Job::Login, "user-login", vec![]);
+                if let Err(error) = self.validate_connection_fields() {
+                    self.connection_error = Some(error);
+                } else {
+                    self.persist_settings();
+                    self.configured = true;
+                    self.connection_error = None;
+                    self.connection_open = false;
+                    self.connection_lost = false;
+                    self.next_reconnect = None;
+                    self.pending_connection_record = true;
+                    self.start(Job::Login, "user-login", vec![]);
+                }
             }
-            Some(2) => self.start(Job::Trust, "", vec![]),
-            Some(3) => self.start(Job::Logout, "user-logout", vec![]),
+            Some(2) => {
+                if let Err(error) = net::ServerAddr::parse(self.server.trim()) {
+                    self.connection_error = Some(format!("Server address: {error}"));
+                } else {
+                    self.persist_settings();
+                    self.connection_error = None;
+                    self.connection_open = false;
+                    self.start(Job::Trust, "", vec![]);
+                }
+            }
+            Some(3) => {
+                self.connection_open = false;
+                self.log_off();
+            }
             _ => {}
+        }
+    }
+
+    fn manage_favorites_dialog(&mut self, ctx: &egui::Context) {
+        if !self.manage_favorites_open {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut add = false;
+        let mut rename = false;
+        let mut remove = false;
+        let mut open_favorite = false;
+        let favorites = self.favorites.clone();
+        egui::Window::new("Manage Favorite Connections")
+            .open(&mut open)
+            .fixed_size([760.0, 430.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    "Favorites are saved connection profiles. They contain no password or ticket.",
+                );
+                ui.add_space(6.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(310.0, 300.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.label(RichText::new("Saved favorites").strong());
+                            egui::ScrollArea::vertical()
+                                .id_salt("favorite-list")
+                                .max_height(270.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if favorites.is_empty() {
+                                        ui.label(
+                                            RichText::new("No favorite connections yet.")
+                                                .color(TEXT_DIM),
+                                        );
+                                    }
+                                    for (index, favorite) in favorites.iter().enumerate() {
+                                        let selected = self.favorites_selected == Some(index);
+                                        if ui.selectable_label(selected, &favorite.name).clicked()
+                                        {
+                                            self.favorites_selected = Some(index);
+                                            self.favorite_name = favorite.name.clone();
+                                            self.favorite_error = None;
+                                        }
+                                        ui.label(
+                                            RichText::new(favorite.label())
+                                                .size(10.0)
+                                                .color(TEXT_DIM),
+                                        );
+                                    }
+                                });
+                        },
+                    );
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.label("Favorite name:");
+                        ui.add_sized(
+                            [330.0, 22.0],
+                            egui::TextEdit::singleline(&mut self.favorite_name),
+                        );
+                        ui.add_space(4.0);
+                        if let Some(index) = self.favorites_selected {
+                            if let Some(favorite) = favorites.get(index) {
+                                egui::Grid::new("favorite-details")
+                                    .num_columns(2)
+                                    .spacing([10.0, 3.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Server:");
+                                        ui.label(favorite.server.as_str());
+                                        ui.end_row();
+                                        ui.label("User:");
+                                        ui.label(favorite.user.as_str());
+                                        ui.end_row();
+                                        ui.label("Workspace:");
+                                        ui.label(if favorite.client.is_empty() {
+                                            "(none)"
+                                        } else {
+                                            favorite.client.as_str()
+                                        });
+                                        ui.end_row();
+                                        ui.label("Root:");
+                                        ui.label(favorite.cwd.as_str());
+                                        ui.end_row();
+                                    });
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "Select a favorite to rename, remove or open it, or add the \
+                                     current connection settings under the name above.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        if ui.button("Add Current Connection").clicked() {
+                            add = true;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.favorites_selected.is_some(),
+                                    egui::Button::new("Rename"),
+                                )
+                                .clicked()
+                            {
+                                rename = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.favorites_selected.is_some(),
+                                    egui::Button::new("Remove"),
+                                )
+                                .clicked()
+                            {
+                                remove = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.favorites_selected.is_some(),
+                                    egui::Button::new("Open"),
+                                )
+                                .clicked()
+                            {
+                                open_favorite = true;
+                            }
+                        });
+                    });
+                });
+                if let Some(error) = &self.favorite_error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            self.manage_favorites_open = false;
+        }
+        if add {
+            self.add_current_favorite();
+        }
+        if rename {
+            self.rename_favorite();
+        }
+        if remove {
+            self.remove_favorite();
+        }
+        if open_favorite {
+            self.open_selected_favorite();
+        }
+    }
+
+    fn environment_dialog(&mut self, ctx: &egui::Context) {
+        if !self.environment_open {
+            return;
+        }
+        let rows = self.connection_environment_rows();
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Connection Environment")
+            .open(&mut open)
+            .fixed_size([860.0, 500.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    "Read-only effective values for the active connection. Passwords are never \
+                     displayed.",
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("connection-environment")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("connection-environment-grid")
+                            .num_columns(3)
+                            .striped(true)
+                            .spacing([16.0, 5.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Setting").strong());
+                                ui.label(RichText::new("Effective value").strong());
+                                ui.label(RichText::new("Source").strong());
+                                ui.end_row();
+                                for (name, value, source) in &rows {
+                                    ui.label(name.as_str());
+                                    ui.label(value.as_str());
+                                    ui.label(
+                                        RichText::new(source.as_str()).color(TEXT_DIM),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        self.environment_open = open && !close;
+    }
+
+    fn change_password_dialog(&mut self, ctx: &egui::Context) {
+        if !self.password_open {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut submit = false;
+        egui::Window::new("Change Password")
+            .open(&mut open)
+            .fixed_size([560.0, 300.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(format!("Change the password for {}.", self.user));
+                ui.add_space(8.0);
+                egui::Grid::new("change-password-fields")
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Current password:");
+                        ui.add_sized(
+                            [330.0, 22.0],
+                            egui::TextEdit::singleline(&mut self.password_current).password(true),
+                        );
+                        ui.end_row();
+                        ui.label("New password:");
+                        ui.add_sized(
+                            [330.0, 22.0],
+                            egui::TextEdit::singleline(&mut self.password_new).password(true),
+                        );
+                        ui.end_row();
+                        ui.label("Confirm new password:");
+                        ui.add_sized(
+                            [330.0, 22.0],
+                            egui::TextEdit::singleline(&mut self.password_confirm).password(true),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Leave the current password blank only for a first-time password on a \
+                         server that permits it. The new password is held in memory for this \
+                         session and is never written to settings.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_DIM),
+                );
+                if let Some(error) = &self.password_error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Change").clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            self.password_open = false;
+            self.password_current.clear();
+            self.password_new.clear();
+            self.password_confirm.clear();
+            self.password_error = None;
+        }
+        if submit {
+            self.submit_password_change();
         }
     }
 
@@ -28428,9 +29874,16 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new("Opening and closing connections:").strong());
         ui.add_space(6.0);
-        ui.checkbox(
-            &mut self.pref_ip_tickets,
-            "Use IP-specific tickets when logging in",
+        ui.add_enabled(
+            false,
+            egui::Checkbox::new(
+                &mut self.pref_ip_tickets,
+                "Use IP-specific tickets when logging in",
+            ),
+        )
+        .on_hover_text(
+            "The client core stores one ticket per server/user; it has no \
+             IP-specific ticket mode.",
         );
         ui.checkbox(
             &mut self.pref_logoff_close,
@@ -32909,6 +34362,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.maybe_auto_reconnect();
         self.poll_preview();
         self.maybe_auto_refresh();
         // Track the real inner size for a best-effort geometry restore. This
@@ -33055,6 +34509,9 @@ impl eframe::App for App {
         self.right_panel(ctx);
 
         self.connection_dialog(ctx);
+        self.manage_favorites_dialog(ctx);
+        self.environment_dialog(ctx);
+        self.change_password_dialog(ctx);
         self.preferences_dialog(ctx);
         self.search_dialog(ctx);
         self.submit_dialog(ctx);
@@ -33099,6 +34556,13 @@ impl eframe::App for App {
             // no worker command is running (local file reads use their own
             // thread).
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else if self.connection_lost && self.pref_autoreconnect {
+            let until = self
+                .next_reconnect
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .unwrap_or_default()
+                .min(Duration::from_secs(1));
+            ctx.request_repaint_after(until.max(Duration::from_millis(100)));
         } else if self.refresh_interval_secs > 0 && self.connected {
             // Wake for the next timed refresh and once a second so the
             // "refreshed N ago" label stays current. This is a low-frequency
