@@ -131,12 +131,6 @@ impl MainTab {
         MainTab::Submitted,
         MainTab::Streams,
     ];
-    const SECONDARY: [MainTab; 4] = [
-        MainTab::Branches,
-        MainTab::Labels,
-        MainTab::Jobs,
-        MainTab::StreamGraph,
-    ];
     const ALL_TABS: [MainTab; 10] = [
         MainTab::Files,
         MainTab::Pending,
@@ -165,15 +159,17 @@ impl MainTab {
         }
     }
 
+    /// Display label shared by the tab strip, the View menu, the "+" menu and
+    /// tab context menus. The stable storage key stays `persist_key`.
     fn label(self) -> &'static str {
         match self {
-            MainTab::Files => "Files",
-            MainTab::Pending => "Pending",
+            MainTab::Files => "Files in Folder",
+            MainTab::Pending => "Pending Changelists",
             MainTab::History => "History",
             MainTab::Workspaces => "Workspaces",
-            MainTab::Submitted => "Submitted",
+            MainTab::Submitted => "Submitted Changelists",
             MainTab::Streams => "Streams",
-            MainTab::Branches => "Branches",
+            MainTab::Branches => "Branch Mappings",
             MainTab::Labels => "Labels",
             MainTab::Jobs => "Jobs",
             MainTab::StreamGraph => "Stream Graph",
@@ -231,13 +227,13 @@ impl MainTab {
 
     fn width(self) -> f32 {
         match self {
-            MainTab::Files => 79.0,
-            MainTab::Pending => 101.0,
+            MainTab::Files => 132.0,
+            MainTab::Pending => 162.0,
             MainTab::History => 96.0,
             MainTab::Workspaces => 124.0,
-            MainTab::Submitted => 115.0,
+            MainTab::Submitted => 172.0,
             MainTab::Streams => 102.0,
-            MainTab::Branches => 107.0,
+            MainTab::Branches => 150.0,
             MainTab::Labels => 90.0,
             MainTab::Jobs => 80.0,
             MainTab::StreamGraph => 135.0,
@@ -327,13 +323,19 @@ struct Column {
 // model lands, add per-column names and migrate the comma-separated width
 // lists by name (see docs/re/p4v-client/03-views-columns-filters.md §2–3).
 
+/// Reference shortcut shown in both the View menu and the "+" menu. Views
+/// without a reserved shortcut return an empty string.
 fn tab_shortcut(tab: MainTab) -> &'static str {
     match tab {
+        MainTab::Pending => "Ctrl+1",
+        MainTab::Submitted => "Ctrl+2",
         MainTab::Branches => "Ctrl+3",
         MainTab::Labels => "Ctrl+4",
+        MainTab::Workspaces => "Ctrl+5",
         MainTab::Jobs => "Ctrl+6",
+        MainTab::Streams => "Ctrl+7",
         MainTab::StreamGraph => "Alt+7",
-        _ => "",
+        MainTab::Files | MainTab::History => "",
     }
 }
 
@@ -2593,6 +2595,11 @@ impl App {
         if changed {
             self.mark_ui_dirty();
         }
+        if added {
+            // Persist the open set as soon as a view is restored from "+" so
+            // reopening survives a relaunch even without an idle frame.
+            self.flush_ui_state(true);
+        }
         if self.demo_mode()
             && tab != MainTab::Files
             && self.selected_row[tab.index()].is_none()
@@ -2602,6 +2609,36 @@ impl App {
         if self.configured {
             self.refresh_active();
         }
+    }
+
+    /// Closes a view without dropping its per-view state (filters, columns,
+    /// sort, details). The arrays are keyed by stable view index, so reopening
+    /// the view later restores exactly what the user left behind.
+    fn close_tab(&mut self, tab: MainTab) {
+        let Some(index) = self
+            .open_tabs
+            .iter()
+            .position(|candidate| *candidate == tab)
+        else {
+            return;
+        };
+        self.open_tabs.remove(index);
+        if self.open_tabs.is_empty() {
+            // Never leave the window without an active view: fall back to the
+            // reference default view.
+            self.open_tabs.push(MainTab::Files);
+            self.active_tab = MainTab::Files;
+        } else if self.active_tab == tab {
+            // Prefer the neighbour on the left, then the tab that slid into
+            // the closed slot when the last tab was closed.
+            let neighbour = index.saturating_sub(1).min(self.open_tabs.len() - 1);
+            self.active_tab = self.open_tabs[neighbour];
+            self.detail_tab = 0;
+        }
+        self.mark_ui_dirty();
+        // The reference writes the tab set on change; do the same so a close
+        // survives an abrupt exit instead of waiting for the debounce.
+        self.flush_ui_state(true);
     }
 
     fn has_selection(&self) -> bool {
@@ -3000,19 +3037,7 @@ impl App {
                     };
                 }
             }
-            Action::CloseTab(tab) => {
-                let was_open = self.open_tabs.contains(&tab);
-                self.open_tabs.retain(|candidate| *candidate != tab);
-                if self.active_tab == tab {
-                    if let Some(next) = self.open_tabs.first().copied() {
-                        self.active_tab = next;
-                        self.detail_tab = 0;
-                    }
-                }
-                if was_open {
-                    self.mark_ui_dirty();
-                }
-            }
+            Action::CloseTab(tab) => self.close_tab(tab),
             Action::AddTab(tab) => self.select_tab(tab),
             Action::CloseLog => {
                 self.show_log = false;
@@ -3387,28 +3412,56 @@ impl App {
                 Action::SelectLeft(LeftTab::Workspace),
             ),
             separator(),
-            item("Files in Folder", Action::SelectTab(MainTab::Files)),
-            item("History", Action::SelectTab(MainTab::History)),
             item_sc(
-                "Pending Changelists",
-                "Ctrl+1",
+                MainTab::Files.label(),
+                tab_shortcut(MainTab::Files),
+                Action::SelectTab(MainTab::Files),
+            ),
+            item_sc(
+                MainTab::History.label(),
+                tab_shortcut(MainTab::History),
+                Action::SelectTab(MainTab::History),
+            ),
+            item_sc(
+                MainTab::Pending.label(),
+                tab_shortcut(MainTab::Pending),
                 Action::SelectTab(MainTab::Pending),
             ),
             item_sc(
-                "Submitted Changelists",
-                "Ctrl+2",
+                MainTab::Submitted.label(),
+                tab_shortcut(MainTab::Submitted),
                 Action::SelectTab(MainTab::Submitted),
             ),
-            item_sc("Branch Mappings", "Ctrl+3", Action::SelectTab(MainTab::Branches)),
-            item_sc("Labels", "Ctrl+4", Action::SelectTab(MainTab::Labels)),
             item_sc(
-                "Workspaces",
-                "Ctrl+5",
+                MainTab::Branches.label(),
+                tab_shortcut(MainTab::Branches),
+                Action::SelectTab(MainTab::Branches),
+            ),
+            item_sc(
+                MainTab::Labels.label(),
+                tab_shortcut(MainTab::Labels),
+                Action::SelectTab(MainTab::Labels),
+            ),
+            item_sc(
+                MainTab::Workspaces.label(),
+                tab_shortcut(MainTab::Workspaces),
                 Action::SelectTab(MainTab::Workspaces),
             ),
-            item_sc("Jobs", "Ctrl+6", Action::SelectTab(MainTab::Jobs)),
-            item_sc("Streams", "Ctrl+7", Action::SelectTab(MainTab::Streams)),
-            item_sc("Stream Graph", "Alt+7", Action::SelectTab(MainTab::StreamGraph)),
+            item_sc(
+                MainTab::Jobs.label(),
+                tab_shortcut(MainTab::Jobs),
+                Action::SelectTab(MainTab::Jobs),
+            ),
+            item_sc(
+                MainTab::Streams.label(),
+                tab_shortcut(MainTab::Streams),
+                Action::SelectTab(MainTab::Streams),
+            ),
+            item_sc(
+                MainTab::StreamGraph.label(),
+                tab_shortcut(MainTab::StreamGraph),
+                Action::SelectTab(MainTab::StreamGraph),
+            ),
             submenu(
                 "Unloaded",
                 vec![
@@ -4606,45 +4659,50 @@ impl App {
             ],
             Stroke::new(1.0_f32, HAIRLINE),
         );
-        let missing: Vec<MainTab> = MainTab::SECONDARY
+        // The "+" stays reachable at all times. It is disabled (with a
+        // tooltip) when every view is already open, matching the reference
+        // menu that only lists views which are not currently open.
+        let unopened: Vec<MainTab> = MainTab::ALL_TABS
             .iter()
             .copied()
             .filter(|tab| !self.open_tabs.contains(tab))
             .collect();
-        if missing.is_empty() {
-            self.add_tab_open = false;
-            self.add_tab_rect = Rect::NOTHING;
-        } else {
-            let add_rect = Rect::from_min_size(
-                Pos2::new(rect.left(), rect.top() + 10.0),
-                Vec2::new(24.0, 23.0),
-            );
-            let add_response = ui.interact(add_rect, Id::new("add-tab"), Sense::click());
-            if add_response.hovered() {
-                painter.rect_filled(add_rect, 2.0, HOVER);
-            }
-            painter.text(
-                Pos2::new(add_rect.center().x - 2.0, add_rect.center().y),
-                Align2::CENTER_CENTER,
-                "+",
-                FontId::proportional(14.0),
-                TEXT_SOFT,
-            );
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(add_rect.right() - 8.0, add_rect.center().y + 2.0),
-                    Pos2::new(add_rect.right() - 4.0, add_rect.center().y + 2.0),
-                    Pos2::new(add_rect.right() - 6.0, add_rect.center().y + 5.0),
-                ],
-                TEXT_DIM,
-                Stroke::NONE,
-            ));
-            self.add_tab_rect = add_rect;
+        let add_enabled = !unopened.is_empty();
+        let add_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.top() + 10.0),
+            Vec2::new(24.0, 23.0),
+        );
+        let add_response = ui.interact(add_rect, Id::new("add-tab"), Sense::click());
+        if add_enabled && add_response.hovered() {
+            painter.rect_filled(add_rect, 2.0, HOVER);
+        }
+        painter.text(
+            Pos2::new(add_rect.center().x - 2.0, add_rect.center().y),
+            Align2::CENTER_CENTER,
+            "+",
+            FontId::proportional(14.0),
+            if add_enabled { TEXT_SOFT } else { TEXT_DIM },
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(add_rect.right() - 8.0, add_rect.center().y + 2.0),
+                Pos2::new(add_rect.right() - 4.0, add_rect.center().y + 2.0),
+                Pos2::new(add_rect.right() - 6.0, add_rect.center().y + 5.0),
+            ],
+            TEXT_DIM,
+            Stroke::NONE,
+        ));
+        self.add_tab_rect = add_rect;
+        if add_enabled {
             if add_response.clicked() {
                 self.add_tab_open = !self.add_tab_open;
             }
+            let _ = add_response.on_hover_text("Add a view");
+        } else {
+            self.add_tab_open = false;
+            let _ = add_response.on_hover_text("All views are open");
         }
-        let mut x = rect.left() + if missing.is_empty() { 0.0 } else { 26.0 };
+        let mut x = rect.left() + 26.0;
         let mut clicked_tab = None;
         let mut close_tab = None;
         let mut context_tab = None;
@@ -8191,7 +8249,7 @@ impl App {
                 item("Reconcile Offline Work...", Action::ReconcileDialog),
                 item("Shelve Files...", Action::Noop),
                 separator(),
-                item("Files in Folder", Action::SelectTab(MainTab::Files)),
+                item(MainTab::Files.label(), Action::SelectTab(MainTab::Files)),
                 item_sc("Folder History", "Ctrl+T", Action::SelectTab(MainTab::History)),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item_sc("Find File...", "Ctrl+Shift+F", Action::FindFile),
@@ -8379,10 +8437,21 @@ impl App {
                 separator(),
                 item("SetEnvironment", Action::Noop),
             ],
-            CtxKind::Tab => vec![
-                item_disabled("Undock Tab", ""),
-                item("Close Tab", Action::Noop),
-            ],
+            CtxKind::Tab => {
+                let tab = MainTab::ALL_TABS
+                    .iter()
+                    .copied()
+                    .find(|tab| tab.label() == menu.target);
+                vec![
+                    item_disabled("Undock Tab", ""),
+                    item_sc_state(
+                        "Close Tab",
+                        "",
+                        tab.is_some(),
+                        tab.map(Action::CloseTab).unwrap_or(Action::Noop),
+                    ),
+                ]
+            }
             CtxKind::LogTab => vec![
                 item_disabled("Undock Tab", ""),
                 item("Close Tab", Action::CloseLog),
@@ -8677,7 +8746,7 @@ impl App {
             }
         }
         if self.add_tab_open {
-            let missing: Vec<MainTab> = MainTab::SECONDARY
+            let missing: Vec<MainTab> = MainTab::ALL_TABS
                 .iter()
                 .copied()
                 .filter(|tab| !self.open_tabs.contains(tab))
@@ -8688,11 +8757,7 @@ impl App {
                 let entries: Vec<MenuNode> = missing
                     .iter()
                     .map(|tab| MenuNode::Item {
-                        label: if *tab == MainTab::Branches {
-                            "Branch Mappings".to_string()
-                        } else {
-                            tab.label().to_string()
-                        },
+                        label: tab.label().to_string(),
                         shortcut: tab_shortcut(*tab),
                         enabled: true,
                         checked: false,
@@ -8700,7 +8765,9 @@ impl App {
                         action: Action::AddTab(*tab),
                     })
                     .collect();
-                let width = if entries.len() == 1 { 178.0 } else { 220.0 };
+                // Wide enough for the longest reference label plus its
+                // reserved shortcut.
+                let width = 250.0;
                 let pos = self.add_tab_rect.left_bottom();
                 let action = paint_menu_popup(
                     ctx,
@@ -10224,11 +10291,11 @@ impl eframe::App for App {
                     pos: Pos2::new(1200.0, 400.0),
                     kind,
                     target: if matches!(kind, CtxKind::TableHeader) {
-                        "Files".to_string()
+                        MainTab::Files.label().to_string()
                     } else {
                         "Revision".to_string()
                     },
-                    name: "Files".to_string(),
+                    name: MainTab::Files.label().to_string(),
                     workspace_path: String::new(),
                     depot_path: String::new(),
                     tracked: false,
