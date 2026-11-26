@@ -19,6 +19,7 @@ use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -71,6 +72,17 @@ const DIFF_MAX_LINES: usize = 50_000;
 const DIFF_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DIFF_DEFAULT_SIZE: (f32, f32) = (1120.0, 720.0);
 const DIFF_DEFAULT_POS: (f32, f32) = (220.0, 120.0);
+
+// File preview pane (P1-3). Text is capped after decoding; the byte cap is a
+// second guard so a single selection can never pull an unbounded payload into
+// memory. Depot fetches use the same cap and abort the command when exceeded.
+const PREVIEW_MAX_CHARS: usize = 200_000;
+const PREVIEW_MAX_LINES: usize = 5_000;
+const PREVIEW_MAX_BYTES: usize = 8 * 1024 * 1024;
+const PREVIEW_MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+const PREVIEW_MARKDOWN_MAX_LINES: usize = 2_000;
+const PREVIEW_CACHE_LIMIT: usize = 6;
+const PREVIEW_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 // Shelve/unshelve dialogs (P0-5). Geometry and the supported side-effect
 // toggles are persisted with the other UI state keys.
@@ -197,6 +209,8 @@ enum Job {
     ResolveApply,
     ResolveDiff,
     ResolvePrintSource,
+    PreviewFetch,
+    DiffSummary,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1355,6 +1369,730 @@ impl Default for DiffWindow {
 }
 
 // ---------------------------------------------------------------------------
+// File preview model (P1-3)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PreviewKind {
+    #[default]
+    Text,
+    Markdown,
+    Image,
+    Binary,
+}
+
+#[derive(Clone)]
+struct PreviewTarget {
+    /// Cache identity: `depot#rev` for depot content or `local:<path>:<mtime>`.
+    key: String,
+    depot: String,
+    local: String,
+    head: Option<u32>,
+    have: Option<u32>,
+    rev: Option<u32>,
+    name: String,
+    ext: String,
+    kind: PreviewKind,
+    tracked: bool,
+}
+
+impl PreviewTarget {
+    fn is_local(&self) -> bool {
+        !self.local.is_empty() && std::path::Path::new(&self.local).is_file()
+    }
+
+    fn source_label(&self) -> String {
+        if self.is_local() {
+            "workspace".to_string()
+        } else if let Some(rev) = self.rev.or(self.have).or(self.head) {
+            format!("depot #{rev}")
+        } else {
+            "depot".to_string()
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PreviewContent {
+    bytes: Arc<[u8]>,
+    truncated: bool,
+}
+
+struct PreviewMessage {
+    request: u64,
+    key: String,
+    result: Result<(Vec<u8>, bool), String>,
+}
+
+#[derive(Default)]
+struct PreviewState {
+    key: String,
+    ext: String,
+    kind: PreviewKind,
+    loading: bool,
+    pending_fetch: bool,
+    error: Option<String>,
+    bytes: Option<Arc<[u8]>>,
+    truncated: bool,
+    lines: Vec<String>,
+    dimensions: Option<(u32, u32)>,
+    request: u64,
+    rx: Option<Receiver<PreviewMessage>>,
+    fetch_buf: Vec<u8>,
+    fetch_oversize: bool,
+    fetching_key: String,
+}
+
+/// Per-file counts for the Diff Summary tab. The model is filled either from a
+/// summary `user-diff` run or from the already loaded Diff window; the raw rows
+/// are retained so the whitespace control can recompute counts without another
+/// command.
+#[derive(Default)]
+struct DiffSummaryState {
+    key: String,
+    revision_note: String,
+    loading: bool,
+    pending: bool,
+    requested: bool,
+    error: Option<String>,
+    capture: String,
+    capture_truncated: bool,
+    /// Target key of the running summary command. A selection change resets
+    /// the state (and this key), so late output is discarded instead of being
+    /// attributed to the new file.
+    fetch_key: String,
+    raw_rows: Vec<DiffRow>,
+    binary: bool,
+    truncated: bool,
+    note: Option<String>,
+    computed_mode: Option<DiffWhitespace>,
+    added: usize,
+    removed: usize,
+}
+
+fn is_image_ext(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")
+}
+
+fn is_markdown_ext(ext: &str) -> bool {
+    matches!(ext, "md" | "markdown" | "mdown" | "mkd" | "mkdn")
+}
+
+fn is_binary_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "bin"
+            | "dat"
+            | "o"
+            | "a"
+            | "obj"
+            | "lib"
+            | "class"
+            | "jar"
+            | "war"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "psd"
+            | "blend"
+            | "ico"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "mp3"
+            | "wav"
+            | "flac"
+            | "ogg"
+            | "m4a"
+            | "aac"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "mkv"
+            | "webm"
+            | "wmv"
+    )
+}
+
+fn binary_preview_message(ext: &str) -> String {
+    if matches!(
+        ext,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac"
+    ) {
+        "Audio preview is not supported in this build. Use an external player.".to_string()
+    } else if matches!(
+        ext,
+        "mp4" | "mov" | "avi" | "mkv" | "webm" | "wmv"
+    ) {
+        "Video preview is not supported in this build. Use an external player.".to_string()
+    } else if matches!(ext, "zip" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "tar") {
+        "Archive content is not previewed. Use an external archive tool.".to_string()
+    } else {
+        "Binary file: no text preview is available. Use an external viewer.".to_string()
+    }
+}
+
+fn preview_kind_for(ext: &str, filetype: &str) -> PreviewKind {
+    if is_image_ext(ext) {
+        PreviewKind::Image
+    } else if is_markdown_ext(ext) {
+        PreviewKind::Markdown
+    } else if is_binary_ext(ext) || filetype.to_ascii_lowercase().contains("binary") {
+        PreviewKind::Binary
+    } else {
+        PreviewKind::Text
+    }
+}
+
+/// Cap decoded text at the preview limits without splitting a UTF-8 character.
+fn cap_preview_lines(text: &str) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for raw in text.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if lines.len() >= PREVIEW_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        let remaining = PREVIEW_MAX_CHARS.saturating_sub(chars);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let count = raw.chars().count();
+        if count > remaining {
+            lines.push(raw.chars().take(remaining).collect());
+            truncated = true;
+            break;
+        }
+        chars += count;
+        lines.push(raw.to_string());
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    (lines, truncated)
+}
+
+fn decode_preview_text(
+    bytes: &[u8],
+    truncated: bool,
+    ext: &str,
+) -> Result<(Vec<String>, bool), String> {
+    if is_binary_ext(ext) {
+        return Err(binary_preview_message(ext));
+    }
+    if bytes.iter().take(8192).any(|byte| *byte == 0) {
+        return Err("Binary content (NUL bytes): no text preview is available.".to_string());
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        // A truncated read may end in the middle of a multi-byte character;
+        // keep the valid prefix instead of reporting the file as non-UTF-8.
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()])
+                .map_err(|_| "Non-UTF-8 content: no text preview is available.".to_string())?
+        }
+        Err(_) => {
+            return Err(
+                "Non-UTF-8 content: no text preview is available (the file may use a \
+                 legacy encoding)."
+                    .to_string(),
+            )
+        }
+    };
+    let (lines, capped) = cap_preview_lines(text);
+    Ok((lines, truncated || capped))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let raw: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(raw))
+}
+
+fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let raw: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_be_bytes(raw))
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(raw))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(raw))
+}
+
+fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
+    let raw: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(i32::from_le_bytes(raw))
+}
+
+fn read_u24_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let raw = bytes.get(offset..offset + 3)?;
+    Some(u32::from(raw[0]) | (u32::from(raw[1]) << 8) | (u32::from(raw[2]) << 16))
+}
+
+/// Read image dimensions from the file header. This works for every listed
+/// format even when the build's image loader cannot decode it, so the pane can
+/// still report the size and an explicit unsupported message.
+fn image_dimensions(bytes: &[u8], ext: &str) -> Option<(u32, u32)> {
+    match ext {
+        "png" => {
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                let width = read_u32_be(bytes, 16)?;
+                let height = read_u32_be(bytes, 20)?;
+                return Some((width, height));
+            }
+        }
+        "gif" => {
+            if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+                let width = u32::from(read_u16_le(bytes, 6)?);
+                let height = u32::from(read_u16_le(bytes, 8)?);
+                return Some((width, height));
+            }
+        }
+        "bmp" => {
+            if bytes.starts_with(b"BM") {
+                let width = read_i32_le(bytes, 18)?.unsigned_abs();
+                let height = read_i32_le(bytes, 22)?.unsigned_abs();
+                if width > 0 && height > 0 {
+                    return Some((width, height));
+                }
+            }
+        }
+        "jpg" | "jpeg" => {
+            if bytes.len() > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+                let mut index = 2;
+                while index + 9 < bytes.len() {
+                    if bytes[index] != 0xFF {
+                        index += 1;
+                        continue;
+                    }
+                    let marker = bytes[index + 1];
+                    if marker == 0xFF {
+                        index += 1;
+                        continue;
+                    }
+                    if matches!(marker, 0xD8 | 0xD9) {
+                        index += 2;
+                        continue;
+                    }
+                    let length = usize::from(read_u16_be(bytes, index + 2)?);
+                    if length < 2 {
+                        break;
+                    }
+                    if (0xC0..=0xCF).contains(&marker)
+                        && !matches!(marker, 0xC4 | 0xC8 | 0xCC)
+                    {
+                        let height = u32::from(read_u16_be(bytes, index + 5)?);
+                        let width = u32::from(read_u16_be(bytes, index + 7)?);
+                        return Some((width, height));
+                    }
+                    index += 2 + length;
+                }
+            }
+        }
+        "webp" => {
+            if bytes.len() >= 30
+                && bytes.starts_with(b"RIFF")
+                && bytes.get(8..12) == Some(&b"WEBP"[..])
+            {
+                let chunk = bytes.get(12..16);
+                if chunk == Some(&b"VP8X"[..]) {
+                    let width = read_u24_le(bytes, 24)? + 1;
+                    let height = read_u24_le(bytes, 27)? + 1;
+                    return Some((width, height));
+                }
+                if chunk == Some(&b"VP8 "[..]) {
+                    let width = u32::from(read_u16_le(bytes, 26)? & 0x3FFF);
+                    let height = u32::from(read_u16_le(bytes, 28)? & 0x3FFF);
+                    return Some((width, height));
+                }
+                if chunk == Some(&b"VP8L"[..]) {
+                    let bits = read_u32_le(bytes, 21)?;
+                    let width = (bits & 0x3FFF) + 1;
+                    let height = ((bits >> 14) & 0x3FFF) + 1;
+                    return Some((width, height));
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+fn read_local_preview(path: &str, kind: PreviewKind) -> Result<(Vec<u8>, bool), String> {
+    use std::io::Read;
+
+    let metadata =
+        std::fs::metadata(path).map_err(|error| format!("Read {path}: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("Not a regular file: {path}"));
+    }
+    let max = if kind == PreviewKind::Image {
+        PREVIEW_MAX_IMAGE_BYTES
+    } else {
+        PREVIEW_MAX_BYTES
+    };
+    if kind == PreviewKind::Image && metadata.len() > max as u64 {
+        return Err(format!(
+            "Image is larger than {} MiB; the preview was skipped.",
+            max / (1024 * 1024)
+        ));
+    }
+    let truncated = metadata.len() > max as u64;
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("Open {path}: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(max as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Read {path}: {error}"))?;
+    Ok((bytes, truncated))
+}
+
+#[derive(Clone)]
+enum MdSpan {
+    Normal(String),
+    Bold(String),
+    Italic(String),
+    Code(String),
+    Link(String, String),
+}
+
+fn push_md_span(out: &mut Vec<MdSpan>, buffer: &mut String) {
+    if !buffer.is_empty() {
+        out.push(MdSpan::Normal(std::mem::take(buffer)));
+    }
+}
+
+/// Small, dependency-free inline Markdown parser. It intentionally ignores
+/// nested constructs and raw HTML so remote content or scripts are never
+/// interpreted: everything renders as inert text.
+fn markdown_inline(text: &str) -> Vec<MdSpan> {
+    let mut out = Vec::new();
+    let mut buffer = String::new();
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        if rest.starts_with("**") || rest.starts_with("__") {
+            let marker = &rest[..2];
+            if let Some(offset) = rest[2..].find(marker) {
+                if offset > 0 {
+                    push_md_span(&mut out, &mut buffer);
+                    out.push(MdSpan::Bold(rest[2..2 + offset].to_string()));
+                    rest = &rest[2 + offset + 2..];
+                    continue;
+                }
+            }
+        }
+        if ch == '`' {
+            if let Some(offset) = rest[1..].find('`') {
+                if offset > 0 {
+                    push_md_span(&mut out, &mut buffer);
+                    out.push(MdSpan::Code(rest[1..1 + offset].to_string()));
+                    rest = &rest[1 + offset + 1..];
+                    continue;
+                }
+            }
+        }
+        if ch == '[' {
+            if let Some(close) = rest.find("](") {
+                if let Some(end) = rest[close + 2..].find(')') {
+                    let label = &rest[1..close];
+                    let url = &rest[close + 2..close + 2 + end];
+                    if !label.is_empty() {
+                        push_md_span(&mut out, &mut buffer);
+                        out.push(MdSpan::Link(label.to_string(), url.to_string()));
+                        rest = &rest[close + 2 + end + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        if ch == '*' || ch == '_' {
+            if let Some(offset) = rest[1..].find(ch) {
+                if offset > 0 {
+                    push_md_span(&mut out, &mut buffer);
+                    out.push(MdSpan::Italic(rest[1..1 + offset].to_string()));
+                    rest = &rest[1 + offset + 1..];
+                    continue;
+                }
+            }
+        }
+        buffer.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    push_md_span(&mut out, &mut buffer);
+    out
+}
+
+fn draw_markdown_inline(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for span in markdown_inline(text) {
+            match span {
+                MdSpan::Normal(text) => {
+                    ui.label(RichText::new(text).color(TEXT_SOFT));
+                }
+                MdSpan::Bold(text) => {
+                    ui.label(RichText::new(text).strong().color(TEXT));
+                }
+                MdSpan::Italic(text) => {
+                    ui.label(RichText::new(text).italics().color(TEXT_SOFT));
+                }
+                MdSpan::Code(text) => {
+                    ui.label(
+                        RichText::new(text)
+                            .monospace()
+                            .background_color(BG_ALT)
+                            .color(TEXT),
+                    );
+                }
+                MdSpan::Link(label, url) => {
+                    let response = ui.label(RichText::new(label).underline().color(ACCENT));
+                    if !url.is_empty() {
+                        response.on_hover_text(&url);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn markdown_heading(text: &str) -> Option<(usize, &str)> {
+    let hashes = text.chars().take_while(|character| *character == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &text[hashes..];
+    if rest.is_empty() {
+        return Some((hashes, ""));
+    }
+    rest.starts_with(' ').then_some((hashes, rest.trim_start()))
+}
+
+fn markdown_list_item(text: &str) -> Option<(String, &str)> {
+    let first = text.chars().next()?;
+    if matches!(first, '-' | '*' | '+') {
+        if let Some(content) = text[1..].strip_prefix(' ') {
+            return Some(("•".to_string(), content.trim_start()));
+        }
+    }
+    let digits: String = text
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    if !digits.is_empty() && digits.len() < 10 {
+        let rest = &text[digits.len()..];
+        if let Some(content) = rest
+            .strip_prefix('.')
+            .or_else(|| rest.strip_prefix(')'))
+            .and_then(|content| content.strip_prefix(' '))
+        {
+            return Some((format!("{digits}."), content.trim_start()));
+        }
+    }
+    None
+}
+
+fn render_markdown(ui: &mut egui::Ui, lines: &[String]) {
+    let mut index = 0;
+    while index < lines.len() {
+        let source = &lines[index];
+        let raw = if source.len() > 4096 {
+            &source[..floor_char_boundary(source, 4096)]
+        } else {
+            source.as_str()
+        };
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("```") {
+            let mut code = String::new();
+            index += 1;
+            while index < lines.len() && !lines[index].trim_start().starts_with("```") {
+                let line = &lines[index];
+                if line.len() > 4096 {
+                    code.push_str(&line[..floor_char_boundary(line, 4096)]);
+                } else {
+                    code.push_str(line);
+                }
+                code.push('\n');
+                index += 1;
+            }
+            if index < lines.len() {
+                index += 1;
+            }
+            egui::Frame::none()
+                .fill(BG_ALT)
+                .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(code.trim_end_matches('\n'))
+                            .monospace()
+                            .size(12.0)
+                            .color(TEXT_SOFT),
+                    );
+                });
+            continue;
+        }
+        if trimmed.is_empty() {
+            ui.add_space(6.0);
+            index += 1;
+            continue;
+        }
+        if matches!(trimmed, "---" | "***" | "___") {
+            ui.separator();
+            index += 1;
+            continue;
+        }
+        if let Some((level, content)) = markdown_heading(trimmed) {
+            let size = match level {
+                1 => 19.0,
+                2 => 17.0,
+                3 => 15.5,
+                4 => 14.5,
+                5 => 13.5,
+                _ => 13.0,
+            };
+            ui.add_space(3.0);
+            ui.label(RichText::new(content).strong().size(size).color(TEXT));
+            index += 1;
+            continue;
+        }
+        let indent = (raw.len() - trimmed.len()).min(24) as f32;
+        if let Some((marker, content)) = markdown_list_item(trimmed) {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(indent);
+                ui.label(RichText::new(marker).color(ACCENT));
+                draw_markdown_inline(ui, content);
+            });
+            index += 1;
+            continue;
+        }
+        if let Some(content) = trimmed.strip_prefix('>') {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("▎").color(ACCENT));
+                draw_markdown_inline(ui, content.trim_start());
+            });
+            index += 1;
+            continue;
+        }
+        draw_markdown_inline(ui, raw);
+        index += 1;
+    }
+}
+
+/// Plain text preview: line-number gutter plus the line body, with both scroll
+/// axes enabled. Only rows intersecting the viewport are painted, so a 5k-line
+/// cap never turns into 5k widgets per frame.
+fn draw_text_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: bool) {
+    if truncated {
+        ui.label(
+            RichText::new(format!(
+                "Preview truncated at {} lines / {} characters.",
+                PREVIEW_MAX_LINES, PREVIEW_MAX_CHARS
+            ))
+            .size(11.0)
+            .color(TEXT_MUTED),
+        );
+    }
+    let total = lines.len().max(1);
+    let row_height = 16.0;
+    let digits = total.to_string().len();
+    let gutter = (digits as f32 * 7.2 + 14.0).max(34.0);
+    let max_chars = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(2000);
+    let content_width = gutter + max_chars as f32 * 7.2 + 24.0;
+    egui::ScrollArea::both()
+        .id_salt(("preview-text", key))
+        .auto_shrink([false, false])
+        .show_viewport(ui, |ui, viewport| {
+            ui.set_width(content_width);
+            ui.set_height(total as f32 * row_height + 4.0);
+            let top = ui.max_rect().top();
+            let left = ui.max_rect().left();
+            let first = (viewport.min.y / row_height).floor().max(0.0) as usize;
+            let last = ((viewport.max.y / row_height).ceil() as usize + 1).min(total);
+            let painter = ui.painter();
+            for index in first..last {
+                let y = top + index as f32 * row_height;
+                painter.text(
+                    Pos2::new(left + gutter - 6.0, y),
+                    Align2::RIGHT_TOP,
+                    format!("{}", index + 1),
+                    FontId::monospace(11.0),
+                    TEXT_MUTED,
+                );
+                let line = lines.get(index).map(String::as_str).unwrap_or("");
+                let display = if line.chars().count() > 2000 {
+                    line.chars().take(2000).collect::<String>()
+                } else {
+                    line.to_string()
+                };
+                painter.text(
+                    Pos2::new(left + gutter, y),
+                    Align2::LEFT_TOP,
+                    display,
+                    FontId::monospace(12.0),
+                    TEXT_SOFT,
+                );
+            }
+        });
+}
+
+fn draw_markdown_preview(ui: &mut egui::Ui, key: &str, lines: &[String], truncated: bool) {
+    if lines.len() > PREVIEW_MARKDOWN_MAX_LINES {
+        ui.label(
+            RichText::new(
+                "Markdown rendering was skipped for this large file; showing raw text. \
+                 Uncheck Markdown to keep raw mode.",
+            )
+            .size(11.0)
+            .color(TEXT_MUTED),
+        );
+        draw_text_preview(ui, key, lines, truncated);
+        return;
+    }
+    if truncated {
+        ui.label(
+            RichText::new("Rendered from the loaded prefix; the file is truncated.")
+                .size(11.0)
+                .color(TEXT_MUTED),
+        );
+    }
+    egui::ScrollArea::vertical()
+        .id_salt(("preview-markdown", key))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            render_markdown(ui, lines);
+        });
+}
+
+// ---------------------------------------------------------------------------
 // Resolve workflow model (P0-6)
 // ---------------------------------------------------------------------------
 
@@ -1763,6 +2501,9 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.diff.x=220 / ui.diff.y=120 / ui.diff.w=1120 / ui.diff.h=720
 //   ui.diff.split=0.500 / ui.diff.combined=1 / ui.diff.whitespace=show_all
 //   ui.diff.chunks=1                     integrated diff window geometry/mode
+//   ui.preview.markdown=1                Markdown rendering enabled in Preview
+//   ui.preview.image_fit=1               image preview fit-to-pane flag
+//   ui.preview.zoom=1.000                image preview zoom (0.1..8.0)
 //   ui.shelve.x/y/w/h, ui.unshelve.x/y/w/h  shelve/unshelve window geometry
 //   ui.shelve.revert_after=1             revert files after a successful shelve
 //   ui.unshelve.delete_after=1           delete the shelf after unshelving
@@ -4541,6 +5282,12 @@ struct App {
     workspace_sections: WorkspaceSections,
     diff: DiffWindow,
     resolve: ResolveWindow,
+    preview: PreviewState,
+    preview_cache: BTreeMap<String, PreviewContent>,
+    preview_markdown: bool,
+    preview_image_fit: bool,
+    preview_zoom: f32,
+    diff_summary: DiffSummaryState,
 
     submit: Option<SubmitState>,
     submit_stage: SubmitStage,
@@ -4862,6 +5609,12 @@ impl App {
             workspace_sections: WorkspaceSections::default(),
             diff: DiffWindow::default(),
             resolve: ResolveWindow::default(),
+            preview: PreviewState::default(),
+            preview_cache: BTreeMap::new(),
+            preview_markdown: true,
+            preview_image_fit: true,
+            preview_zoom: 1.0,
+            diff_summary: DiffSummaryState::default(),
             submit: None,
             submit_stage: SubmitStage::Idle,
             submit_after_save: false,
@@ -5158,6 +5911,24 @@ impl App {
         }
         if let Some(chunks) = settings.get("ui.diff.chunks").and_then(|value| parse_bool(value)) {
             self.diff.show_chunks = chunks;
+        }
+
+        // Preview display mode. Each key is independent so a malformed value
+        // keeps the built-in default instead of discarding the others.
+        if let Some(markdown) = settings
+            .get("ui.preview.markdown")
+            .and_then(|value| parse_bool(value))
+        {
+            self.preview_markdown = markdown;
+        }
+        if let Some(fit) = settings
+            .get("ui.preview.image_fit")
+            .and_then(|value| parse_bool(value))
+        {
+            self.preview_image_fit = fit;
+        }
+        if let Some(zoom) = parse_setting_f32(settings, "ui.preview.zoom", 0.1, 8.0) {
+            self.preview_zoom = zoom;
         }
 
         // Resolve window geometry, splitters, page and saved auto strategy.
@@ -5485,6 +6256,18 @@ impl App {
         values.insert(
             "ui.diff.chunks".to_string(),
             (self.diff.show_chunks as u8).to_string(),
+        );
+        values.insert(
+            "ui.preview.markdown".to_string(),
+            (self.preview_markdown as u8).to_string(),
+        );
+        values.insert(
+            "ui.preview.image_fit".to_string(),
+            (self.preview_image_fit as u8).to_string(),
+        );
+        values.insert(
+            "ui.preview.zoom".to_string(),
+            format!("{:.3}", self.preview_zoom.clamp(0.1, 8.0)),
         );
         let resolve_rect = self.resolve.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
@@ -5944,6 +6727,8 @@ impl App {
             Job::ResolveApply => "Resolving files…",
             Job::ResolveDiff => "Loading resolve diff…",
             Job::ResolvePrintSource => "Loading source revision…",
+            Job::PreviewFetch => "Loading file preview…",
+            Job::DiffSummary => "Summarizing differences…",
         }
         .to_string();
         match job {
@@ -6469,6 +7254,9 @@ impl App {
                     if self.busy == Some(Job::Diff) && !error {
                         self.append_diff_line(&text);
                     }
+                    if self.busy == Some(Job::DiffSummary) && !error {
+                        self.append_summary_capture(&format!("{text}\n"));
+                    }
                     self.push(text, error);
                 }
                 UiEvent::Text(data) => {
@@ -6540,6 +7328,35 @@ impl App {
                             } else {
                                 self.resolve.source_capture.push_str(&text);
                             }
+                        }
+                    } else if self.busy == Some(Job::PreviewFetch) {
+                        if !self.preview.fetch_oversize {
+                            let max = if self.preview.kind == PreviewKind::Image {
+                                PREVIEW_MAX_IMAGE_BYTES
+                            } else {
+                                PREVIEW_MAX_BYTES
+                            };
+                            let room = max.saturating_sub(self.preview.fetch_buf.len());
+                            if data.len() > room {
+                                self.preview.fetch_oversize = true;
+                                self.preview.fetch_buf.clear();
+                            } else {
+                                self.preview.fetch_buf.extend_from_slice(&data);
+                            }
+                        }
+                    } else if self.busy == Some(Job::DiffSummary) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        self.append_summary_capture(&text);
+                        if text.len() <= 64 * 1024 {
+                            self.push(text, false);
+                        } else {
+                            self.push(
+                                format!(
+                                    "fcc: diff summary output ({} lines) captured",
+                                    text.lines().count().max(1)
+                                ),
+                                false,
+                            );
                         }
                     } else {
                         self.push(String::from_utf8_lossy(&data).into_owned(), false);
@@ -6735,6 +7552,12 @@ impl App {
             }
             if job == Job::ResolvePrintSource {
                 self.finish_resolve_print_source(error);
+            }
+            if job == Job::PreviewFetch {
+                self.finish_preview_fetch(error);
+            }
+            if job == Job::DiffSummary {
+                self.finish_diff_summary(error);
             }
             if job == Job::SaveChange && !error && !submit_handled && !shelf_handled {
                 let created = self.created_change.take();
@@ -15793,6 +16616,697 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
+    // File preview pane (P1-3)
+    // -----------------------------------------------------------------------
+
+    /// The raw path represented by the current file selection. Table row paths
+    /// are depot paths; tree selections carry both sides, so the depot side is
+    /// preferred when it is present.
+    fn selected_preview_raw(&self) -> Option<String> {
+        let tab = self.active_tab;
+        let row_path = if matches!(tab, MainTab::Files | MainTab::Pending) {
+            let rows = self.visible_rows(tab);
+            self.selected_row[tab.index()]
+                .and_then(|index| rows.get(index))
+                .and_then(|row| row.path.clone())
+        } else {
+            None
+        };
+        if let Some(path) = row_path.filter(|path| !path.is_empty()) {
+            return Some(path);
+        }
+        if tab == MainTab::History && self.history_is_file() {
+            let depot = self.history_depot_path();
+            return (!depot.is_empty()).then_some(depot);
+        }
+        if tab != MainTab::Files {
+            return None;
+        }
+        self.selected_tree
+            .as_ref()
+            .filter(|selection| selection.is_file)
+            .map(|selection| {
+                if !selection.depot_path.is_empty() {
+                    selection.depot_path.clone()
+                } else {
+                    selection.workspace_path.clone()
+                }
+            })
+            .filter(|raw| !raw.is_empty())
+    }
+
+    fn preview_target(&self) -> Option<PreviewTarget> {
+        let raw = self.selected_preview_raw()?;
+        let FileTarget {
+            depot,
+            local,
+            tracked,
+            ..
+        } = self.file_target_for_raw(&raw);
+        let local = if !local.is_empty() {
+            local
+        } else {
+            self.local_path_for_depot(&depot).unwrap_or_default()
+        };
+        let local_available =
+            !local.is_empty() && std::path::Path::new(&local).is_file();
+        if !local_available && depot.is_empty() {
+            return None;
+        }
+        let head = self
+            .files
+            .iter()
+            .find(|entry| entry.depot == depot)
+            .map(|entry| entry.rev);
+        let have = self.have.get(&depot).copied();
+        let rev = have.or(head);
+        let name = if !depot.is_empty() {
+            basename(&depot).to_string()
+        } else {
+            basename(&local).to_string()
+        };
+        let ext = extension(&name).to_ascii_lowercase();
+        let filetype = self
+            .files
+            .iter()
+            .chain(self.pending.iter())
+            .find(|entry| entry.depot == depot)
+            .map(|entry| entry.kind.clone())
+            .unwrap_or_default();
+        let kind = preview_kind_for(&ext, &filetype);
+        let key = if local_available {
+            let stamp = std::fs::metadata(&local)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| format!("{}:{}", duration.as_secs(), duration.subsec_nanos()))
+                .unwrap_or_else(|| "0".to_string());
+            format!("local:{local}:{stamp}")
+        } else {
+            format!(
+                "{depot}#{}",
+                rev.map(|rev| rev.to_string())
+                    .unwrap_or_else(|| "head".to_string())
+            )
+        };
+        Some(PreviewTarget {
+            key,
+            depot,
+            local,
+            head,
+            have,
+            rev,
+            name,
+            ext,
+            kind,
+            tracked,
+        })
+    }
+
+    fn ensure_preview(&mut self, target: &PreviewTarget) {
+        if self.preview.key != target.key {
+            let request = self.preview.request.wrapping_add(1);
+            self.preview = PreviewState {
+                request,
+                key: target.key.clone(),
+                ext: target.ext.clone(),
+                kind: target.kind,
+                ..PreviewState::default()
+            };
+            if target.kind == PreviewKind::Binary {
+                self.preview.error = Some(binary_preview_message(&target.ext));
+                self.preview.pending_fetch = false;
+                return;
+            }
+            if let Some(content) = self.preview_cache.get(&target.key).cloned() {
+                self.apply_preview_bytes(content.bytes, content.truncated);
+                return;
+            }
+            self.preview.pending_fetch = true;
+        }
+        if self.preview.pending_fetch && !self.preview.loading && self.preview.rx.is_none() {
+            if target.is_local() {
+                self.start_local_preview(target);
+            } else if self.busy.is_none() {
+                self.start_preview_fetch(target);
+            }
+        }
+    }
+
+    fn start_local_preview(&mut self, target: &PreviewTarget) {
+        if target.local.is_empty() {
+            self.preview.loading = false;
+            self.preview.pending_fetch = false;
+            self.preview.error = Some("No local workspace path is known for this file.".to_string());
+            return;
+        }
+        self.preview.request = self.preview.request.wrapping_add(1);
+        let request = self.preview.request;
+        let key = target.key.clone();
+        let path = target.local.clone();
+        let kind = target.kind;
+        let (tx, rx) = channel();
+        self.preview.rx = Some(rx);
+        self.preview.loading = true;
+        self.preview.pending_fetch = false;
+        self.preview.error = None;
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = read_local_preview(&path, kind);
+            let _ = tx.send(PreviewMessage {
+                request,
+                key,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_preview_fetch(&mut self, target: &PreviewTarget) {
+        if target.depot.is_empty() {
+            self.preview.loading = false;
+            self.preview.pending_fetch = false;
+            self.preview.error =
+                Some("No depot path is known, and the file is not in the workspace.".to_string());
+            return;
+        }
+        if self.busy.is_some() {
+            self.preview.pending_fetch = true;
+            return;
+        }
+        let revision = target.rev.or(target.have).or(target.head);
+        let spec = match revision {
+            Some(revision) => format!("{}#{revision}", target.depot),
+            None => target.depot.clone(),
+        };
+        self.preview.loading = true;
+        self.preview.pending_fetch = false;
+        self.preview.error = None;
+        self.preview.fetch_buf.clear();
+        self.preview.fetch_oversize = false;
+        self.preview.fetching_key = target.key.clone();
+        self.push(format!("fcc: user-print -q {spec}"), false);
+        self.start(
+            Job::PreviewFetch,
+            "user-print",
+            vec!["-q".to_string(), spec],
+        );
+        if self.busy != Some(Job::PreviewFetch) {
+            self.preview.loading = false;
+            self.preview.pending_fetch = false;
+            self.preview.fetching_key.clear();
+            self.preview.error =
+                Some("Could not start the preview fetch; see the Log pane.".to_string());
+        }
+    }
+
+    fn finish_preview_fetch(&mut self, error: bool) {
+        let key = std::mem::take(&mut self.preview.fetching_key);
+        let bytes = std::mem::take(&mut self.preview.fetch_buf);
+        let oversize = std::mem::take(&mut self.preview.fetch_oversize);
+        if key.is_empty() {
+            // The selection changed while the fetch was running. Keep the new
+            // target's loading/pending flags so it can start its own fetch.
+            return;
+        }
+        self.preview.loading = false;
+        self.preview.pending_fetch = false;
+        if oversize {
+            if key == self.preview.key {
+                let max = if self.preview.kind == PreviewKind::Image {
+                    PREVIEW_MAX_IMAGE_BYTES
+                } else {
+                    PREVIEW_MAX_BYTES
+                };
+                self.preview.error = Some(format!(
+                    "The depot content is larger than {} MiB; the preview was not loaded.",
+                    max / (1024 * 1024)
+                ));
+            }
+            return;
+        }
+        if error {
+            if key == self.preview.key {
+                self.preview.error =
+                    Some("Could not fetch the depot revision; see the Log pane.".to_string());
+            }
+            return;
+        }
+        let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+        if key == self.preview.key {
+            self.apply_preview_bytes(bytes, false);
+        } else {
+            self.preview_cache
+                .insert(key, PreviewContent { bytes, truncated: false });
+            self.prune_preview_cache();
+        }
+    }
+
+    fn apply_preview_bytes(&mut self, bytes: Arc<[u8]>, truncated: bool) {
+        let key = self.preview.key.clone();
+        self.preview.loading = false;
+        self.preview.pending_fetch = false;
+        self.preview.error = None;
+        self.preview.truncated = truncated;
+        self.preview.lines.clear();
+        self.preview.dimensions = None;
+        self.preview.bytes = Some(bytes.clone());
+        match self.preview.kind {
+            PreviewKind::Image => {
+                self.preview.dimensions = image_dimensions(&bytes[..], &self.preview.ext);
+                if self.preview.ext != "png" {
+                    let dimensions = self
+                        .preview
+                        .dimensions
+                        .map(|(width, height)| format!(" ({width}×{height} px)"))
+                        .unwrap_or_default();
+                    self.preview.error = Some(format!(
+                        "{} preview is not available: this build's image loader decodes PNG \
+                         only.{dimensions}",
+                        self.preview.ext.to_ascii_uppercase()
+                    ));
+                } else if self.preview.dimensions.is_none() {
+                    self.preview.error = Some(
+                        "The PNG header could not be read; the image may be corrupt or incomplete."
+                            .to_string(),
+                    );
+                }
+            }
+            PreviewKind::Binary => {
+                self.preview.error = Some(binary_preview_message(&self.preview.ext));
+            }
+            PreviewKind::Text | PreviewKind::Markdown => {
+                match decode_preview_text(&bytes[..], truncated, &self.preview.ext) {
+                    Ok((lines, capped)) => {
+                        self.preview.lines = lines;
+                        self.preview.truncated = capped;
+                    }
+                    Err(message) => {
+                        self.preview.error = Some(message);
+                    }
+                }
+            }
+        }
+        if !key.is_empty() {
+            self.preview_cache
+                .insert(key, PreviewContent { bytes, truncated });
+            self.prune_preview_cache();
+        }
+    }
+
+    fn prune_preview_cache(&mut self) {
+        while !self.preview_cache.is_empty() {
+            let total: usize = self
+                .preview_cache
+                .values()
+                .map(|content| content.bytes.len())
+                .sum();
+            if self.preview_cache.len() <= PREVIEW_CACHE_LIMIT
+                && total <= PREVIEW_CACHE_BYTES
+            {
+                break;
+            }
+            let Some(key) = self.preview_cache.keys().next().cloned() else {
+                break;
+            };
+            self.preview_cache.remove(&key);
+        }
+    }
+
+    /// Apply a completed local read. Depot fetches finish through the worker
+    /// channel and never touch this receiver.
+    fn poll_preview(&mut self) {
+        let mut messages = Vec::new();
+        if let Some(rx) = &self.preview.rx {
+            while let Ok(message) = rx.try_recv() {
+                messages.push(message);
+            }
+        }
+        if !messages.is_empty() {
+            self.preview.rx = None;
+        }
+        for message in messages {
+            if message.request != self.preview.request || message.key != self.preview.key {
+                continue;
+            }
+            match message.result {
+                Ok((bytes, truncated)) => {
+                    let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+                    self.apply_preview_bytes(bytes, truncated);
+                }
+                Err(error) => {
+                    self.preview.loading = false;
+                    self.preview.pending_fetch = false;
+                    self.preview.error = Some(error);
+                }
+            }
+        }
+    }
+
+    fn draw_preview(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some(target) = self.preview_target() else {
+            ui.painter().text(
+                Pos2::new(rect.left() + 20.0, rect.top() + 12.0),
+                Align2::LEFT_TOP,
+                "Select a single file to preview.",
+                FontId::proportional(13.0),
+                TEXT_MUTED,
+            );
+            return;
+        };
+        self.ensure_preview(&target);
+
+        let inner = rect.shrink2(Vec2::new(10.0, 4.0));
+        let mut markdown = self.preview_markdown;
+        let mut fit = self.preview_image_fit;
+        let mut zoom = self.preview_zoom;
+        let mut changed = false;
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_width(inner.width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&target.name).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(target.source_label())
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                    );
+                    if target.kind == PreviewKind::Markdown
+                        && ui.checkbox(&mut markdown, "Markdown").changed()
+                    {
+                        changed = true;
+                    }
+                    if target.kind == PreviewKind::Image {
+                        ui.separator();
+                        if ui.selectable_label(fit, "Fit").clicked() {
+                            fit = true;
+                            changed = true;
+                        }
+                        if ui.selectable_label(!fit, "1:1").clicked() {
+                            fit = false;
+                            zoom = 1.0;
+                            changed = true;
+                        }
+                        if ui
+                            .add_enabled(zoom > 0.15, egui::Button::new("−").small())
+                            .clicked()
+                        {
+                            zoom = (zoom / 1.25).clamp(0.1, 8.0);
+                            fit = false;
+                            changed = true;
+                        }
+                        if ui
+                            .add_enabled(zoom < 8.0, egui::Button::new("+").small())
+                            .clicked()
+                        {
+                            zoom = (zoom * 1.25).clamp(0.1, 8.0);
+                            fit = false;
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0}%", zoom * 100.0))
+                                .monospace()
+                                .size(11.0)
+                                .color(TEXT_DIM),
+                        );
+                        if let Some((width, height)) = self.preview.dimensions {
+                            ui.label(
+                                RichText::new(format!("{width}×{height} px"))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT_DIM),
+                            );
+                        }
+                    }
+                    if self.preview.loading || self.preview.pending_fetch {
+                        ui.spinner();
+                    }
+                });
+                ui.separator();
+                if let Some(error) = &self.preview.error {
+                    ui.label(RichText::new(error).color(DIFF_REMOVE));
+                } else if self.preview.loading || self.preview.pending_fetch {
+                    ui.label(
+                        RichText::new(if self.busy.is_some() {
+                            "Waiting for the current operation before loading the preview…"
+                        } else {
+                            "Loading preview…"
+                        })
+                        .color(TEXT_DIM),
+                    );
+                } else if target.kind == PreviewKind::Image {
+                    if let Some(bytes) = &self.preview.bytes {
+                        let uri = format!("bytes://preview/{}", target.key);
+                        let (natural_width, natural_height) =
+                            self.preview.dimensions.unwrap_or((0, 0));
+                        let available = ui.available_size();
+                        let size = if natural_width > 0 && natural_height > 0 {
+                            if fit {
+                                let scale = ((available.x - 8.0) / natural_width as f32)
+                                    .min((available.y - 8.0) / natural_height as f32)
+                                    .clamp(0.05, 1.0);
+                                Vec2::new(
+                                    natural_width as f32 * scale,
+                                    natural_height as f32 * scale,
+                                )
+                            } else {
+                                Vec2::new(
+                                    natural_width as f32 * zoom,
+                                    natural_height as f32 * zoom,
+                                )
+                            }
+                        } else {
+                            available
+                        };
+                        egui::ScrollArea::both()
+                            .id_salt(("preview-image", target.key.as_str()))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Image::from_bytes(uri, Arc::clone(bytes))
+                                        .fit_to_exact_size(size)
+                                        .maintain_aspect_ratio(true),
+                                );
+                            });
+                    }
+                } else if target.kind == PreviewKind::Binary {
+                    ui.label(
+                        RichText::new("No text preview is available for this file type.")
+                            .color(TEXT_DIM),
+                    );
+                } else if target.kind == PreviewKind::Markdown && markdown {
+                    draw_markdown_preview(
+                        ui,
+                        &target.key,
+                        &self.preview.lines,
+                        self.preview.truncated,
+                    );
+                } else {
+                    draw_text_preview(
+                        ui,
+                        &target.key,
+                        &self.preview.lines,
+                        self.preview.truncated,
+                    );
+                }
+            },
+        );
+        if changed {
+            self.preview_markdown = markdown;
+            self.preview_image_fit = fit;
+            self.preview_zoom = zoom;
+            self.mark_ui_dirty();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Diff Summary (P1-3)
+    // -----------------------------------------------------------------------
+
+    fn ensure_diff_summary(&mut self, target: &PreviewTarget) {
+        let key = format!(
+            "{}|{}|{}",
+            target.key,
+            target.have.unwrap_or(0),
+            target.head.unwrap_or(0)
+        );
+        if self.diff_summary.key != key {
+            self.diff_summary = DiffSummaryState {
+                key,
+                pending: true,
+                ..DiffSummaryState::default()
+            };
+        }
+        let model_ready = self.diff.open
+            && self.diff.depot == target.depot
+            && self.diff.error.is_none()
+            && !self.diff.loading
+            && (!self.diff.raw_rows.is_empty()
+                || self.diff.binary
+                || self.diff.note.is_some());
+        if model_ready || self.diff_summary.requested || self.diff_summary.loading {
+            return;
+        }
+        if self.busy.is_some() {
+            self.diff_summary.pending = true;
+        } else {
+            self.start_diff_summary(target);
+        }
+    }
+
+    fn start_diff_summary(&mut self, target: &PreviewTarget) {
+        if self.busy.is_some() {
+            self.diff_summary.pending = true;
+            return;
+        }
+        if !target.tracked {
+            self.diff_summary.pending = false;
+            self.diff_summary.requested = true;
+            self.diff_summary.error = Some(
+                "The file is not tracked in the depot; revision differences are unavailable."
+                    .to_string(),
+            );
+            return;
+        }
+        let (func, args, note) = if target.is_local() {
+            (
+                "user-diff",
+                vec!["-du".to_string(), target.depot.clone()],
+                "workspace vs head".to_string(),
+            )
+        } else {
+            match (target.have, target.head) {
+                (Some(have), Some(head)) if have != head => (
+                    "user-diff2",
+                    vec![
+                        format!("{}#{have}", target.depot),
+                        format!("{}#{head}", target.depot),
+                    ],
+                    format!("#{have} vs #{head}"),
+                ),
+                (Some(_), Some(head)) => {
+                    self.diff_summary.pending = false;
+                    self.diff_summary.requested = true;
+                    self.diff_summary.error = None;
+                    self.diff_summary.revision_note = format!("have == head #{head}");
+                    self.diff_summary.raw_rows.clear();
+                    self.diff_summary.binary = false;
+                    self.diff_summary.truncated = false;
+                    self.diff_summary.computed_mode = None;
+                    self.diff_summary.added = 0;
+                    self.diff_summary.removed = 0;
+                    self.diff_summary.note = Some(format!(
+                        "No local workspace file; have and head are both #{head}."
+                    ));
+                    return;
+                }
+                _ => {
+                    self.diff_summary.pending = false;
+                    self.diff_summary.requested = true;
+                    self.diff_summary.error = Some(
+                        "The have/head revisions are unknown; open the Diff window to load them."
+                            .to_string(),
+                    );
+                    return;
+                }
+            }
+        };
+        self.diff_summary.loading = true;
+        self.diff_summary.pending = false;
+        self.diff_summary.requested = true;
+        self.diff_summary.error = None;
+        self.diff_summary.note = None;
+        self.diff_summary.capture.clear();
+        self.diff_summary.capture_truncated = false;
+        self.diff_summary.raw_rows.clear();
+        self.diff_summary.binary = false;
+        self.diff_summary.truncated = false;
+        self.diff_summary.computed_mode = None;
+        self.diff_summary.added = 0;
+        self.diff_summary.removed = 0;
+        self.diff_summary.revision_note = note;
+        self.diff_summary.fetch_key = self.diff_summary.key.clone();
+        self.push(format!("fcc: {func} {}", args.join(" ")), false);
+        self.start(Job::DiffSummary, func, args);
+        if self.busy != Some(Job::DiffSummary) {
+            self.diff_summary.loading = false;
+            self.diff_summary.pending = true;
+            self.diff_summary.error =
+                Some("Could not start the diff summary; see the Log pane.".to_string());
+        }
+    }
+
+    fn summary_counts(&mut self, mode: DiffWhitespace) -> (usize, usize) {
+        if self.diff_summary.computed_mode == Some(mode) {
+            return (self.diff_summary.added, self.diff_summary.removed);
+        }
+        let (_, _, added, removed) = build_diff_view(&self.diff_summary.raw_rows, mode);
+        self.diff_summary.computed_mode = Some(mode);
+        self.diff_summary.added = added;
+        self.diff_summary.removed = removed;
+        (added, removed)
+    }
+
+    fn append_summary_capture(&mut self, text: &str) {
+        if self.diff_summary.fetch_key.is_empty()
+            || self.diff_summary.fetch_key != self.diff_summary.key
+            || self.diff_summary.capture_truncated
+        {
+            return;
+        }
+        let room = DIFF_MAX_BYTES.saturating_sub(self.diff_summary.capture.len());
+        if room == 0 {
+            self.diff_summary.capture_truncated = true;
+            return;
+        }
+        if text.len() > room {
+            let cut = floor_char_boundary(text, room);
+            self.diff_summary.capture.push_str(&text[..cut]);
+            self.diff_summary.capture_truncated = true;
+        } else {
+            self.diff_summary.capture.push_str(text);
+        }
+    }
+
+    fn finish_diff_summary(&mut self, error: bool) {
+        if self.diff_summary.fetch_key.is_empty()
+            || self.diff_summary.fetch_key != self.diff_summary.key
+        {
+            // A newer selection reset the state while the command was running.
+            return;
+        }
+        self.diff_summary.fetch_key.clear();
+        self.diff_summary.loading = false;
+        self.diff_summary.pending = false;
+        if self.diff_summary.capture.trim().is_empty() {
+            self.diff_summary.requested = true;
+            self.diff_summary.note = Some(if error {
+                "The summary diff failed; see the Log pane.".to_string()
+            } else {
+                "No differences against head.".to_string()
+            });
+            if error {
+                self.diff_summary.error =
+                    Some("The summary diff failed; see the Log pane.".to_string());
+            }
+            return;
+        }
+        let parsed = parse_diff_text(&self.diff_summary.capture);
+        self.diff_summary.raw_rows = parsed.rows;
+        self.diff_summary.binary = parsed.binary;
+        self.diff_summary.truncated = parsed.truncated || self.diff_summary.capture_truncated;
+        self.diff_summary.note = parsed.note;
+        self.diff_summary.computed_mode = None;
+        if error {
+            self.diff_summary.error =
+                Some("The summary diff reported an error; see the Log pane.".to_string());
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Details strip
     // -----------------------------------------------------------------------
 
@@ -15975,13 +17489,7 @@ impl App {
             if label.starts_with("Diff Summary") {
                 self.draw_diff_summary(ui, rect);
             } else if label.starts_with("Preview") {
-                painter.text(
-                    Pos2::new(rect.left() + 20.0, rect.top() + 12.0),
-                    Align2::LEFT_TOP,
-                    "No preview available.",
-                    FontId::proportional(13.0),
-                    TEXT_MUTED,
-                );
+                self.draw_preview(ui, rect);
             } else {
                 let columns: &[&str] = if label.starts_with("Jobs") {
                     &["Job", "Status", "User", "Date", "Description"]
@@ -17086,27 +18594,122 @@ impl App {
         let lines = ["1", "3", "6", "12", "25", "50", "100"]
             [self.filters[self.active_tab.index()].context_lines.min(6)];
         self.draw_combo_box(ui, context, lines, Id::new("diff-context"));
-        let summary = if !self.diff.depot.is_empty() {
-            let left = self.diff_side_label(self.diff.left);
-            let right = self.diff_side_label(self.diff.right);
-            format!(
-                "In-app diff: {}  +{} / −{}   ({}; {})",
-                self.diff.depot, self.diff.added, self.diff.removed, left, right
-            )
-        } else {
-            "No diff loaded. Use Diff to open the in-app viewer.".to_string()
-        };
-        painter.text(
-            Pos2::new(left, y + 48.0),
-            Align2::LEFT_TOP,
-            summary,
-            FontId::monospace(12.0),
-            if self.diff.depot.is_empty() {
-                TEXT_DIM
+        let mode = DiffWhitespace::ALL[self.filters[self.active_tab.index()].whitespace.min(3)];
+        let mut summary_lines: Vec<(String, Color32)> = Vec::new();
+        if let Some(target) = self.preview_target() {
+            self.ensure_diff_summary(&target);
+            summary_lines.push((
+                format!(
+                    "File: {}",
+                    if target.depot.is_empty() {
+                        target.local.clone()
+                    } else {
+                        target.depot.clone()
+                    }
+                ),
+                TEXT,
+            ));
+            let model_ready = self.diff.open
+                && self.diff.depot == target.depot
+                && self.diff.error.is_none()
+                && !self.diff.loading
+                && (!self.diff.raw_rows.is_empty()
+                    || self.diff.binary
+                    || self.diff.note.is_some());
+            if model_ready {
+                summary_lines.push((
+                    format!(
+                        "+{}   −{}   (in-app Diff: {} vs {})",
+                        self.diff.added,
+                        self.diff.removed,
+                        self.diff_side_label(self.diff.left),
+                        self.diff_side_label(self.diff.right)
+                    ),
+                    TEXT_SOFT,
+                ));
+                if let Some(note) = &self.diff.note {
+                    summary_lines.push((note.clone(), TEXT_DIM));
+                }
+            } else if self.diff_summary.loading {
+                summary_lines
+                    .push(("Computing differences against head…".to_string(), TEXT_DIM));
+            } else if let Some(error) = &self.diff_summary.error {
+                summary_lines.push((error.clone(), DIFF_REMOVE));
+            } else if self.diff_summary.requested {
+                if self.diff_summary.binary {
+                    summary_lines.push((
+                        self.diff_summary.note.clone().unwrap_or_else(|| {
+                            "Binary file: text differences are not available.".to_string()
+                        }),
+                        TEXT_DIM,
+                    ));
+                } else {
+                    let (added, removed) = self.summary_counts(mode);
+                    summary_lines.push((
+                        format!(
+                            "+{added}   −{removed}   ({})",
+                            self.diff_summary.revision_note
+                        ),
+                        TEXT_SOFT,
+                    ));
+                    if let Some(note) = &self.diff_summary.note {
+                        summary_lines.push((note.clone(), TEXT_DIM));
+                    }
+                    if self.diff_summary.truncated {
+                        summary_lines.push((
+                            "Summary output was truncated; counts cover the loaded prefix."
+                                .to_string(),
+                            TEXT_DIM,
+                        ));
+                    }
+                }
             } else {
-                TEXT_SOFT
-            },
-        );
+                summary_lines.push((
+                    "Waiting for the current operation before summarizing…".to_string(),
+                    TEXT_DIM,
+                ));
+            }
+            let selected = self.selected_rows[self.active_tab.index()].len();
+            if selected > 1 {
+                summary_lines.push((
+                    format!("{selected} files selected; showing the lead file."),
+                    TEXT_DIM,
+                ));
+            }
+        } else if !self.diff.depot.is_empty() {
+            summary_lines.push((
+                format!(
+                    "In-app diff: {}  +{} / −{}   ({}; {})",
+                    self.diff.depot,
+                    self.diff.added,
+                    self.diff.removed,
+                    self.diff_side_label(self.diff.left),
+                    self.diff_side_label(self.diff.right)
+                ),
+                TEXT_SOFT,
+            ));
+        } else {
+            summary_lines.push((
+                "Select a file, or use Diff to open the in-app viewer.".to_string(),
+                TEXT_DIM,
+            ));
+        }
+        let mut line_y = y + 46.0;
+        for (text, color) in summary_lines {
+            painter.text(
+                Pos2::new(left, line_y),
+                Align2::LEFT_TOP,
+                truncate_text(
+                    ui.ctx(),
+                    &text,
+                    12.0,
+                    (rect.width() - 40.0).max(120.0),
+                ),
+                FontId::monospace(12.0),
+                color,
+            );
+            line_y += 18.0;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -23988,6 +25591,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_preview();
         self.maybe_auto_refresh();
         // Track the real inner size for a best-effort geometry restore. This
         // is a no-op unless the OS actually resized the window.
@@ -24146,7 +25750,10 @@ impl eframe::App for App {
         self.draw_combo_popups(ctx);
         self.draw_activity_popup(ctx);
 
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.preview.loading || self.preview.pending_fetch {
+            // Keep the preview spinner and queue hand-off responsive even when
+            // no worker command is running (local file reads use their own
+            // thread).
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else if self.refresh_interval_secs > 0 && self.connected {
             // Wake for the next timed refresh and once a second so the

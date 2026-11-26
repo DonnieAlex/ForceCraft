@@ -234,6 +234,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-11 implemented: named filters per view (save/apply/rename/delete/duplicate), last-used marker, Manage Filters dialog across views, real Search/filter-bar routing, built-ins, byte-escaped key encoding, malformed fallback, changelist-level Pending filtering with shelf children. Model gaps labelled. Build clean; live check pending.
 
+- 2026-11-26: P1-3 implemented: Preview tab with async local/depot fetch, text line numbers/truncation, dependency-free Markdown rendering, PNG preview with fit/zoom (other image formats show dimensions), binary fallback, cache, and populated Diff Summary. Build clean; live visual check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
