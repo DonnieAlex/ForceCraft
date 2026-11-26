@@ -271,6 +271,8 @@ None recorded at baseline.
 - 2026-11-26: P1-1 implemented: revision-graph window from filelog, single-lane deterministic layout, zoom/pan/fit, node details, live filters (date/change/client/branch-derived/deleted/integration/ancestors/limit) and SVG export; PNG/PDF disabled with reasons; persisted state. Core lacks branch/integration source data, so true lanes are not possible yet. Build clean; live check pending.
 - 2026-11-26: brand purge completed for all non-command text; remaining references are compatibility-only command output blocks (`spec help`, `typemap -o`) documented in code.
 
+- 2026-11-26: P1-2 implemented: text TLV (filelog + per-revision print, LCS line attribution, age/lifetime/user modes, bounds/slider, whitespace/line-ending toggles, line details + diff), PNG image TLV where supported; deep mode and non-PNG images disabled with reasons; persisted state. Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/reference-client/06-mechanics-index.md`](../re/reference-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:

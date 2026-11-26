@@ -83,6 +83,22 @@ const REVGRAPH_MAX_NODES: usize = 5_000;
 const REVGRAPH_INTEGRATION: Color32 = Color32::from_rgb(0xE0, 0xA8, 0x4E);
 const REVGRAPH_MOVE: Color32 = Color32::from_rgb(0xB4, 0x8E, 0xDE);
 
+// Time-lapse view (P1-2). `user-filelog` supplies revision metadata and
+// `user-print -q depot#rev` supplies each revision's content. Attribution is
+// computed locally with the same line alignment the server's `annotate` uses;
+// every fetch is bounded by the revision/byte/line caps below.
+const TLV_DEFAULT_SIZE: (f32, f32) = (1180.0, 760.0);
+const TLV_DEFAULT_POS: (f32, f32) = (150.0, 70.0);
+const TLV_MAX_REVISIONS: usize = 200;
+const TLV_DEFAULT_BOUNDS: u32 = 20;
+const TLV_MAX_BYTES: usize = 32 * 1024 * 1024;
+const TLV_MAX_REV_BYTES: usize = 8 * 1024 * 1024;
+const TLV_MAX_LINES: usize = 20_000;
+const TLV_MAX_LINE_CHARS: usize = 4_000;
+const TLV_ROW_HEIGHT: f32 = 17.0;
+const TLV_DEEP_REASON: &str =
+    "The client core exposes no originating-changelist data; its annotate command has no deep/origin mode.";
+
 // File preview pane (P1-3). Text is capped after decoding; the byte cap is a
 // second guard so a single selection can never pull an unbounded payload into
 // memory. Depot fetches use the same cap and abort the command when exceeded.
@@ -632,6 +648,8 @@ enum Job {
     Trust,
     Diff,
     Filelog,
+    TlvFilelog,
+    TlvPrint,
     GetClientSpec,
     SaveClientSpec,
     Edit,
@@ -1083,6 +1101,7 @@ enum Action {
     Diff,
     DiffPrevious,
     RevisionGraph,
+    Timelapse,
     Lock,
     Unlock,
     ReconcileDialog,
@@ -1820,6 +1839,8 @@ enum DiffSide {
     Head,
     Previous,
     Selected,
+    /// An explicit depot revision used by the time-lapse "diff change" action.
+    Revision(u32),
 }
 
 impl DiffSide {
@@ -1838,6 +1859,7 @@ impl DiffSide {
             DiffSide::Head => "Head Revision",
             DiffSide::Previous => "Previous Revision",
             DiffSide::Selected => "Selected Revision",
+            DiffSide::Revision(_) => "Revision",
         }
     }
 }
@@ -2099,6 +2121,177 @@ struct RevisionGraphLayout {
     rects: Vec<Rect>,
     width: f32,
     height: f32,
+}
+
+// ---------------------------------------------------------------------------
+// Time-lapse view model (P1-2)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TlvColorMode {
+    Age,
+    Lifetime,
+    User,
+}
+
+impl TlvColorMode {
+    const ALL: [TlvColorMode; 3] = [
+        TlvColorMode::Age,
+        TlvColorMode::Lifetime,
+        TlvColorMode::User,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            TlvColorMode::Age => "Age",
+            TlvColorMode::Lifetime => "Lifetime",
+            TlvColorMode::User => "User",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            TlvColorMode::Age => "age",
+            TlvColorMode::Lifetime => "lifetime",
+            TlvColorMode::User => "user",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "age" | "aging" => Some(TlvColorMode::Age),
+            "lifetime" | "lifetimes" => Some(TlvColorMode::Lifetime),
+            "user" | "users" => Some(TlvColorMode::User),
+            _ => None,
+        }
+    }
+}
+
+/// What this core can actually do for a time-lapse view. Only text/Markdown
+/// gets line provenance; PNG can use the installed image loader. Other image
+/// formats are refused because this build's `image` dependency only carries a
+/// PNG decoder.
+enum TlvKind {
+    Text,
+    PngImage,
+    Unsupported(String),
+}
+
+fn tlv_kind(ext: &str, filetype: &str) -> TlvKind {
+    if ext == "png" {
+        TlvKind::PngImage
+    } else if is_image_ext(ext) {
+        TlvKind::Unsupported(format!(
+            "Image time-lapse is not available for .{ext}; the GUI image loader supports PNG only in this build."
+        ))
+    } else if is_binary_ext(ext) || filetype.to_ascii_lowercase().contains("binary") {
+        TlvKind::Unsupported(
+            "Binary files have no line provenance; time-lapse is available for text files."
+                .to_string(),
+        )
+    } else {
+        TlvKind::Text
+    }
+}
+
+#[derive(Clone, Default)]
+struct TlvContent {
+    lines: Vec<String>,
+    /// True for lines terminated with CRLF in the revision content.
+    crlf: Vec<bool>,
+    /// Revision that last changed each line, aligned with `lines`.
+    attribution: Vec<u32>,
+    max_chars: usize,
+    truncated: bool,
+}
+
+struct TlvWindow {
+    open: bool,
+    loading: bool,
+    error: Option<String>,
+    note: Option<String>,
+    stopped: bool,
+    depot: String,
+    label: String,
+    is_png: bool,
+
+    nodes: Vec<RevisionNode>,
+    filelog_loaded: bool,
+    capture_file: String,
+    capture_active: bool,
+    head_rev: u32,
+    min_rev: u32,
+    max_rev: u32,
+
+    bounds_low: u32,
+    bounds_high: u32,
+    selected_rev: u32,
+    attribution_start: u32,
+
+    color: TlvColorMode,
+    show_line_numbers: bool,
+    show_whitespace: bool,
+    show_line_endings: bool,
+    deep: bool,
+    image_enabled: bool,
+    image_mode: bool,
+
+    split: f32,
+    geometry: Option<Rect>,
+    selected_line: Option<usize>,
+
+    contents: BTreeMap<u32, TlvContent>,
+    image_bytes: BTreeMap<u32, Arc<[u8]>>,
+    loaded_bytes: usize,
+
+    fetch_rev: Option<u32>,
+    fetch_buf: Vec<u8>,
+    fetch_oversize: bool,
+
+    diff_request: Option<(u32, u32)>,
+}
+
+impl Default for TlvWindow {
+    fn default() -> Self {
+        Self {
+            open: false,
+            loading: false,
+            error: None,
+            note: None,
+            stopped: false,
+            depot: String::new(),
+            label: String::new(),
+            is_png: false,
+            nodes: Vec::new(),
+            filelog_loaded: false,
+            capture_file: String::new(),
+            capture_active: false,
+            head_rev: 0,
+            min_rev: 0,
+            max_rev: 0,
+            bounds_low: 0,
+            bounds_high: 0,
+            selected_rev: 0,
+            attribution_start: 0,
+            color: TlvColorMode::Age,
+            show_line_numbers: true,
+            show_whitespace: false,
+            show_line_endings: false,
+            deep: false,
+            image_enabled: true,
+            image_mode: false,
+            split: 0.66,
+            geometry: None,
+            selected_line: None,
+            contents: BTreeMap::new(),
+            image_bytes: BTreeMap::new(),
+            loaded_bytes: 0,
+            fetch_rev: None,
+            fetch_buf: Vec::new(),
+            fetch_oversize: false,
+            diff_request: None,
+        }
+    }
 }
 
 /// Deterministic top-down layout: newest revision first, one node per row.
@@ -3275,6 +3468,13 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.revgraph.date_from/date_to        date range filters (YYYY/MM/DD)
 //   ui.revgraph.change/client/branch     revision filters
 //   ui.revgraph.export=revision-graph.svg  default export path
+//   ui.tlv.x/y/w/h                       time-lapse window geometry
+//   ui.tlv.color=age|lifetime|user       line colour mode
+//   ui.tlv.bounds_low/high               revision bounds (clamped per file)
+//   ui.tlv.line_numbers/whitespace/line_endings  display toggles
+//   ui.tlv.deep=0                        reserved; disabled by the core
+//   ui.tlv.image=1                       prefer image mode for PNG files
+//   ui.tlv.split=0.66                   document/details splitter
 //   ui.preview.markdown=1                Markdown rendering enabled in Preview
 //   ui.preview.image_fit=1               image preview fit-to-pane flag
 //   ui.preview.zoom=1.000                image preview zoom (0.1..8.0)
@@ -3909,6 +4109,165 @@ fn normalize_graph_date(text: &str) -> Option<String> {
         return None;
     }
     Some(format!("{year:04}/{month:02}/{day:02}"))
+}
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `YYYY/MM/DD` (as printed by `user-filelog`) to days since the epoch.
+fn history_date_days(text: &str) -> Option<i64> {
+    let date = normalize_graph_date(text)?;
+    let mut parts = date.split('/');
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let month = parts.next()?.parse::<i64>().ok()?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    Some(days_from_civil(year, month, day))
+}
+
+fn today_days() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64 / 86_400)
+        .unwrap_or(0)
+}
+
+/// Same line alignment used by the server's annotate command. The fallback
+/// positional match keeps very large revisions bounded instead of allocating a
+/// quadratic table.
+fn tlv_line_matches(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
+    let n = old.len();
+    let m = new.len();
+    if n == 0 || m == 0 {
+        return Vec::new();
+    }
+    if n.saturating_mul(m) > 4_000_000 {
+        return (0..n.min(m))
+            .filter(|index| old[*index] == new[*index])
+            .map(|index| (index, index))
+            .collect();
+    }
+    let mut table = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i][j] = if old[i] == new[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
+fn tlv_user_palette() -> [Color32; 8] {
+    [
+        Color32::from_rgb(0x7F, 0xC8, 0xD8),
+        Color32::from_rgb(0xD8, 0xB4, 0x82),
+        Color32::from_rgb(0x9F, 0xCF, 0x94),
+        Color32::from_rgb(0xD4, 0x9A, 0xA8),
+        Color32::from_rgb(0xB4, 0xA8, 0xDD),
+        Color32::from_rgb(0xE0, 0xC4, 0x7A),
+        Color32::from_rgb(0x8F, 0xC6, 0xB8),
+        Color32::from_rgb(0xC9, 0xA0, 0x8A),
+    ]
+}
+
+fn tlv_user_color(user: &str) -> Color32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in user.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    tlv_user_palette()[(hash as usize) % tlv_user_palette().len()]
+}
+
+fn tlv_age_color(days: Option<i64>) -> Color32 {
+    match days {
+        Some(age) if age <= 7 => Color32::from_rgb(0x7F, 0xD1, 0xB0),
+        Some(age) if age <= 30 => Color32::from_rgb(0xD6, 0xC9, 0x7A),
+        Some(age) if age <= 180 => Color32::from_rgb(0xC9, 0x9A, 0x7B),
+        Some(_) => Color32::from_rgb(0x9C, 0x8F, 0xB8),
+        None => TEXT_MUTED,
+    }
+}
+
+fn tlv_lifetime_color(lifetime: u32) -> Color32 {
+    match lifetime {
+        0..=0 => Color32::from_rgb(0xE2, 0x9E, 0x7D),
+        1..=5 => Color32::from_rgb(0xD3, 0xCB, 0x86),
+        6..=20 => Color32::from_rgb(0x8F, 0xC6, 0x9A),
+        _ => Color32::from_rgb(0x8F, 0xB4, 0xD9),
+    }
+}
+
+fn tlv_swatch(ui: &mut egui::Ui, color: Color32, label: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 9.0), Sense::hover());
+    ui.painter().rect_filled(rect, 1.0, color);
+    ui.label(RichText::new(label).size(11.0).color(TEXT_DIM));
+}
+
+fn tlv_display_text(line: &str, show_whitespace: bool, show_eol: bool, crlf: bool) -> String {
+    let mut out = String::with_capacity(line.len() + 4);
+    for (index, ch) in line.chars().enumerate() {
+        if index >= TLV_MAX_LINE_CHARS {
+            out.push('…');
+            break;
+        }
+        match ch {
+            ' ' if show_whitespace => out.push('·'),
+            '\t' if show_whitespace => out.push('→'),
+            '\t' => out.push_str("    "),
+            ch if ch.is_control() => out.push('�'),
+            ch => out.push(ch),
+        }
+    }
+    if show_eol {
+        out.push_str(if crlf { " ␍␊" } else { " ␊" });
+    }
+    out
+}
+
+fn tlv_text_lines(text: &str) -> (Vec<String>, Vec<bool>) {
+    if text.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut parts: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        parts.pop();
+    }
+    let mut lines = Vec::with_capacity(parts.len());
+    let mut crlf = Vec::with_capacity(parts.len());
+    for part in parts {
+        if let Some(line) = part.strip_suffix('\r') {
+            lines.push(line.to_string());
+            crlf.push(true);
+        } else {
+            lines.push(part.to_string());
+            crlf.push(false);
+        }
+    }
+    (lines, crlf)
 }
 
 fn sanitize_graph_text(value: &str, max: usize) -> String {
@@ -6975,6 +7334,7 @@ struct App {
     repos: Vec<RepoEntry>,
     diff: DiffWindow,
     revision_graph: RevisionGraphWindow,
+    tlv: TlvWindow,
     resolve: ResolveWindow,
     preview: PreviewState,
     preview_cache: BTreeMap<String, PreviewContent>,
@@ -7323,6 +7683,7 @@ impl App {
             repos: Vec::new(),
             diff: DiffWindow::default(),
             revision_graph: RevisionGraphWindow::default(),
+            tlv: TlvWindow::default(),
             resolve: ResolveWindow::default(),
             preview: PreviewState::default(),
             preview_cache: BTreeMap::new(),
@@ -7693,6 +8054,73 @@ impl App {
         }
         if let Some(value) = settings.get("ui.revgraph.export") {
             self.revision_graph.export_path = sanitize_graph_text(value, 512);
+        }
+
+        // Time-lapse view geometry and display options. Every key falls back
+        // independently; bounds are revision numbers and stay 0 until a file's
+        // history is loaded, where they are clamped to that file's range.
+        let tlv_x = parse_setting_f32(settings, "ui.tlv.x", -10000.0, 10000.0)
+            .unwrap_or(TLV_DEFAULT_POS.0);
+        let tlv_y = parse_setting_f32(settings, "ui.tlv.y", -10000.0, 10000.0)
+            .unwrap_or(TLV_DEFAULT_POS.1);
+        let tlv_w = parse_setting_f32(settings, "ui.tlv.w", 720.0, 5000.0)
+            .unwrap_or(TLV_DEFAULT_SIZE.0);
+        let tlv_h = parse_setting_f32(settings, "ui.tlv.h", 480.0, 4000.0)
+            .unwrap_or(TLV_DEFAULT_SIZE.1);
+        self.tlv.geometry = Some(Rect::from_min_size(
+            Pos2::new(tlv_x, tlv_y),
+            Vec2::new(tlv_w, tlv_h),
+        ));
+        if let Some(mode) = settings
+            .get("ui.tlv.color")
+            .and_then(|value| TlvColorMode::from_key(value))
+        {
+            self.tlv.color = mode;
+        }
+        if let Some(low) = settings
+            .get("ui.tlv.bounds_low")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            self.tlv.bounds_low = low;
+        }
+        if let Some(high) = settings
+            .get("ui.tlv.bounds_high")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            self.tlv.bounds_high = high;
+        }
+        if let Some(value) = settings
+            .get("ui.tlv.line_numbers")
+            .and_then(|value| parse_bool(value))
+        {
+            self.tlv.show_line_numbers = value;
+        }
+        if let Some(value) = settings
+            .get("ui.tlv.whitespace")
+            .and_then(|value| parse_bool(value))
+        {
+            self.tlv.show_whitespace = value;
+        }
+        if let Some(value) = settings
+            .get("ui.tlv.line_endings")
+            .and_then(|value| parse_bool(value))
+        {
+            self.tlv.show_line_endings = value;
+        }
+        if let Some(value) = settings
+            .get("ui.tlv.deep")
+            .and_then(|value| parse_bool(value))
+        {
+            self.tlv.deep = value;
+        }
+        if let Some(value) = settings
+            .get("ui.tlv.image")
+            .and_then(|value| parse_bool(value))
+        {
+            self.tlv.image_enabled = value;
+        }
+        if let Some(split) = parse_setting_f32(settings, "ui.tlv.split", 0.25, 0.85) {
+            self.tlv.split = split;
         }
 
         // Preview display mode. Each key is independent so a malformed value
@@ -8195,6 +8623,55 @@ impl App {
         values.insert(
             "ui.revgraph.export".to_string(),
             self.revision_graph.export_path.clone(),
+        );
+        let tlv_rect = self.tlv.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(TLV_DEFAULT_POS.0, TLV_DEFAULT_POS.1),
+                Vec2::new(TLV_DEFAULT_SIZE.0, TLV_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.tlv.x".to_string(), format!("{:.1}", tlv_rect.min.x));
+        values.insert("ui.tlv.y".to_string(), format!("{:.1}", tlv_rect.min.y));
+        values.insert(
+            "ui.tlv.w".to_string(),
+            format!("{:.1}", tlv_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.tlv.h".to_string(),
+            format!("{:.1}", tlv_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.tlv.split".to_string(),
+            format!("{:.3}", self.tlv.split.clamp(0.25, 0.85)),
+        );
+        values.insert("ui.tlv.color".to_string(), self.tlv.color.key().to_string());
+        values.insert(
+            "ui.tlv.bounds_low".to_string(),
+            self.tlv.bounds_low.to_string(),
+        );
+        values.insert(
+            "ui.tlv.bounds_high".to_string(),
+            self.tlv.bounds_high.to_string(),
+        );
+        values.insert(
+            "ui.tlv.line_numbers".to_string(),
+            (self.tlv.show_line_numbers as u8).to_string(),
+        );
+        values.insert(
+            "ui.tlv.whitespace".to_string(),
+            (self.tlv.show_whitespace as u8).to_string(),
+        );
+        values.insert(
+            "ui.tlv.line_endings".to_string(),
+            (self.tlv.show_line_endings as u8).to_string(),
+        );
+        values.insert(
+            "ui.tlv.deep".to_string(),
+            (self.tlv.deep as u8).to_string(),
+        );
+        values.insert(
+            "ui.tlv.image".to_string(),
+            (self.tlv.image_enabled as u8).to_string(),
         );
         values.insert(
             "ui.preview.markdown".to_string(),
@@ -8717,6 +9194,8 @@ impl App {
             Job::Logout => "Logging out…",
             Job::Diff => "Comparing file…",
             Job::Filelog => "Reading file history…",
+            Job::TlvFilelog => "Reading time-lapse history…",
+            Job::TlvPrint => "Loading time-lapse revision…",
             Job::Trust => "Pinning server certificate…",
             Job::GetClientSpec => "Loading client spec…",
             Job::SaveClientSpec => "Saving client spec…",
@@ -8844,6 +9323,15 @@ impl App {
                 self.revision_graph.nodes.clear();
                 self.revision_graph.capture_file.clear();
                 self.revision_graph.capture_active = false;
+            }
+            Job::TlvFilelog => {
+                self.tlv.loading = true;
+                self.tlv.error = None;
+                self.tlv.note = None;
+                self.tlv.stopped = false;
+                self.tlv.nodes.clear();
+                self.tlv.capture_file.clear();
+                self.tlv.capture_active = false;
             }
             Job::FstatProps => {
                 self.fstat_buf.clear();
@@ -9030,6 +9518,8 @@ impl App {
             Job::ListRepos => Some(self.repos.len()),
             Job::Shelves => Some(self.shelf_scan.len()),
             Job::Filelog => Some(self.revision_graph.nodes.len()),
+            Job::TlvFilelog => Some(self.tlv.nodes.len()),
+            Job::TlvPrint => Some(usize::from(self.tlv.fetch_rev.is_some())),
             Job::Fixes => self
                 .pending_editor
                 .as_ref()
@@ -9115,7 +9605,7 @@ impl App {
     }
 
     fn auto_refresh_paused(&self) -> bool {
-        self.modal_open() || self.diff.open || self.revision_graph.open
+        self.modal_open() || self.diff.open || self.revision_graph.open || self.tlv.open
     }
 
     /// Runs one coalesced active-view refresh when the timer expires. A busy
@@ -9232,6 +9722,22 @@ impl App {
                                     node.depot = self.revision_graph.capture_file.clone();
                                     if self.revision_graph.nodes.len() < REVGRAPH_MAX_NODES {
                                         self.revision_graph.nodes.push(node);
+                                    }
+                                }
+                            }
+                        }
+                        Some(Job::TlvFilelog) => {
+                            if error {
+                                self.tlv.error = Some(text.clone());
+                            } else if let Some(header) = parse_filelog_header(&text) {
+                                self.tlv.capture_file = header.clone();
+                                self.tlv.capture_active =
+                                    self.tlv.depot.is_empty() || header == self.tlv.depot;
+                            } else if self.tlv.capture_active {
+                                if let Some(mut node) = parse_filelog_line(&text) {
+                                    node.depot = self.tlv.capture_file.clone();
+                                    if self.tlv.nodes.len() < TLV_MAX_REVISIONS {
+                                        self.tlv.nodes.push(node);
                                     }
                                 }
                             }
@@ -9546,6 +10052,21 @@ impl App {
                                 self.preview.fetch_buf.extend_from_slice(&data);
                             }
                         }
+                    } else if self.busy == Some(Job::TlvPrint) {
+                        if !self.tlv.fetch_oversize {
+                            let max = if self.tlv.image_mode {
+                                PREVIEW_MAX_IMAGE_BYTES
+                            } else {
+                                TLV_MAX_REV_BYTES
+                            };
+                            let room = max.saturating_sub(self.tlv.fetch_buf.len());
+                            if data.len() > room {
+                                self.tlv.fetch_oversize = true;
+                                self.tlv.fetch_buf.clear();
+                            } else {
+                                self.tlv.fetch_buf.extend_from_slice(&data);
+                            }
+                        }
                     } else if self.busy == Some(Job::DiffSummary) {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         self.append_summary_capture(&text);
@@ -9757,6 +10278,12 @@ impl App {
             }
             if job == Job::Filelog {
                 self.finish_revision_graph(error);
+            }
+            if job == Job::TlvFilelog {
+                self.finish_tlv_filelog(error);
+            }
+            if job == Job::TlvPrint {
+                self.finish_tlv_print(error);
             }
             if job == Job::Move {
                 self.finish_move(error);
@@ -13929,6 +14456,7 @@ impl App {
                 .diff
                 .selected
                 .ok_or_else(|| "No selected revision is known for this file.".to_string()),
+            DiffSide::Revision(rev) => Ok(rev),
         }
     }
 
@@ -15539,6 +16067,7 @@ impl App {
                 self.open_diff_for_selection(DiffSide::Previous, DiffSide::Head);
             }
             Action::RevisionGraph => self.open_revision_graph(),
+            Action::Timelapse => self.open_tlv(),
             Action::Lock => {
                 self.start_selected_paths(Job::Lock, "user-lock", &[]);
             }
@@ -15586,6 +16115,7 @@ impl App {
         let filetype_reason = self.change_filetype_reason();
         let properties_reason = self.properties_reason();
         let revgraph_reason = self.revision_graph_reason();
+        let tlv_reason = self.tlv_reason();
 
         let file = vec![
             submenu_w(
@@ -16156,7 +16686,12 @@ impl App {
                 Action::RevisionGraph,
                 revgraph_reason,
             ),
-            item_disabled("Time-lapse View", "Ctrl+Shift+T"),
+            item_sc_reason(
+                "Time-lapse View",
+                "Ctrl+Shift+T",
+                Action::Timelapse,
+                tlv_reason,
+            ),
             separator(),
             submenu_w(
                 "Bookmarks",
@@ -16518,8 +17053,8 @@ impl App {
                         "timelapse",
                         77.0,
                         "Time-lapse view (Ctrl+Shift+T)",
-                        !busy && is_file,
-                        Action::Noop,
+                        !busy && is_file && self.connected,
+                        Action::Timelapse,
                     ),
                     (
                         "Revgraph",
@@ -21847,7 +22382,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new(file_name).strong().size(15.0).color(TEXT));
             ui.label(
-                RichText::new(depot)
+                RichText::new(depot.as_str())
                     .monospace()
                     .size(11.0)
                     .color(TEXT_DIM),
@@ -22143,6 +22678,449 @@ impl App {
         } else {
             None
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Time-lapse view (P1-2)
+    // -----------------------------------------------------------------------
+
+    fn tlv_target_reason(target: &FileTarget) -> Option<String> {
+        let ext = extension(&target.depot).to_ascii_lowercase();
+        match tlv_kind(&ext, &target.current_type) {
+            TlvKind::Unsupported(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn tlv_reason(&self) -> Option<String> {
+        if !self.connected {
+            return Some("Open a connection before using the time-lapse view.".to_string());
+        }
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        match self.selected_file_target() {
+            Ok(target) if target.depot.is_empty() => {
+                Some("The selected file has no depot path in this workspace.".to_string())
+            }
+            Ok(target) => Self::tlv_target_reason(&target),
+            Err(reason) => Some(reason),
+        }
+    }
+
+    fn tlv_context_reason(&self, menu: &CtxMenu) -> Option<String> {
+        if !matches!(
+            menu.kind,
+            CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile | CtxKind::RevisionCell
+        ) {
+            return Some("Select a file to open the time-lapse view.".to_string());
+        }
+        if menu.paths.len() > 1 {
+            return Some("Select exactly one file for the time-lapse view.".to_string());
+        }
+        if !self.connected {
+            return Some("Open a connection before using the time-lapse view.".to_string());
+        }
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        let target = self.file_target_from_menu(menu);
+        if target.depot.is_empty() {
+            Some("The file's depot path could not be resolved in this workspace.".to_string())
+        } else {
+            Self::tlv_target_reason(&target)
+        }
+    }
+
+    fn open_tlv(&mut self) {
+        match self.selected_file_target() {
+            Ok(target) => self.open_tlv_for_target(&target),
+            Err(reason) => self.status = reason,
+        }
+    }
+
+    fn open_tlv_for_target(&mut self, target: &FileTarget) {
+        if !self.connected {
+            self.status = "Open a connection before using the time-lapse view.".to_string();
+            return;
+        }
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        if target.depot.is_empty() {
+            self.status =
+                "The selected file's depot path could not be resolved in this workspace."
+                    .to_string();
+            return;
+        }
+        let ext = extension(&target.depot).to_ascii_lowercase();
+        let kind = tlv_kind(&ext, &target.current_type);
+        let is_png = match kind {
+            TlvKind::PngImage => true,
+            TlvKind::Text => false,
+            TlvKind::Unsupported(reason) => {
+                self.status = reason;
+                return;
+            }
+        };
+
+        self.tlv.open = true;
+        self.tlv.loading = true;
+        self.tlv.error = None;
+        self.tlv.note = None;
+        self.tlv.stopped = false;
+        self.tlv.depot = target.depot.clone();
+        self.tlv.label = target.label.clone();
+        self.tlv.is_png = is_png;
+        self.tlv.nodes.clear();
+        self.tlv.filelog_loaded = false;
+        self.tlv.capture_file.clear();
+        self.tlv.capture_active = false;
+        self.tlv.head_rev = 0;
+        self.tlv.min_rev = 0;
+        self.tlv.max_rev = 0;
+        self.tlv.selected_rev = 0;
+        self.tlv.attribution_start = 0;
+        self.tlv.selected_line = None;
+        self.tlv.contents.clear();
+        self.tlv.image_bytes.clear();
+        self.tlv.loaded_bytes = 0;
+        self.tlv.fetch_rev = None;
+        self.tlv.fetch_buf.clear();
+        self.tlv.fetch_oversize = false;
+        self.tlv.diff_request = None;
+        self.tlv.image_mode = is_png;
+
+        let spec = self.tlv.depot.clone();
+        self.push(
+            format!("fcc: user-filelog -m {TLV_MAX_REVISIONS} {spec}"),
+            false,
+        );
+        self.start(
+            Job::TlvFilelog,
+            "user-filelog",
+            vec![
+                "-m".to_string(),
+                TLV_MAX_REVISIONS.to_string(),
+                spec,
+            ],
+        );
+        if self.busy != Some(Job::TlvFilelog) {
+            self.tlv.loading = false;
+            self.tlv.stopped = true;
+            self.tlv.error =
+                Some("Could not start the history command; see the Log pane.".to_string());
+        }
+    }
+
+    fn finish_tlv_filelog(&mut self, error: bool) {
+        self.tlv.loading = false;
+        self.tlv.filelog_loaded = true;
+        if error {
+            if self.tlv.error.is_none() {
+                self.tlv.error = Some(
+                    "Could not read the file history. The server error is shown in the Log."
+                        .to_string(),
+                );
+            }
+            self.tlv.stopped = true;
+            return;
+        }
+        if self.tlv.nodes.is_empty() {
+            self.tlv.error =
+                Some("The server returned no revisions for this file.".to_string());
+            self.tlv.stopped = true;
+            return;
+        }
+        self.tlv.nodes.sort_by_key(|node| node.rev);
+        self.tlv.nodes.dedup_by_key(|node| node.rev);
+        self.tlv.min_rev = self.tlv.nodes.first().map(|node| node.rev).unwrap_or(1);
+        self.tlv.max_rev = self.tlv.nodes.last().map(|node| node.rev).unwrap_or(1);
+        self.tlv.head_rev = self.tlv.max_rev;
+
+        let (saved_low, saved_high) = (self.tlv.bounds_low, self.tlv.bounds_high);
+        let saved_valid = saved_low > 0
+            && saved_high >= saved_low
+            && saved_high >= self.tlv.min_rev
+            && saved_low <= self.tlv.max_rev;
+        let mut low = if saved_valid {
+            saved_low.clamp(self.tlv.min_rev, self.tlv.max_rev)
+        } else {
+            self.tlv
+                .head_rev
+                .saturating_sub(TLV_DEFAULT_BOUNDS.saturating_sub(1))
+                .max(self.tlv.min_rev)
+        };
+        let mut high = if saved_valid {
+            saved_high.clamp(self.tlv.min_rev, self.tlv.max_rev)
+        } else {
+            self.tlv.head_rev
+        };
+        if low > high {
+            std::mem::swap(&mut low, &mut high);
+        }
+        self.tlv.bounds_low = low;
+        self.tlv.bounds_high = high;
+        if !(low..=high).contains(&self.tlv.selected_rev) {
+            self.tlv.selected_rev = high;
+        }
+        self.tlv.selected_line = None;
+        self.tlv.attribution_start = low;
+        self.tlv.contents.clear();
+        self.tlv.image_bytes.clear();
+        self.tlv.loaded_bytes = 0;
+        self.tlv.fetch_rev = None;
+        self.tlv.fetch_buf.clear();
+        self.tlv.fetch_oversize = false;
+        self.tlv.stopped = false;
+        self.rebuild_tlv_note();
+        self.status = format!(
+            "Time-lapse: {} revision(s), bounds #{low}–#{high}",
+            self.tlv.nodes.len()
+        );
+        self.ensure_tlv_fetch();
+    }
+
+    fn rebuild_tlv_note(&mut self) {
+        let mut notes = Vec::new();
+        if self.tlv.bounds_low > self.tlv.min_rev {
+            notes.push(format!(
+                "Attribution starts at revision #{}; lower the bound to cover older lines.",
+                self.tlv.bounds_low
+            ));
+        }
+        if self.tlv.nodes.len() >= TLV_MAX_REVISIONS {
+            notes.push(format!(
+                "History is limited to the newest {TLV_MAX_REVISIONS} revisions."
+            ));
+        }
+        self.tlv.note = if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join(" "))
+        };
+    }
+
+    fn ensure_tlv_fetch(&mut self) {
+        if !self.tlv.open
+            || self.tlv.stopped
+            || self.tlv.error.is_some()
+            || !self.tlv.filelog_loaded
+            || self.busy.is_some()
+        {
+            return;
+        }
+        let target = self
+            .tlv
+            .selected_rev
+            .clamp(self.tlv.bounds_low, self.tlv.bounds_high);
+        if target == 0 {
+            return;
+        }
+        if self.tlv.image_mode {
+            if self.tlv.is_png && !self.tlv.image_bytes.contains_key(&target) {
+                self.start_tlv_print(target);
+            }
+            return;
+        }
+        if self.tlv.loaded_bytes >= TLV_MAX_BYTES {
+            self.tlv.stopped = true;
+            self.tlv.error = Some(format!(
+                "Time-lapse stopped at the {} MiB content limit; raise the lower bound to annotate less history.",
+                TLV_MAX_BYTES / (1024 * 1024)
+            ));
+            return;
+        }
+        let missing = self
+            .tlv
+            .nodes
+            .iter()
+            .filter(|node| node.rev >= self.tlv.attribution_start && node.rev <= target)
+            .map(|node| node.rev)
+            .find(|rev| !self.tlv.contents.contains_key(rev));
+        if let Some(rev) = missing {
+            self.start_tlv_print(rev);
+        }
+    }
+
+    fn start_tlv_print(&mut self, rev: u32) {
+        if self.busy.is_some() {
+            return;
+        }
+        let spec = format!("{}#{rev}", self.tlv.depot);
+        self.tlv.loading = true;
+        self.tlv.fetch_rev = Some(rev);
+        self.tlv.fetch_buf.clear();
+        self.tlv.fetch_oversize = false;
+        self.push(format!("fcc: user-print -q {spec}"), false);
+        self.start(
+            Job::TlvPrint,
+            "user-print",
+            vec!["-q".to_string(), spec],
+        );
+        if self.busy != Some(Job::TlvPrint) {
+            self.tlv.loading = false;
+            self.tlv.fetch_rev = None;
+            self.tlv.stopped = true;
+            self.tlv.error =
+                Some("Could not start the revision fetch; see the Log pane.".to_string());
+        }
+    }
+
+    fn finish_tlv_print(&mut self, error: bool) {
+        let rev = self.tlv.fetch_rev.take();
+        let bytes = std::mem::take(&mut self.tlv.fetch_buf);
+        let oversize = std::mem::take(&mut self.tlv.fetch_oversize);
+        self.tlv.loading = false;
+        let Some(rev) = rev else {
+            return;
+        };
+        if !self.tlv.open {
+            return;
+        }
+        if oversize {
+            let max = if self.tlv.image_mode {
+                PREVIEW_MAX_IMAGE_BYTES
+            } else {
+                TLV_MAX_REV_BYTES
+            };
+            self.tlv.stopped = true;
+            self.tlv.error = Some(format!(
+                "Revision #{rev} is larger than {} MiB; the time-lapse view was not loaded.",
+                max / (1024 * 1024)
+            ));
+            return;
+        }
+        if error {
+            if self.tlv.error.is_none() {
+                self.tlv.error = Some(format!(
+                    "Could not fetch revision #{rev}; see the Log pane."
+                ));
+            }
+            self.tlv.stopped = true;
+            return;
+        }
+        let applied = if self.tlv.image_mode {
+            self.apply_tlv_image(rev, bytes)
+        } else {
+            self.apply_tlv_text(rev, bytes)
+        };
+        if let Err(reason) = applied {
+            self.tlv.stopped = true;
+            self.tlv.error = Some(reason);
+            return;
+        }
+        if self.tlv.loaded_bytes >= TLV_MAX_BYTES {
+            self.tlv.stopped = true;
+            self.tlv.note = Some(format!(
+                "Content stopped at the {} MiB limit; revisions after #{rev} are not loaded.",
+                TLV_MAX_BYTES / (1024 * 1024)
+            ));
+            return;
+        }
+        self.ensure_tlv_fetch();
+    }
+
+    fn apply_tlv_text(&mut self, rev: u32, bytes: Vec<u8>) -> Result<(), String> {
+        if bytes.iter().any(|byte| *byte == 0) {
+            return Err(format!(
+                "Revision #{rev} contains NUL bytes; binary content has no line provenance."
+            ));
+        }
+        let mut text = String::from_utf8(bytes)
+            .map_err(|_| format!("Revision #{rev} is not valid UTF-8 text."))?;
+        if text.starts_with('\u{feff}') {
+            text.remove(0);
+        }
+        let bytes_len = text.len();
+        let (mut lines, mut crlf) = tlv_text_lines(&text);
+        let truncated = lines.len() > TLV_MAX_LINES;
+        if truncated {
+            lines.truncate(TLV_MAX_LINES);
+            crlf.truncate(TLV_MAX_LINES);
+        }
+        let attribution = if let Some((_, previous)) =
+            self.tlv.contents.range(..rev).next_back()
+        {
+            let matches = tlv_line_matches(&previous.lines, &lines);
+            let mut attribution = vec![rev; lines.len()];
+            for (old_index, new_index) in matches {
+                if let (Some(value), Some(slot)) = (
+                    previous.attribution.get(old_index),
+                    attribution.get_mut(new_index),
+                ) {
+                    *slot = *value;
+                }
+            }
+            attribution
+        } else {
+            vec![rev; lines.len()]
+        };
+        let max_chars = lines
+            .iter()
+            .map(|line| line.chars().count().min(TLV_MAX_LINE_CHARS))
+            .max()
+            .unwrap_or(0);
+        self.tlv.loaded_bytes = self.tlv.loaded_bytes.saturating_add(bytes_len);
+        self.tlv.contents.insert(
+            rev,
+            TlvContent {
+                lines,
+                crlf,
+                attribution,
+                max_chars,
+                truncated,
+            },
+        );
+        Ok(())
+    }
+
+    fn apply_tlv_image(&mut self, rev: u32, bytes: Vec<u8>) -> Result<(), String> {
+        const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        if !bytes.starts_with(&PNG_SIGNATURE) {
+            return Err(format!(
+                "Revision #{rev} is not a PNG image; the server may have converted binary content to text."
+            ));
+        }
+        self.tlv.loaded_bytes = self.tlv.loaded_bytes.saturating_add(bytes.len());
+        self.tlv
+            .image_bytes
+            .insert(rev, Arc::from(bytes.into_boxed_slice()));
+        Ok(())
+    }
+
+    fn tlv_node(&self, rev: u32) -> Option<&RevisionNode> {
+        self.tlv
+            .nodes
+            .binary_search_by_key(&rev, |node| node.rev)
+            .ok()
+            .and_then(|index| self.tlv.nodes.get(index))
+    }
+
+    fn tlv_line_color(&self, rev: u32) -> Color32 {
+        match self.tlv.color {
+            TlvColorMode::Age => tlv_age_color(
+                self.tlv_node(rev)
+                    .and_then(|node| history_date_days(&node.date))
+                    .map(|days| (today_days() - days).max(0)),
+            ),
+            TlvColorMode::Lifetime => {
+                tlv_lifetime_color(self.tlv.selected_rev.saturating_sub(rev))
+            }
+            TlvColorMode::User => tlv_user_color(
+                self.tlv_node(rev).map(|node| node.user.as_str()).unwrap_or(""),
+            ),
+        }
+    }
+
+    fn open_tlv_diff(&mut self, left: u32, right: u32) {
+        let depot = self.tlv.depot.clone();
+        let Some(target) = self.diff_target_for_path(depot) else {
+            self.status = "No file is available for the diff.".to_string();
+            return;
+        };
+        self.open_diff_target(target, DiffSide::Revision(left), DiffSide::Revision(right));
     }
 
     fn open_revision_graph(&mut self) {
@@ -23283,8 +24261,715 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
-    // Resolve workflow window (P0-6)
+    // Time-lapse window (P1-2)
     // -----------------------------------------------------------------------
+
+    fn draw_tlv_window(&mut self, ctx: &egui::Context) {
+        if !self.tlv.open {
+            return;
+        }
+        let mut open = self.tlv.open;
+        let mut close_requested = false;
+        let title = if self.tlv.label.is_empty() {
+            "Time-lapse View".to_string()
+        } else {
+            format!("Time-lapse View — {}", self.tlv.label)
+        };
+        let mut window = egui::Window::new(title)
+            .id(Id::new("timelapse-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(Pos2::new(TLV_DEFAULT_POS.0, TLV_DEFAULT_POS.1))
+            .default_size(Vec2::new(TLV_DEFAULT_SIZE.0, TLV_DEFAULT_SIZE.1));
+        if let Some(rect) = self.tlv.geometry {
+            window = window.default_pos(rect.min).default_size(rect.size());
+        }
+        let response = window.open(&mut open).show(ctx, |ui| {
+            close_requested = self.draw_tlv_window_body(ui);
+        });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .tlv
+                .geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.tlv.geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if close_requested || !open {
+            self.tlv.open = false;
+            self.tlv.contents.clear();
+            self.tlv.image_bytes.clear();
+            self.tlv.fetch_buf.clear();
+            self.tlv.fetch_rev = None;
+            self.tlv.diff_request = None;
+            self.mark_ui_dirty();
+        }
+        if self.tlv.open {
+            self.ensure_tlv_fetch();
+            if self.busy.is_none() {
+                if let Some((left, right)) = self.tlv.diff_request.take() {
+                    self.open_tlv_diff(left, right);
+                }
+            }
+        }
+    }
+
+    fn draw_tlv_window_body(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut close = false;
+        ui.set_min_width(760.0);
+        let file_name = if self.tlv.label.is_empty() {
+            basename(&self.tlv.depot).to_string()
+        } else {
+            self.tlv.label.clone()
+        };
+        let depot = self.tlv.depot.clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(file_name).strong().size(15.0).color(TEXT));
+            ui.label(
+                RichText::new(depot.as_str())
+                    .monospace()
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+                if ui
+                    .add_enabled(self.busy.is_none(), egui::Button::new("Reload"))
+                    .clicked()
+                {
+                    self.tlv.filelog_loaded = false;
+                    self.tlv.contents.clear();
+                    self.tlv.image_bytes.clear();
+                    self.tlv.loaded_bytes = 0;
+                    self.tlv.stopped = false;
+                    self.tlv.error = None;
+                    self.tlv.note = None;
+                    self.tlv.filelog_loaded = false;
+                    self.tlv.nodes.clear();
+                    self.tlv.capture_file.clear();
+                    self.tlv.capture_active = false;
+                    self.tlv.loading = true;
+                    self.push(
+                        format!("fcc: user-filelog -m {TLV_MAX_REVISIONS} {depot}"),
+                        false,
+                    );
+                    self.start(
+                        Job::TlvFilelog,
+                        "user-filelog",
+                        vec![
+                            "-m".to_string(),
+                            TLV_MAX_REVISIONS.to_string(),
+                            depot.clone(),
+                        ],
+                    );
+                }
+            });
+        });
+
+        // Display controls: colour scheme, overlays, and the (disabled) deep
+        // mode. Deep mode needs originating-changelist data the core does not
+        // expose, so it stays visibly disabled with a reason.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Colour:");
+            let current = self.tlv.color;
+            let mut chosen = current;
+            egui::ComboBox::from_id_salt("tlv-colour-mode")
+                .selected_text(current.label())
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for mode in TlvColorMode::ALL {
+                        if ui.selectable_label(chosen == mode, mode.label()).clicked() {
+                            chosen = mode;
+                        }
+                    }
+                });
+            if chosen != current {
+                self.tlv.color = chosen;
+                self.mark_ui_dirty();
+            }
+            ui.separator();
+            if ui
+                .checkbox(&mut self.tlv.show_line_numbers, "Line numbers")
+                .changed()
+            {
+                self.mark_ui_dirty();
+            }
+            if ui
+                .checkbox(&mut self.tlv.show_whitespace, "Whitespace")
+                .on_hover_text("Show spaces as · and tabs as →")
+                .changed()
+            {
+                self.mark_ui_dirty();
+            }
+            if ui
+                .checkbox(&mut self.tlv.show_line_endings, "Line endings")
+                .on_hover_text("Append ␊ (LF) or ␍␊ (CRLF) to each line")
+                .changed()
+            {
+                self.mark_ui_dirty();
+            }
+            ui.separator();
+            let mut deep = false;
+            ui.add_enabled(false, egui::Checkbox::new(&mut deep, "Deep"))
+                .on_disabled_hover_text(TLV_DEEP_REASON);
+            if self.tlv.is_png {
+                if ui
+                    .checkbox(&mut self.tlv.image_enabled, "Image mode")
+                    .changed()
+                {
+                    self.tlv.image_mode = self.tlv.image_enabled;
+                    self.tlv.stopped = false;
+                    self.tlv.error = None;
+                    self.mark_ui_dirty();
+                }
+            } else {
+                let mut disabled_image = false;
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(&mut disabled_image, "Image mode"),
+                )
+                .on_disabled_hover_text(
+                    "Image time-lapse is available only for PNG in this build.",
+                );
+            }
+        });
+
+        // Bounds and the revision slider. Changing the lower bound below the
+        // attribution start discards cached contents so the range is rebuilt
+        // from the new oldest revision.
+        let (min_rev, max_rev) = (self.tlv.min_rev.max(1), self.tlv.max_rev.max(1));
+        let old_low = self.tlv.bounds_low;
+        let old_high = self.tlv.bounds_high;
+        let mut low = old_low.max(min_rev).min(max_rev);
+        let mut high = old_high.max(min_rev).min(max_rev);
+        let mut bounds_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Bounds:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut low)
+                        .range(min_rev..=max_rev)
+                        .prefix("#"),
+                )
+                .on_hover_text("Oldest revision used for attribution")
+                .changed()
+            {
+                bounds_changed = true;
+            }
+            ui.label("–");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut high)
+                        .range(min_rev..=max_rev)
+                        .prefix("#"),
+                )
+                .on_hover_text("Newest revision in the slider range")
+                .changed()
+            {
+                bounds_changed = true;
+            }
+            if ui.button("Head").clicked() {
+                low = self.tlv.min_rev.max(1);
+                high = self.tlv.head_rev.max(1);
+                bounds_changed = true;
+            }
+            ui.separator();
+            ui.label(format!(
+                "{} revision(s) · {} loaded",
+                self.tlv.nodes.len(),
+                self.tlv.contents.len() + self.tlv.image_bytes.len()
+            ));
+        });
+        if bounds_changed {
+            low = low.clamp(min_rev, max_rev);
+            high = high.clamp(min_rev, max_rev);
+            if low > high {
+                std::mem::swap(&mut low, &mut high);
+            }
+            if low < old_low {
+                self.tlv.contents.clear();
+                self.tlv.image_bytes.clear();
+                self.tlv.loaded_bytes = 0;
+            }
+            self.tlv.bounds_low = low;
+            self.tlv.bounds_high = high;
+            self.tlv.attribution_start = low;
+            self.tlv.selected_rev = self.tlv.selected_rev.clamp(low, high);
+            self.tlv.selected_line = None;
+            self.tlv.stopped = false;
+            self.tlv.error = None;
+            self.rebuild_tlv_note();
+            self.mark_ui_dirty();
+        }
+        let low = self.tlv.bounds_low.max(min_rev);
+        let high = self.tlv.bounds_high.max(low);
+        let mut rev = self.tlv.selected_rev.clamp(low, high);
+        let previous_rev = rev;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(rev > low, egui::Button::new("◀ Previous"))
+                .on_hover_text("Step one revision back")
+                .clicked()
+            {
+                rev = rev.saturating_sub(1).max(low);
+            }
+            if ui
+                .add_enabled(rev < high, egui::Button::new("Next ▶"))
+                .on_hover_text("Step one revision forward")
+                .clicked()
+            {
+                rev = (rev + 1).min(high);
+            }
+            ui.add(
+                egui::Slider::new(&mut rev, low..=high)
+                    .text("Revision")
+                    .clamping(egui::SliderClamping::Always),
+            );
+            ui.label(
+                RichText::new(format!("#{rev}"))
+                    .monospace()
+                    .color(ACCENT),
+            );
+        });
+        if rev != previous_rev {
+            self.tlv.selected_rev = rev;
+            self.tlv.selected_line = None;
+            self.tlv.stopped = false;
+            self.tlv.error = None;
+            self.mark_ui_dirty();
+        }
+
+        if let Some(error) = &self.tlv.error {
+            ui.label(RichText::new(error).color(DIFF_REMOVE));
+        }
+        if let Some(note) = &self.tlv.note {
+            ui.label(RichText::new(note).size(11.0).color(TEXT_DIM));
+        }
+
+        let selected_rev = self.tlv.selected_rev.clamp(low, high);
+        let total_height = ui.available_height().max(180.0);
+        let width = ui.available_width().max(320.0);
+        let doc_height = (total_height * self.tlv.split.clamp(0.25, 0.85))
+            .clamp(110.0, (total_height - 90.0).max(110.0));
+
+        let mut clicked_line = None;
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, doc_height),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_min_size(Vec2::new(width, doc_height));
+                if self.tlv.image_mode {
+                    if let Some(bytes) = self.tlv.image_bytes.get(&selected_rev).cloned() {
+                        let uri = format!(
+                            "bytes://tlv/{}/{}",
+                            self.tlv
+                                .depot
+                                .replace('/', "_")
+                                .replace('\\', "_")
+                                .replace('#', "_"),
+                            selected_rev
+                        );
+                        egui::ScrollArea::both()
+                            .id_salt("tlv-image-scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let available = ui.available_size();
+                                let size = Vec2::new(
+                                    (available.x - 12.0).max(64.0),
+                                    (available.y - 12.0).max(64.0),
+                                );
+                                ui.add(
+                                    egui::Image::from_bytes(uri, bytes)
+                                        .fit_to_exact_size(size)
+                                        .maintain_aspect_ratio(true),
+                                );
+                            });
+                    } else if self.tlv.loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!("Loading revision #{selected_rev}…"))
+                                    .color(TEXT_DIM),
+                            );
+                        });
+                    } else if self.tlv.stopped {
+                        ui.label(
+                            RichText::new(
+                                "Image loading stopped at a configured limit; adjust the bounds or reload.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "No image is loaded for revision #{selected_rev}."
+                            ))
+                            .color(TEXT_DIM),
+                        );
+                    }
+                } else if let Some(content) = self.tlv.contents.get(&selected_rev) {
+                    let show_line_numbers = self.tlv.show_line_numbers;
+                    let show_whitespace = self.tlv.show_whitespace;
+                    let show_line_endings = self.tlv.show_line_endings;
+                    let selected_line = self.tlv.selected_line;
+                    let mode = self.tlv.color;
+                    let view_rev = self.tlv.selected_rev;
+                    let color_for = |rev: u32| match mode {
+                        TlvColorMode::Age => tlv_age_color(
+                            self.tlv_node(rev)
+                                .and_then(|node| history_date_days(&node.date))
+                                .map(|days| (today_days() - days).max(0)),
+                        ),
+                        TlvColorMode::Lifetime => {
+                            tlv_lifetime_color(view_rev.saturating_sub(rev))
+                        }
+                        TlvColorMode::User => tlv_user_color(
+                            self.tlv_node(rev)
+                                .map(|node| node.user.as_str())
+                                .unwrap_or(""),
+                        ),
+                    };
+                    let total = content.lines.len();
+                    let row_height = TLV_ROW_HEIGHT;
+                    let line_digits = total.to_string().len().max(3);
+                    let rev_digits = self.tlv.max_rev.to_string().len().max(3);
+                    let num_w = if show_line_numbers {
+                        line_digits as f32 * 7.5 + 12.0
+                    } else {
+                        0.0
+                    };
+                    let gutter = num_w + rev_digits as f32 * 7.6 + 18.0;
+                    let content_width =
+                        (gutter + content.max_chars as f32 * 7.4 + 28.0)
+                            .max(ui.available_width());
+                    let area = egui::ScrollArea::both()
+                        .id_salt("tlv-text-scroll")
+                        .auto_shrink([false, false]);
+                    area.show_viewport(ui, |ui, viewport| {
+                        ui.set_width(content_width);
+                        ui.set_height(total as f32 * row_height + 4.0);
+                        let top = ui.max_rect().top();
+                        let left = ui.max_rect().left();
+                        let first = (viewport.min.y / row_height).floor().max(0.0) as usize;
+                        let last = ((viewport.max.y / row_height).ceil() as usize + 1)
+                            .min(total);
+                        let painter = ui.painter();
+                        for index in first..last {
+                            let y = top + index as f32 * row_height;
+                            let row = Rect::from_min_size(
+                                Pos2::new(left, y),
+                                Vec2::new(content_width, row_height),
+                            );
+                            let response = ui.interact(
+                                row,
+                                Id::new(("tlv-line", index)),
+                                Sense::click(),
+                            );
+                            let is_selected = selected_line == Some(index);
+                            let is_hovered = response.hovered();
+                            if is_selected {
+                                painter.rect_filled(row, 0.0, SELECTION);
+                            } else if is_hovered {
+                                painter.rect_filled(row, 0.0, HOVER);
+                            }
+                            let line = content.lines.get(index).map(String::as_str).unwrap_or("");
+                            let crlf = content.crlf.get(index).copied().unwrap_or(false);
+                            let attr_rev = content
+                                .attribution
+                                .get(index)
+                                .copied()
+                                .unwrap_or(selected_rev);
+                            let color = color_for(attr_rev);
+                            painter.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(left, y),
+                                    Vec2::new(3.0, row_height),
+                                ),
+                                0.0,
+                                color,
+                            );
+                            if show_line_numbers {
+                                painter.text(
+                                    Pos2::new(left + num_w - 5.0, y + row_height / 2.0),
+                                    Align2::RIGHT_CENTER,
+                                    format!("{}", index + 1),
+                                    FontId::monospace(12.0),
+                                    if is_selected { TEXT } else { TEXT_MUTED },
+                                );
+                            }
+                            painter.text(
+                                Pos2::new(
+                                    left + num_w + rev_digits as f32 * 7.6 + 8.0,
+                                    y + row_height / 2.0,
+                                ),
+                                Align2::RIGHT_CENTER,
+                                format!("#{attr_rev}"),
+                                FontId::monospace(12.0),
+                                color,
+                            );
+                            let display = tlv_display_text(
+                                line,
+                                show_whitespace,
+                                show_line_endings,
+                                crlf,
+                            );
+                            painter.text(
+                                Pos2::new(
+                                    left + gutter + 4.0,
+                                    y + row_height / 2.0,
+                                ),
+                                Align2::LEFT_CENTER,
+                                display,
+                                FontId::monospace(12.5),
+                                if is_selected { TEXT } else { TEXT_SOFT },
+                            );
+                            if response.clicked() {
+                                clicked_line = Some(index);
+                            }
+                        }
+                    });
+                    if total == 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Revision #{selected_rev} has no text content (empty file, delete, or an unreadable rename source)."
+                            ))
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                        );
+                    }
+                    if content.truncated {
+                        ui.label(
+                            RichText::new(format!(
+                                "Only the first {TLV_MAX_LINES} lines of revision #{selected_rev} are shown."
+                            ))
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                        );
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        if self.tlv.loading {
+                            ui.spinner();
+                        }
+                        let message = if self.tlv.stopped {
+                            format!(
+                                "Revision #{selected_rev} is not cached; loading stopped at a configured limit."
+                            )
+                        } else {
+                            format!(
+                                "Loading revision #{selected_rev}… {} of the bound range cached.",
+                                self.tlv.contents.len()
+                            )
+                        };
+                        ui.label(RichText::new(message).color(TEXT_DIM));
+                    });
+                }
+            },
+        );
+        if let Some(line) = clicked_line {
+            self.tlv.selected_line = Some(line);
+            self.mark_ui_dirty();
+        }
+
+        // Horizontal splitter between the document and the details pane.
+        let (splitter_rect, splitter_response) = ui.allocate_exact_size(
+            Vec2::new(width, 8.0),
+            Sense::drag(),
+        );
+        ui.painter()
+            .rect_filled(splitter_rect, 0.0, DIVIDER);
+        let mid = splitter_rect.center();
+        ui.painter().line_segment(
+            [
+                Pos2::new(mid.x - 26.0, mid.y),
+                Pos2::new(mid.x + 26.0, mid.y),
+            ],
+            Stroke::new(2.0_f32, TEXT_MUTED),
+        );
+        if splitter_response.hovered() || splitter_response.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+        if splitter_response.dragged() {
+            let delta = splitter_response.drag_delta().y / total_height;
+            self.tlv.split = (self.tlv.split + delta).clamp(0.25, 0.85);
+            self.mark_ui_dirty();
+        }
+
+        self.draw_tlv_details(ui, selected_rev);
+        close
+    }
+
+    fn draw_tlv_details(&mut self, ui: &mut egui::Ui, selected_rev: u32) {
+        self.draw_tlv_legend(ui);
+        let Some(node) = self.tlv_node(selected_rev).cloned() else {
+            ui.label(RichText::new("Revision metadata is not loaded.").color(TEXT_DIM));
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Revision #{selected_rev} · change {} · {} · {} · {}",
+                    node.change, node.user, node.date, node.action
+                ))
+                .monospace()
+                .size(11.0)
+                .color(TEXT_DIM),
+            );
+        });
+        if self.tlv.image_mode {
+            if let Some(bytes) = self.tlv.image_bytes.get(&selected_rev) {
+                let dimensions = image_dimensions(bytes, "png");
+                let text = match dimensions {
+                    Some((w, h)) => format!(
+                        "PNG image · {w}×{h} · {} bytes · image TLV mode",
+                        bytes.len()
+                    ),
+                    None => format!("PNG image · {} bytes", bytes.len()),
+                };
+                ui.label(RichText::new(text).color(TEXT_SOFT));
+            }
+            return;
+        }
+        let selected_line = self.tlv.selected_line;
+        let Some(content) = self.tlv.contents.get(&selected_rev) else {
+            return;
+        };
+        let Some(index) = selected_line.filter(|index| *index < content.lines.len()) else {
+            ui.label(
+                RichText::new(
+                    "Select a line to see its change, user, date, revision and lifetime.",
+                )
+                .color(TEXT_DIM),
+            );
+            return;
+        };
+        let attr_rev = content.attribution.get(index).copied().unwrap_or(selected_rev);
+        let lifetime = selected_rev.saturating_sub(attr_rev);
+        let node = self.tlv_node(attr_rev).cloned();
+        let age = node
+            .as_ref()
+            .and_then(|node| history_date_days(&node.date))
+            .map(|days| (today_days() - days).max(0));
+        let line_text = content
+            .lines
+            .get(index)
+            .map(String::as_str)
+            .unwrap_or("");
+        let preview: String = line_text.chars().take(220).collect();
+        let mut diff_request = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Line {}", index + 1))
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.label(
+                RichText::new(format!("#{attr_rev}"))
+                    .monospace()
+                    .color(self.tlv_line_color(attr_rev)),
+            );
+            if let Some(node) = &node {
+                ui.label(
+                    RichText::new(format!(
+                        "change {} · {} · {} · {}",
+                        node.change, node.user, node.date, node.action
+                    ))
+                    .monospace()
+                    .size(11.5)
+                    .color(TEXT_SOFT),
+                );
+            }
+            let age_text = age
+                .map(|days| format!("age {days}d"))
+                .unwrap_or_else(|| "age unknown".to_string());
+            ui.label(
+                RichText::new(format!("{age_text} · lifetime {lifetime} revision(s)"))
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+        });
+        ui.label(RichText::new(preview).monospace().size(12.0).color(TEXT_SOFT));
+        if attr_rev > 1 {
+            let previous = self
+                .tlv
+                .nodes
+                .iter()
+                .map(|node| node.rev)
+                .filter(|rev| *rev < attr_rev)
+                .max();
+            if let Some(previous) = previous {
+                if ui
+                    .add_enabled(
+                        self.busy.is_none(),
+                        egui::Button::new(format!(
+                            "Diff change #{} (#{previous} vs #{attr_rev})",
+                            node.as_ref().map(|node| node.change).unwrap_or(0)
+                        )),
+                    )
+                    .clicked()
+                {
+                    diff_request = Some((previous, attr_rev));
+                }
+            }
+        }
+        if diff_request.is_some() {
+            self.tlv.diff_request = diff_request;
+        }
+    }
+
+    fn draw_tlv_legend(&self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Legend:").size(11.0).color(TEXT_DIM));
+            match self.tlv.color {
+                TlvColorMode::Age => {
+                    for (color, label) in [
+                        (tlv_age_color(Some(1)), "≤7d"),
+                        (tlv_age_color(Some(14)), "≤30d"),
+                        (tlv_age_color(Some(90)), "≤180d"),
+                        (tlv_age_color(Some(365)), "older"),
+                    ] {
+                        tlv_swatch(ui, color, label);
+                    }
+                }
+                TlvColorMode::Lifetime => {
+                    for (color, label) in [
+                        (tlv_lifetime_color(0), "changed now"),
+                        (tlv_lifetime_color(3), "≤5 revs"),
+                        (tlv_lifetime_color(12), "≤20 revs"),
+                        (tlv_lifetime_color(30), ">20 revs"),
+                    ] {
+                        tlv_swatch(ui, color, label);
+                    }
+                }
+                TlvColorMode::User => {
+                    let mut seen: Vec<&str> = Vec::new();
+                    for node in &self.tlv.nodes {
+                        if node.user.is_empty() || seen.contains(&node.user.as_str()) {
+                            continue;
+                        }
+                        if seen.len() >= 6 {
+                            break;
+                        }
+                        seen.push(node.user.as_str());
+                        tlv_swatch(ui, tlv_user_color(&node.user), &node.user);
+                    }
+                    if seen.is_empty() {
+                        ui.label(RichText::new("no users loaded").size(11.0).color(TEXT_DIM));
+                    }
+                }
+            }
+        });
+    }
+
 
     fn draw_resolve_window(&mut self, ctx: &egui::Context) {
         if !self.resolve.open {
@@ -25276,6 +26961,7 @@ impl App {
         let filetype_context_reason = self.filetype_context_reason(menu);
         let properties_context_reason = self.properties_context_reason(menu);
         let revgraph_context_reason = self.revision_graph_context_reason(menu);
+        let tlv_context_reason = self.tlv_context_reason(menu);
         let shelve_context_reason = if menu.kind == CtxKind::TreeFolder {
             self.shelve_reason()
         } else {
@@ -25408,6 +27094,12 @@ impl App {
                     revgraph_context_reason.clone(),
                 ),
                 item_sc_reason(
+                    "Time-lapse View",
+                    "Ctrl+Shift+T",
+                    Action::Timelapse,
+                    tlv_context_reason.clone(),
+                ),
+                item_sc_reason(
                     "Resolve Files…",
                     "",
                     Action::ResolveDialog,
@@ -25480,6 +27172,12 @@ impl App {
                     "Ctrl+Shift+R",
                     Action::RevisionGraph,
                     revgraph_context_reason.clone(),
+                ),
+                item_sc_reason(
+                    "Time-lapse View",
+                    "Ctrl+Shift+T",
+                    Action::Timelapse,
+                    tlv_context_reason.clone(),
                 ),
                 item_sc_reason(
                     "Resolve Files…",
@@ -25679,6 +27377,12 @@ impl App {
                     ),
                     separator(),
                     item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
+                    item_sc_reason(
+                        "Time-lapse View",
+                        "Ctrl+Shift+T",
+                        Action::Timelapse,
+                        tlv_context_reason.clone(),
+                    ),
                     item_sc_reason(
                         "Resolve Files…",
                         "",
@@ -25918,7 +27622,12 @@ impl App {
                     Action::RevisionGraph,
                     revgraph_context_reason.clone(),
                 ),
-                item_sc("Time-lapse View", "Ctrl+Shift+T", Action::Noop),
+                item_sc_reason(
+                    "Time-lapse View",
+                    "Ctrl+Shift+T",
+                    Action::Timelapse,
+                    tlv_context_reason.clone(),
+                ),
                 item_sc("Diff Against Previous Revision", "Ctrl+D", Action::DiffPrevious),
                 item("Diff Against Workspace File", Action::Diff),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
@@ -26144,6 +27853,15 @@ impl App {
                         "The file's depot path could not be resolved in this workspace.".to_string();
                 } else {
                     self.open_revision_graph_for_path(&target.depot);
+                }
+            }
+            Action::Timelapse => {
+                let target = self.file_target_from_menu(menu);
+                if target.depot.is_empty() {
+                    self.status =
+                        "The file's depot path could not be resolved in this workspace.".to_string();
+                } else {
+                    self.open_tlv_for_target(&target);
                 }
             }
             _ => {
@@ -31311,6 +33029,16 @@ impl eframe::App for App {
         {
             self.handle_action(Action::RevisionGraph);
         }
+        if !self.modal_open()
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|input| {
+                input.modifiers.command
+                    && input.modifiers.shift
+                    && input.key_pressed(egui::Key::T)
+            })
+        {
+            self.handle_action(Action::Timelapse);
+        }
         self.menu_bar(ctx);
         if self.show_toolbar {
             self.toolbar(ctx);
@@ -31354,6 +33082,7 @@ impl eframe::App for App {
         self.filters_dialog(ctx);
         self.draw_diff_window(ctx);
         self.draw_revision_graph_window(ctx);
+        self.draw_tlv_window(ctx);
         self.draw_resolve_window(ctx);
         self.draw_error_window(ctx);
 
