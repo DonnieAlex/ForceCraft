@@ -18,8 +18,9 @@ use forcecraft_client::net;
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -121,6 +122,56 @@ const PREVIEW_MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const PREVIEW_MARKDOWN_MAX_LINES: usize = 2_000;
 const PREVIEW_CACHE_LIMIT: usize = 6;
 const PREVIEW_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+// Custom tools and the sandboxed HTML tab (P1-10). Both stores are additive
+// presentation state, encoded into the flat key=value UI store, and both are
+// bounded so a malformed file cannot make startup allocate or parse without a
+// limit. Tools always run as an explicit argv vector; no shell is involved.
+const TOOL_STORE_KEY: &str = "ui.custom_tools";
+const TOOL_STORE_FORMAT: &str = "forcecraft.custom-tools/1";
+const MAX_CUSTOM_TOOLS: usize = 64;
+const TOOL_FIELD_MAX: usize = 4_096;
+const TOOL_NAME_MAX: usize = 128;
+const TOOL_COMMAND_MAX: usize = 1_024;
+const TOOL_IMPORT_MAX_BYTES: usize = 2 * 1024 * 1024;
+const TOOL_CONSOLE_MAX_LINES: usize = 5_000;
+const TOOLS_DEFAULT_SIZE: (f32, f32) = (760.0, 560.0);
+const TOOLS_DEFAULT_POS: (f32, f32) = (240.0, 120.0);
+const TOOL_EDITOR_DEFAULT_SIZE: (f32, f32) = (620.0, 520.0);
+const TOOL_EDITOR_DEFAULT_POS: (f32, f32) = (300.0, 150.0);
+
+const HTML_MAX_BYTES: usize = 256 * 1024;
+const HTML_MAX_LINES: usize = 5_000;
+const HTML_PATH_MAX: usize = 1_024;
+const HTML_DOC_DEFAULT: &str = "<h1>HTML tab</h1>\
+<p>This build renders a documented, sandboxed HTML subset from a local \
+<code>.html</code> or <code>.htm</code> file or an inline document.</p>\
+<h2>Supported subset</h2>\
+<ul><li>Headings, paragraphs and emphasis</li>\
+<li>Bulleted and numbered lists</li>\
+<li>Tables, preformatted text, blockquotes and horizontal rules</li>\
+<li>Links are shown as readable text</li></ul>\
+<h2>Safety</h2>\
+<p><b>Scripts never execute.</b> Remote content, images, stylesheets and \
+plugin objects are stripped. There is no scripting bridge.</p>\
+<table><tr><th>Capability</th><th>Status</th></tr>\
+<tr><td>Scripts</td><td>Disabled</td></tr>\
+<tr><td>Remote URLs</td><td>Blocked</td></tr>\
+<tr><td>Post-submit URL action</td><td>Not available</td></tr></table>\
+<pre>Local path example:\n/home/user/notes/help.html</pre>";
+const HTML_HELP_TEXT: &str = "Sandboxed HTML tab\n\n\
+Supported: headings, paragraphs, emphasis (bold/italic/code), bulleted and \
+numbered lists, tables, preformatted text, blockquotes, horizontal rules and \
+link labels as plain text.\n\n\
+Disabled by design: script execution, the scripting API, floating HTML \
+windows, HTML actions, remote http(s) or other URL schemes, images, \
+stylesheets, frames, plugins and any network fetch. Unknown tags are stripped.\n\n\
+A submit-time post-action URL helper is not implemented because no local \
+allow-list exists. The menu entry is disabled with that reason.\n\n\
+Limits: 256 KiB and 5000 lines per document. Larger input is refused with an \
+explicit error.";
+const HTML_POST_ACTION_REASON: &str =
+    "Post-action URLs are not implemented: no local allow-list exists, so no URL would be launched.";
 
 // Shelve/unshelve dialogs (P0-5). Geometry and the supported side-effect
 // toggles are persisted with the other UI state keys.
@@ -752,7 +803,7 @@ enum Job {
 
 /// Number of entries in `MainTab::ALL_TABS`. Every fixed-size per-view array
 /// uses this constant so adding a view cannot leave a stale `10` behind.
-const MAIN_TAB_COUNT: usize = 14;
+const MAIN_TAB_COUNT: usize = 15;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MainTab {
@@ -770,6 +821,7 @@ enum MainTab {
     RemoteMappings,
     Repos,
     GitReferences,
+    Html,
 }
 
 impl MainTab {
@@ -796,6 +848,7 @@ impl MainTab {
         MainTab::RemoteMappings,
         MainTab::Repos,
         MainTab::GitReferences,
+        MainTab::Html,
     ];
 
     /// Position in `ALL_TABS`, which is also the slot used by every fixed-size
@@ -826,6 +879,7 @@ impl MainTab {
             MainTab::RemoteMappings => "Remote Mappings",
             MainTab::Repos => "Repos",
             MainTab::GitReferences => "Git References",
+            MainTab::Html => "HTML",
         }
     }
 
@@ -848,6 +902,7 @@ impl MainTab {
             MainTab::RemoteMappings => "remotes",
             MainTab::Repos => "repos",
             MainTab::GitReferences => "gitrefs",
+            MainTab::Html => "html",
         }
     }
 
@@ -867,6 +922,7 @@ impl MainTab {
             "remotes" | "remote" | "remote_mappings" => Some(MainTab::RemoteMappings),
             "repos" | "repo" => Some(MainTab::Repos),
             "gitrefs" | "git_refs" | "gitreferences" => Some(MainTab::GitReferences),
+            "html" => Some(MainTab::Html),
             _ => None,
         }
     }
@@ -887,6 +943,7 @@ impl MainTab {
             MainTab::RemoteMappings => "connection",
             MainTab::Repos => "depot_db",
             MainTab::GitReferences => "revgraph",
+            MainTab::Html => "file_text",
         }
     }
 
@@ -906,6 +963,7 @@ impl MainTab {
             MainTab::RemoteMappings => 152.0,
             MainTab::Repos => 76.0,
             MainTab::GitReferences => 138.0,
+            MainTab::Html => 80.0,
         }
     }
 
@@ -1041,6 +1099,7 @@ impl MainTab {
                 Column::flex("sha", "SHA", 400.0),
             ],
             MainTab::StreamGraph => Vec::new(),
+            MainTab::Html => Vec::new(),
         }
     }
 }
@@ -1081,7 +1140,8 @@ fn tab_shortcut(tab: MainTab) -> &'static str {
         | MainTab::Groups
         | MainTab::RemoteMappings
         | MainTab::Repos
-        | MainTab::GitReferences => "",
+        | MainTab::GitReferences
+        | MainTab::Html => "",
     }
 }
 
@@ -1245,6 +1305,13 @@ enum Action {
     ExportDialog,
     PrintPreview,
     Print,
+    ManageCustomTools,
+    ImportCustomTools,
+    ExportCustomTools,
+    RunCustomTool(usize),
+    NewHtmlTab,
+    OpenHtmlFile,
+    HtmlHelp,
 }
 
 enum UiEvent {
@@ -4341,6 +4408,14 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.goto.x/y/w/h                       Go To window geometry
 //   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
 //   ui.error.x/y/w/h                     error-window geometry
+//   ui.custom_tools                      encoded custom-tool list (additive)
+//   ui.tools.x/y/w/h                     Custom Tools manager geometry
+//   ui.tools.editor.x/y/w/h              tool editor geometry
+//   ui.tools.console.x/y/w/h             in-app tool console geometry
+//   ui.tools.import_path                 last import/export file path
+//   ui.html.mode=inline|path             HTML tab source mode
+//   ui.html.path / ui.html.inline        local HTML path / bounded inline source
+//   ui.html.editing=1 / ui.html.scroll   inline editor flag / scroll offset
 //
 // Column entries are stored in display order, so the sequence supplies the
 // order and an explicit `:<order>` field is unnecessary. Names are the stable
@@ -7730,7 +7805,8 @@ impl FilterState {
             MainTab::Files
             | MainTab::History
             | MainTab::Jobs
-            | MainTab::StreamGraph => Vec::new(),
+            | MainTab::StreamGraph
+            | MainTab::Html => Vec::new(),
         };
         Self {
             expanded: true,
@@ -8585,6 +8661,294 @@ fn connection_source_label(
 // App
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Custom tools (P1-10)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum ToolTerminal {
+    #[default]
+    Console,
+    External,
+}
+
+impl ToolTerminal {
+    fn key(self) -> &'static str {
+        match self {
+            ToolTerminal::Console => "console",
+            ToolTerminal::External => "external",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "console" | "in-app" | "inapp" => Some(ToolTerminal::Console),
+            "external" | "terminal" => Some(ToolTerminal::External),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ToolTerminal::Console => "In-app console",
+            ToolTerminal::External => "External terminal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum ToolApplicability {
+    #[default]
+    None,
+    File,
+    Folder,
+    Change,
+}
+
+impl ToolApplicability {
+    const ALL: [ToolApplicability; 4] = [
+        ToolApplicability::File,
+        ToolApplicability::Folder,
+        ToolApplicability::Change,
+        ToolApplicability::None,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            ToolApplicability::None => "none",
+            ToolApplicability::File => "file",
+            ToolApplicability::Folder => "folder",
+            ToolApplicability::Change => "change",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "any" => Some(ToolApplicability::None),
+            "file" | "files" => Some(ToolApplicability::File),
+            "folder" | "folders" => Some(ToolApplicability::Folder),
+            "change" | "changelist" => Some(ToolApplicability::Change),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ToolApplicability::None => "No selection required",
+            ToolApplicability::File => "File selection",
+            ToolApplicability::Folder => "Folder selection",
+            ToolApplicability::Change => "Changelist selection",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CustomTool {
+    id: u64,
+    name: String,
+    description: String,
+    command: String,
+    arguments: String,
+    working_dir: String,
+    terminal: ToolTerminal,
+    applicability: ToolApplicability,
+    context_menu: bool,
+    enabled: bool,
+}
+
+impl Default for CustomTool {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            description: String::new(),
+            command: String::new(),
+            arguments: String::new(),
+            working_dir: String::new(),
+            terminal: ToolTerminal::Console,
+            applicability: ToolApplicability::None,
+            context_menu: true,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ToolEditor {
+    index: Option<usize>,
+    tool: CustomTool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ToolsIoMode {
+    #[default]
+    None,
+    Import,
+    Export,
+}
+
+#[derive(Clone, Default)]
+struct ToolContext {
+    local_files: Vec<String>,
+    depot_files: Vec<String>,
+    folder: String,
+    change: Option<u32>,
+}
+
+impl ToolContext {
+    fn has_file(&self) -> bool {
+        !self.local_files.is_empty() || !self.depot_files.is_empty()
+    }
+
+    fn has_folder(&self) -> bool {
+        !self.folder.trim().is_empty()
+    }
+
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.local_files.len() == 1 {
+            parts.push(format!("file {}", self.local_files[0]));
+        } else if self.local_files.len() > 1 {
+            parts.push(format!("{} files", self.local_files.len()));
+        }
+        if !self.folder.trim().is_empty() && self.local_files.is_empty() {
+            parts.push(format!("folder {}", self.folder));
+        }
+        if let Some(change) = self.change {
+            parts.push(format!("changelist {change}"));
+        }
+        if parts.is_empty() {
+            "no selection".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ExternalTerminal {
+    program: String,
+    prefix: Vec<String>,
+}
+
+#[derive(Clone)]
+struct PreparedTool {
+    program: String,
+    args: Vec<String>,
+    working_dir: Option<String>,
+    display: String,
+    terminal: ToolTerminal,
+    external: Option<ExternalTerminal>,
+}
+
+#[derive(Clone)]
+struct PendingToolRun {
+    name: String,
+    prepared: PreparedTool,
+    context: String,
+}
+
+enum ToolEvent {
+    Line { text: String, error: bool },
+    Truncated,
+    Exited(Option<i32>),
+    WaitError(String),
+}
+
+struct ToolRunLine {
+    text: String,
+    error: bool,
+}
+
+struct ToolRun {
+    name: String,
+    display: String,
+    working_dir: String,
+    started: Instant,
+    finished: Option<Instant>,
+    lines: Vec<ToolRunLine>,
+    status: Option<Option<i32>>,
+    failure: Option<String>,
+    stop_requested: bool,
+    child: Option<Arc<Mutex<std::process::Child>>>,
+    rx: Option<Receiver<ToolEvent>>,
+}
+
+// ---------------------------------------------------------------------------
+// Sandboxed HTML surface (P1-10)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum HtmlDocMode {
+    #[default]
+    Inline,
+    Path,
+}
+
+impl HtmlDocMode {
+    fn key(self) -> &'static str {
+        match self {
+            HtmlDocMode::Inline => "inline",
+            HtmlDocMode::Path => "path",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "inline" => Some(HtmlDocMode::Inline),
+            "path" | "file" => Some(HtmlDocMode::Path),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct HtmlInline {
+    text: String,
+    bold: bool,
+    italic: bool,
+    code: bool,
+}
+
+#[derive(Clone)]
+enum HtmlBlock {
+    Heading(u8, Vec<HtmlInline>),
+    Paragraph(Vec<HtmlInline>),
+    ListItem {
+        depth: usize,
+        marker: String,
+        runs: Vec<HtmlInline>,
+    },
+    Table {
+        header: bool,
+        rows: Vec<Vec<Vec<HtmlInline>>>,
+    },
+    Pre(String),
+    Quote(Vec<HtmlInline>),
+    Rule,
+}
+
+#[derive(Clone, Default)]
+struct HtmlDoc {
+    title: String,
+    blocks: Vec<HtmlBlock>,
+    warnings: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct HtmlState {
+    mode: HtmlDocMode,
+    path: String,
+    inline: String,
+    source: String,
+    doc: HtmlDoc,
+    error: Option<String>,
+    dirty: bool,
+    editing: bool,
+    scroll: f32,
+}
+
 struct App {
     server: String,
     user: String,
@@ -8680,6 +9044,26 @@ struct App {
     print_columns: BTreeMap<String, BTreeSet<String>>,
     print_backend: Option<PrintBackend>,
     print_rx: Option<Receiver<Result<String, String>>>,
+    tools: Vec<CustomTool>,
+    next_tool_id: u64,
+    tools_manager_open: bool,
+    tools_selected: Option<usize>,
+    tools_editor: Option<ToolEditor>,
+    tools_geometry: Option<Rect>,
+    tool_editor_geometry: Option<Rect>,
+    tools_io_mode: ToolsIoMode,
+    tools_io_path: String,
+    tools_io_notice: Option<String>,
+    tools_io_error: Option<String>,
+    tools_delete_confirm: Option<usize>,
+    tool_confirm: Option<PendingToolRun>,
+    tool_run: Option<ToolRun>,
+    tool_geometry: Option<Rect>,
+    html: HtmlState,
+    html_open: bool,
+    html_open_path: String,
+    html_open_error: Option<String>,
+    html_help_open: bool,
     revision_graph: RevisionGraphWindow,
     tlv: TlvWindow,
     resolve: ResolveWindow,
@@ -8906,6 +9290,1337 @@ struct ColumnChooser {
     pos: Pos2,
 }
 
+// ---------------------------------------------------------------------------
+// Custom-tool validation, substitution and serialization (P1-10)
+// ---------------------------------------------------------------------------
+
+fn has_control_characters(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn tool_known_variable(ch: char) -> bool {
+    matches!(
+        ch,
+        'f' | 'F' | 'd' | 'D' | 'c' | 'p' | 'u' | 's'
+    )
+}
+
+/// Validates `%` references without needing a context. `%%` is a literal
+/// percent sign. Unknown or incomplete references are surfaced as errors so a
+/// saved tool can never fail silently at run time because of a typo.
+fn validate_tool_variables(value: &str, field: &str, allow_file_list: bool) -> Result<(), String> {
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        match chars.next() {
+            Some('%') => {}
+            Some(next) if tool_known_variable(next) => {
+                if next == 'F' && !allow_file_list {
+                    return Err(format!(
+                        "%F is only valid in the argument template; use %f in {field}."
+                    ));
+                }
+            }
+            Some(next) => {
+                return Err(format!(
+                    "Unknown variable %{next} in {field}; supported variables are %f, %F, %d, %D, %c, %p, %u and %s."
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Incomplete variable reference at the end of {field}; write %% for a literal percent sign."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Splits an argument template into argv tokens. Quotes group spaces and a
+/// backslash escapes the next character. No shell is ever involved; the tokens
+/// become the process argument vector directly.
+fn parse_tool_template(template: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\' {
+                match chars.next() {
+                    Some(next) => {
+                        current.push(next);
+                        started = true;
+                    }
+                    None => return Err("The argument template ends with a backslash.".to_string()),
+                }
+            } else {
+                current.push(ch);
+                started = true;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                started = true;
+            }
+            '\\' => match chars.next() {
+                Some(next) => {
+                    current.push(next);
+                    started = true;
+                }
+                None => return Err("The argument template ends with a backslash.".to_string()),
+            },
+            c if c.is_whitespace() => {
+                if started {
+                    tokens.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("The argument template has an unterminated quote.".to_string());
+    }
+    if started {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+struct ToolVariables<'a> {
+    context: &'a ToolContext,
+    root: &'a str,
+    user: &'a str,
+    server: &'a str,
+}
+
+fn substitute_tool_string(value: &str, vars: &ToolVariables<'_>) -> Result<String, String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('f') => {
+                if vars.context.local_files.len() != 1 {
+                    return Err(if vars.context.local_files.is_empty() {
+                        "%f needs one selected local file.".to_string()
+                    } else {
+                        "%f is ambiguous with several files selected; use %F for the whole list."
+                            .to_string()
+                    });
+                }
+                out.push_str(&vars.context.local_files[0]);
+            }
+            Some('F') => {
+                return Err(
+                    "%F expands to several arguments and is only valid as a whole argument token."
+                        .to_string(),
+                );
+            }
+            Some('d') => {
+                if vars.context.folder.trim().is_empty() {
+                    return Err("%d needs a selected folder.".to_string());
+                }
+                out.push_str(vars.context.folder.trim());
+            }
+            Some('D') => {
+                let depot = vars
+                    .context
+                    .depot_files
+                    .first()
+                    .filter(|value| !value.trim().is_empty());
+                match depot {
+                    Some(depot) => out.push_str(depot),
+                    None => return Err("%D needs a selected depot path.".to_string()),
+                }
+            }
+            Some('c') => match vars.context.change {
+                Some(change) => out.push_str(&change.to_string()),
+                None => return Err("%c needs a selected changelist.".to_string()),
+            },
+            Some('p') => out.push_str(vars.root),
+            Some('u') => out.push_str(vars.user),
+            Some('s') => out.push_str(vars.server),
+            Some(next) => {
+                return Err(format!(
+                    "Unknown variable %{next}; supported variables are %f, %F, %d, %D, %c, %p, %u and %s."
+                ));
+            }
+            None => return Err("Incomplete variable reference at the end of the value.".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_tool_arguments(
+    template: &str,
+    vars: &ToolVariables<'_>,
+) -> Result<Vec<String>, String> {
+    let tokens = parse_tool_template(template)?;
+    let mut out = Vec::new();
+    for token in tokens {
+        if token == "%F" {
+            if vars.context.local_files.is_empty() {
+                return Err("%F needs at least one selected local file.".to_string());
+            }
+            out.extend(vars.context.local_files.iter().cloned());
+            continue;
+        }
+        if token.contains("%F") {
+            return Err(
+                "%F expands to several arguments; write it as a whole argument.".to_string(),
+            );
+        }
+        out.push(substitute_tool_string(&token, vars)?);
+    }
+    Ok(out)
+}
+
+fn validate_custom_tool(tool: &CustomTool, external_available: bool) -> Result<(), String> {
+    let name = tool.name.trim();
+    if name.is_empty() {
+        return Err("A tool needs a name.".to_string());
+    }
+    if name.chars().count() > TOOL_NAME_MAX {
+        return Err(format!("The name is longer than {TOOL_NAME_MAX} characters."));
+    }
+    if has_control_characters(&tool.name)
+        || has_control_characters(&tool.description)
+        || has_control_characters(&tool.command)
+        || has_control_characters(&tool.arguments)
+        || has_control_characters(&tool.working_dir)
+    {
+        return Err("Tool fields must not contain control characters.".to_string());
+    }
+    let command = tool.command.trim();
+    if command.is_empty() {
+        return Err("A tool needs a program to run.".to_string());
+    }
+    if command.chars().count() > TOOL_COMMAND_MAX {
+        return Err(format!(
+            "The program is longer than {TOOL_COMMAND_MAX} characters."
+        ));
+    }
+    if tool.arguments.len() > TOOL_FIELD_MAX
+        || tool.description.len() > TOOL_FIELD_MAX
+        || tool.working_dir.len() > TOOL_FIELD_MAX
+    {
+        return Err(format!(
+            "Tool fields are limited to {TOOL_FIELD_MAX} bytes each."
+        ));
+    }
+    if tool.terminal == ToolTerminal::External && !external_available {
+        return Err(
+            "No terminal emulator was detected in PATH. Choose the in-app console or install a terminal emulator."
+                .to_string(),
+        );
+    }
+    validate_tool_variables(command, "the program", false)?;
+    validate_tool_variables(&tool.working_dir, "the working directory", false)?;
+    validate_tool_variables(&tool.arguments, "the argument template", true)?;
+    let tokens = parse_tool_template(&tool.arguments)?;
+    for token in tokens {
+        if token.contains("%F") && token != "%F" {
+            return Err(
+                "%F must be a whole argument token; it expands to one argument per selected file."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn find_executable_in_path(program: &str) -> Option<std::path::PathBuf> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    if path.components().count() > 1 || path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(trimmed))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Detects a terminal emulator without running anything. Only a known program
+/// name from PATH is offered; when none is found the external-terminal option
+/// is disabled with a reason.
+fn detect_external_terminal() -> Option<ExternalTerminal> {
+    let prefix_for = |program: &str| -> Vec<String> {
+        let name = std::path::Path::new(program)
+            .file_name()
+            .map(|value| value.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        match name.as_str() {
+            "gnome-terminal" | "kgx" => vec!["--".to_string()],
+            "xfce4-terminal" => vec!["-x".to_string()],
+            "konsole" | "alacritty" | "kitty" | "xterm" | "x-terminal-emulator" => {
+                vec!["-e".to_string()]
+            }
+            _ => vec!["-e".to_string()],
+        }
+    };
+    if let Ok(program) = std::env::var("TERMINAL") {
+        let program = program.trim();
+        if !program.is_empty() && find_executable_in_path(program).is_some() {
+            return Some(ExternalTerminal {
+                program: program.to_string(),
+                prefix: prefix_for(program),
+            });
+        }
+    }
+    for program in [
+        "x-terminal-emulator",
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "alacritty",
+        "kitty",
+        "xterm",
+    ] {
+        if find_executable_in_path(program).is_some() {
+            return Some(ExternalTerminal {
+                program: program.to_string(),
+                prefix: prefix_for(program),
+            });
+        }
+    }
+    None
+}
+
+fn quote_display_argument(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    if value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || "-_./:=+".contains(ch))
+    {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn display_command_line(program: &str, args: &[String]) -> String {
+    let mut out = quote_display_argument(program);
+    for arg in args {
+        out.push(' ');
+        out.push_str(&quote_display_argument(arg));
+    }
+    out
+}
+
+fn read_tool_pipe<R: std::io::Read + Send + 'static>(
+    pipe: R,
+    stderr: bool,
+    tx: Sender<ToolEvent>,
+    ctx: egui::Context,
+) {
+    let reader = BufReader::new(pipe);
+    let mut count = 0usize;
+    for line in reader.lines() {
+        let Ok(text) = line else {
+            break;
+        };
+        count += 1;
+        if count <= TOOL_CONSOLE_MAX_LINES {
+            let _ = tx.send(ToolEvent::Line {
+                text,
+                error: stderr,
+            });
+            ctx.request_repaint();
+        } else if count == TOOL_CONSOLE_MAX_LINES + 1 {
+            let _ = tx.send(ToolEvent::Truncated);
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn prepare_custom_tool_detected(
+    tool: &CustomTool,
+    context: &ToolContext,
+    root: &str,
+    user: &str,
+    server: &str,
+    detected: Option<&ExternalTerminal>,
+) -> Result<PreparedTool, String> {
+    let external = if tool.terminal == ToolTerminal::External {
+        Some(detected.cloned().ok_or_else(|| {
+            "No terminal emulator was detected in PATH; run this tool in the in-app console."
+                .to_string()
+        })?)
+    } else {
+        None
+    };
+    validate_custom_tool(tool, external.is_some() || tool.terminal == ToolTerminal::Console)?;
+    let vars = ToolVariables {
+        context,
+        root,
+        user,
+        server,
+    };
+    let program = substitute_tool_string(tool.command.trim(), &vars)?;
+    if program.trim().is_empty() {
+        return Err("The program resolves to an empty string.".to_string());
+    }
+    let args = resolve_tool_arguments(&tool.arguments, &vars)?;
+    let dir_text = if tool.working_dir.trim().is_empty() {
+        root.trim().to_string()
+    } else {
+        substitute_tool_string(tool.working_dir.trim(), &vars)?
+    };
+    let working_dir = if dir_text.trim().is_empty() {
+        None
+    } else {
+        let candidate = std::path::PathBuf::from(dir_text.trim());
+        let candidate = if candidate.is_absolute() {
+            candidate
+        } else {
+            std::path::Path::new(root).join(candidate)
+        };
+        if !candidate.is_dir() {
+            return Err(format!(
+                "The working directory does not exist: {}",
+                candidate.display()
+            ));
+        }
+        Some(candidate.to_string_lossy().into_owned())
+    };
+    let display = if let Some(terminal) = &external {
+        display_command_line(
+            &terminal.program,
+            &terminal
+                .prefix
+                .iter()
+                .cloned()
+                .chain(std::iter::once(program.clone()))
+                .chain(args.iter().cloned())
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        display_command_line(&program, &args)
+    };
+    Ok(PreparedTool {
+        program,
+        args,
+        working_dir,
+        display,
+        terminal: tool.terminal,
+        external,
+    })
+}
+
+fn tool_encode_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn tool_decode_value(value: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => return Err(format!("Invalid escape sequence \\{other}.")),
+            None => return Err("A value ends with a backslash.".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+/// In-repo, line-oriented serializer. The whole list is parsed and validated
+/// before any entry is applied, so a malformed import cannot leave half a tool
+/// set behind.
+fn encode_custom_tools(tools: &[CustomTool]) -> String {
+    let mut out = String::from(TOOL_STORE_FORMAT);
+    out.push('\n');
+    for tool in tools {
+        out.push_str("tool\n");
+        for (key, value) in [
+            ("id", tool.id.to_string()),
+            ("name", tool.name.clone()),
+            ("description", tool.description.clone()),
+            ("command", tool.command.clone()),
+            ("arguments", tool.arguments.clone()),
+            ("working_dir", tool.working_dir.clone()),
+            ("terminal", tool.terminal.key().to_string()),
+            ("applicability", tool.applicability.key().to_string()),
+            ("context_menu", (tool.context_menu as u8).to_string()),
+            ("enabled", (tool.enabled as u8).to_string()),
+        ] {
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&tool_encode_value(&value));
+            out.push('\n');
+        }
+        out.push_str("end\n");
+    }
+    out
+}
+
+fn decode_custom_tools(text: &str) -> Result<Vec<CustomTool>, String> {
+    if text.len() > TOOL_IMPORT_MAX_BYTES {
+        return Err(format!(
+            "The tool set is larger than {} KiB.",
+            TOOL_IMPORT_MAX_BYTES / 1024
+        ));
+    }
+    let text = text.trim_start_matches('\u{feff}');
+    let mut lines = text.lines().peekable();
+    let mut header_seen = false;
+    let mut tools = Vec::new();
+    let mut current: Option<BTreeMap<String, String>> = None;
+    let mut line_no = 0usize;
+    while let Some(raw) = lines.next() {
+        line_no += 1;
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if !header_seen {
+            if line.trim() != TOOL_STORE_FORMAT {
+                return Err(format!(
+                    "Line {line_no}: expected the header '{TOOL_STORE_FORMAT}'."
+                ));
+            }
+            header_seen = true;
+            continue;
+        }
+        if line == "tool" {
+            if current.is_some() {
+                return Err(format!("Line {line_no}: nested 'tool' record."));
+            }
+            current = Some(BTreeMap::new());
+            continue;
+        }
+        if line == "end" {
+            let Some(fields) = current.take() else {
+                return Err(format!("Line {line_no}: 'end' without a 'tool' record."));
+            };
+            let tool = decode_tool_record(fields, line_no)?;
+            if tools.iter().any(|existing: &CustomTool| existing.id == tool.id) {
+                return Err(format!("Duplicate tool id {} in the imported set.", tool.id));
+            }
+            tools.push(tool);
+            if tools.len() > MAX_CUSTOM_TOOLS {
+                return Err(format!(
+                    "The tool set has more than {MAX_CUSTOM_TOOLS} entries."
+                ));
+            }
+            continue;
+        }
+        let Some(fields) = current.as_mut() else {
+            return Err(format!(
+                "Line {line_no}: expected 'tool' before field definitions."
+            ));
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("Line {line_no}: expected key=value."));
+        };
+        let key = key.trim();
+        if !matches!(
+            key,
+            "id" | "name"
+                | "description"
+                | "command"
+                | "arguments"
+                | "working_dir"
+                | "terminal"
+                | "applicability"
+                | "context_menu"
+                | "enabled"
+        ) {
+            return Err(format!("Line {line_no}: unknown field '{key}'."));
+        }
+        if fields.contains_key(key) {
+            return Err(format!("Line {line_no}: duplicate field '{key}'."));
+        }
+        fields.insert(key.to_string(), tool_decode_value(value)?);
+    }
+    if !header_seen {
+        return Err("The file is empty or has no header.".to_string());
+    }
+    if current.is_some() {
+        return Err("The file ends before the current 'tool' record is closed.".to_string());
+    }
+    Ok(tools)
+}
+
+fn decode_tool_record(fields: BTreeMap<String, String>, line_no: usize) -> Result<CustomTool, String> {
+    let required = [
+        "id",
+        "name",
+        "description",
+        "command",
+        "arguments",
+        "working_dir",
+        "terminal",
+        "applicability",
+        "context_menu",
+        "enabled",
+    ];
+    for key in required {
+        if !fields.contains_key(key) {
+            return Err(format!(
+                "The record ending at line {line_no} is missing '{key}'."
+            ));
+        }
+    }
+    let id = fields["id"]
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("The record ending at line {line_no} has an invalid id."))?;
+    let terminal = ToolTerminal::from_key(&fields["terminal"]).ok_or_else(|| {
+        format!("The record ending at line {line_no} has an unknown terminal mode.")
+    })?;
+    let applicability = ToolApplicability::from_key(&fields["applicability"]).ok_or_else(|| {
+        format!("The record ending at line {line_no} has an unknown applicability value.")
+    })?;
+    let context_menu = parse_bool(&fields["context_menu"])
+        .ok_or_else(|| format!("The record ending at line {line_no} has an invalid context_menu value."))?;
+    let enabled = parse_bool(&fields["enabled"])
+        .ok_or_else(|| format!("The record ending at line {line_no} has an invalid enabled value."))?;
+    let tool = CustomTool {
+        id,
+        name: fields["name"].clone(),
+        description: fields["description"].clone(),
+        command: fields["command"].clone(),
+        arguments: fields["arguments"].clone(),
+        working_dir: fields["working_dir"].clone(),
+        terminal,
+        applicability,
+        context_menu,
+        enabled,
+    };
+    validate_custom_tool(&tool, true)
+        .map_err(|error| format!("The record ending at line {line_no} is invalid: {error}"))?;
+    Ok(tool)
+}
+
+// ---------------------------------------------------------------------------
+// Sandboxed HTML tokenizer/renderer model (P1-10)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum HtmlToken {
+    Text(String),
+    Tag { name: String, closing: bool },
+}
+
+fn html_find_seq(haystack: &[char], start: usize, needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() || start > haystack.len() - needle.len() {
+        return None;
+    }
+    (start..=haystack.len() - needle.len())
+        .find(|&index| &haystack[index..index + needle.len()] == needle)
+}
+
+fn html_starts_ci(chars: &[char], start: usize, needle: &str) -> bool {
+    needle.chars().enumerate().all(|(offset, ch)| {
+        chars
+            .get(start + offset)
+            .map(|candidate| candidate.to_ascii_lowercase() == ch.to_ascii_lowercase())
+            == Some(true)
+    })
+}
+
+fn html_skip_element(chars: &[char], start: usize, name: &str) -> usize {
+    let mut index = start;
+    let needle = format!("</{name}");
+    while index < chars.len() {
+        if chars[index] == '<' && html_starts_ci(chars, index, &needle) {
+            return chars[index..]
+                .iter()
+                .position(|ch| *ch == '>')
+                .map(|offset| index + offset + 1)
+                .unwrap_or(chars.len());
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn html_tokenize(source: &str) -> Vec<HtmlToken> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut tokens = Vec::new();
+    let mut text = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != '<' {
+            text.push(chars[index]);
+            index += 1;
+            continue;
+        }
+        if chars[index..].starts_with(&['<', '!', '-', '-']) {
+            if let Some(end) = html_find_seq(&chars, index + 4, &['-', '-', '>']) {
+                index = end + 3;
+            } else {
+                index = chars.len();
+            }
+            continue;
+        }
+        if chars
+            .get(index + 1)
+            .map(|ch| *ch == '!' || *ch == '?')
+            .unwrap_or(false)
+        {
+            if let Some(end) = chars[index..].iter().position(|ch| *ch == '>') {
+                index += end + 1;
+            } else {
+                index = chars.len();
+            }
+            continue;
+        }
+        let mut end = index + 1;
+        let mut quote: Option<char> = None;
+        let mut found = None;
+        while end < chars.len() {
+            let ch = chars[end];
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None;
+                }
+            } else if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+            } else if ch == '>' {
+                found = Some(end);
+                break;
+            }
+            end += 1;
+        }
+        let Some(end) = found else {
+            text.push('<');
+            index += 1;
+            continue;
+        };
+        let raw: String = chars[index + 1..end].iter().collect();
+        let trimmed = raw.trim();
+        let closing = trimmed.starts_with('/');
+        let body = if closing {
+            trimmed[1..].trim()
+        } else {
+            trimmed
+        };
+        let name: String = body
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !text.trim().is_empty() {
+            tokens.push(HtmlToken::Text(std::mem::take(&mut text)));
+        } else {
+            text.clear();
+        }
+        if name.is_empty() {
+            index = end + 1;
+            continue;
+        }
+        if !closing && (name == "script" || name == "style") {
+            index = html_skip_element(&chars, end + 1, &name);
+            continue;
+        }
+        tokens.push(HtmlToken::Tag { name, closing });
+        index = end + 1;
+    }
+    if !text.trim().is_empty() {
+        tokens.push(HtmlToken::Text(text));
+    }
+    tokens
+}
+
+fn html_decode_entities(text: &str) -> String {
+    text.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn push_html_run(
+    target: &mut Vec<HtmlInline>,
+    text: &str,
+    bold: bool,
+    italic: bool,
+    code: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = target.last_mut() {
+        if last.bold == bold && last.italic == italic && last.code == code {
+            last.text.push_str(text);
+            return;
+        }
+    }
+    target.push(HtmlInline {
+        text: text.to_string(),
+        bold,
+        italic,
+        code,
+    });
+}
+
+fn trim_html_runs(mut runs: Vec<HtmlInline>) -> Vec<HtmlInline> {
+    let Some(start) = runs
+        .iter()
+        .position(|run| !run.text.trim().is_empty())
+    else {
+        return Vec::new();
+    };
+    let Some(end) = runs.iter().rposition(|run| !run.text.trim().is_empty()) else {
+        return Vec::new();
+    };
+    runs[start].text = runs[start].text.trim_start().to_string();
+    runs[end].text = runs[end].text.trim_end().to_string();
+    runs.into_iter()
+        .skip(start)
+        .take(end - start + 1)
+        .filter(|run| !run.text.is_empty())
+        .collect()
+}
+
+#[derive(Default)]
+struct HtmlTableBuilder {
+    rows: Vec<Vec<Vec<HtmlInline>>>,
+    row: Vec<Vec<HtmlInline>>,
+    cell_open: bool,
+    header: bool,
+}
+
+struct HtmlParseState {
+    blocks: Vec<HtmlBlock>,
+    current: Vec<HtmlInline>,
+    bold: u32,
+    italic: u32,
+    code: u32,
+    list_stack: Vec<bool>,
+    list_counts: Vec<usize>,
+    list_marker: Option<String>,
+    heading: Option<u8>,
+    pre: Option<String>,
+    quote: Option<Vec<HtmlInline>>,
+    table: Option<HtmlTableBuilder>,
+    in_title: bool,
+    title: String,
+    warnings: Vec<String>,
+}
+
+impl HtmlParseState {
+    fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            current: Vec::new(),
+            bold: 0,
+            italic: 0,
+            code: 0,
+            list_stack: Vec::new(),
+            list_counts: Vec::new(),
+            list_marker: None,
+            heading: None,
+            pre: None,
+            quote: None,
+            table: None,
+            in_title: false,
+            title: String::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn warn(&mut self, message: &str) {
+        if !self.warnings.iter().any(|existing| existing == message) {
+            self.warnings.push(message.to_string());
+        }
+    }
+
+    fn flush_paragraph(&mut self) {
+        if let Some(marker) = self.list_marker.take() {
+            let runs = trim_html_runs(std::mem::take(&mut self.current));
+            if !runs.is_empty() {
+                self.blocks.push(HtmlBlock::ListItem {
+                    depth: self.list_stack.len().saturating_sub(1),
+                    marker,
+                    runs,
+                });
+            }
+            return;
+        }
+        if let Some(level) = self.heading.take() {
+            let runs = trim_html_runs(std::mem::take(&mut self.current));
+            if !runs.is_empty() {
+                self.blocks.push(HtmlBlock::Heading(level, runs));
+            }
+            return;
+        }
+        if let Some(quote) = self.quote.as_mut() {
+            let runs = trim_html_runs(std::mem::take(&mut self.current));
+            if !runs.is_empty() {
+                quote.extend(runs);
+            }
+            return;
+        }
+        let runs = trim_html_runs(std::mem::take(&mut self.current));
+        if !runs.is_empty() {
+            self.blocks.push(HtmlBlock::Paragraph(runs));
+        }
+    }
+
+    fn finish_table_cell(&mut self) {
+        let Some(table) = self.table.as_mut() else {
+            return;
+        };
+        if table.cell_open {
+            let runs = trim_html_runs(std::mem::take(&mut self.current));
+            table.row.push(runs);
+            table.cell_open = false;
+        }
+    }
+
+    fn finish_table_row(&mut self) {
+        self.finish_table_cell();
+        let Some(table) = self.table.as_mut() else {
+            return;
+        };
+        if !table.row.is_empty() {
+            let row = std::mem::take(&mut table.row);
+            table.rows.push(row);
+        }
+    }
+
+    fn finish_table(&mut self) {
+        self.finish_table_row();
+        if let Some(mut table) = self.table.take() {
+            if !table.rows.is_empty() {
+                let header = table.header;
+                self.blocks.push(HtmlBlock::Table {
+                    header,
+                    rows: std::mem::take(&mut table.rows),
+                });
+            }
+        }
+    }
+
+    fn append_text(&mut self, text: &str) {
+        let decoded = html_decode_entities(text);
+        if self.in_title {
+            self.title.push_str(&decoded);
+            return;
+        }
+        if let Some(pre) = self.pre.as_mut() {
+            pre.push_str(&decoded);
+            return;
+        }
+        let mut pending_space = false;
+        for ch in decoded.chars() {
+            if ch.is_whitespace() {
+                if !self.current.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                push_html_run(&mut self.current, " ", self.bold > 0, self.italic > 0, self.code > 0);
+                pending_space = false;
+            }
+            let mut buffer = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buffer);
+            push_html_run(&mut self.current, encoded, self.bold > 0, self.italic > 0, self.code > 0);
+        }
+    }
+
+    fn open_tag(&mut self, name: &str) {
+        match name {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.flush_paragraph();
+                self.heading = name[1..].parse::<u8>().ok();
+                self.current.clear();
+            }
+            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "body"
+            | "html" | "head" => {
+                if self.table.is_none() {
+                    self.flush_paragraph();
+                }
+            }
+            "ul" => {
+                self.flush_paragraph();
+                self.list_stack.push(false);
+                self.list_counts.push(0);
+            }
+            "ol" => {
+                self.flush_paragraph();
+                self.list_stack.push(true);
+                self.list_counts.push(0);
+            }
+            "li" => {
+                self.flush_paragraph();
+                let ordered = self.list_stack.last().copied().unwrap_or(false);
+                let depth = self.list_stack.len().saturating_sub(1);
+                let marker = if ordered {
+                    if let Some(count) = self.list_counts.last_mut() {
+                        *count += 1;
+                        format!("{count}.")
+                    } else {
+                        "1.".to_string()
+                    }
+                } else {
+                    "•".to_string()
+                };
+                self.list_marker = Some(format!("{}{}", "  ".repeat(depth), marker));
+                self.current.clear();
+            }
+            "table" => {
+                self.flush_paragraph();
+                self.table = Some(HtmlTableBuilder::default());
+            }
+            "tr" => {
+                self.finish_table_row();
+                self.current.clear();
+            }
+            "td" | "th" => {
+                if self.table.is_some() {
+                    self.finish_table_cell();
+                    if let Some(table) = self.table.as_mut() {
+                        if name == "th" {
+                            table.header = true;
+                        }
+                        table.cell_open = true;
+                    }
+                    self.current.clear();
+                }
+            }
+            "pre" => {
+                self.flush_paragraph();
+                self.pre = Some(String::new());
+            }
+            "blockquote" => {
+                self.flush_paragraph();
+                self.quote = Some(Vec::new());
+                self.current.clear();
+            }
+            "hr" => {
+                self.flush_paragraph();
+                self.blocks.push(HtmlBlock::Rule);
+            }
+            "br" => push_html_run(&mut self.current, "\n", false, false, false),
+            "title" => self.in_title = true,
+            "b" | "strong" => self.bold = self.bold.saturating_add(1),
+            "i" | "em" => self.italic = self.italic.saturating_add(1),
+            "code" | "kbd" | "samp" => self.code = self.code.saturating_add(1),
+            "a" => self.warn("Links are shown as readable text; no link is launched."),
+            "img" | "iframe" | "object" | "embed" | "link" | "meta" | "source" | "video"
+            | "audio" | "canvas" | "svg" | "form" | "input" | "button" | "select"
+            | "textarea" => {
+                self.warn("Images, stylesheets, frames, forms and plugin content are stripped.");
+            }
+            _ => {}
+        }
+    }
+
+    fn close_tag(&mut self, name: &str) {
+        match name {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.flush_paragraph(),
+            "p" => {
+                if self.table.is_none() {
+                    self.flush_paragraph();
+                }
+            }
+            "li" => self.flush_paragraph(),
+            "ul" | "ol" => {
+                self.flush_paragraph();
+                self.list_stack.pop();
+                self.list_counts.pop();
+            }
+            "table" => self.finish_table(),
+            "tr" => self.finish_table_row(),
+            "td" | "th" => self.finish_table_cell(),
+            "pre" => {
+                if let Some(pre) = self.pre.take() {
+                    self.blocks.push(HtmlBlock::Pre(pre));
+                }
+            }
+            "blockquote" => {
+                self.flush_paragraph();
+                if let Some(quote) = self.quote.take() {
+                    let runs = trim_html_runs(quote);
+                    if !runs.is_empty() {
+                        self.blocks.push(HtmlBlock::Quote(runs));
+                    }
+                }
+            }
+            "title" => self.in_title = false,
+            "b" | "strong" => self.bold = self.bold.saturating_sub(1),
+            "i" | "em" => self.italic = self.italic.saturating_sub(1),
+            "code" | "kbd" | "samp" => self.code = self.code.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> HtmlDoc {
+        if self.table.is_some() {
+            self.finish_table();
+        }
+        if let Some(pre) = self.pre.take() {
+            self.blocks.push(HtmlBlock::Pre(pre));
+        }
+        self.flush_paragraph();
+        if let Some(quote) = self.quote.take() {
+            let runs = trim_html_runs(quote);
+            if !runs.is_empty() {
+                self.blocks.push(HtmlBlock::Quote(runs));
+            }
+        }
+        HtmlDoc {
+            title: self.title.trim().to_string(),
+            blocks: self.blocks,
+            warnings: self.warnings,
+        }
+    }
+}
+
+fn bound_html_source(source: &str) -> Result<(), String> {
+    if source.len() > HTML_MAX_BYTES {
+        return Err(format!(
+            "The HTML document is larger than {} KiB and was not loaded.",
+            HTML_MAX_BYTES / 1024
+        ));
+    }
+    let lines = source.lines().count();
+    if lines > HTML_MAX_LINES {
+        return Err(format!(
+            "The HTML document has {lines} lines; the limit is {HTML_MAX_LINES}."
+        ));
+    }
+    if source.contains('\0') {
+        return Err("The HTML document contains a NUL byte and was not loaded.".to_string());
+    }
+    Ok(())
+}
+
+fn parse_html_document(source: &str) -> Result<HtmlDoc, String> {
+    bound_html_source(source)?;
+    let mut state = HtmlParseState::new();
+    let lower = source.to_ascii_lowercase();
+    if lower.contains("<script") {
+        state.warn("Script blocks were removed; script execution is disabled.");
+    }
+    if lower.contains("url(") || lower.contains("http://") || lower.contains("https://") {
+        state.warn("Remote and embedded resource references were ignored; no network fetch is made.");
+    }
+    if lower.contains("javascript:") || lower.contains("data:") {
+        state.warn("javascript: and data: URLs were ignored; only link text is shown.");
+    }
+    for token in html_tokenize(source) {
+        match token {
+            HtmlToken::Text(text) => state.append_text(&text),
+            HtmlToken::Tag { name, closing } => {
+                if closing {
+                    state.close_tag(&name);
+                } else {
+                    state.open_tag(&name);
+                }
+            }
+        }
+    }
+    Ok(state.finish())
+}
+
+fn read_html_file(path: &str) -> Result<String, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("Enter a local .html or .htm file path.".to_string());
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || path.contains("://") {
+        return Err(
+            "Remote and custom URL schemes are blocked. Open a local .html or .htm file instead."
+                .to_string(),
+        );
+    }
+    let path_buf = std::path::Path::new(path);
+    let extension = path_buf
+        .extension()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if extension != "html" && extension != "htm" {
+        return Err("Only local .html and .htm files are supported.".to_string());
+    }
+    if !path_buf.is_file() {
+        return Err(format!("The HTML file was not found: {path}"));
+    }
+    if let Ok(meta) = path_buf.metadata() {
+        if meta.len() > HTML_MAX_BYTES as u64 {
+            return Err(format!(
+                "The HTML file is larger than {} KiB and was not loaded.",
+                HTML_MAX_BYTES / 1024
+            ));
+        }
+    }
+    let bytes = std::fs::read(path_buf).map_err(|error| format!("read {path}: {error}"))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    bound_html_source(&text)?;
+    Ok(text)
+}
+
+fn html_runs_text(runs: &[HtmlInline]) -> String {
+    runs.iter().map(|run| run.text.as_str()).collect()
+}
+
+fn draw_html_runs(ui: &mut egui::Ui, runs: &[HtmlInline], size: f32, bold: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for run in runs {
+            let mut text = RichText::new(&run.text).size(size);
+            if bold || run.bold {
+                text = text.strong();
+            }
+            if run.italic {
+                text = text.italics();
+            }
+            if run.code {
+                text = text.monospace().color(ACCENT);
+            }
+            ui.label(text);
+        }
+    });
+}
+
+fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
+    if !doc.title.is_empty() {
+        ui.label(RichText::new(&doc.title).size(20.0).strong());
+        ui.add_space(4.0);
+    }
+    let mut table_index = 0usize;
+    for block in &doc.blocks {
+        match block {
+            HtmlBlock::Heading(level, runs) => {
+                let size = match level {
+                    1 => 22.0,
+                    2 => 19.0,
+                    3 => 17.0,
+                    _ => 15.0,
+                };
+                ui.add_space(6.0);
+                draw_html_runs(ui, runs, size, true);
+            }
+            HtmlBlock::Paragraph(runs) => {
+                draw_html_runs(ui, runs, 14.0, false);
+                ui.add_space(4.0);
+            }
+            HtmlBlock::ListItem {
+                depth,
+                marker,
+                runs,
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(8.0 + *depth as f32 * 18.0);
+                    ui.label(RichText::new(marker).size(14.0).color(TEXT_DIM));
+                    ui.add_space(6.0);
+                    for run in runs {
+                        let mut text = RichText::new(&run.text).size(14.0);
+                        if run.bold {
+                            text = text.strong();
+                        }
+                        if run.italic {
+                            text = text.italics();
+                        }
+                        if run.code {
+                            text = text.monospace().color(ACCENT);
+                        }
+                        ui.label(text);
+                    }
+                });
+            }
+            HtmlBlock::Table { header, rows } => {
+                let grid = egui::Grid::new(("html-table", table_index))
+                    .striped(true)
+                    .spacing([12.0, 4.0]);
+                table_index += 1;
+                grid.show(ui, |ui| {
+                    for (row_index, row) in rows.iter().enumerate() {
+                        for cell in row {
+                            let is_header = *header && row_index == 0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for run in cell {
+                                    let mut text = RichText::new(&run.text).size(13.5);
+                                    if is_header || run.bold {
+                                        text = text.strong();
+                                    }
+                                    if run.italic {
+                                        text = text.italics();
+                                    }
+                                    if run.code {
+                                        text = text.monospace().color(ACCENT);
+                                    }
+                                    ui.label(text);
+                                }
+                            });
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            HtmlBlock::Pre(text) => {
+                egui::Frame::none()
+                    .fill(FIELD_BG)
+                    .inner_margin(egui::Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(text).monospace().size(13.0))
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+            HtmlBlock::Quote(runs) => {
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(html_runs_text(runs)).italics().color(TEXT_DIM));
+                    });
+                });
+            }
+            HtmlBlock::Rule => {
+                ui.separator();
+            }
+        }
+    }
+}
+
 impl App {
     fn new(ctx: egui::Context) -> Self {
         install_fonts(&ctx);
@@ -9042,6 +10757,7 @@ impl App {
             sort_col: [0; MAIN_TAB_COUNT],
             sort_asc: [
                 true, true, false, true, false, true, true, true, true, true, true, true, true, true,
+                true,
             ],
             history_file_sort_col: 0,
             history_file_sort_asc: true,
@@ -9074,6 +10790,26 @@ impl App {
             print_columns: BTreeMap::new(),
             print_backend: detect_print_backend(),
             print_rx: None,
+            tools: Vec::new(),
+            next_tool_id: 1,
+            tools_manager_open: false,
+            tools_selected: None,
+            tools_editor: None,
+            tools_geometry: None,
+            tool_editor_geometry: None,
+            tools_io_mode: ToolsIoMode::None,
+            tools_io_path: String::new(),
+            tools_io_notice: None,
+            tools_io_error: None,
+            tools_delete_confirm: None,
+            tool_confirm: None,
+            tool_run: None,
+            tool_geometry: None,
+            html: HtmlState::default(),
+            html_open: false,
+            html_open_path: String::new(),
+            html_open_error: None,
+            html_help_open: false,
             revision_graph: RevisionGraphWindow::default(),
             tlv: TlvWindow::default(),
             resolve: ResolveWindow::default(),
@@ -9334,6 +11070,103 @@ impl App {
         // schema mismatch so a user's saved places are not silently forgotten.
         if let Some(raw) = settings.get(BOOKMARK_STORE_KEY) {
             self.bookmarks = decode_bookmarks(raw);
+        }
+        // Custom tools are additive. A malformed list is discarded as a whole
+        // rather than partially applied, and the reason is reported. The
+        // manager and console geometry follow the usual per-key fallback.
+        if let Some(raw) = settings.get(TOOL_STORE_KEY) {
+            let text = unescape_filter_value(raw);
+            match decode_custom_tools(&text) {
+                Ok(mut tools) => {
+                    tools.truncate(MAX_CUSTOM_TOOLS);
+                    self.next_tool_id = tools.iter().map(|tool| tool.id).max().unwrap_or(0) + 1;
+                    self.tools = tools;
+                }
+                Err(error) => {
+                    self.tools.clear();
+                    self.push(
+                        format!("fcc: custom tools could not be loaded: {error}"),
+                        true,
+                    );
+                }
+            }
+        }
+        let tools_x = parse_setting_f32(settings, "ui.tools.x", -10000.0, 10000.0)
+            .unwrap_or(TOOLS_DEFAULT_POS.0);
+        let tools_y = parse_setting_f32(settings, "ui.tools.y", -10000.0, 10000.0)
+            .unwrap_or(TOOLS_DEFAULT_POS.1);
+        let tools_w = parse_setting_f32(settings, "ui.tools.w", 520.0, 5000.0)
+            .unwrap_or(TOOLS_DEFAULT_SIZE.0);
+        let tools_h = parse_setting_f32(settings, "ui.tools.h", 300.0, 4000.0)
+            .unwrap_or(TOOLS_DEFAULT_SIZE.1);
+        self.tools_geometry = Some(Rect::from_min_size(
+            Pos2::new(tools_x, tools_y),
+            Vec2::new(tools_w, tools_h),
+        ));
+        let tool_editor_x = parse_setting_f32(settings, "ui.tools.editor.x", -10000.0, 10000.0)
+            .unwrap_or(TOOL_EDITOR_DEFAULT_POS.0);
+        let tool_editor_y = parse_setting_f32(settings, "ui.tools.editor.y", -10000.0, 10000.0)
+            .unwrap_or(TOOL_EDITOR_DEFAULT_POS.1);
+        let tool_editor_w = parse_setting_f32(settings, "ui.tools.editor.w", 480.0, 5000.0)
+            .unwrap_or(TOOL_EDITOR_DEFAULT_SIZE.0);
+        let tool_editor_h = parse_setting_f32(settings, "ui.tools.editor.h", 320.0, 4000.0)
+            .unwrap_or(TOOL_EDITOR_DEFAULT_SIZE.1);
+        self.tool_editor_geometry = Some(Rect::from_min_size(
+            Pos2::new(tool_editor_x, tool_editor_y),
+            Vec2::new(tool_editor_w, tool_editor_h),
+        ));
+        let tool_console_x = parse_setting_f32(settings, "ui.tools.console.x", -10000.0, 10000.0)
+            .unwrap_or(TOOLS_DEFAULT_POS.0 + 40.0);
+        let tool_console_y = parse_setting_f32(settings, "ui.tools.console.y", -10000.0, 10000.0)
+            .unwrap_or(TOOLS_DEFAULT_POS.1 + 40.0);
+        let tool_console_w = parse_setting_f32(settings, "ui.tools.console.w", 520.0, 5000.0)
+            .unwrap_or(TOOLS_DEFAULT_SIZE.0);
+        let tool_console_h = parse_setting_f32(settings, "ui.tools.console.h", 280.0, 4000.0)
+            .unwrap_or(TOOLS_DEFAULT_SIZE.1);
+        self.tool_geometry = Some(Rect::from_min_size(
+            Pos2::new(tool_console_x, tool_console_y),
+            Vec2::new(tool_console_w, tool_console_h),
+        ));
+        if let Some(value) = settings.get("ui.tools.import_path") {
+            self.tools_io_path = sanitize_graph_text(value, 512);
+        }
+        // HTML document state is additive as well. Content is bounded on load;
+        // a bad path becomes a visible tab error instead of blocking startup.
+        if let Some(value) = settings.get("ui.html.mode").and_then(|value| HtmlDocMode::from_key(value))
+        {
+            self.html.mode = value;
+        }
+        if let Some(value) = settings.get("ui.html.path") {
+            self.html.path = sanitize_graph_text(value, HTML_PATH_MAX);
+        }
+        if let Some(value) = settings.get("ui.html.inline") {
+            self.html.inline = unescape_filter_value(value);
+        }
+        if let Some(value) = settings.get("ui.html.editing").and_then(|value| parse_bool(value)) {
+            self.html.editing = value;
+        }
+        if let Some(scroll) = settings
+            .get("ui.html.scroll")
+            .and_then(|value| value.trim().parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+        {
+            self.html.scroll = scroll.clamp(0.0, 1_000_000.0);
+        }
+        if self.html.inline.len() > HTML_MAX_BYTES {
+            self.html.inline.clear();
+            self.html.error = Some(format!(
+                "The saved inline HTML document is larger than {} KiB and was discarded.",
+                HTML_MAX_BYTES / 1024
+            ));
+        }
+        if self.html.mode == HtmlDocMode::Path && !self.html.path.is_empty() {
+            if let Err(error) = self.load_html_path_into_state(false) {
+                self.html.error = Some(error.clone());
+                self.push(format!("fcc: HTML tab: {error}"), true);
+            }
+        } else if !self.html.inline.is_empty() {
+            self.html.source = self.html.inline.clone();
+            self.apply_html_source(self.html.inline.clone(), false);
         }
         if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
             return;
@@ -10276,6 +12109,95 @@ impl App {
                 );
             }
         }
+        values.insert(
+            TOOL_STORE_KEY.to_string(),
+            escape_filter_value(&encode_custom_tools(&self.tools)),
+        );
+        let tools_rect = self.tools_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(TOOLS_DEFAULT_POS.0, TOOLS_DEFAULT_POS.1),
+                Vec2::new(TOOLS_DEFAULT_SIZE.0, TOOLS_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.tools.x".to_string(), format!("{:.1}", tools_rect.min.x));
+        values.insert("ui.tools.y".to_string(), format!("{:.1}", tools_rect.min.y));
+        values.insert(
+            "ui.tools.w".to_string(),
+            format!("{:.1}", tools_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.tools.h".to_string(),
+            format!("{:.1}", tools_rect.height().max(1.0)),
+        );
+        let tool_editor_rect = self.tool_editor_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(TOOL_EDITOR_DEFAULT_POS.0, TOOL_EDITOR_DEFAULT_POS.1),
+                Vec2::new(TOOL_EDITOR_DEFAULT_SIZE.0, TOOL_EDITOR_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.tools.editor.x".to_string(),
+            format!("{:.1}", tool_editor_rect.min.x),
+        );
+        values.insert(
+            "ui.tools.editor.y".to_string(),
+            format!("{:.1}", tool_editor_rect.min.y),
+        );
+        values.insert(
+            "ui.tools.editor.w".to_string(),
+            format!("{:.1}", tool_editor_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.tools.editor.h".to_string(),
+            format!("{:.1}", tool_editor_rect.height().max(1.0)),
+        );
+        let tool_console_rect = self.tool_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(TOOLS_DEFAULT_POS.0 + 40.0, TOOLS_DEFAULT_POS.1 + 40.0),
+                Vec2::new(TOOLS_DEFAULT_SIZE.0, TOOLS_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.tools.console.x".to_string(),
+            format!("{:.1}", tool_console_rect.min.x),
+        );
+        values.insert(
+            "ui.tools.console.y".to_string(),
+            format!("{:.1}", tool_console_rect.min.y),
+        );
+        values.insert(
+            "ui.tools.console.w".to_string(),
+            format!("{:.1}", tool_console_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.tools.console.h".to_string(),
+            format!("{:.1}", tool_console_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.tools.import_path".to_string(),
+            sanitize_graph_text(&self.tools_io_path, 512),
+        );
+        values.insert("ui.html.mode".to_string(), self.html.mode.key().to_string());
+        values.insert(
+            "ui.html.path".to_string(),
+            sanitize_graph_text(&self.html.path, HTML_PATH_MAX),
+        );
+        values.insert(
+            "ui.html.inline".to_string(),
+            if self.html.inline.len() <= HTML_MAX_BYTES {
+                escape_filter_value(&self.html.inline)
+            } else {
+                String::new()
+            },
+        );
+        values.insert(
+            "ui.html.editing".to_string(),
+            (self.html.editing as u8).to_string(),
+        );
+        values.insert(
+            "ui.html.scroll".to_string(),
+            format!("{:.1}", self.html.scroll.clamp(0.0, 1_000_000.0)),
+        );
         let revgraph_rect = self.revision_graph.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(REVGRAPH_DEFAULT_POS.0, REVGRAPH_DEFAULT_POS.1),
@@ -13506,6 +15428,7 @@ impl App {
             // The views show an explicit not-supported row instead of
             // synthesizing data.
             MainTab::RemoteMappings | MainTab::GitReferences | MainTab::StreamGraph => {}
+            MainTab::Html => {}
         }
     }
 
@@ -18656,6 +20579,11 @@ impl App {
             || self.errors.open
             || self.export_dialog.open
             || self.print_preview.open
+            || self.tools_manager_open
+            || self.tools_editor.is_some()
+            || self.tool_confirm.is_some()
+            || self.html_open
+            || self.html_help_open
     }
 
     fn handle_action(&mut self, action: Action) {
@@ -18882,6 +20810,16 @@ impl App {
                 let history_file = self.active_history_file();
                 self.open_print_preview(tab, history_file, true);
             }
+            Action::ManageCustomTools => self.open_tools_manager(ToolsIoMode::None),
+            Action::ImportCustomTools => self.open_tools_manager(ToolsIoMode::Import),
+            Action::ExportCustomTools => self.open_tools_manager(ToolsIoMode::Export),
+            Action::RunCustomTool(index) => {
+                let context = self.tool_context_from_current();
+                self.request_custom_tool(index, context);
+            }
+            Action::NewHtmlTab => self.new_html_tab(),
+            Action::OpenHtmlFile => self.open_html_dialog(),
+            Action::HtmlHelp => self.html_help_open = true,
             Action::NewWorkspace => {
                 self.open_workspace_editor(None, true);
             }
@@ -19090,6 +21028,7 @@ impl App {
                         "depot_db",
                         Action::NewSpec(SpecType::Repo),
                     ),
+                    item_icon("HTML Tab...", "file_text", Action::NewHtmlTab),
                     item_sc_reason(
                         "Remote Mapping...",
                         "",
@@ -19124,6 +21063,7 @@ impl App {
                     ),
                 ],
             ),
+            item("Open HTML File...", Action::OpenHtmlFile),
             item_disabled("Open", ""),
             submenu_disabled("Open With"),
             separator(),
@@ -19428,6 +21368,11 @@ impl App {
                 tab_shortcut(MainTab::GitReferences),
                 Action::SelectTab(MainTab::GitReferences),
             ),
+            item_sc(
+                MainTab::Html.label(),
+                tab_shortcut(MainTab::Html),
+                Action::SelectTab(MainTab::Html),
+            ),
             submenu(
                 "Unloaded",
                 vec![
@@ -19694,18 +21639,65 @@ impl App {
                 },
             ),
             submenu_w(
-                "Manage Tools",
-                159.0,
+                "Custom Tools",
+                260.0,
+                {
+                    let context = self.tool_context_from_current();
+                    let mut entries = vec![
+                        item("Manage...", Action::ManageCustomTools),
+                        item("Import...", Action::ImportCustomTools),
+                        item("Export...", Action::ExportCustomTools),
+                        separator(),
+                    ];
+                    let tools = self.custom_tool_menu_children(&context, false, None);
+                    if tools.is_empty() {
+                        entries.push(item_disabled("No enabled custom tools", ""));
+                    } else {
+                        entries.extend(tools);
+                    }
+                    entries
+                },
+            ),
+            submenu_w(
+                "HTML Tools",
+                280.0,
                 vec![
-                    item("Custom Tools...", Action::Noop),
-                    item("HTML Windows...", Action::Noop),
-                    item("HTML Tabs...", Action::Noop),
-                    item("HTML Actions...", Action::Noop),
+                    item("New HTML Tab", Action::NewHtmlTab),
+                    item("Open HTML File...", Action::OpenHtmlFile),
+                    item("HTML API Help", Action::HtmlHelp),
+                    separator(),
+                    item_sc_reason(
+                        "Post-Submit URL Action",
+                        "",
+                        Action::Noop,
+                        Some(HTML_POST_ACTION_REASON.to_string()),
+                    ),
+                    item_sc_reason(
+                        "HTML Windows...",
+                        "",
+                        Action::Noop,
+                        Some(
+                            "Floating HTML windows are not implemented; use an HTML tab."
+                                .to_string(),
+                        ),
+                    ),
+                    item_sc_reason(
+                        "HTML Actions...",
+                        "",
+                        Action::Noop,
+                        Some(
+                            "HTML actions and the scripting API are unavailable; only sandboxed tabs are implemented."
+                                .to_string(),
+                        ),
+                    ),
                 ],
             ),
             item("SetEnvironment", Action::Noop),
         ];
         let window = vec![
+            item("HTML Tab", Action::SelectTab(MainTab::Html)),
+            item("HTML API Help", Action::HtmlHelp),
+            separator(),
             submenu_disabled("Dock Window"),
             item_disabled("Undock Tab", ""),
             item("Close Tab", Action::CloseTab(self.active_tab)),
@@ -20879,7 +22871,9 @@ impl App {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let strip_height = if self.show_tabs { 39.0 } else { 0.0 };
-                let details_height = if self.show_details && self.active_tab != MainTab::StreamGraph {
+                let details_height = if self.show_details
+                    && !matches!(self.active_tab, MainTab::StreamGraph | MainTab::Html)
+                {
                     let content_height = if self.active_tab == MainTab::Files {
                         242.0
                     } else {
@@ -20907,7 +22901,9 @@ impl App {
                     Pos2::new(rect.right(), rect.bottom() - details_height),
                 );
                 self.draw_active_view(ui, content_rect);
-                if self.show_details && self.active_tab != MainTab::StreamGraph {
+                if self.show_details
+                    && !matches!(self.active_tab, MainTab::StreamGraph | MainTab::Html)
+                {
                     self.draw_details_strip(ui, details_rect);
                 }
             });
@@ -21169,6 +23165,10 @@ impl App {
         let tab = self.active_tab;
         if tab == MainTab::StreamGraph {
             self.draw_stream_graph(ui, rect);
+            return;
+        }
+        if tab == MainTab::Html {
+            self.draw_html_tab(ui, rect);
             return;
         }
         let mut top = rect.top();
@@ -22962,7 +24962,7 @@ impl App {
                     let message = unsupported_view_note(tab).unwrap_or("No Items Available");
                     unsupported_view_row(tab.columns().len(), message)
                 }
-                MainTab::StreamGraph => Vec::new(),
+                MainTab::StreamGraph | MainTab::Html => Vec::new(),
             };
         }
         match tab {
@@ -23210,7 +25210,7 @@ impl App {
                 let message = unsupported_view_note(tab).unwrap_or("No Items Available");
                 unsupported_view_row(self.columns_for(tab).len(), message)
             }
-            MainTab::StreamGraph => Vec::new(),
+            MainTab::StreamGraph | MainTab::Html => Vec::new(),
         }
     }
 
@@ -24409,7 +26409,7 @@ impl App {
             | MainTab::RemoteMappings
             | MainTab::Repos
             | MainTab::GitReferences => vec!["Details".to_string()],
-            MainTab::StreamGraph => Vec::new(),
+            MainTab::StreamGraph | MainTab::Html => Vec::new(),
         }
     }
 
@@ -24546,7 +26546,8 @@ impl App {
                     Self::draw_notice_details(ui, rect, message);
                 }
                 MainTab::Repos => self.draw_repo_details(ui, rect),
-                MainTab::StreamGraph => {}
+                MainTab::StreamGraph => {},
+                MainTab::Html => {}
             }
         } else {
             let labels = self.detail_labels(self.active_tab);
@@ -31651,6 +33652,26 @@ impl App {
         } else {
             self.delete_shelved_reason()
         };
+        let tool_context = self.tool_context_from_menu(menu);
+        let required_applicability = match menu.kind {
+            CtxKind::TreeFolder => Some(ToolApplicability::Folder),
+            CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile | CtxKind::RevisionCell => {
+                Some(ToolApplicability::File)
+            }
+            CtxKind::PendingRow => Some(ToolApplicability::Change),
+            _ => None,
+        };
+        let tool_entries =
+            self.custom_tool_menu_children(&tool_context, true, required_applicability);
+        let tools_menu = submenu_w(
+            "Custom Tools",
+            220.0,
+            if tool_entries.is_empty() {
+                vec![item_disabled("No applicable custom tools", "")]
+            } else {
+                tool_entries
+            },
+        );
         match menu.kind {
             CtxKind::TreeFolder => vec![
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
@@ -31720,6 +33741,7 @@ impl App {
                     ],
                 ),
                 item("Open Terminal Window Here", Action::Noop),
+                tools_menu.clone(),
                 separator(),
                 item_sc(
                     format!("Refresh '{}'", menu.name),
@@ -31798,6 +33820,7 @@ impl App {
                     ],
                 ),
                 item("Open Terminal Window Here", Action::Noop),
+                tools_menu.clone(),
                 separator(),
                 item_sc(
                     format!("Refresh '{}'", menu.name),
@@ -31878,6 +33901,7 @@ impl App {
                     ],
                 ),
                 item("Open Terminal Window Here", Action::Noop),
+                tools_menu.clone(),
                 separator(),
                 item_sc(
                     format!("Refresh '{}'", menu.name),
@@ -31969,6 +33993,7 @@ impl App {
                         format!("Refresh Pending Changelist '{}'", menu.name),
                         Action::Refresh,
                     ),
+                    tools_menu.clone(),
                     separator(),
                     item("SetEnvironment", Action::Noop),
                 ]
@@ -32076,6 +34101,7 @@ impl App {
                     ),
                     separator(),
                     item("Refresh", Action::Refresh),
+                    tools_menu.clone(),
                 ]
             }
             CtxKind::StreamRow => {
@@ -32563,6 +34589,10 @@ impl App {
                 } else {
                     self.open_tlv_for_target(&target);
                 }
+            }
+            Action::RunCustomTool(index) => {
+                let context = self.tool_context_from_menu(menu);
+                self.request_custom_tool(index, context);
             }
             _ => {
                 match menu.kind {
@@ -39317,11 +41347,1656 @@ impl App {
     }
 }
 
+impl App {
+    // -----------------------------------------------------------------------
+    // Custom tools (P1-10)
+    // -----------------------------------------------------------------------
+
+    fn tool_running(&self) -> bool {
+        self.tool_run.as_ref().is_some_and(|run| run.status.is_none())
+    }
+
+    fn tool_add_file_context(&self, context: &mut ToolContext, raw: &str) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return;
+        }
+        let target = self.file_target_for_raw(raw);
+        if !target.depot.is_empty() && !context.depot_files.contains(&target.depot) {
+            context.depot_files.push(target.depot.clone());
+        }
+        let local = if !target.local.is_empty() && !target.local.starts_with("//") {
+            target.local
+        } else if !target.depot.is_empty() {
+            self.local_path_for_depot(&target.depot).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !local.is_empty()
+            && !local.starts_with("//")
+            && !context.local_files.contains(&local)
+        {
+            context.local_files.push(local);
+        }
+    }
+
+    fn tool_finish_file_context(&self, context: &mut ToolContext) {
+        if context.folder.trim().is_empty() {
+            if let Some(first) = context.local_files.first() {
+                if let Some(parent) = std::path::Path::new(first).parent() {
+                    context.folder = parent.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+
+    fn tool_context_from_menu(&self, menu: &CtxMenu) -> ToolContext {
+        let mut context = ToolContext::default();
+        match menu.kind {
+            CtxKind::TreeFolder => {
+                context.folder = if !menu.workspace_path.trim().is_empty() {
+                    menu.workspace_path.clone()
+                } else if !menu.target.trim().is_empty() {
+                    menu.target.clone()
+                } else {
+                    menu.depot_path.clone()
+                };
+                if !menu.depot_path.trim().is_empty() {
+                    context.depot_files.push(menu.depot_path.clone());
+                }
+            }
+            CtxKind::TreeFile | CtxKind::FileRow | CtxKind::PendingFile | CtxKind::RevisionCell => {
+                let raw = if !menu.depot_path.trim().is_empty() {
+                    menu.depot_path.clone()
+                } else if !menu.workspace_path.trim().is_empty() {
+                    menu.workspace_path.clone()
+                } else {
+                    menu.target.clone()
+                };
+                self.tool_add_file_context(&mut context, &raw);
+                for path in &menu.paths {
+                    self.tool_add_file_context(&mut context, path);
+                }
+                context.change = menu.change;
+                self.tool_finish_file_context(&mut context);
+            }
+            CtxKind::PendingRow => {
+                context.change = menu.change.or(self.selected_change);
+                for path in &menu.paths {
+                    self.tool_add_file_context(&mut context, path);
+                }
+                self.tool_finish_file_context(&mut context);
+            }
+            _ => {}
+        }
+        context
+    }
+
+    fn tool_context_from_current(&self) -> ToolContext {
+        let mut context = ToolContext::default();
+        if let Some(selection) = &self.selected_tree {
+            if selection.is_file {
+                let raw = if !selection.depot_path.trim().is_empty() {
+                    selection.depot_path.clone()
+                } else {
+                    selection.workspace_path.clone()
+                };
+                self.tool_add_file_context(&mut context, &raw);
+            } else {
+                context.folder = if !selection.workspace_path.trim().is_empty() {
+                    selection.workspace_path.clone()
+                } else {
+                    selection.depot_path.clone()
+                };
+                if !selection.depot_path.trim().is_empty() {
+                    context.depot_files.push(selection.depot_path.clone());
+                }
+            }
+        }
+        let tab = self.active_tab;
+        if matches!(tab, MainTab::Files | MainTab::Pending) {
+            let rows = self.table_rows(tab);
+            let mut indices: Vec<usize> = self.selected_rows[tab.index()].iter().copied().collect();
+            if indices.is_empty() {
+                if let Some(index) = self.selected_row[tab.index()] {
+                    indices.push(index);
+                }
+            }
+            for index in indices {
+                let Some(row) = rows.get(index) else {
+                    continue;
+                };
+                if let Some(path) = &row.path {
+                    self.tool_add_file_context(&mut context, path);
+                }
+                if let Some(change) = row.change {
+                    if change > 0 {
+                        context.change = Some(change);
+                    }
+                }
+            }
+        }
+        if context.change.is_none() && tab == MainTab::Pending {
+            context.change = self.selected_change;
+        }
+        self.tool_finish_file_context(&mut context);
+        context
+    }
+
+    fn tool_applicability_reason(tool: &CustomTool, context: &ToolContext) -> Option<String> {
+        match tool.applicability {
+            ToolApplicability::File if !context.has_file() => {
+                Some("Select a file for this tool.".to_string())
+            }
+            ToolApplicability::Folder if !context.has_folder() => {
+                Some("Select a folder for this tool.".to_string())
+            }
+            ToolApplicability::Change if context.change.is_none() => {
+                Some("Select a changelist for this tool.".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn custom_tool_reason(
+        &self,
+        tool: &CustomTool,
+        context: &ToolContext,
+        detected: Option<&ExternalTerminal>,
+    ) -> Option<String> {
+        if !tool.enabled {
+            return Some("This tool is disabled in Manage Custom Tools.".to_string());
+        }
+        if self.tool_running() {
+            return Some("A custom tool is already running; stop it before starting another.".to_string());
+        }
+        if self.tool_confirm.is_some() {
+            return Some("A custom tool confirmation is already open.".to_string());
+        }
+        if let Some(reason) = Self::tool_applicability_reason(tool, context) {
+            return Some(reason);
+        }
+        prepare_custom_tool_detected(tool, context, &self.cwd, &self.user, &self.server, detected)
+            .err()
+    }
+
+    fn custom_tool_menu_children(
+        &self,
+        context: &ToolContext,
+        context_only: bool,
+        required: Option<ToolApplicability>,
+    ) -> Vec<MenuNode> {
+        if self.tools.is_empty() {
+            return Vec::new();
+        }
+        let detected = detect_external_terminal();
+        let mut entries = Vec::new();
+        for (index, tool) in self.tools.iter().enumerate() {
+            if !tool.enabled {
+                continue;
+            }
+            if let Some(required) = required {
+                if tool.applicability != required
+                    && tool.applicability != ToolApplicability::None
+                {
+                    continue;
+                }
+            }
+            if context_only {
+                if !tool.context_menu || Self::tool_applicability_reason(tool, context).is_some() {
+                    continue;
+                }
+            }
+            let reason = self.custom_tool_reason(tool, context, detected.as_ref());
+            entries.push(MenuNode::Item {
+                label: tool.name.clone(),
+                shortcut: "",
+                enabled: reason.is_none(),
+                checked: false,
+                icon: Some("settings"),
+                action: Action::RunCustomTool(index),
+                reason,
+            });
+        }
+        entries
+    }
+
+    fn open_tools_manager(&mut self, mode: ToolsIoMode) {
+        self.tools_manager_open = true;
+        self.tools_io_mode = mode;
+        self.tools_io_notice = None;
+        self.tools_io_error = None;
+        self.tools_delete_confirm = None;
+        if self.tools_selected.is_none() && !self.tools.is_empty() {
+            self.tools_selected = Some(0);
+        }
+    }
+
+    fn open_tool_editor(&mut self, index: Option<usize>) {
+        let tool = index
+            .and_then(|index| self.tools.get(index).cloned())
+            .unwrap_or_else(|| CustomTool {
+                name: "New Tool".to_string(),
+                command: String::new(),
+                enabled: true,
+                context_menu: true,
+                ..CustomTool::default()
+            });
+        self.tools_editor = Some(ToolEditor {
+            index,
+            tool,
+            error: None,
+        });
+    }
+
+    fn commit_tool_editor(&mut self, mut editor: ToolEditor) -> Result<(), String> {
+        editor.tool.name = editor.tool.name.trim().to_string();
+        editor.tool.command = editor.tool.command.trim().to_string();
+        editor.tool.working_dir = editor.tool.working_dir.trim().to_string();
+        let external_available = detect_external_terminal().is_some();
+        validate_custom_tool(&editor.tool, external_available)?;
+        match editor.index {
+            Some(index) if index < self.tools.len() => {
+                let id = self.tools[index].id;
+                editor.tool.id = id;
+                self.tools[index] = editor.tool.clone();
+                self.tools_selected = Some(index);
+                self.status = format!("Updated custom tool '{}'", editor.tool.name);
+            }
+            _ => {
+                if self.tools.len() >= MAX_CUSTOM_TOOLS {
+                    return Err(format!(
+                        "The tool list is limited to {MAX_CUSTOM_TOOLS} entries."
+                    ));
+                }
+                editor.tool.id = self.next_tool_id;
+                self.next_tool_id = self.next_tool_id.saturating_add(1);
+                self.tools.push(editor.tool.clone());
+                self.tools_selected = Some(self.tools.len().saturating_sub(1));
+                self.status = format!("Added custom tool '{}'", editor.tool.name);
+            }
+        }
+        self.mark_ui_dirty();
+        Ok(())
+    }
+
+    fn duplicate_selected_tool(&mut self) {
+        let Some(index) = self.tools_selected else {
+            return;
+        };
+        let Some(tool) = self.tools.get(index).cloned() else {
+            return;
+        };
+        if self.tools.len() >= MAX_CUSTOM_TOOLS {
+            self.status = format!("The tool list is limited to {MAX_CUSTOM_TOOLS} entries.");
+            return;
+        }
+        let mut copy = tool;
+        copy.id = self.next_tool_id;
+        self.next_tool_id = self.next_tool_id.saturating_add(1);
+        copy.name = format!("{} copy", copy.name);
+        self.tools.push(copy);
+        self.tools_selected = Some(self.tools.len().saturating_sub(1));
+        self.mark_ui_dirty();
+    }
+
+    fn delete_selected_tool(&mut self) {
+        let Some(index) = self.tools_selected else {
+            return;
+        };
+        if index >= self.tools.len() {
+            return;
+        }
+        let removed = self.tools.remove(index);
+        self.tools_selected = if self.tools.is_empty() {
+            None
+        } else {
+            Some(index.min(self.tools.len() - 1))
+        };
+        self.tools_delete_confirm = None;
+        self.mark_ui_dirty();
+        self.status = format!("Deleted custom tool '{}'", removed.name);
+    }
+
+    fn move_selected_tool(&mut self, delta: isize) {
+        let Some(index) = self.tools_selected else {
+            return;
+        };
+        if index >= self.tools.len() {
+            return;
+        }
+        let target = (index as isize + delta).clamp(0, self.tools.len().saturating_sub(1) as isize)
+            as usize;
+        if target == index {
+            return;
+        }
+        let tool = self.tools.remove(index);
+        self.tools.insert(target, tool);
+        self.tools_selected = Some(target);
+        self.mark_ui_dirty();
+    }
+
+    fn toggle_selected_tool(&mut self) {
+        let Some(index) = self.tools_selected else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(tool) = self.tools.get_mut(index) {
+            tool.enabled = !tool.enabled;
+            changed = true;
+        }
+        if changed {
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn import_custom_tools_from(&mut self, path: &str) -> Result<(), String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("Enter a file to import.".to_string());
+        }
+        let meta = std::fs::metadata(path).map_err(|error| format!("read {path}: {error}"))?;
+        if meta.len() > TOOL_IMPORT_MAX_BYTES as u64 {
+            return Err(format!(
+                "The tool file is larger than {} KiB.",
+                TOOL_IMPORT_MAX_BYTES / 1024
+            ));
+        }
+        let text = std::fs::read_to_string(path).map_err(|error| format!("read {path}: {error}"))?;
+        let mut imported = decode_custom_tools(&text)?;
+        if self.tools.len().saturating_add(imported.len()) > MAX_CUSTOM_TOOLS {
+            return Err(format!(
+                "Importing {} tools would exceed the {MAX_CUSTOM_TOOLS}-entry limit; nothing was imported.",
+                imported.len()
+            ));
+        }
+        for tool in &mut imported {
+            tool.id = self.next_tool_id;
+            self.next_tool_id = self.next_tool_id.saturating_add(1);
+        }
+        let count = imported.len();
+        self.tools.extend(imported);
+        self.tools_selected = self.tools.len().checked_sub(1);
+        self.mark_ui_dirty();
+        self.push(
+            format!("Imported {count} custom tool(s) from {path}"),
+            false,
+        );
+        Ok(())
+    }
+
+    fn export_custom_tools_to(&mut self, path: &str) -> Result<(), String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("Enter a file to export.".to_string());
+        }
+        let text = encode_custom_tools(&self.tools);
+        std::fs::write(path, text).map_err(|error| format!("write {path}: {error}"))?;
+        self.push(
+            format!("Exported {} custom tool(s) to {path}", self.tools.len()),
+            false,
+        );
+        Ok(())
+    }
+
+    fn request_custom_tool(&mut self, index: usize, context: ToolContext) {
+        let Some(tool) = self.tools.get(index).cloned() else {
+            self.status = "The selected custom tool no longer exists.".to_string();
+            return;
+        };
+        if self.tool_running() {
+            let reason = "A custom tool is already running; stop it before starting another.";
+            self.push(format!("fcc: tool '{}': {reason}", tool.name), true);
+            self.status = reason.to_string();
+            return;
+        }
+        if self.tool_confirm.is_some() {
+            self.status = "A custom tool confirmation is already open.".to_string();
+            return;
+        }
+        let detected = detect_external_terminal();
+        if let Some(reason) = self.custom_tool_reason(&tool, &context, detected.as_ref()) {
+            self.fail_custom_tool(&tool, reason);
+            return;
+        }
+        match prepare_custom_tool_detected(
+            &tool,
+            &context,
+            &self.cwd,
+            &self.user,
+            &self.server,
+            detected.as_ref(),
+        ) {
+            Ok(prepared) => {
+                self.tool_confirm = Some(PendingToolRun {
+                    name: tool.name,
+                    prepared,
+                    context: context.summary(),
+                });
+            }
+            Err(error) => self.fail_custom_tool(&tool, error),
+        }
+    }
+
+    fn fail_custom_tool(&mut self, tool: &CustomTool, error: String) {
+        let display = if tool.command.trim().is_empty() {
+            tool.name.clone()
+        } else {
+            tool.command.clone()
+        };
+        self.push(format!("fcc: tool '{}': {error}", tool.name), true);
+        self.status = format!("Tool '{}' could not start: {error}", tool.name);
+        self.tool_run = Some(ToolRun {
+            name: tool.name.clone(),
+            display,
+            working_dir: self.cwd.clone(),
+            started: Instant::now(),
+            finished: None,
+            lines: vec![ToolRunLine {
+                text: error.clone(),
+                error: true,
+            }],
+            status: Some(None),
+            failure: Some(error),
+            stop_requested: false,
+            child: None,
+            rx: None,
+        });
+    }
+
+    fn launch_prepared_tool(&mut self, name: String, prepared: PreparedTool) {
+        if prepared.terminal == ToolTerminal::External {
+            let Some(terminal) = prepared.external.as_ref() else {
+                self.status =
+                    "No terminal emulator was detected; use the in-app console.".to_string();
+                return;
+            };
+            let mut command = std::process::Command::new(&terminal.program);
+            command
+                .args(&terminal.prefix)
+                .arg(&prepared.program)
+                .args(&prepared.args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(dir) = prepared.working_dir.as_ref() {
+                command.current_dir(dir);
+            }
+            match command.spawn() {
+                Ok(_) => {
+                    self.push(
+                        format!("tool: launched {} in an external terminal", prepared.display),
+                        false,
+                    );
+                    self.status = format!("Launched tool '{name}' in an external terminal");
+                }
+                Err(error) => {
+                    self.push(
+                        format!("fcc: tool '{name}' could not start: {error}"),
+                        true,
+                    );
+                    self.status = format!("Tool '{name}' could not start: {error}");
+                    self.tool_run = Some(ToolRun {
+                        name: name.clone(),
+                        display: prepared.display.clone(),
+                        working_dir: prepared.working_dir.clone().unwrap_or_default(),
+                        started: Instant::now(),
+                        finished: None,
+                        lines: vec![ToolRunLine {
+                            text: format!("Could not start in an external terminal: {error}"),
+                            error: true,
+                        }],
+                        status: Some(None),
+                        failure: Some(error.to_string()),
+                        stop_requested: false,
+                        child: None,
+                        rx: None,
+                    });
+                }
+            }
+            return;
+        }
+
+        let mut command = std::process::Command::new(&prepared.program);
+        command
+            .args(&prepared.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(dir) = prepared.working_dir.as_ref() {
+            command.current_dir(dir);
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                self.push(
+                    format!("fcc: tool '{name}' could not start: {error}"),
+                    true,
+                );
+                self.status = format!("Tool '{name}' could not start: {error}");
+                self.tool_run = Some(ToolRun {
+                    name: name.clone(),
+                    display: prepared.display.clone(),
+                    working_dir: prepared.working_dir.clone().unwrap_or_default(),
+                    started: Instant::now(),
+                    finished: None,
+                    lines: vec![
+                        ToolRunLine {
+                            text: format!("Could not start: {error}"),
+                            error: true,
+                        },
+                    ],
+                    status: Some(None),
+                    failure: Some(error.to_string()),
+                    stop_requested: false,
+                    child: None,
+                    rx: None,
+                });
+                return;
+            }
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let child = Arc::new(Mutex::new(child));
+        let (tx, rx) = channel::<ToolEvent>();
+        if let Some(stdout) = stdout {
+            let tx = tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || read_tool_pipe(stdout, false, tx, ctx));
+        }
+        if let Some(stderr) = stderr {
+            let tx = tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || read_tool_pipe(stderr, true, tx, ctx));
+        }
+        let wait_child = child.clone();
+        let wait_tx = tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || loop {
+            let status = {
+                let mut guard = match wait_child.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let _ = wait_tx.send(ToolEvent::WaitError(
+                            "The tool process lock was poisoned.".to_string(),
+                        ));
+                        ctx.request_repaint();
+                        break;
+                    }
+                };
+                guard.try_wait()
+            };
+            match status {
+                Ok(Some(status)) => {
+                    let _ = wait_tx.send(ToolEvent::Exited(status.code()));
+                    ctx.request_repaint();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+                Err(error) => {
+                    let _ = wait_tx.send(ToolEvent::WaitError(error.to_string()));
+                    ctx.request_repaint();
+                    break;
+                }
+            }
+        });
+        self.push(
+            format!("tool: {} ({})", prepared.display, prepared.working_dir.as_deref().unwrap_or("inherited directory")),
+            false,
+        );
+        self.status = format!("Running tool '{name}'");
+        self.tool_run = Some(ToolRun {
+            name,
+            display: prepared.display,
+            working_dir: prepared.working_dir.unwrap_or_default(),
+            started: Instant::now(),
+            finished: None,
+            lines: Vec::new(),
+            status: None,
+            failure: None,
+            stop_requested: false,
+            child: Some(child),
+            rx: Some(rx),
+        });
+    }
+
+    fn stop_tool_run(&mut self) {
+        let Some(run) = self.tool_run.as_mut() else {
+            return;
+        };
+        if run.status.is_some() {
+            return;
+        }
+        run.stop_requested = true;
+        let mut killed = false;
+        if let Some(child) = run.child.as_ref() {
+            if let Ok(mut child) = child.lock() {
+                if child.kill().is_ok() {
+                    killed = true;
+                }
+            }
+        }
+        run.lines.push(ToolRunLine {
+            text: if killed {
+                "Stop requested; the process was killed.".to_string()
+            } else {
+                "Stop requested, but the process could not be killed.".to_string()
+            },
+            error: !killed,
+        });
+        self.status = if killed {
+            "Custom tool stopped".to_string()
+        } else {
+            "The custom tool could not be stopped".to_string()
+        };
+    }
+
+    fn poll_tool_run(&mut self) {
+        let mut events = Vec::new();
+        let mut final_message: Option<(String, bool)> = None;
+        {
+            let Some(run) = self.tool_run.as_mut() else {
+                return;
+            };
+            if let Some(rx) = run.rx.as_ref() {
+                while let Ok(event) = rx.try_recv() {
+                    events.push(event);
+                }
+            }
+            for event in events {
+                match event {
+                    ToolEvent::Line { text, error } => {
+                        if run.lines.len() < TOOL_CONSOLE_MAX_LINES {
+                            run.lines.push(ToolRunLine { text, error });
+                        }
+                    }
+                    ToolEvent::Truncated => {
+                        run.lines.push(ToolRunLine {
+                            text: format!(
+                                "Output truncated after {TOOL_CONSOLE_MAX_LINES} lines."
+                            ),
+                            error: false,
+                        });
+                    }
+                    ToolEvent::Exited(code) => {
+                        run.status = Some(code);
+                        run.finished = Some(Instant::now());
+                        match code {
+                            Some(0) => {
+                                final_message =
+                                    Some((format!("Tool '{}' completed", run.name), false));
+                            }
+                            Some(code) => {
+                                final_message = Some((
+                                    format!("Tool '{}' exited with status {code}", run.name),
+                                    true,
+                                ));
+                            }
+                            None => {
+                                if run.stop_requested {
+                                    final_message =
+                                        Some((format!("Tool '{}' stopped", run.name), false));
+                                } else {
+                                    final_message = Some((
+                                        format!("Tool '{}' finished without an exit code", run.name),
+                                        true,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    ToolEvent::WaitError(error) => {
+                        run.status = Some(None);
+                        run.finished = Some(Instant::now());
+                        run.failure = Some(error.clone());
+                        run.lines.push(ToolRunLine {
+                            text: format!("Wait failed: {error}"),
+                            error: true,
+                        });
+                        final_message =
+                            Some((format!("Tool '{}' failed: {error}", run.name), true));
+                    }
+                }
+            }
+        }
+        if let Some((message, error)) = final_message {
+            self.push(message.clone(), error);
+            self.status = message;
+        }
+    }
+
+    fn tool_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.tool_confirm.take() else {
+            return;
+        };
+        let mut run = false;
+        let mut cancel = false;
+        egui::Window::new("Run Custom Tool")
+            .id(Id::new("custom-tool-confirm"))
+            .collapsible(false)
+            .resizable(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Run '{}'?", pending.name))
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.monospace(pending.prepared.display.as_str());
+                ui.add_space(4.0);
+                ui.label(format!("Selection: {}", pending.context));
+                ui.label(format!(
+                    "Working directory: {}",
+                    pending
+                        .prepared
+                        .working_dir
+                        .as_deref()
+                        .unwrap_or("inherited")
+                ));
+                if pending.prepared.terminal == ToolTerminal::External {
+                    ui.label(
+                        RichText::new(
+                            "Output will appear in an external terminal window.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Output will stream into the in-app console.").color(TEXT_DIM),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Run").clicked() {
+                        run = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if run {
+            self.launch_prepared_tool(pending.name, pending.prepared);
+        } else if !cancel {
+            self.tool_confirm = Some(pending);
+        }
+    }
+
+    fn tool_console_dialog(&mut self, ctx: &egui::Context) {
+        if self.tool_run.is_none() {
+            return;
+        }
+        let running = self.tool_running();
+        let mut stop = false;
+        let mut clear = false;
+        let mut copy = false;
+        let mut close = false;
+        let geometry = self.tool_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(TOOLS_DEFAULT_POS.0 + 40.0, TOOLS_DEFAULT_POS.1 + 40.0),
+                Vec2::new(TOOLS_DEFAULT_SIZE.0, TOOLS_DEFAULT_SIZE.1),
+            )
+        });
+        let response = if let Some(run) = self.tool_run.as_mut() {
+            egui::Window::new(format!("Custom Tool — {}", run.name))
+                .id(Id::new("custom-tool-console"))
+                .default_pos(geometry.min)
+                .default_size([geometry.width(), geometry.height()])
+                .min_size([420.0, 220.0])
+                .resizable(true)
+                .collapsible(false)
+                .frame(dialog_frame(ctx))
+                .show(ctx, |ui| {
+                    ui.monospace(run.display.as_str());
+                    ui.label(
+                        RichText::new(format!(
+                            "Directory: {}   Elapsed: {:.1}s",
+                            if run.working_dir.is_empty() {
+                                "inherited"
+                            } else {
+                                run.working_dir.as_str()
+                            },
+                            run.started
+                                .elapsed()
+                                .min(
+                                    run.finished
+                                        .map(|finished| finished.saturating_duration_since(run.started))
+                                        .unwrap_or_else(|| run.started.elapsed()),
+                                )
+                                .as_secs_f32()
+                        ))
+                        .color(TEXT_DIM),
+                    );
+                    ui.horizontal(|ui| {
+                        let status = if let Some(failure) = &run.failure {
+                            RichText::new(format!("Failed: {failure}")).color(RED)
+                        } else if run.stop_requested && run.status.is_none() {
+                            RichText::new("Stopping…").color(TEXT_DIM)
+                        } else {
+                            match run.status {
+                                None => RichText::new("Running…").color(ACCENT),
+                                Some(Some(0)) => RichText::new("Completed").color(TEXT_SOFT),
+                                Some(Some(code)) => {
+                                    RichText::new(format!("Exited with status {code}")).color(RED)
+                                }
+                                Some(None) => RichText::new("Finished").color(TEXT_DIM),
+                            }
+                        };
+                        ui.label(status);
+                    });
+                    ui.separator();
+                    let height = (ui.available_height() - 36.0).max(80.0);
+                    egui::ScrollArea::both()
+                        .id_salt("custom-tool-console-lines")
+                        .auto_shrink([false, false])
+                        .max_height(height)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &run.lines {
+                                ui.label(
+                                    RichText::new(&line.text)
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(if line.error { RED } else { TEXT_SOFT }),
+                                );
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(running, egui::Button::new("Stop"))
+                            .clicked()
+                        {
+                            stop = true;
+                        }
+                        if ui.button("Copy").clicked() {
+                            copy = true;
+                        }
+                        if ui.button("Clear").clicked() {
+                            clear = true;
+                        }
+                        if ui.add_enabled(!running, egui::Button::new("Close")).clicked() {
+                            close = true;
+                        }
+                        if running {
+                            ui.label(RichText::new("Stop the tool before closing.").color(TEXT_DIM));
+                        }
+                    });
+                })
+        } else {
+            None
+        };
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .tool_geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.tool_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if stop {
+            self.stop_tool_run();
+        }
+        if clear {
+            if let Some(run) = self.tool_run.as_mut() {
+                run.lines.clear();
+            }
+        }
+        if copy {
+            if let Some(run) = self.tool_run.as_ref() {
+                let text = run
+                    .lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.ctx.copy_text(text);
+            }
+        }
+        if close {
+            self.tool_run = None;
+        }
+    }
+
+    fn tools_manager_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools_manager_open {
+            return;
+        }
+        let mut open = self.tools_manager_open;
+        let mut selected = self.tools_selected;
+        let mut editor_request: Option<Option<usize>> = None;
+        let mut duplicate = false;
+        let mut delete_request = false;
+        let mut delete_confirmed = false;
+        let mut delete_confirm = self.tools_delete_confirm;
+        let mut toggle = false;
+        let mut move_delta = 0isize;
+        let mut import_now = false;
+        let mut export_now = false;
+        let mut io_path = self.tools_io_path.clone();
+        let notice = self.tools_io_notice.clone();
+        let io_error = self.tools_io_error.clone();
+        let io_mode = self.tools_io_mode;
+        let tools = self.tools.clone();
+        let external_available = detect_external_terminal();
+        let geometry = self.tools_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(TOOLS_DEFAULT_POS.0, TOOLS_DEFAULT_POS.1),
+                Vec2::new(TOOLS_DEFAULT_SIZE.0, TOOLS_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new("Custom Tools")
+            .id(Id::new("custom-tools-manager"))
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([560.0, 360.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Tools run only when you invoke them and confirm the exact command. \
+                         Arguments are passed as a process argument vector, never through a shell.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(4.0);
+                if tools.is_empty() {
+                    ui.label(RichText::new("No custom tools are defined.").color(TEXT_DIM));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("custom-tools-list")
+                        .max_height(230.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (index, tool) in tools.iter().enumerate() {
+                                let status = if tool.enabled { "" } else { " — disabled" };
+                                let label = format!(
+                                    "{}  [{}; {}{}]",
+                                    tool.name,
+                                    tool.applicability.label(),
+                                    tool.terminal.label(),
+                                    status
+                                );
+                                if ui
+                                    .selectable_label(selected == Some(index), label)
+                                    .clicked()
+                                {
+                                    selected = Some(index);
+                                    delete_confirm = None;
+                                }
+                            }
+                        });
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Add…").clicked() {
+                        editor_request = Some(None);
+                    }
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Edit…"))
+                        .clicked()
+                    {
+                        editor_request = Some(selected);
+                    }
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Duplicate"))
+                        .clicked()
+                    {
+                        duplicate = true;
+                    }
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Delete"))
+                        .clicked()
+                    {
+                        delete_request = true;
+                    }
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Enable/Disable"))
+                        .clicked()
+                    {
+                        toggle = true;
+                    }
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Up"))
+                        .clicked()
+                    {
+                        move_delta = -1;
+                    }
+                    if ui
+                        .add_enabled(selected.is_some(), egui::Button::new("Down"))
+                        .clicked()
+                    {
+                        move_delta = 1;
+                    }
+                });
+                if let Some(index) = delete_confirm {
+                    if let Some(tool) = tools.get(index) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("Delete '{}'?", tool.name)).color(RED));
+                        ui.horizontal(|ui| {
+                            if ui.button("Delete Tool").clicked() {
+                                delete_confirmed = true;
+                                delete_confirm = None;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                delete_confirm = None;
+                            }
+                        });
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("Import / Export").strong());
+                ui.label(
+                    RichText::new(match io_mode {
+                        ToolsIoMode::Import => "Choose a file, then press Import.",
+                        ToolsIoMode::Export => "Choose a file, then press Export.",
+                        ToolsIoMode::None => "Enter a file path, then Import or Export.",
+                    })
+                    .color(TEXT_DIM),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("File:");
+                    ui.add_sized([360.0, 22.0], egui::TextEdit::singleline(&mut io_path));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Import…").clicked() {
+                        import_now = true;
+                    }
+                    if ui.button("Export…").clicked() {
+                        export_now = true;
+                    }
+                });
+                if let Some(message) = &notice {
+                    ui.label(RichText::new(message).color(ACCENT));
+                }
+                if let Some(message) = &io_error {
+                    ui.label(RichText::new(message).color(RED));
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Terminal emulator: {}",
+                            external_available
+                                .as_ref()
+                                .map(|terminal| terminal.program.as_str())
+                                .unwrap_or("not detected")
+                        ))
+                        .color(TEXT_DIM),
+                    );
+                    if ui.button("Close").clicked() {
+                        open = false;
+                    }
+                });
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .tools_geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.tools_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        self.tools_manager_open = open;
+        self.tools_selected = selected;
+        self.tools_io_path = io_path;
+        self.tools_io_notice = notice;
+        self.tools_io_error = io_error;
+        self.tools_delete_confirm = delete_confirm;
+        if import_now {
+            let path = self.tools_io_path.clone();
+            match self.import_custom_tools_from(&path) {
+                Ok(()) => {
+                    self.tools_io_error = None;
+                    self.tools_io_notice = Some("Import complete.".to_string());
+                }
+                Err(error) => {
+                    self.tools_io_notice = None;
+                    self.tools_io_error = Some(error.clone());
+                    self.push(format!("fcc: custom tool import failed: {error}"), true);
+                }
+            }
+        }
+        if export_now {
+            let path = self.tools_io_path.clone();
+            match self.export_custom_tools_to(&path) {
+                Ok(()) => {
+                    self.tools_io_error = None;
+                    self.tools_io_notice = Some("Export complete.".to_string());
+                }
+                Err(error) => {
+                    self.tools_io_notice = None;
+                    self.tools_io_error = Some(error.clone());
+                    self.push(format!("fcc: custom tool export failed: {error}"), true);
+                }
+            }
+        }
+        if let Some(request) = editor_request {
+            self.open_tool_editor(request);
+        }
+        if duplicate {
+            self.duplicate_selected_tool();
+        }
+        if toggle {
+            self.toggle_selected_tool();
+        }
+        if move_delta != 0 {
+            self.move_selected_tool(move_delta);
+        }
+        if delete_request {
+            self.tools_delete_confirm = selected;
+            return;
+        }
+        if delete_confirmed {
+            self.tools_delete_confirm = delete_confirm;
+            self.delete_selected_tool();
+            return;
+        }
+        if let Some(index) = self.tools_delete_confirm {
+            if selected == Some(index) {
+                self.delete_selected_tool();
+            } else {
+                self.tools_delete_confirm = None;
+            }
+        }
+    }
+
+    fn tool_editor_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.tools_editor.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        let external_available = detect_external_terminal();
+        let geometry = self.tool_editor_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(TOOL_EDITOR_DEFAULT_POS.0, TOOL_EDITOR_DEFAULT_POS.1),
+                Vec2::new(TOOL_EDITOR_DEFAULT_SIZE.0, TOOL_EDITOR_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new(if editor.index.is_some() {
+            "Edit Custom Tool"
+        } else {
+            "Add Custom Tool"
+        })
+        .id(Id::new("custom-tool-editor"))
+        .open(&mut open)
+        .default_pos(geometry.min)
+        .default_size([geometry.width(), geometry.height()])
+        .min_size([520.0, 360.0])
+        .resizable(true)
+        .collapsible(false)
+        .frame(dialog_frame(ctx))
+        .show(ctx, |ui| {
+            egui::Grid::new("custom-tool-editor-grid")
+                .num_columns(2)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Name:");
+                    ui.add_sized([380.0, 22.0], egui::TextEdit::singleline(&mut editor.tool.name));
+                    ui.end_row();
+                    ui.label("Description:");
+                    ui.add_sized(
+                        [380.0, 22.0],
+                        egui::TextEdit::singleline(&mut editor.tool.description),
+                    );
+                    ui.end_row();
+                    ui.label("Program:");
+                    ui.add_sized(
+                        [380.0, 22.0],
+                        egui::TextEdit::singleline(&mut editor.tool.command)
+                            .hint_text("executable name or path"),
+                    );
+                    ui.end_row();
+                    ui.label("Arguments:");
+                    ui.add_sized(
+                        [380.0, 22.0],
+                        egui::TextEdit::singleline(&mut editor.tool.arguments)
+                            .hint_text("quoted tokens; %f %F %d %D %c %p %u %s"),
+                    );
+                    ui.end_row();
+                    ui.label("Working directory:");
+                    ui.add_sized(
+                        [380.0, 22.0],
+                        egui::TextEdit::singleline(&mut editor.tool.working_dir)
+                            .hint_text("empty = workspace root"),
+                    );
+                    ui.end_row();
+                    ui.label("Terminal:");
+                    ui.vertical(|ui| {
+                        ui.radio_value(
+                            &mut editor.tool.terminal,
+                            ToolTerminal::Console,
+                            "In-app console",
+                        );
+                        if external_available.is_some() {
+                            ui.radio_value(
+                                &mut editor.tool.terminal,
+                                ToolTerminal::External,
+                                "External terminal",
+                            );
+                        } else {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new("External terminal (not detected)"),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "No terminal emulator was found in PATH; only the in-app console is available.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Applies to:");
+                    egui::ComboBox::from_id_salt("custom-tool-applicability")
+                        .selected_text(editor.tool.applicability.label())
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for applicability in ToolApplicability::ALL {
+                                ui.selectable_value(
+                                    &mut editor.tool.applicability,
+                                    applicability,
+                                    applicability.label(),
+                                );
+                            }
+                        });
+                    ui.end_row();
+                });
+            ui.checkbox(
+                &mut editor.tool.context_menu,
+                "Show in the matching file, folder or changelist context menu",
+            );
+            ui.checkbox(&mut editor.tool.enabled, "Enabled");
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Variables: %f selected local file, %F all selected local files (whole argument), \
+                     %d selected folder, %D depot path, %c change number, %p workspace root, \
+                     %u user, %s server. Unknown variables are rejected.",
+                )
+                .color(TEXT_DIM),
+            );
+            if let Some(error) = &editor.error {
+                ui.label(RichText::new(error).color(RED));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .tool_editor_geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.tool_editor_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if !open || cancel {
+            return;
+        }
+        if save {
+            match self.commit_tool_editor(editor.clone()) {
+                Ok(()) => return,
+                Err(error) => {
+                    editor.error = Some(error);
+                    self.tools_editor = Some(editor);
+                    return;
+                }
+            }
+        }
+        self.tools_editor = Some(editor);
+    }
+
+    // -----------------------------------------------------------------------
+    // HTML tab (P1-10)
+    // -----------------------------------------------------------------------
+
+    fn apply_html_source(&mut self, source: String, open_tab: bool) {
+        self.html.source = source.clone();
+        match parse_html_document(&source) {
+            Ok(doc) => {
+                self.html.doc = doc;
+                self.html.error = None;
+            }
+            Err(error) => {
+                self.html.doc = HtmlDoc::default();
+                self.html.error = Some(error);
+            }
+        }
+        if open_tab {
+            self.select_tab(MainTab::Html);
+        }
+        self.mark_ui_dirty();
+    }
+
+    fn load_html_path_into_state(&mut self, open_tab: bool) -> Result<(), String> {
+        let source = read_html_file(&self.html.path)?;
+        self.html.mode = HtmlDocMode::Path;
+        self.apply_html_source(source, open_tab);
+        Ok(())
+    }
+
+    fn new_html_tab(&mut self) {
+        self.html.mode = HtmlDocMode::Inline;
+        self.html.inline = HTML_DOC_DEFAULT.to_string();
+        self.html.editing = false;
+        self.html.dirty = false;
+        self.apply_html_source(HTML_DOC_DEFAULT.to_string(), true);
+        self.status = "Opened a sandboxed HTML tab".to_string();
+    }
+
+    fn open_html_dialog(&mut self) {
+        self.html_open = true;
+        self.html_open_path = self.html.path.clone();
+        self.html_open_error = None;
+    }
+
+    fn html_open_dialog(&mut self, ctx: &egui::Context) {
+        if !self.html_open {
+            return;
+        }
+        let mut open = self.html_open;
+        let mut path = self.html_open_path.clone();
+        let error = self.html_open_error.clone();
+        let mut open_file = false;
+        let mut cancel = false;
+        let mut close_after = false;
+        egui::Window::new("Open HTML File")
+            .id(Id::new("open-html-dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Only a local .html or .htm file is supported. Remote http(s) URLs and \
+                         other URL schemes are refused; nothing is fetched over the network.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Path:");
+                    ui.add_sized(
+                        [440.0, 22.0],
+                        egui::TextEdit::singleline(&mut path)
+                            .hint_text("/home/user/document.html"),
+                    );
+                });
+                if let Some(message) = &error {
+                    ui.label(RichText::new(message).color(RED));
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open").clicked() {
+                        open_file = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        self.html_open_path = path.clone();
+        self.html_open_error = error;
+        if !open || cancel {
+            self.html_open = false;
+            return;
+        }
+        if open_file {
+            self.html.path = path.trim().to_string();
+            self.html.mode = HtmlDocMode::Path;
+            match self.load_html_path_into_state(true) {
+                Ok(()) => {
+                    close_after = true;
+                    self.status = format!("Opened HTML file '{}'", self.html.path);
+                }
+                Err(message) => {
+                    self.html.doc = HtmlDoc::default();
+                    self.html.error = Some(message.clone());
+                    self.html_open_error = Some(message.clone());
+                    self.select_tab(MainTab::Html);
+                    self.push(format!("fcc: HTML tab: {message}"), true);
+                }
+            }
+        }
+        self.html_open = open && !cancel && !close_after;
+    }
+
+    fn html_help_dialog(&mut self, ctx: &egui::Context) {
+        if !self.html_help_open {
+            return;
+        }
+        let mut open = self.html_help_open;
+        egui::Window::new("HTML Tab — Supported Subset")
+            .id(Id::new("html-help-dialog"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([520.0, 360.0])
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.label(RichText::new(HTML_HELP_TEXT).color(TEXT_SOFT));
+                });
+            });
+        self.html_help_open = open;
+    }
+
+    fn draw_html_tab(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let mut open_file = false;
+        let mut reload = false;
+        let mut toggle_edit = false;
+        let mut render = false;
+        let mut help = false;
+        let mut sample = false;
+        let mut new_scroll = None;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                if ui.button("Open Local File…").clicked() {
+                    open_file = true;
+                }
+                if ui
+                    .add_enabled(self.html.mode == HtmlDocMode::Path, egui::Button::new("Reload"))
+                    .clicked()
+                {
+                    reload = true;
+                }
+                if ui
+                    .button(if self.html.editing {
+                        "Show Rendered"
+                    } else {
+                        "Edit Source"
+                    })
+                    .clicked()
+                {
+                    toggle_edit = true;
+                }
+                if ui.button("HTML API Help").clicked() {
+                    help = true;
+                }
+                if ui.button("New Sample").clicked() {
+                    sample = true;
+                }
+                ui.label(
+                    RichText::new(match self.html.mode {
+                        HtmlDocMode::Path => format!(
+                            "Local file: {}",
+                            if self.html.path.is_empty() {
+                                "(none)"
+                            } else {
+                                self.html.path.as_str()
+                            }
+                        ),
+                        HtmlDocMode::Inline => "Inline document".to_string(),
+                    })
+                    .color(TEXT_DIM),
+                );
+            });
+            egui::Frame::none()
+                .fill(ACTIVITY_BG)
+                .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Sandboxed subset · Scripts disabled · Scripting API unavailable · \
+                             Remote content blocked",
+                        )
+                        .color(TEXT_SOFT)
+                        .size(12.5),
+                    );
+                });
+            if let Some(error) = &self.html.error {
+                ui.label(RichText::new(error).color(RED));
+            }
+            if self.html.editing {
+                ui.label(
+                    RichText::new(
+                        "Editable inline document. It is rendered locally and never written to disk.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                let available = (ui.available_height() - 34.0).max(80.0);
+                let mut text = self.html.inline.clone();
+                let changed = egui::ScrollArea::vertical()
+                    .id_salt("html-source-editor")
+                    .max_height(available)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(20),
+                        )
+                        .changed()
+                    })
+                    .inner;
+                if changed {
+                    self.html.inline = text;
+                    self.html.dirty = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Render").clicked() {
+                        render = true;
+                    }
+                    if self.html.dirty {
+                        ui.label(RichText::new("Unrendered changes").color(ACCENT));
+                    }
+                });
+            } else if self.html.source.trim().is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new(HTML_HELP_TEXT).color(TEXT_DIM));
+                if ui.button("Create Sample Document").clicked() {
+                    sample = true;
+                }
+            } else {
+                let doc = self.html.doc.clone();
+                if !doc.warnings.is_empty() {
+                    for warning in &doc.warnings {
+                        ui.label(RichText::new(warning).color(TEXT_DIM).size(12.0));
+                    }
+                }
+                let mut area = egui::ScrollArea::vertical()
+                    .id_salt("html-doc-scroll")
+                    .auto_shrink([false, false]);
+                if self.html.scroll > 0.0 {
+                    area = area.vertical_scroll_offset(self.html.scroll);
+                }
+                let output = area.show(ui, |ui| {
+                    draw_html_document(ui, &doc);
+                });
+                new_scroll = Some(output.state.offset.y);
+            }
+        });
+        if let Some(scroll) = new_scroll {
+            if (scroll - self.html.scroll).abs() > 0.5 {
+                self.html.scroll = scroll;
+                self.mark_ui_dirty();
+            }
+        }
+        if open_file {
+            self.open_html_dialog();
+        }
+        if reload {
+            if let Err(error) = self.load_html_path_into_state(false) {
+                self.html.error = Some(error.clone());
+                self.push(format!("fcc: HTML tab: {error}"), true);
+            }
+        }
+        if toggle_edit {
+            if self.html.editing {
+                self.html.editing = false;
+                if self.html.dirty {
+                    let source = self.html.inline.clone();
+                    self.apply_html_source(source, false);
+                    self.html.dirty = false;
+                }
+            } else {
+                self.html.inline = if self.html.mode == HtmlDocMode::Inline {
+                    self.html.inline.clone()
+                } else {
+                    self.html.source.clone()
+                };
+                if self.html.inline.is_empty() {
+                    self.html.inline = HTML_DOC_DEFAULT.to_string();
+                }
+                self.html.mode = HtmlDocMode::Inline;
+                self.html.editing = true;
+            }
+        }
+        if render {
+            let source = self.html.inline.clone();
+            self.apply_html_source(source, false);
+            self.html.dirty = false;
+        }
+        if help {
+            self.html_help_open = true;
+        }
+        if sample {
+            self.new_html_tab();
+        }
+    }
+
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         self.maybe_auto_reconnect();
         self.poll_preview();
+        self.poll_tool_run();
         self.maybe_auto_refresh();
         // Track the real inner size for a best-effort geometry restore. This
         // is a no-op unless the OS actually resized the window.
@@ -39523,6 +43198,12 @@ impl eframe::App for App {
         self.draw_tlv_window(ctx);
         self.draw_resolve_window(ctx);
         self.draw_error_window(ctx);
+        self.tools_manager_dialog(ctx);
+        self.tool_editor_dialog(ctx);
+        self.tool_confirm_dialog(ctx);
+        self.tool_console_dialog(ctx);
+        self.html_open_dialog(ctx);
+        self.html_help_dialog(ctx);
 
         // Popups are drawn last so they sit above every panel.
         self.draw_main_menu(ctx);
@@ -39536,6 +43217,7 @@ impl eframe::App for App {
             || self.print_rx.is_some()
             || self.preview.loading
             || self.preview.pending_fetch
+            || self.tool_running()
         {
             // Keep the preview spinner and queue hand-off responsive even when
             // no worker command is running (local file reads use their own
@@ -39624,6 +43306,7 @@ fn initial_tab() -> MainTab {
         "remotes" | "remote" | "remote_mappings" => MainTab::RemoteMappings,
         "repos" | "repo" => MainTab::Repos,
         "gitrefs" | "git_refs" | "gitreferences" => MainTab::GitReferences,
+        "html" => MainTab::Html,
         _ => MainTab::Files,
     }
 }
