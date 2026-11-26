@@ -73,6 +73,18 @@ const DIFF_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DIFF_DEFAULT_SIZE: (f32, f32) = (1120.0, 720.0);
 const DIFF_DEFAULT_POS: (f32, f32) = (220.0, 120.0);
 
+// Print/export (P1-11). The export dialog and print preview are ordinary
+// floating windows; their options and geometry live in the additive UI store.
+const EXPORT_DEFAULT_SIZE: (f32, f32) = (760.0, 560.0);
+const EXPORT_DEFAULT_POS: (f32, f32) = (260.0, 120.0);
+const PRINT_DEFAULT_SIZE: (f32, f32) = (1060.0, 800.0);
+const PRINT_DEFAULT_POS: (f32, f32) = (130.0, 60.0);
+const PRINT_COLUMNS_PREFIX: &str = "ui.print.columns.";
+const PRINT_NO_BACKEND: &str =
+    "Printing is unavailable: no lp or lpr command was found in PATH. Install CUPS or add a \
+     print backend and restart ForceCraft.";
+const PRINT_JOB_RUNNING: &str = "A print job is already running; wait for it to finish.";
+
 // Revision graph (P1-1). `user-filelog` reports a linear revision list and no
 // branch/integration source, so the graph keeps one lane and marks integration
 // actions without inventing ancestry. Geometry, zoom and filters persist with
@@ -1230,6 +1242,9 @@ enum Action {
     ReResolveDialog,
     ShowIn(LeftTab),
     ShowInBrowser,
+    ExportDialog,
+    PrintPreview,
+    Print,
 }
 
 enum UiEvent {
@@ -2251,6 +2266,9 @@ struct DiffWindow {
     show_chunks: bool,
     geometry: Option<Rect>,
     pending_reload: bool,
+    export_path: String,
+    export_confirm: bool,
+    export_status: Option<(bool, String)>,
 }
 
 impl Default for DiffWindow {
@@ -2284,9 +2302,561 @@ impl Default for DiffWindow {
             show_chunks: true,
             geometry: None,
             pending_reload: false,
+            export_path: String::new(),
+            export_confirm: false,
+            export_status: None,
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Print/export model (P1-11)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Csv,
+    Html,
+}
+
+impl ExportFormat {
+    const ALL: [ExportFormat; 2] = [ExportFormat::Csv, ExportFormat::Html];
+
+    fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Csv => "CSV (.csv)",
+            ExportFormat::Html => "HTML (.html)",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            ExportFormat::Csv => "csv",
+            ExportFormat::Html => "html",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "csv" => Some(ExportFormat::Csv),
+            "html" | "htm" => Some(ExportFormat::Html),
+            _ => None,
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Csv => "csv",
+            ExportFormat::Html => "html",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintPageSize {
+    A4,
+    Letter,
+}
+
+impl PrintPageSize {
+    const ALL: [PrintPageSize; 2] = [PrintPageSize::A4, PrintPageSize::Letter];
+
+    fn label(self) -> &'static str {
+        match self {
+            PrintPageSize::A4 => "A4",
+            PrintPageSize::Letter => "Letter",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            PrintPageSize::A4 => "a4",
+            PrintPageSize::Letter => "letter",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "a4" => Some(PrintPageSize::A4),
+            "letter" => Some(PrintPageSize::Letter),
+            _ => None,
+        }
+    }
+
+    fn media(self) -> &'static str {
+        match self {
+            PrintPageSize::A4 => "A4",
+            PrintPageSize::Letter => "Letter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintOrientation {
+    Portrait,
+    Landscape,
+}
+
+impl PrintOrientation {
+    const ALL: [PrintOrientation; 2] = [PrintOrientation::Portrait, PrintOrientation::Landscape];
+
+    fn label(self) -> &'static str {
+        match self {
+            PrintOrientation::Portrait => "Portrait",
+            PrintOrientation::Landscape => "Landscape",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            PrintOrientation::Portrait => "portrait",
+            PrintOrientation::Landscape => "landscape",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "portrait" => Some(PrintOrientation::Portrait),
+            "landscape" => Some(PrintOrientation::Landscape),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintBackend {
+    Lp,
+    Lpr,
+}
+
+impl PrintBackend {
+    fn program(self) -> &'static str {
+        match self {
+            PrintBackend::Lp => "lp",
+            PrintBackend::Lpr => "lpr",
+        }
+    }
+}
+
+/// Resolve a print helper from PATH without spawning anything. An explicit
+/// `FORCECRAFT_GUI_PRINT_BACKEND` override keeps the disabled state testable on
+/// hosts that do have CUPS installed.
+fn detect_print_backend() -> Option<PrintBackend> {
+    if let Ok(value) = std::env::var("FORCECRAFT_GUI_PRINT_BACKEND") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "disabled" => return None,
+            "lp" => return Some(PrintBackend::Lp),
+            "lpr" => return Some(PrintBackend::Lpr),
+            "" => {}
+            _ => return None,
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for backend in [PrintBackend::Lp, PrintBackend::Lpr] {
+            if dir.join(backend.program()).is_file() {
+                return Some(backend);
+            }
+        }
+    }
+    None
+}
+
+/// One cell table shared by CSV/HTML export and the print renderer. The header
+/// names are already in the saved column order; empty columns have been dropped
+/// when the caller asked to hide empty fields.
+struct ExportTable {
+    title: String,
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+impl ExportTable {
+    fn to_csv(&self) -> String {
+        let mut out = String::new();
+        out.push_str(
+            &self
+                .headers
+                .iter()
+                .map(|header| csv_escape(header))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        out.push_str("\r\n");
+        for row in &self.rows {
+            out.push_str(
+                &row.iter()
+                    .map(|value| csv_escape(value))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    fn to_html(&self, generated: &str) -> String {
+        let mut out = String::new();
+        out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+        out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+        out.push_str("<title>");
+        out.push_str(&html_escape(&self.title));
+        out.push_str("</title>\n<style>\n");
+        out.push_str(
+            "body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:24px;color:#202124;background:#fff}\n",
+        );
+        out.push_str("h1{font-size:20px;margin:0 0 4px}\n.meta{color:#5f6368;font-size:12px;margin:0 0 16px}\n");
+        out.push_str("table{border-collapse:collapse;width:100%;font-size:13px}\n");
+        out.push_str("th,td{border:1px solid #c7c9cc;padding:4px 6px;text-align:left;vertical-align:top}\n");
+        out.push_str("th{background:#eeeeef;font-weight:600}\ntbody tr:nth-child(even){background:#f7f7f8}\n");
+        out.push_str("td{white-space:pre-wrap}\n</style>\n</head>\n<body>\n<h1>");
+        out.push_str(&html_escape(&self.title));
+        out.push_str("</h1>\n<p class=\"meta\">");
+        out.push_str(&html_escape(&format!(
+            "{} row(s), {} column(s) — exported {}",
+            self.rows.len(),
+            self.headers.len(),
+            generated
+        )));
+        out.push_str("</p>\n<table>\n<thead>\n<tr>");
+        for header in &self.headers {
+            out.push_str("<th>");
+            out.push_str(&html_escape(header));
+            out.push_str("</th>");
+        }
+        out.push_str("</tr>\n</thead>\n<tbody>\n");
+        for row in &self.rows {
+            out.push_str("<tr>");
+            for value in row {
+                out.push_str("<td>");
+                out.push_str(&html_escape(value));
+                out.push_str("</td>");
+            }
+            out.push_str("</tr>\n");
+        }
+        out.push_str("</tbody>\n</table>\n</body>\n</html>\n");
+        out
+    }
+}
+
+struct ExportDialog {
+    open: bool,
+    tab: MainTab,
+    history_file: bool,
+    format: ExportFormat,
+    include_hidden: bool,
+    hide_empty: bool,
+    path: String,
+    confirm_overwrite: bool,
+    status: Option<(bool, String)>,
+    geometry: Option<Rect>,
+}
+
+impl Default for ExportDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tab: MainTab::Files,
+            history_file: false,
+            format: ExportFormat::Csv,
+            include_hidden: false,
+            hide_empty: false,
+            path: String::new(),
+            confirm_overwrite: false,
+            status: None,
+            geometry: None,
+        }
+    }
+}
+
+struct PrintPreview {
+    open: bool,
+    tab: MainTab,
+    history_file: bool,
+    page: usize,
+    title: String,
+    footer: String,
+    hide_empty: bool,
+    page_size: PrintPageSize,
+    orientation: PrintOrientation,
+    /// Schema column ids selected for the printed table. Stored per view in
+    /// `print_columns` so switching views keeps an independent selection.
+    selected: BTreeSet<String>,
+    confirm_print: bool,
+    status: Option<(bool, String)>,
+    geometry: Option<Rect>,
+}
+
+impl Default for PrintPreview {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tab: MainTab::Files,
+            history_file: false,
+            page: 0,
+            title: String::new(),
+            footer: String::new(),
+            hide_empty: false,
+            page_size: PrintPageSize::A4,
+            orientation: PrintOrientation::Portrait,
+            selected: BTreeSet::new(),
+            confirm_print: false,
+            status: None,
+            geometry: None,
+        }
+    }
+}
+
+fn print_view_key(tab: MainTab, history_file: bool) -> String {
+    if tab == MainTab::History && history_file {
+        "history-file".to_string()
+    } else {
+        tab.persist_key().to_string()
+    }
+}
+
+fn csv_escape(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn html_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn export_slug(text: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            dash = false;
+        } else if !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "export".to_string()
+    } else {
+        out
+    }
+}
+
+/// Sanitise a path and guarantee a supported extension. Relative paths are
+/// resolved against a directory the caller has already checked.
+fn resolve_export_path(
+    safe_dir: &std::path::Path,
+    raw: &str,
+    extensions: &[&str],
+    default_extension: &str,
+) -> Result<std::path::PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("Enter a file path first.".to_string());
+    }
+    if raw.chars().any(|ch| ch.is_control()) {
+        return Err("The export path contains control characters.".to_string());
+    }
+    let mut path = std::path::PathBuf::from(raw);
+    if path.is_relative() {
+        path = safe_dir.join(path);
+    }
+    let current_extension = path.extension().and_then(|ext| ext.to_str());
+    let extension_ok = current_extension
+        .map(|ext| {
+            extensions
+                .iter()
+                .any(|wanted| ext.eq_ignore_ascii_case(wanted))
+        })
+        .unwrap_or(false);
+    if !extension_ok {
+        path.set_extension(default_extension);
+    }
+    if path.is_dir() {
+        return Err(format!("{} is a directory, not a file.", path.display()));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(format!(
+                "The directory {} does not exist.",
+                parent.display()
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn print_clean(text: &str, max: usize) -> String {
+    text.trim()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(max)
+        .collect::<String>()
+}
+
+fn print_rows_per_page(size: PrintPageSize, orientation: PrintOrientation) -> usize {
+    match (size, orientation) {
+        (PrintPageSize::A4, PrintOrientation::Portrait) => 46,
+        (PrintPageSize::A4, PrintOrientation::Landscape) => 32,
+        (PrintPageSize::Letter, PrintOrientation::Portrait) => 42,
+        (PrintPageSize::Letter, PrintOrientation::Landscape) => 30,
+    }
+}
+
+fn print_text_width(size: PrintPageSize, orientation: PrintOrientation) -> usize {
+    let _ = size;
+    match orientation {
+        PrintOrientation::Portrait => 96,
+        PrintOrientation::Landscape => 132,
+    }
+}
+
+fn print_column_widths(headers: &[String], rows: &[Vec<String>], available: usize) -> Vec<usize> {
+    if headers.is_empty() {
+        return Vec::new();
+    }
+    let desired: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| {
+            let widest = rows
+                .iter()
+                .take(5_000)
+                .map(|row| {
+                    row.get(index)
+                        .map(|value| value.chars().count())
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0);
+            header.chars().count().max(widest).clamp(6, 48)
+        })
+        .collect();
+    let separators = headers.len().saturating_sub(1) * 2;
+    let budget = available.saturating_sub(separators).max(headers.len());
+    let desired_total: usize = desired.iter().sum();
+    if desired_total <= budget {
+        return desired;
+    }
+    let mut widths: Vec<usize> = desired
+        .iter()
+        .map(|width| ((*width * budget) / desired_total).max(4))
+        .collect();
+    let mut total: usize = widths.iter().sum();
+    while total > budget {
+        let Some((index, _)) = widths
+            .iter()
+            .enumerate()
+            .filter(|(_, width)| **width > 4)
+            .max_by_key(|(_, width)| **width)
+        else {
+            break;
+        };
+        widths[index] -= 1;
+        total -= 1;
+    }
+    widths
+}
+
+fn pad_print_text(text: &str, width: usize) -> String {
+    let mut out: String = text.chars().take(width).collect();
+    let length = out.chars().count();
+    if length < width {
+        out.push_str(&" ".repeat(width - length));
+    }
+    out
+}
+
+fn center_print_text(text: &str, width: usize) -> String {
+    let text = pad_print_text(text, width);
+    let length = text.chars().count().min(width);
+    let left = width.saturating_sub(length) / 2;
+    format!("{}{}", " ".repeat(left), text)
+}
+
+fn print_row_line(values: &[String], widths: &[usize]) -> String {
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| pad_print_text(value, widths.get(index).copied().unwrap_or(0)))
+        .collect::<Vec<_>>()
+        .join("  ")
+        .trim_end()
+        .to_string()
+}
+
+/// Render the printable text model. Called on the print worker thread so a
+/// large view cannot stall the UI while the file is built.
+fn render_print_table_text(
+    table: &ExportTable,
+    title: &str,
+    footer: &str,
+    size: PrintPageSize,
+    orientation: PrintOrientation,
+) -> String {
+    let width = print_text_width(size, orientation);
+    let rows_per_page = print_rows_per_page(size, orientation).max(8);
+    let widths = print_column_widths(&table.headers, &table.rows, width);
+    let page_count = table.rows.len().div_ceil(rows_per_page).max(1);
+    let mut out = String::new();
+    for (page_index, page_rows) in table.rows.chunks(rows_per_page).enumerate() {
+        out.push_str(&center_print_text(title, width));
+        out.push('\n');
+        out.push_str(&print_row_line(&table.headers, &widths));
+        out.push('\n');
+        let separator_width =
+            widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 2;
+        out.push_str(&"-".repeat(separator_width.min(width)));
+        out.push('\n');
+        for row in page_rows {
+            out.push_str(&print_row_line(row, &widths));
+            out.push('\n');
+        }
+        for _ in page_rows.len()..rows_per_page {
+            out.push('\n');
+        }
+        out.push_str(&center_print_text(
+            &format!("{} — Page {}/{}", footer, page_index + 1, page_count),
+            width,
+        ));
+        out.push('\n');
+        if page_index + 1 < page_count {
+            out.push('\x0C');
+        }
+    }
+    out
+}
+
+fn process_output_summary(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    format!("exit status {}", output.status)
+}
+
 
 // ---------------------------------------------------------------------------
 // Revision graph model (P1-1)
@@ -3716,6 +4286,19 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.diff.x=220 / ui.diff.y=120 / ui.diff.w=1120 / ui.diff.h=720
 //   ui.diff.split=0.500 / ui.diff.combined=1 / ui.diff.whitespace=show_all
 //   ui.diff.chunks=1                     integrated diff window geometry/mode
+//   ui.diff.export=diff.txt              default diff text export path
+//   ui.export.x/y/w/h                    export-dialog geometry
+//   ui.export.format=csv|html            export format
+//   ui.export.include_hidden=1           include columns hidden in the view
+//   ui.export.hide_empty=1               drop columns with no values
+//   ui.export.path=...                   default export path
+//   ui.export.view=files|history-file    view whose default path was last used
+//   ui.print.x/y/w/h                     print-preview window geometry
+//   ui.print.hide_empty=1                drop empty fields from the print model
+//   ui.print.page=a4|letter              print page size
+//   ui.print.orientation=portrait|landscape
+//   ui.print.title=... / ui.print.footer=...  printed title/footer text
+//   ui.print.columns.<view>=id,id,...    per-view printable column selection
 //   ui.revgraph.x/y/w/h                  revision graph window geometry
 //   ui.revgraph.zoom=1.000               graph zoom (0.02..4.0)
 //   ui.revgraph.mode=full|ancestors      ancestors-only mode
@@ -8092,6 +8675,11 @@ struct App {
     groups: Vec<GroupEntry>,
     repos: Vec<RepoEntry>,
     diff: DiffWindow,
+    export_dialog: ExportDialog,
+    print_preview: PrintPreview,
+    print_columns: BTreeMap<String, BTreeSet<String>>,
+    print_backend: Option<PrintBackend>,
+    print_rx: Option<Receiver<Result<String, String>>>,
     revision_graph: RevisionGraphWindow,
     tlv: TlvWindow,
     resolve: ResolveWindow,
@@ -8481,6 +9069,11 @@ impl App {
             groups: Vec::new(),
             repos: Vec::new(),
             diff: DiffWindow::default(),
+            export_dialog: ExportDialog::default(),
+            print_preview: PrintPreview::default(),
+            print_columns: BTreeMap::new(),
+            print_backend: detect_print_backend(),
+            print_rx: None,
             revision_graph: RevisionGraphWindow::default(),
             tlv: TlvWindow::default(),
             resolve: ResolveWindow::default(),
@@ -8857,6 +9450,114 @@ impl App {
         }
         if let Some(chunks) = settings.get("ui.diff.chunks").and_then(|value| parse_bool(value)) {
             self.diff.show_chunks = chunks;
+        }
+        if let Some(value) = settings.get("ui.diff.export") {
+            self.diff.export_path = sanitize_graph_text(value, 512);
+        }
+
+        // Print/export dialog geometry and options. Each key is independent and
+        // a malformed value only falls back for itself.
+        let export_x = parse_setting_f32(settings, "ui.export.x", -10000.0, 10000.0)
+            .unwrap_or(EXPORT_DEFAULT_POS.0);
+        let export_y = parse_setting_f32(settings, "ui.export.y", -10000.0, 10000.0)
+            .unwrap_or(EXPORT_DEFAULT_POS.1);
+        let export_w = parse_setting_f32(settings, "ui.export.w", 520.0, 5000.0)
+            .unwrap_or(EXPORT_DEFAULT_SIZE.0);
+        let export_h = parse_setting_f32(settings, "ui.export.h", 360.0, 4000.0)
+            .unwrap_or(EXPORT_DEFAULT_SIZE.1);
+        self.export_dialog.geometry = Some(Rect::from_min_size(
+            Pos2::new(export_x, export_y),
+            Vec2::new(export_w, export_h),
+        ));
+        if let Some(format) = settings
+            .get("ui.export.format")
+            .and_then(|value| ExportFormat::from_key(value))
+        {
+            self.export_dialog.format = format;
+        }
+        if let Some(value) = settings
+            .get("ui.export.include_hidden")
+            .and_then(|value| parse_bool(value))
+        {
+            self.export_dialog.include_hidden = value;
+        }
+        if let Some(value) = settings
+            .get("ui.export.hide_empty")
+            .and_then(|value| parse_bool(value))
+        {
+            self.export_dialog.hide_empty = value;
+        }
+        if let Some(value) = settings.get("ui.export.path") {
+            self.export_dialog.path = sanitize_graph_text(value, 512);
+        }
+        if let Some(value) = settings.get("ui.export.view") {
+            let value = value.trim();
+            if value.eq_ignore_ascii_case("history-file") {
+                self.export_dialog.tab = MainTab::History;
+                self.export_dialog.history_file = true;
+            } else if let Some(tab) = MainTab::from_persist_key(value) {
+                self.export_dialog.tab = tab;
+                self.export_dialog.history_file = false;
+            }
+        }
+        let print_x = parse_setting_f32(settings, "ui.print.x", -10000.0, 10000.0)
+            .unwrap_or(PRINT_DEFAULT_POS.0);
+        let print_y = parse_setting_f32(settings, "ui.print.y", -10000.0, 10000.0)
+            .unwrap_or(PRINT_DEFAULT_POS.1);
+        let print_w = parse_setting_f32(settings, "ui.print.w", 760.0, 5000.0)
+            .unwrap_or(PRINT_DEFAULT_SIZE.0);
+        let print_h = parse_setting_f32(settings, "ui.print.h", 520.0, 4000.0)
+            .unwrap_or(PRINT_DEFAULT_SIZE.1);
+        self.print_preview.geometry = Some(Rect::from_min_size(
+            Pos2::new(print_x, print_y),
+            Vec2::new(print_w, print_h),
+        ));
+        if let Some(value) = settings
+            .get("ui.print.hide_empty")
+            .and_then(|value| parse_bool(value))
+        {
+            self.print_preview.hide_empty = value;
+        }
+        if let Some(size) = settings
+            .get("ui.print.page")
+            .and_then(|value| PrintPageSize::from_key(value))
+        {
+            self.print_preview.page_size = size;
+        }
+        if let Some(orientation) = settings
+            .get("ui.print.orientation")
+            .and_then(|value| PrintOrientation::from_key(value))
+        {
+            self.print_preview.orientation = orientation;
+        }
+        if let Some(value) = settings.get("ui.print.title") {
+            self.print_preview.title = sanitize_graph_text(value, 200);
+        }
+        if let Some(value) = settings.get("ui.print.footer") {
+            self.print_preview.footer = sanitize_graph_text(value, 240);
+        }
+        for (key, value) in settings {
+            let Some(view) = key.strip_prefix(PRINT_COLUMNS_PREFIX) else {
+                continue;
+            };
+            if view.is_empty() || view.len() > 64 {
+                continue;
+            }
+            let columns: BTreeSet<String> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 64
+                        && id
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                })
+                .map(str::to_string)
+                .collect();
+            if !columns.is_empty() {
+                self.print_columns.insert(view.to_string(), columns);
+            }
         }
 
         // Revision graph geometry, zoom, filters and mode. Every value is
@@ -9491,6 +10192,90 @@ impl App {
             "ui.diff.chunks".to_string(),
             (self.diff.show_chunks as u8).to_string(),
         );
+        values.insert(
+            "ui.diff.export".to_string(),
+            sanitize_graph_text(&self.diff.export_path, 512),
+        );
+        let export_rect = self.export_dialog.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(EXPORT_DEFAULT_POS.0, EXPORT_DEFAULT_POS.1),
+                Vec2::new(EXPORT_DEFAULT_SIZE.0, EXPORT_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.export.x".to_string(), format!("{:.1}", export_rect.min.x));
+        values.insert("ui.export.y".to_string(), format!("{:.1}", export_rect.min.y));
+        values.insert(
+            "ui.export.w".to_string(),
+            format!("{:.1}", export_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.export.h".to_string(),
+            format!("{:.1}", export_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.export.format".to_string(),
+            self.export_dialog.format.key().to_string(),
+        );
+        values.insert(
+            "ui.export.include_hidden".to_string(),
+            (self.export_dialog.include_hidden as u8).to_string(),
+        );
+        values.insert(
+            "ui.export.hide_empty".to_string(),
+            (self.export_dialog.hide_empty as u8).to_string(),
+        );
+        values.insert(
+            "ui.export.path".to_string(),
+            sanitize_graph_text(&self.export_dialog.path, 512),
+        );
+        values.insert(
+            "ui.export.view".to_string(),
+            print_view_key(self.export_dialog.tab, self.export_dialog.history_file),
+        );
+        let print_rect = self.print_preview.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(PRINT_DEFAULT_POS.0, PRINT_DEFAULT_POS.1),
+                Vec2::new(PRINT_DEFAULT_SIZE.0, PRINT_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.print.x".to_string(), format!("{:.1}", print_rect.min.x));
+        values.insert("ui.print.y".to_string(), format!("{:.1}", print_rect.min.y));
+        values.insert(
+            "ui.print.w".to_string(),
+            format!("{:.1}", print_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.print.h".to_string(),
+            format!("{:.1}", print_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.print.hide_empty".to_string(),
+            (self.print_preview.hide_empty as u8).to_string(),
+        );
+        values.insert(
+            "ui.print.page".to_string(),
+            self.print_preview.page_size.key().to_string(),
+        );
+        values.insert(
+            "ui.print.orientation".to_string(),
+            self.print_preview.orientation.key().to_string(),
+        );
+        values.insert(
+            "ui.print.title".to_string(),
+            sanitize_graph_text(&self.print_preview.title, 200),
+        );
+        values.insert(
+            "ui.print.footer".to_string(),
+            sanitize_graph_text(&self.print_preview.footer, 240),
+        );
+        for (view, columns) in &self.print_columns {
+            if view.len() <= 64 && !view.is_empty() {
+                values.insert(
+                    format!("{}{}", PRINT_COLUMNS_PREFIX, view),
+                    columns.iter().cloned().collect::<Vec<_>>().join(","),
+                );
+            }
+        }
         let revgraph_rect = self.revision_graph.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(REVGRAPH_DEFAULT_POS.0, REVGRAPH_DEFAULT_POS.1),
@@ -11550,7 +12335,37 @@ impl App {
         }
     }
 
+    fn poll_print_job(&mut self) {
+        let Some(rx) = &self.print_rx else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(
+                "The print helper stopped without reporting a result.".to_string(),
+            )),
+        };
+        let Some(result) = result else {
+            return;
+        };
+        self.print_rx = None;
+        match result {
+            Ok(message) => {
+                self.print_preview.status = Some((true, message.clone()));
+                self.push(message.clone(), false);
+                self.status = message;
+            }
+            Err(message) => {
+                self.print_preview.status = Some((false, message.clone()));
+                self.push(message.clone(), true);
+                self.status = message;
+            }
+        }
+    }
+
     fn poll(&mut self) {
+        self.poll_print_job();
         let mut finished = None;
         let mut events = Vec::new();
         if let Some(rx) = &self.rx {
@@ -16351,6 +17166,20 @@ impl App {
         self.diff.pending_reload = false;
         self.diff.capture.clear();
         self.diff.capture_truncated = false;
+        self.diff.export_confirm = false;
+        self.diff.export_status = None;
+        if self.diff.export_path.trim().is_empty() {
+            let stem = if self.diff.depot.trim().is_empty() {
+                "diff".to_string()
+            } else {
+                export_slug(basename(&self.diff.depot))
+            };
+            self.diff.export_path = self
+                .export_directory()
+                .join(format!("{stem}.diff"))
+                .display()
+                .to_string();
+        }
         self.start_diff();
     }
 
@@ -17825,6 +18654,8 @@ impl App {
             || self.new_workspace_open
             || self.unloaded_open
             || self.errors.open
+            || self.export_dialog.open
+            || self.print_preview.open
     }
 
     fn handle_action(&mut self, action: Action) {
@@ -18036,6 +18867,21 @@ impl App {
                     self.open_file_browser(&selection.workspace_path);
                 }
             }
+            Action::ExportDialog => {
+                let tab = self.active_tab;
+                let history_file = self.active_history_file();
+                self.open_export_dialog(tab, history_file);
+            }
+            Action::PrintPreview => {
+                let tab = self.active_tab;
+                let history_file = self.active_history_file();
+                self.open_print_preview(tab, history_file, false);
+            }
+            Action::Print => {
+                let tab = self.active_tab;
+                let history_file = self.active_history_file();
+                self.open_print_preview(tab, history_file, true);
+            }
             Action::NewWorkspace => {
                 self.open_workspace_editor(None, true);
             }
@@ -18193,6 +19039,20 @@ impl App {
         let revgraph_reason = self.revision_graph_reason();
         let tlv_reason = self.tlv_reason();
         let bookmark_add_reason = self.bookmark_add_reason();
+        let active_history_file = self.active_history_file();
+        let has_export_rows = self.view_has_export_rows(self.active_tab, active_history_file);
+        let export_reason =
+            (!has_export_rows).then(|| "This view has no rows to export.".to_string());
+        let print_preview_reason = export_reason.clone();
+        let print_reason = if let Some(reason) = export_reason.clone() {
+            Some(reason)
+        } else if self.print_backend.is_none() {
+            Some(PRINT_NO_BACKEND.to_string())
+        } else if self.print_rx.is_some() {
+            Some(PRINT_JOB_RUNNING.to_string())
+        } else {
+            None
+        };
 
         let file = vec![
             submenu_w(
@@ -18276,11 +19136,21 @@ impl App {
                     item("File Browser", Action::ShowInBrowser),
                 ],
             ),
-            item_disabled("Export to...", ""),
+            item_sc_reason(
+                "Export to...",
+                "",
+                Action::ExportDialog,
+                export_reason,
+            ),
             item("Open Terminal Window Here", Action::Noop),
             separator(),
-            item_disabled("Print Preview...", ""),
-            item_disabled("Print...", "Ctrl+P"),
+            item_sc_reason(
+                "Print Preview...",
+                "",
+                Action::PrintPreview,
+                print_preview_reason,
+            ),
+            item_sc_reason("Print...", "Ctrl+P", Action::Print, print_reason),
             separator(),
             item_icon_state("Cancel Operation", "cancel", false, Action::Noop),
             item("Exit", Action::Exit),
@@ -24516,6 +25386,1172 @@ impl App {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Print and export (P1-11)
+    // -----------------------------------------------------------------------
+
+    fn active_history_file(&self) -> bool {
+        self.active_tab == MainTab::History && self.history_is_file()
+    }
+
+    /// Directory used for default and relative export paths. The workspace root
+    /// is preferred, but a missing/empty mapping falls back to the process
+    /// working directory and then the temporary directory.
+    fn export_directory(&self) -> std::path::PathBuf {
+        let cwd = self.cwd.trim();
+        if !cwd.is_empty() {
+            let path = std::path::Path::new(cwd);
+            if path.is_dir() {
+                return path.to_path_buf();
+            }
+        }
+        std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+    }
+
+    fn export_stem(&self, tab: MainTab, history_file: bool) -> String {
+        if tab == MainTab::History && history_file {
+            let depot = self.history_depot_path();
+            let stem = if depot.trim().is_empty() {
+                "history".to_string()
+            } else {
+                export_slug(basename(&depot))
+            };
+            format!("{stem}-history")
+        } else {
+            export_slug(tab.label())
+        }
+    }
+
+    fn default_export_path(
+        &self,
+        tab: MainTab,
+        history_file: bool,
+        format: ExportFormat,
+    ) -> String {
+        self.export_directory()
+            .join(format!(
+                "{}.{}",
+                self.export_stem(tab, history_file),
+                format.extension()
+            ))
+            .display()
+            .to_string()
+    }
+
+    fn rows_for_view(&self, tab: MainTab, history_file: bool) -> Vec<TableRow> {
+        if tab == MainTab::History && history_file {
+            self.history_file_rows()
+        } else if tab == MainTab::Pending {
+            self.pending_rows()
+        } else {
+            self.sorted_rows(tab)
+        }
+    }
+
+    fn view_has_export_rows(&self, tab: MainTab, history_file: bool) -> bool {
+        self.rows_for_view(tab, history_file)
+            .iter()
+            .any(|row| !row.span_all)
+    }
+
+    fn export_reason_for(&self, tab: MainTab, history_file: bool) -> Option<String> {
+        if self.view_has_export_rows(tab, history_file) {
+            None
+        } else {
+            Some("This view has no rows to export.".to_string())
+        }
+    }
+
+    fn print_preview_reason_for(&self, tab: MainTab, history_file: bool) -> Option<String> {
+        self.export_reason_for(tab, history_file)
+    }
+
+    fn print_reason_for(&self, tab: MainTab, history_file: bool) -> Option<String> {
+        if let Some(reason) = self.export_reason_for(tab, history_file) {
+            return Some(reason);
+        }
+        if self.print_backend.is_none() {
+            return Some(PRINT_NO_BACKEND.to_string());
+        }
+        if self.print_rx.is_some() {
+            return Some(PRINT_JOB_RUNNING.to_string());
+        }
+        None
+    }
+
+    fn open_export_dialog(&mut self, tab: MainTab, history_file: bool) {
+        if let Some(reason) = self.export_reason_for(tab, history_file) {
+            self.status = reason;
+            return;
+        }
+        let view_changed =
+            tab != self.export_dialog.tab || history_file != self.export_dialog.history_file;
+        if self.export_dialog.path.trim().is_empty() || view_changed {
+            self.export_dialog.path =
+                self.default_export_path(tab, history_file, self.export_dialog.format);
+        }
+        self.export_dialog.tab = tab;
+        self.export_dialog.history_file = history_file;
+        self.export_dialog.open = true;
+        self.export_dialog.confirm_overwrite = false;
+        self.export_dialog.status = None;
+    }
+
+    fn open_print_preview(&mut self, tab: MainTab, history_file: bool, confirm_print: bool) {
+        if let Some(reason) = self.export_reason_for(tab, history_file) {
+            self.status = reason;
+            return;
+        }
+        if tab != self.print_preview.tab || history_file != self.print_preview.history_file {
+            self.print_preview.page = 0;
+        }
+        self.print_preview.tab = tab;
+        self.print_preview.history_file = history_file;
+        self.print_preview.open = true;
+        self.print_preview.confirm_print = confirm_print && self.print_backend.is_some();
+        self.print_preview.status = None;
+
+        let schema = self.column_schema(tab, history_file);
+        let available: BTreeSet<String> = schema.iter().map(|column| column.id.to_string()).collect();
+        let visible: BTreeSet<String> = self
+            .column_state_for(tab, history_file)
+            .iter()
+            .filter(|entry| entry.visible && available.contains(&entry.id))
+            .map(|entry| entry.id.clone())
+            .collect();
+        let key = print_view_key(tab, history_file);
+        let saved = self.print_columns.get(&key).cloned().unwrap_or_default();
+        let mut selected: BTreeSet<String> =
+            saved.intersection(&available).cloned().collect();
+        if selected.is_empty() {
+            selected = visible;
+        }
+        if selected.is_empty() {
+            selected = available;
+        }
+        self.print_preview.selected = selected;
+
+        if confirm_print && self.print_backend.is_none() {
+            self.print_preview.status = Some((false, PRINT_NO_BACKEND.to_string()));
+            self.status = PRINT_NO_BACKEND.to_string();
+        }
+    }
+
+    fn build_export_table(
+        &self,
+        tab: MainTab,
+        history_file: bool,
+        include_hidden: bool,
+        hide_empty: bool,
+        selected: Option<&BTreeSet<String>>,
+    ) -> Result<ExportTable, String> {
+        let schema = self.column_schema(tab, history_file);
+        let state = self.column_state_for(tab, history_file);
+        let mut chosen: Vec<(usize, &'static str)> = Vec::new();
+        for entry in state {
+            if !include_hidden && !entry.visible {
+                continue;
+            }
+            if let Some(selected) = selected {
+                if !selected.contains(entry.id.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(position) = schema.iter().position(|column| entry.id == column.id) {
+                chosen.push((position, schema[position].title));
+            }
+        }
+        if chosen.is_empty() {
+            return Err("Select at least one column to include.".to_string());
+        }
+        let rows = self.rows_for_view(tab, history_file);
+        let rows: Vec<&TableRow> = rows.iter().filter(|row| !row.span_all).collect();
+        if rows.is_empty() {
+            return Err("This view has no rows to export.".to_string());
+        }
+        let mut headers: Vec<String> = chosen
+            .iter()
+            .map(|(_, title)| (*title).to_string())
+            .collect();
+        let mut data: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| {
+                chosen
+                    .iter()
+                    .map(|(position, _)| {
+                        row.cells
+                            .get(*position)
+                            .map(|cell| cell.text.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .collect();
+        if hide_empty {
+            let keep: Vec<usize> = (0..headers.len())
+                .filter(|index| data.iter().any(|row| !row[*index].trim().is_empty()))
+                .collect();
+            if keep.is_empty() {
+                return Err(
+                    "Every selected field is empty; turn off 'Hide empty fields' or select another column."
+                        .to_string(),
+                );
+            }
+            headers = keep.iter().map(|index| headers[*index].clone()).collect();
+            data = data
+                .into_iter()
+                .map(|row| keep.iter().map(|index| row[*index].clone()).collect())
+                .collect();
+        }
+        Ok(ExportTable {
+            title: tab.label().to_string(),
+            headers,
+            rows: data,
+        })
+    }
+
+    fn export_view_to_file(&mut self, force: bool) {
+        let tab = self.export_dialog.tab;
+        let history_file = self.export_dialog.history_file;
+        let format = self.export_dialog.format;
+        let raw = if self.export_dialog.path.trim().is_empty() {
+            self.default_export_path(tab, history_file, format)
+        } else {
+            self.export_dialog.path.clone()
+        };
+        let path = match resolve_export_path(
+            &self.export_directory(),
+            &raw,
+            &[format.extension()],
+            format.extension(),
+        ) {
+            Ok(path) => path,
+            Err(message) => {
+                self.export_dialog.status = Some((false, message.clone()));
+                self.push(message.clone(), true);
+                self.status = message;
+                return;
+            }
+        };
+        if path.exists() && !force {
+            self.export_dialog.confirm_overwrite = true;
+            let message = format!(
+                "{} already exists. Change the path or choose Overwrite.",
+                path.display()
+            );
+            self.export_dialog.status = Some((false, message));
+            return;
+        }
+        let table = match self.build_export_table(
+            tab,
+            history_file,
+            self.export_dialog.include_hidden,
+            self.export_dialog.hide_empty,
+            None,
+        ) {
+            Ok(table) => table,
+            Err(message) => {
+                self.export_dialog.status = Some((false, message.clone()));
+                self.push(message.clone(), true);
+                self.status = message;
+                return;
+            }
+        };
+        let rows = table.rows.len();
+        let columns = table.headers.len();
+        let generated = format_unix_timestamp(
+            &std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs().to_string())
+                .unwrap_or_default(),
+        );
+        let contents = match format {
+            ExportFormat::Csv => table.to_csv(),
+            ExportFormat::Html => table.to_html(&generated),
+        };
+        match std::fs::write(&path, contents) {
+            Ok(()) => {
+                let message = format!(
+                    "Exported {rows} row(s) × {columns} column(s) to {}",
+                    path.display()
+                );
+                self.export_dialog.confirm_overwrite = false;
+                self.export_dialog.status = Some((true, message.clone()));
+                self.push(message.clone(), false);
+                self.status = message;
+            }
+            Err(error) => {
+                let message = format!("Could not write {}: {error}", path.display());
+                self.export_dialog.status = Some((false, message.clone()));
+                self.push(message.clone(), true);
+                self.status = message;
+            }
+        }
+    }
+
+    fn print_title_text(&self, tab: MainTab) -> String {
+        let cleaned = print_clean(&self.print_preview.title, 200);
+        if cleaned.is_empty() {
+            format!("ForceCraft — {}", tab.label())
+        } else {
+            cleaned
+        }
+    }
+
+    fn print_footer_text(&self, tab: MainTab, rows: usize) -> String {
+        let cleaned = print_clean(&self.print_preview.footer, 240);
+        if cleaned.is_empty() {
+            format!("{} — {} row(s)", tab.label(), rows)
+        } else {
+            cleaned
+        }
+    }
+
+    fn start_print_job(&mut self) {
+        if self.print_rx.is_some() {
+            self.print_preview.status = Some((false, PRINT_JOB_RUNNING.to_string()));
+            self.status = PRINT_JOB_RUNNING.to_string();
+            return;
+        }
+        let Some(backend) = self.print_backend else {
+            self.print_preview.status = Some((false, PRINT_NO_BACKEND.to_string()));
+            self.status = PRINT_NO_BACKEND.to_string();
+            return;
+        };
+        let tab = self.print_preview.tab;
+        let history_file = self.print_preview.history_file;
+        let selected = self.print_preview.selected.clone();
+        let hide_empty = self.print_preview.hide_empty;
+        let size = self.print_preview.page_size;
+        let orientation = self.print_preview.orientation;
+        let table = match self.build_export_table(
+            tab,
+            history_file,
+            true,
+            hide_empty,
+            Some(&selected),
+        ) {
+            Ok(table) => table,
+            Err(message) => {
+                self.print_preview.status = Some((false, message.clone()));
+                self.push(message.clone(), true);
+                self.status = message;
+                return;
+            }
+        };
+        let rows = table.rows.len();
+        let pages = rows
+            .div_ceil(print_rows_per_page(size, orientation).max(8))
+            .max(1);
+        let title = self.print_title_text(tab);
+        let footer = self.print_footer_text(tab, rows);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-print-{}-{}-{unique}.txt",
+            export_slug(&title),
+            std::process::id()
+        ));
+        let (tx, rx) = channel();
+        self.print_rx = Some(rx);
+        self.print_preview.confirm_print = false;
+        let queued = format!(
+            "Sending {rows} row(s) ({pages} page(s)) to {} via {}…",
+            path.display(),
+            backend.program()
+        );
+        self.print_preview.status = Some((true, queued.clone()));
+        self.status = queued;
+        std::thread::spawn(move || {
+            let text = render_print_table_text(&table, &title, &footer, size, orientation);
+            if let Err(error) = std::fs::write(&path, text) {
+                let _ = tx.send(Err(format!(
+                    "Could not write the print file {}: {error}",
+                    path.display()
+                )));
+                return;
+            }
+            let mut command = std::process::Command::new(backend.program());
+            if backend == PrintBackend::Lp {
+                command.arg("-t").arg(&title);
+            }
+            command.arg("-o").arg(format!("media={}", size.media()));
+            if orientation == PrintOrientation::Landscape {
+                command.arg("-o").arg("landscape");
+            }
+            command.arg(&path);
+            let result = match command.output() {
+                Ok(output) if output.status.success() => {
+                    let mut message = format!(
+                        "Queued {rows} row(s) ({pages} page(s)) for printing via {} ({})",
+                        backend.program(),
+                        path.display()
+                    );
+                    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !stdout.is_empty() {
+                        message.push_str(": ");
+                        message.push_str(&stdout);
+                    }
+                    Ok(message)
+                }
+                Ok(output) => Err(format!(
+                    "{} could not queue {}: {}",
+                    backend.program(),
+                    path.display(),
+                    process_output_summary(&output)
+                )),
+                Err(error) => Err(format!(
+                    "Could not run {}: {error}",
+                    backend.program()
+                )),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn draw_export_dialog(&mut self, ctx: &egui::Context) {
+        if !self.export_dialog.open {
+            return;
+        }
+        let tab = self.export_dialog.tab;
+        let history_file = self.export_dialog.history_file;
+        let mut open = self.export_dialog.open;
+        let mut close_requested = false;
+        let mut request_export: Option<bool> = None;
+        let mut reset_path = false;
+        let format_before = self.export_dialog.format;
+        let summary = match self.build_export_table(
+            tab,
+            history_file,
+            self.export_dialog.include_hidden,
+            self.export_dialog.hide_empty,
+            None,
+        ) {
+            Ok(table) => format!(
+                "{} row(s), {} column(s) — filtered view",
+                table.rows.len(),
+                table.headers.len()
+            ),
+            Err(message) => message,
+        };
+        let raw_path = if self.export_dialog.path.trim().is_empty() {
+            self.default_export_path(tab, history_file, self.export_dialog.format)
+        } else {
+            self.export_dialog.path.clone()
+        };
+        let path_exists = resolve_export_path(
+            &self.export_directory(),
+            &raw_path,
+            &[self.export_dialog.format.extension()],
+            self.export_dialog.format.extension(),
+        )
+        .map(|path| path.exists())
+        .unwrap_or(false);
+        let status = self.export_dialog.status.clone();
+        let view_label = if tab == MainTab::History && history_file {
+            "History (file)".to_string()
+        } else {
+            tab.label().to_string()
+        };
+        let safe_dir = self.export_directory().display().to_string();
+        let mut window = egui::Window::new("Export View")
+            .id(Id::new("export-dialog"))
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(Pos2::new(EXPORT_DEFAULT_POS.0, EXPORT_DEFAULT_POS.1))
+            .default_size(Vec2::new(EXPORT_DEFAULT_SIZE.0, EXPORT_DEFAULT_SIZE.1));
+        if let Some(rect) = self.export_dialog.geometry {
+            window = window.default_pos(rect.min).default_size(rect.size());
+        }
+        let response = window.open(&mut open).show(ctx, |ui| {
+            ui.set_min_width(620.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Export").strong().size(15.0).color(TEXT));
+                ui.label(RichText::new(&view_label).color(TEXT_DIM));
+            });
+            ui.label(RichText::new(&summary).size(11.0).color(TEXT_DIM));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Format:");
+                let mut format = self.export_dialog.format;
+                egui::ComboBox::from_id_salt("export-format")
+                    .selected_text(format.label())
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for candidate in ExportFormat::ALL {
+                            if ui
+                                .selectable_label(format == candidate, candidate.label())
+                                .clicked()
+                            {
+                                format = candidate;
+                            }
+                        }
+                    });
+                self.export_dialog.format = format;
+                ui.separator();
+                if ui
+                    .checkbox(
+                        &mut self.export_dialog.include_hidden,
+                        "Include hidden columns",
+                    )
+                    .changed()
+                {
+                    self.export_dialog.confirm_overwrite = false;
+                    self.mark_ui_dirty();
+                }
+                if ui
+                    .checkbox(&mut self.export_dialog.hide_empty, "Hide empty fields")
+                    .changed()
+                {
+                    self.export_dialog.confirm_overwrite = false;
+                    self.mark_ui_dirty();
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("File:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.export_dialog.path)
+                            .desired_width(430.0),
+                    )
+                    .on_hover_text("Relative paths are resolved against the workspace root.")
+                    .changed()
+                {
+                    self.export_dialog.confirm_overwrite = false;
+                    self.mark_ui_dirty();
+                }
+                if ui.button("Reset").clicked() {
+                    reset_path = true;
+                }
+                if ui.button("Close").clicked() {
+                    close_requested = true;
+                }
+            });
+            ui.label(
+                RichText::new(format!("Safe directory: {safe_dir}"))
+                    .size(10.0)
+                    .color(TEXT_DIM),
+            );
+            if path_exists {
+                ui.label(
+                    RichText::new("The file already exists; exporting will ask for confirmation.")
+                        .size(10.0)
+                        .color(ACCENT),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let export_label = if self.export_dialog.confirm_overwrite {
+                    "Export (confirm overwrite)"
+                } else {
+                    "Export"
+                };
+                if ui
+                    .add_enabled(!summary.starts_with("This view"), egui::Button::new(export_label))
+                    .clicked()
+                {
+                    request_export = Some(false);
+                }
+                if self.export_dialog.confirm_overwrite
+                    && ui
+                        .add(egui::Button::new("Overwrite"))
+                        .on_hover_text("Replace the existing file")
+                        .clicked()
+                {
+                    request_export = Some(true);
+                }
+            });
+            if let Some((ok, message)) = &status {
+                ui.label(
+                    RichText::new(message)
+                        .size(10.0)
+                        .color(if *ok { DIFF_ADD } else { DIFF_REMOVE }),
+                );
+            }
+        });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .export_dialog
+                .geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.export_dialog.geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if reset_path {
+            self.export_dialog.path = self.default_export_path(
+                self.export_dialog.tab,
+                self.export_dialog.history_file,
+                self.export_dialog.format,
+            );
+            self.export_dialog.confirm_overwrite = false;
+            self.export_dialog.status = None;
+            self.mark_ui_dirty();
+        }
+        if self.export_dialog.format != format_before {
+            let mut path = std::path::PathBuf::from(&self.export_dialog.path);
+            if !path.as_os_str().is_empty() {
+                path.set_extension(self.export_dialog.format.extension());
+                self.export_dialog.path = path.display().to_string();
+            }
+            self.export_dialog.confirm_overwrite = false;
+            self.export_dialog.status = None;
+            self.mark_ui_dirty();
+        }
+        if let Some(force) = request_export {
+            self.export_view_to_file(force);
+        }
+        if close_requested || !open {
+            self.export_dialog.open = false;
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn draw_print_preview(&mut self, ctx: &egui::Context) {
+        if !self.print_preview.open {
+            return;
+        }
+        let tab = self.print_preview.tab;
+        let history_file = self.print_preview.history_file;
+        let mut open = self.print_preview.open;
+        let mut close_requested = false;
+        let mut request_print = false;
+        let mut page = self.print_preview.page;
+        let mut title = self.print_preview.title.clone();
+        let mut footer = self.print_preview.footer.clone();
+        let mut hide_empty = self.print_preview.hide_empty;
+        let mut page_size = self.print_preview.page_size;
+        let mut orientation = self.print_preview.orientation;
+        let mut confirm_print = self.print_preview.confirm_print;
+        let saved_selected = self.print_preview.selected.clone();
+        let mut selected = saved_selected.clone();
+        let printing = self.print_rx.is_some();
+        let backend = self.print_backend;
+        let status = self.print_preview.status.clone();
+        let schema = self.column_schema(tab, history_file);
+        let table = self.build_export_table(tab, history_file, true, hide_empty, Some(&selected));
+        let rows_per_page = print_rows_per_page(page_size, orientation).max(8);
+        let (row_count, page_count, widths) = match &table {
+            Ok(table) => {
+                let page_count = table.rows.len().div_ceil(rows_per_page).max(1);
+                (
+                    table.rows.len(),
+                    page_count,
+                    print_column_widths(
+                        &table.headers,
+                        &table.rows,
+                        print_text_width(page_size, orientation),
+                    ),
+                )
+            }
+            Err(_) => (0, 1, Vec::new()),
+        };
+        page = page.min(page_count.saturating_sub(1));
+        let title_text = if print_clean(&title, 200).is_empty() {
+            format!("ForceCraft — {}", tab.label())
+        } else {
+            print_clean(&title, 200)
+        };
+        let footer_text = if print_clean(&footer, 240).is_empty() {
+            format!("{} — {} row(s)", tab.label(), row_count)
+        } else {
+            print_clean(&footer, 240)
+        };
+        let view_label = if tab == MainTab::History && history_file {
+            "History (file)".to_string()
+        } else {
+            tab.label().to_string()
+        };
+        let print_temp = std::env::temp_dir().display().to_string();
+        let mut window = egui::Window::new(format!("Print Preview — {view_label}"))
+            .id(Id::new("print-preview-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(Pos2::new(PRINT_DEFAULT_POS.0, PRINT_DEFAULT_POS.1))
+            .default_size(Vec2::new(PRINT_DEFAULT_SIZE.0, PRINT_DEFAULT_SIZE.1));
+        if let Some(rect) = self.print_preview.geometry {
+            window = window.default_pos(rect.min).default_size(rect.size());
+        }
+        let response = window.open(&mut open).show(ctx, |ui| {
+            ui.set_min_width(860.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Print preview").strong().size(15.0).color(TEXT));
+                ui.label(RichText::new(&view_label).color(TEXT_DIM));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Page size:");
+                egui::ComboBox::from_id_salt("print-page-size")
+                    .selected_text(page_size.label())
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        for candidate in PrintPageSize::ALL {
+                            if ui
+                                .selectable_label(page_size == candidate, candidate.label())
+                                .clicked()
+                            {
+                                page_size = candidate;
+                            }
+                        }
+                    });
+                ui.label("Orientation:");
+                egui::ComboBox::from_id_salt("print-orientation")
+                    .selected_text(orientation.label())
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for candidate in PrintOrientation::ALL {
+                            if ui
+                                .selectable_label(orientation == candidate, candidate.label())
+                                .clicked()
+                            {
+                                orientation = candidate;
+                            }
+                        }
+                    });
+                if ui
+                    .checkbox(&mut hide_empty, "Hide empty fields")
+                    .changed()
+                {
+                    self.mark_ui_dirty();
+                }
+                ui.label(
+                    RichText::new(format!("{row_count} row(s)"))
+                        .size(10.0)
+                        .color(TEXT_DIM),
+                );
+            });
+            egui::Grid::new("print-preview-text")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Title:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut title)
+                            .desired_width(430.0)
+                            .hint_text("Default: ForceCraft — view name"),
+                    );
+                    ui.end_row();
+                    ui.label("Footer:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut footer)
+                            .desired_width(430.0)
+                            .hint_text("Default: view name — row count"),
+                    );
+                    ui.end_row();
+                });
+            egui::CollapsingHeader::new(format!(
+                "Columns ({}/{})",
+                selected.len(),
+                schema.len()
+            ))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for column in &schema {
+                        let mut checked = selected.contains(column.id);
+                        if ui.checkbox(&mut checked, column.title).changed() {
+                            if checked {
+                                selected.insert(column.id.to_string());
+                            } else {
+                                selected.remove(column.id);
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(page > 0, egui::Button::new("◀ Previous page"))
+                    .clicked()
+                {
+                    page = page.saturating_sub(1);
+                }
+                if ui
+                    .add_enabled(page + 1 < page_count, egui::Button::new("Next page ▶"))
+                    .clicked()
+                {
+                    page = (page + 1).min(page_count.saturating_sub(1));
+                }
+                ui.label(format!("Page {} of {}", page + 1, page_count));
+                ui.separator();
+                let can_print = backend.is_some()
+                    && !printing
+                    && table.is_ok()
+                    && !selected.is_empty();
+                let print_button = ui.add_enabled(can_print, egui::Button::new("Print…"));
+                if can_print {
+                    if print_button
+                        .on_hover_text("Write a temporary print file and send it to the system printer")
+                        .clicked()
+                    {
+                        confirm_print = true;
+                    }
+                } else {
+                    let reason = if backend.is_none() {
+                        PRINT_NO_BACKEND
+                    } else if printing {
+                        PRINT_JOB_RUNNING
+                    } else if selected.is_empty() {
+                        "Select at least one column to print."
+                    } else {
+                        "There is nothing to print."
+                    };
+                    print_button.on_disabled_hover_text(reason);
+                }
+            });
+            if backend.is_none() {
+                ui.label(RichText::new(PRINT_NO_BACKEND).size(10.0).color(DIFF_REMOVE));
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "Backend: {} — temporary print files go to {}",
+                        backend.map(|backend| backend.program()).unwrap_or("none"),
+                        print_temp
+                    ))
+                    .size(10.0)
+                    .color(TEXT_DIM),
+                );
+            }
+            if confirm_print && backend.is_some() && !printing {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Send {row_count} row(s), {page_count} page(s) to the system printer with {}?",
+                            backend.map(|backend| backend.program()).unwrap_or("the backend")
+                        ))
+                        .color(ACCENT),
+                    );
+                    if ui.button("Print now").clicked() {
+                        request_print = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        confirm_print = false;
+                    }
+                });
+            }
+            if printing {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Waiting for the print helper…");
+                });
+            }
+            ui.add_space(4.0);
+            match &table {
+                Ok(table) => {
+                    let start = page * rows_per_page;
+                    let end = (start + rows_per_page).min(table.rows.len());
+                    let preview_width =
+                        print_text_width(page_size, orientation) as f32 * 7.2 + 24.0;
+                    egui::ScrollArea::both()
+                        .id_salt("print-preview-scroll")
+                        .max_height((ui.available_height() - 16.0).max(220.0))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::none()
+                                .fill(Color32::from_rgb(0xF6, 0xF6, 0xF1))
+                                .inner_margin(egui::Margin::same(12.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(preview_width.max(640.0));
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new(&title_text)
+                                                .strong()
+                                                .size(14.0)
+                                                .color(Color32::from_rgb(0x20, 0x20, 0x20)),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    egui::Grid::new(("print-preview-page", page))
+                                        .striped(true)
+                                        .spacing([4.0, 2.0])
+                                        .show(ui, |ui| {
+                                            for (index, header) in table.headers.iter().enumerate() {
+                                                let width = widths
+                                                    .get(index)
+                                                    .copied()
+                                                    .unwrap_or(12)
+                                                    as f32
+                                                    * 7.2;
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(width.clamp(56.0, 240.0), 16.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.add(egui::Label::new(
+                                                            RichText::new(header)
+                                                                .strong()
+                                                                .size(11.0)
+                                                                .color(Color32::from_rgb(
+                                                                    0x20, 0x20, 0x20,
+                                                                )),
+                                                        ));
+                                                    },
+                                                );
+                                            }
+                                            ui.end_row();
+                                            for row in &table.rows[start..end] {
+                                                for (index, value) in row.iter().enumerate() {
+                                                    let width = widths
+                                                        .get(index)
+                                                        .copied()
+                                                        .unwrap_or(12)
+                                                        as f32
+                                                        * 7.2;
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(
+                                                            width.clamp(56.0, 240.0),
+                                                            16.0,
+                                                        ),
+                                                        Layout::left_to_right(Align::Center),
+                                                        |ui| {
+                                                            let shown = truncate_text(
+                                                                ui.ctx(),
+                                                                value,
+                                                                11.0,
+                                                                (width - 6.0).max(20.0),
+                                                            );
+                                                            ui.add(egui::Label::new(
+                                                                RichText::new(shown)
+                                                                    .monospace()
+                                                                    .size(11.0)
+                                                                    .color(Color32::from_rgb(
+                                                                        0x2B, 0x2B, 0x2B,
+                                                                    )),
+                                                            ));
+                                                        },
+                                                    );
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                    ui.add_space(6.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} — Page {}/{}",
+                                                footer_text,
+                                                page + 1,
+                                                page_count
+                                            ))
+                                            .size(9.0)
+                                            .color(Color32::from_rgb(0x60, 0x60, 0x60)),
+                                        );
+                                    });
+                                });
+                        });
+                }
+                Err(message) => {
+                    ui.label(RichText::new(message).color(DIFF_REMOVE));
+                }
+            }
+            if let Some((ok, message)) = &status {
+                ui.label(
+                    RichText::new(message)
+                        .size(10.0)
+                        .color(if *ok { DIFF_ADD } else { DIFF_REMOVE }),
+                );
+            }
+        });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .print_preview
+                .geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.print_preview.geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if title != self.print_preview.title {
+            self.print_preview.title = print_clean(&title, 200);
+            self.mark_ui_dirty();
+        }
+        if footer != self.print_preview.footer {
+            self.print_preview.footer = print_clean(&footer, 240);
+            self.mark_ui_dirty();
+        }
+        if hide_empty != self.print_preview.hide_empty {
+            self.print_preview.hide_empty = hide_empty;
+            self.mark_ui_dirty();
+        }
+        if page_size != self.print_preview.page_size {
+            self.print_preview.page_size = page_size;
+            self.mark_ui_dirty();
+        }
+        if orientation != self.print_preview.orientation {
+            self.print_preview.orientation = orientation;
+            self.mark_ui_dirty();
+        }
+        if selected != saved_selected {
+            self.print_preview.selected = selected.clone();
+            self.print_columns
+                .insert(print_view_key(tab, history_file), selected);
+            self.mark_ui_dirty();
+        }
+        self.print_preview.page = page;
+        self.print_preview.confirm_print = confirm_print;
+        if request_print {
+            self.start_print_job();
+        }
+        if close_requested || !open {
+            self.print_preview.open = false;
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn export_diff_to_file(&mut self, force: bool) {
+        let text = match self.build_diff_export_text() {
+            Ok(text) => text,
+            Err(message) => {
+                self.diff.export_status = Some((false, message.clone()));
+                self.push(message.clone(), true);
+                self.status = message;
+                return;
+            }
+        };
+        let raw = if self.diff.export_path.trim().is_empty() {
+            let stem = if self.diff.depot.trim().is_empty() {
+                "diff".to_string()
+            } else {
+                export_slug(basename(&self.diff.depot))
+            };
+            self.export_directory()
+                .join(format!("{stem}.diff"))
+                .display()
+                .to_string()
+        } else {
+            self.diff.export_path.clone()
+        };
+        let path = match resolve_export_path(
+            &self.export_directory(),
+            &raw,
+            &["diff", "txt"],
+            "diff",
+        ) {
+            Ok(path) => path,
+            Err(message) => {
+                self.diff.export_status = Some((false, message.clone()));
+                self.push(message.clone(), true);
+                self.status = message;
+                return;
+            }
+        };
+        if path.exists() && !force {
+            self.diff.export_confirm = true;
+            self.diff.export_status = Some((
+                false,
+                format!(
+                    "{} already exists. Change the path or choose Overwrite.",
+                    path.display()
+                ),
+            ));
+            return;
+        }
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                let message = format!("Exported diff to {}", path.display());
+                self.diff.export_confirm = false;
+                self.diff.export_status = Some((true, message.clone()));
+                self.push(message.clone(), false);
+                self.status = message;
+            }
+            Err(error) => {
+                let message = format!("Could not write {}: {error}", path.display());
+                self.diff.export_status = Some((false, message.clone()));
+                self.push(message.clone(), true);
+                self.status = message;
+            }
+        }
+    }
+
+    fn diff_side_text(&self, side: DiffSide) -> String {
+        match side {
+            DiffSide::Head => self
+                .diff
+                .head
+                .map(|revision| format!("Head Revision #{revision}"))
+                .unwrap_or_else(|| "Head Revision".to_string()),
+            DiffSide::Have => self
+                .diff
+                .have
+                .map(|revision| format!("Have Revision #{revision}"))
+                .unwrap_or_else(|| "Have Revision".to_string()),
+            DiffSide::Previous => "Previous Revision".to_string(),
+            DiffSide::Selected => self
+                .diff
+                .selected
+                .map(|revision| format!("Selected Revision #{revision}"))
+                .unwrap_or_else(|| "Selected Revision".to_string()),
+            DiffSide::Workspace => "Workspace".to_string(),
+            DiffSide::Revision(revision) => format!("Revision #{revision}"),
+        }
+    }
+
+    fn build_diff_export_text(&self) -> Result<String, String> {
+        if self.diff.binary {
+            return Err("Binary diffs have no text content to export.".to_string());
+        }
+        if self.diff.rows.is_empty() {
+            return Err("The diff has no content to export.".to_string());
+        }
+        let mut out = String::new();
+        out.push_str("# ForceCraft diff\n");
+        out.push_str(&format!("# File: {}\n", self.diff.depot));
+        out.push_str(&format!(
+            "# Left: {}\n",
+            self.diff_side_text(self.diff.left)
+        ));
+        out.push_str(&format!(
+            "# Right: {}\n",
+            self.diff_side_text(self.diff.right)
+        ));
+        out.push_str(&format!("# Whitespace: {}\n", self.diff.whitespace.label()));
+        out.push_str(&format!(
+            "# Status: +{} / -{}\n",
+            self.diff.added, self.diff.removed
+        ));
+        if self.diff.truncated {
+            out.push_str(&format!(
+                "# Note: output truncated at {} lines / {} MiB\n",
+                DIFF_MAX_LINES,
+                DIFF_MAX_BYTES / (1024 * 1024)
+            ));
+        }
+        if let Some(note) = &self.diff.note {
+            out.push_str(&format!("# Note: {}\n", note));
+        }
+        out.push('\n');
+        for row in &self.diff.rows {
+            match row.kind {
+                DiffLineKind::Add => out.push('+'),
+                DiffLineKind::Remove => out.push('-'),
+                DiffLineKind::Context => out.push(' '),
+                DiffLineKind::Hunk => {}
+            }
+            out.push_str(diff_display_text(row));
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
     fn draw_diff_window(&mut self, ctx: &egui::Context) {
         if !self.diff.open {
             return;
@@ -24709,6 +26745,74 @@ impl App {
         });
         if let Some(index) = jump_to {
             self.jump_to_diff_chunk(index);
+        }
+
+        // Diff export (P1-11): the text file uses the rows already filtered by
+        // the viewer's current whitespace option.
+        let export_available = !self.diff.binary && !self.diff.rows.is_empty();
+        let mut export_request: Option<bool> = None;
+        if self.diff.export_path.trim().is_empty() {
+            let stem = if self.diff.depot.trim().is_empty() {
+                "diff".to_string()
+            } else {
+                export_slug(basename(&self.diff.depot))
+            };
+            self.diff.export_path = self
+                .export_directory()
+                .join(format!("{stem}.diff"))
+                .display()
+                .to_string();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Export diff:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.diff.export_path)
+                        .desired_width(300.0),
+                )
+                .on_hover_text("Relative paths are resolved against the workspace root.")
+                .changed()
+            {
+                self.diff.export_confirm = false;
+                self.mark_ui_dirty();
+            }
+            let text_button = ui.add_enabled(export_available, egui::Button::new("Text…"));
+            if export_available {
+                if text_button
+                    .on_hover_text("Write the current diff, including the whitespace options")
+                    .clicked()
+                {
+                    export_request = Some(false);
+                }
+            } else {
+                text_button.on_disabled_hover_text(if self.diff.binary {
+                    "Binary diffs have no text content."
+                } else {
+                    "There is no diff content to export yet."
+                });
+            }
+            if self.diff.export_confirm
+                && ui
+                    .add(egui::Button::new("Overwrite"))
+                    .on_hover_text("Replace the existing diff file")
+                    .clicked()
+            {
+                export_request = Some(true);
+            }
+            ui.add_enabled(false, egui::Button::new("SVG…"))
+                .on_disabled_hover_text(
+                    "SVG export would need a rendered diff surface; only a text patch is available.",
+                );
+        });
+        if let Some(force) = export_request {
+            self.export_diff_to_file(force);
+        }
+        if let Some((ok, message)) = &self.diff.export_status {
+            ui.label(
+                RichText::new(message)
+                    .size(10.0)
+                    .color(if *ok { DIFF_ADD } else { DIFF_REMOVE }),
+            );
         }
 
         if self.diff.loading {
@@ -30168,7 +32272,8 @@ impl App {
                     .filter(|entry| entry.visible)
                     .map(|entry| entry.id.as_str())
                     .collect();
-                self.column_schema(tab, history_file)
+                let mut entries: Vec<MenuNode> = self
+                    .column_schema(tab, history_file)
                     .into_iter()
                     .map(|column| {
                         item_check(
@@ -30177,7 +32282,27 @@ impl App {
                             Action::Noop,
                         )
                     })
-                    .collect()
+                    .collect();
+                entries.push(separator());
+                entries.push(item_sc_reason(
+                    "Export View to...",
+                    "",
+                    Action::ExportDialog,
+                    self.export_reason_for(tab, history_file),
+                ));
+                entries.push(item_sc_reason(
+                    "Print Preview...",
+                    "",
+                    Action::PrintPreview,
+                    self.print_preview_reason_for(tab, history_file),
+                ));
+                entries.push(item_sc_reason(
+                    "Print...",
+                    "Ctrl+P",
+                    Action::Print,
+                    self.print_reason_for(tab, history_file),
+                ));
+                entries
             }
             CtxKind::RevisionCell => vec![
                 item("Open", Action::Noop),
@@ -37334,6 +39459,16 @@ impl eframe::App for App {
         {
             self.handle_action(Action::Timelapse);
         }
+        if !self.modal_open()
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|input| {
+                (input.modifiers.command || input.modifiers.ctrl)
+                    && !input.modifiers.shift
+                    && input.key_pressed(egui::Key::P)
+            })
+        {
+            self.handle_action(Action::Print);
+        }
         self.menu_bar(ctx);
         if self.show_toolbar {
             self.toolbar(ctx);
@@ -37382,6 +39517,8 @@ impl eframe::App for App {
         self.log_filter_dialog(ctx);
         self.filters_dialog(ctx);
         self.draw_diff_window(ctx);
+        self.draw_export_dialog(ctx);
+        self.draw_print_preview(ctx);
         self.draw_revision_graph_window(ctx);
         self.draw_tlv_window(ctx);
         self.draw_resolve_window(ctx);
@@ -37395,7 +39532,11 @@ impl eframe::App for App {
         self.draw_combo_popups(ctx);
         self.draw_activity_popup(ctx);
 
-        if self.busy.is_some() || self.preview.loading || self.preview.pending_fetch {
+        if self.busy.is_some()
+            || self.print_rx.is_some()
+            || self.preview.loading
+            || self.preview.pending_fetch
+        {
             // Keep the preview spinner and queue hand-off responsive even when
             // no worker command is running (local file reads use their own
             // thread).

@@ -278,6 +278,8 @@ None recorded at baseline.
 
 - 2026-11-26: P1-12 implemented: live dashboard counters from opened/changes/shelved/have/jobs/fixes with per-widget states, coalesced probe chain, Update now/timer/refresh triggers, recent-changes table, notices/MOTD/What's New explicitly disabled, persisted layout. Build clean; live check pending.
 
+- 2026-11-26: P1-11 implemented: CSV/HTML export of filtered visible columns (hidden/empty options), page-style print preview with lp/lpr backend detection and confirmation, diff text export, shared File/context/Ctrl+P routing, persisted options. Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/reference-client/06-mechanics-index.md`](../re/reference-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
