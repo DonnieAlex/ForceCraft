@@ -71,6 +71,13 @@ const DIFF_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DIFF_DEFAULT_SIZE: (f32, f32) = (1120.0, 720.0);
 const DIFF_DEFAULT_POS: (f32, f32) = (220.0, 120.0);
 
+// Shelve/unshelve dialogs (P0-5). Geometry and the supported side-effect
+// toggles are persisted with the other UI state keys.
+const SHELVE_DEFAULT_SIZE: (f32, f32) = (720.0, 560.0);
+const SHELVE_DEFAULT_POS: (f32, f32) = (230.0, 130.0);
+const UNSHELVE_DEFAULT_SIZE: (f32, f32) = (720.0, 620.0);
+const UNSHELVE_DEFAULT_POS: (f32, f32) = (250.0, 140.0);
+
 // Demo/sample content used until a server reply populates the tables. The
 // strings mirror the observations recorded in docs/ui-spec so the shell can be
 // compared with the reference captures.
@@ -129,6 +136,10 @@ enum Job {
     Fixes,
     SubmitCheck,
     SubmitJobs,
+    Shelves,
+    Shelve,
+    Unshelve,
+    DeleteShelf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -513,6 +524,10 @@ enum Action {
     PendingDeleteChange,
     CtxRevertSelected,
     CtxRevertUnchangedSelected,
+    ShelveFiles,
+    Unshelve,
+    DeleteShelved,
+    MakeShelfGlobal,
     ShowIn(LeftTab),
     ShowInBrowser,
 }
@@ -695,6 +710,56 @@ enum SubmitStage {
     Saving,
     Fixing,
     Submitting,
+}
+
+/// One worker chain at a time: a default-changelist shelve first saves a
+/// numbered change, then shelves it; the optional revert and delete-shelf
+/// side effects are chained in the same worker lifecycle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShelfStage {
+    Idle,
+    Saving,
+    Shelving,
+    Reverting,
+    Unshelving,
+    DeletingShelf,
+}
+
+#[derive(Clone, Default)]
+struct ShelfInfo {
+    change: u32,
+    user: String,
+    client: String,
+    description: String,
+    /// Best-known file list. The core reports shelved files while the shelf is
+    /// created; later `changes -s shelved` replies only identify the shelf.
+    files: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct ShelveDialog {
+    target: u32,
+    included: BTreeSet<String>,
+    revert_after: bool,
+    overwrite: bool,
+    completed: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct UnshelveDialog {
+    source: u32,
+    target: u32,
+    included: BTreeSet<String>,
+    delete_after: bool,
+    completed: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct DeleteShelfConfirm {
+    change: u32,
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -999,6 +1064,9 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.diff.x=220 / ui.diff.y=120 / ui.diff.w=1120 / ui.diff.h=720
 //   ui.diff.split=0.500 / ui.diff.combined=1 / ui.diff.whitespace=show_all
 //   ui.diff.chunks=1                     integrated diff window geometry/mode
+//   ui.shelve.x/y/w/h, ui.unshelve.x/y/w/h  shelve/unshelve window geometry
+//   ui.shelve.revert_after=1             revert files after a successful shelve
+//   ui.unshelve.delete_after=1           delete the shelf after unshelving
 //
 // Column entries are stored in display order, so the sequence supplies the
 // order and an explicit `:<order>` field is unnecessary. Names are the stable
@@ -1412,6 +1480,37 @@ fn parse_file_entry(line: &str) -> Option<FileEntry> {
         action: action.to_string(),
         kind,
     })
+}
+
+/// Parse the action/file pair emitted while `user-shelve` transfers a file,
+/// e.g. `edit //depot/main/src/lib.rs#3`. `changes` later identifies a shelf
+/// but does not enumerate its files, so this is the only live file report.
+fn parse_shelved_action_line(line: &str) -> Option<String> {
+    let raw = line.trim();
+    let (action, rest) = raw.split_once(' ')?;
+    if !matches!(
+        action,
+        "add"
+            | "edit"
+            | "delete"
+            | "branch"
+            | "move/add"
+            | "move/delete"
+            | "integrate"
+            | "archive"
+    ) {
+        return None;
+    }
+    if !rest.starts_with("//") {
+        return None;
+    }
+    let depot = rest
+        .split_once('#')
+        .map(|(depot, _)| depot)
+        .unwrap_or(rest)
+        .split_whitespace()
+        .next()?;
+    Some(depot.to_string())
 }
 
 fn parse_have_entry(line: &str) -> Option<(String, u32)> {
@@ -2012,6 +2111,7 @@ enum MenuNode {
         checked: bool,
         icon: Option<&'static str>,
         action: Action,
+        reason: Option<String>,
     },
     Submenu {
         label: String,
@@ -2030,6 +2130,7 @@ fn item(label: impl Into<String>, action: Action) -> MenuNode {
         checked: false,
         icon: None,
         action,
+        reason: None,
     }
 }
 
@@ -2041,6 +2142,7 @@ fn item_sc(label: impl Into<String>, shortcut: &'static str, action: Action) -> 
         checked: false,
         icon: None,
         action,
+        reason: None,
     }
 }
 
@@ -2057,6 +2159,24 @@ fn item_sc_state(
         checked: false,
         icon: None,
         action,
+        reason: None,
+    }
+}
+
+fn item_sc_reason(
+    label: impl Into<String>,
+    shortcut: &'static str,
+    action: Action,
+    reason: Option<String>,
+) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut,
+        enabled: reason.is_none(),
+        checked: false,
+        icon: None,
+        action,
+        reason,
     }
 }
 
@@ -2068,6 +2188,7 @@ fn item_icon(label: impl Into<String>, icon: &'static str, action: Action) -> Me
         checked: false,
         icon: Some(icon),
         action,
+        reason: None,
     }
 }
 
@@ -2084,6 +2205,7 @@ fn item_icon_state(
         checked: false,
         icon: Some(icon),
         action,
+        reason: None,
     }
 }
 
@@ -2095,6 +2217,7 @@ fn item_disabled(label: impl Into<String>, shortcut: &'static str) -> MenuNode {
         checked: false,
         icon: None,
         action: Action::Noop,
+        reason: None,
     }
 }
 
@@ -2106,6 +2229,7 @@ fn item_check(label: impl Into<String>, checked: bool, action: Action) -> MenuNo
         checked,
         icon: None,
         action,
+        reason: None,
     }
 }
 
@@ -2270,16 +2394,22 @@ fn paint_menu_popup(
                         checked,
                         icon,
                         action: node_action,
+                        reason,
                     } => {
                         let row = Rect::from_min_size(
                             Pos2::new(r.left() + 1.0, y),
                             Vec2::new(width - 2.0, 27.0),
                         );
-                        let response = ui.interact(
+                        let mut response = ui.interact(
                             row,
                             ui.make_persistent_id(("popup-item", key, depth, index)),
                             Sense::click(),
                         );
+                        if !*enabled {
+                            if let Some(reason) = reason {
+                                response = response.on_hover_text(reason.as_str());
+                            }
+                        }
                         if response.hovered() && *enabled {
                             painter.rect_filled(
                                 row.shrink2(Vec2::new(2.0, 1.0)),
@@ -2847,6 +2977,18 @@ struct App {
     submit_fstat_buf: BTreeMap<String, String>,
     pending_editor: Option<PendingEditor>,
     pending_move: Option<PendingMove>,
+    shelves: BTreeMap<u32, ShelfInfo>,
+    shelf_scan: BTreeSet<u32>,
+    shelf_errors: Vec<String>,
+    shelf_stage: ShelfStage,
+    shelve: Option<ShelveDialog>,
+    unshelve: Option<UnshelveDialog>,
+    delete_shelf_confirm: Option<DeleteShelfConfirm>,
+    refresh_workspace_after_shelf: bool,
+    shelve_geometry: Option<Rect>,
+    unshelve_geometry: Option<Rect>,
+    shelve_revert_after: bool,
+    unshelve_delete_after: bool,
     confirm_delete_change: Option<u32>,
     deferred_editor_spec: Option<u32>,
     editor_reload_jobs: Option<u32>,
@@ -3112,6 +3254,18 @@ impl App {
             submit_fstat_buf: BTreeMap::new(),
             pending_editor: None,
             pending_move: None,
+            shelves: BTreeMap::new(),
+            shelf_scan: BTreeSet::new(),
+            shelf_errors: Vec::new(),
+            shelf_stage: ShelfStage::Idle,
+            shelve: None,
+            unshelve: None,
+            delete_shelf_confirm: None,
+            refresh_workspace_after_shelf: false,
+            shelve_geometry: None,
+            unshelve_geometry: None,
+            shelve_revert_after: false,
+            unshelve_delete_after: false,
             confirm_delete_change: None,
             deferred_editor_spec: None,
             editor_reload_jobs: None,
@@ -3336,6 +3490,43 @@ impl App {
             self.diff.show_chunks = chunks;
         }
 
+        let shelve_x = parse_setting_f32(settings, "ui.shelve.x", -10000.0, 10000.0)
+            .unwrap_or(SHELVE_DEFAULT_POS.0);
+        let shelve_y = parse_setting_f32(settings, "ui.shelve.y", -10000.0, 10000.0)
+            .unwrap_or(SHELVE_DEFAULT_POS.1);
+        let shelve_w = parse_setting_f32(settings, "ui.shelve.w", 480.0, 5000.0)
+            .unwrap_or(SHELVE_DEFAULT_SIZE.0);
+        let shelve_h = parse_setting_f32(settings, "ui.shelve.h", 320.0, 4000.0)
+            .unwrap_or(SHELVE_DEFAULT_SIZE.1);
+        self.shelve_geometry = Some(Rect::from_min_size(
+            Pos2::new(shelve_x, shelve_y),
+            Vec2::new(shelve_w, shelve_h),
+        ));
+        if let Some(value) = settings
+            .get("ui.shelve.revert_after")
+            .and_then(|value| parse_bool(value))
+        {
+            self.shelve_revert_after = value;
+        }
+        let unshelve_x = parse_setting_f32(settings, "ui.unshelve.x", -10000.0, 10000.0)
+            .unwrap_or(UNSHELVE_DEFAULT_POS.0);
+        let unshelve_y = parse_setting_f32(settings, "ui.unshelve.y", -10000.0, 10000.0)
+            .unwrap_or(UNSHELVE_DEFAULT_POS.1);
+        let unshelve_w = parse_setting_f32(settings, "ui.unshelve.w", 480.0, 5000.0)
+            .unwrap_or(UNSHELVE_DEFAULT_SIZE.0);
+        let unshelve_h = parse_setting_f32(settings, "ui.unshelve.h", 320.0, 4000.0)
+            .unwrap_or(UNSHELVE_DEFAULT_SIZE.1);
+        self.unshelve_geometry = Some(Rect::from_min_size(
+            Pos2::new(unshelve_x, unshelve_y),
+            Vec2::new(unshelve_w, unshelve_h),
+        ));
+        if let Some(value) = settings
+            .get("ui.unshelve.delete_after")
+            .and_then(|value| parse_bool(value))
+        {
+            self.unshelve_delete_after = value;
+        }
+
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             // Column state was reconciled in `App::new` before the table can
@@ -3475,6 +3666,52 @@ impl App {
             "ui.diff.chunks".to_string(),
             (self.diff.show_chunks as u8).to_string(),
         );
+        let shelve_rect = self.shelve_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(SHELVE_DEFAULT_POS.0, SHELVE_DEFAULT_POS.1),
+                Vec2::new(SHELVE_DEFAULT_SIZE.0, SHELVE_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.shelve.x".to_string(), format!("{:.1}", shelve_rect.min.x));
+        values.insert("ui.shelve.y".to_string(), format!("{:.1}", shelve_rect.min.y));
+        values.insert(
+            "ui.shelve.w".to_string(),
+            format!("{:.1}", shelve_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.shelve.h".to_string(),
+            format!("{:.1}", shelve_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.shelve.revert_after".to_string(),
+            (self.shelve_revert_after as u8).to_string(),
+        );
+        let unshelve_rect = self.unshelve_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(UNSHELVE_DEFAULT_POS.0, UNSHELVE_DEFAULT_POS.1),
+                Vec2::new(UNSHELVE_DEFAULT_SIZE.0, UNSHELVE_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.unshelve.x".to_string(),
+            format!("{:.1}", unshelve_rect.min.x),
+        );
+        values.insert(
+            "ui.unshelve.y".to_string(),
+            format!("{:.1}", unshelve_rect.min.y),
+        );
+        values.insert(
+            "ui.unshelve.w".to_string(),
+            format!("{:.1}", unshelve_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.unshelve.h".to_string(),
+            format!("{:.1}", unshelve_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.unshelve.delete_after".to_string(),
+            (self.unshelve_delete_after as u8).to_string(),
+        );
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             values.insert(
@@ -3596,6 +3833,10 @@ impl App {
             Job::Fixes => "Listing changelist jobs…",
             Job::SubmitCheck => "Checking submit validation…",
             Job::SubmitJobs => "Loading changelist jobs…",
+            Job::Shelves => "Listing shelved changelists…",
+            Job::Shelve => "Shelving files…",
+            Job::Unshelve => "Unshelving files…",
+            Job::DeleteShelf => "Deleting shelved files…",
         }
         .to_string();
         match job {
@@ -3633,6 +3874,7 @@ impl App {
                 self.streams.clear();
             }
             Job::GetClientSpec => self.spec_text.clear(),
+            Job::Shelves => self.shelf_scan.clear(),
             _ => {}
         }
         let ctx = self.ctx.clone();
@@ -3737,6 +3979,9 @@ impl App {
                     if error && self.submit_stage != SubmitStage::Idle && self.submit.is_some() {
                         self.submit_errors.push(text.clone());
                     }
+                    if error && self.shelf_stage != ShelfStage::Idle {
+                        self.shelf_errors.push(text.clone());
+                    }
                     match self.busy {
                         Some(Job::Files) => {
                             if let Some(entry) = parse_file_entry(&text) {
@@ -3786,6 +4031,43 @@ impl App {
                                     if !submit.jobs.contains(&job) {
                                         submit.jobs.push(job.clone());
                                         submit.original_jobs.insert(job);
+                                    }
+                                }
+                            }
+                        }
+                        Some(Job::Shelves) => {
+                            if let Some(entry) = parse_change_entry(&text) {
+                                self.shelf_scan.insert(entry.number);
+                                let pending_files: Vec<String> = self
+                                    .pending
+                                    .iter()
+                                    .filter(|file| file.change == entry.number)
+                                    .map(|file| file.depot.clone())
+                                    .collect();
+                                let shelf = self.shelves.entry(entry.number).or_default();
+                                shelf.change = entry.number;
+                                if !entry.user.is_empty() {
+                                    shelf.user = entry.user;
+                                }
+                                if !entry.client.is_empty() {
+                                    shelf.client = entry.client;
+                                }
+                                if !entry.description.is_empty() {
+                                    shelf.description = entry.description;
+                                }
+                                if shelf.files.is_empty() {
+                                    shelf.files = pending_files;
+                                }
+                            }
+                        }
+                        Some(Job::Shelve) => {
+                            if let Some(depot) = parse_shelved_action_line(&text) {
+                                let change = self.shelve.as_ref().map(|dialog| dialog.target);
+                                if let Some(change) = change {
+                                    let shelf = self.shelves.entry(change).or_default();
+                                    shelf.change = change;
+                                    if !shelf.files.contains(&depot) {
+                                        shelf.files.push(depot);
                                     }
                                 }
                             }
@@ -3866,6 +4148,7 @@ impl App {
             self.busy = None;
             self.rx = None;
             let mut submit_handled = false;
+            let mut shelf_handled = false;
             if error {
                 self.status = format!("{job:?} failed");
             } else {
@@ -3879,9 +4162,30 @@ impl App {
                         | Job::Clients
                         | Job::Streams
                         | Job::PendingChanges
+                        | Job::Shelves
                 ) {
                     self.live_data = true;
                 }
+            }
+            if job == Job::SaveChange && self.shelf_stage == ShelfStage::Saving {
+                self.finish_shelve_save(error);
+                shelf_handled = true;
+            }
+            if job == Job::Shelve && self.shelf_stage == ShelfStage::Shelving {
+                self.finish_shelve(error);
+                shelf_handled = true;
+            }
+            if job == Job::Revert && self.shelf_stage == ShelfStage::Reverting {
+                self.finish_shelve_revert(error);
+                shelf_handled = true;
+            }
+            if job == Job::Unshelve && self.shelf_stage == ShelfStage::Unshelving {
+                self.finish_unshelve(error);
+                shelf_handled = true;
+            }
+            if job == Job::DeleteShelf && self.shelf_stage == ShelfStage::DeletingShelf {
+                self.finish_delete_shelf(error);
+                shelf_handled = true;
             }
             if job == Job::SubmitCheck {
                 self.flush_submit_fstat();
@@ -3930,11 +4234,15 @@ impl App {
                 self.start(Job::PendingChanges, "user-changes", args);
             }
             if job == Job::PendingChanges && !error {
-                if let Some(change) = self.pending_reselect.take() {
+                // Leave an unresolved reselect for the shelf fetch: a
+                // shelf-only change appears in `changes -s shelved`, not in
+                // the pending list.
+                if let Some(change) = self.pending_reselect {
                     if self.pending_changes.iter().any(|entry| entry.number == change)
                         || self.pending.iter().any(|file| file.change == change)
                     {
                         self.selected_change = Some(change);
+                        self.pending_reselect = None;
                     }
                 }
                 if let Some(number) = self.editor_reload_jobs.take() {
@@ -3942,10 +4250,34 @@ impl App {
                         self.start(Job::Fixes, "user-fixes", vec!["-c".into(), number.to_string()]);
                     }
                 }
+                if self.busy.is_none() {
+                    self.start(Job::Shelves, "user-changes", self.shelf_change_args());
+                }
+            }
+            if job == Job::Shelves {
+                if !error {
+                    let seen = std::mem::take(&mut self.shelf_scan);
+                    self.shelves.retain(|number, _| seen.contains(number));
+                    if let Some(change) = self.pending_reselect {
+                        if self.shelves.contains_key(&change) {
+                            self.selected_change = Some(change);
+                            self.pending_reselect = None;
+                        }
+                    }
+                }
+                if self.refresh_workspace_after_shelf && self.busy.is_none() {
+                    self.refresh_workspace_after_shelf = false;
+                    let address = if self.address.trim().starts_with("//") {
+                        self.address.trim().to_string()
+                    } else {
+                        self.depot_target()
+                    };
+                    self.start(Job::Files, "user-files", vec![address]);
+                }
             }
             if matches!(
                 job,
-                Job::Files | Job::Opened | Job::Changes | Job::PendingChanges
+                Job::Files | Job::Opened | Job::Changes | Job::PendingChanges | Job::Shelves
             ) && self.have.is_empty()
                 && self.busy.is_none()
             {
@@ -3957,7 +4289,7 @@ impl App {
             if job == Job::Diff {
                 self.finish_diff(error);
             }
-            if job == Job::SaveChange && !error && !submit_handled {
+            if job == Job::SaveChange && !error && !submit_handled && !shelf_handled {
                 let created = self.created_change.take();
                 if let Some(editor) = self.pending_editor.as_mut() {
                     if let Some(number) = created {
@@ -4005,6 +4337,7 @@ impl App {
             }
             if matches!(job, Job::Add | Job::Delete | Job::Edit | Job::Revert | Job::Submit)
                 && !error
+                && !shelf_handled
             {
                 self.active_tab = MainTab::Pending;
                 self.refresh_active();
@@ -4052,6 +4385,17 @@ impl App {
         vec![
             "-s".to_string(),
             "pending".to_string(),
+            "-u".to_string(),
+            self.user.clone(),
+            "-c".to_string(),
+            self.client.clone(),
+        ]
+    }
+
+    fn shelf_change_args(&self) -> Vec<String> {
+        vec![
+            "-s".to_string(),
+            "shelved".to_string(),
             "-u".to_string(),
             self.user.clone(),
             "-c".to_string(),
@@ -4171,7 +4515,127 @@ impl App {
                 numbers.insert(file.change);
             }
         }
+        numbers.extend(self.shelves.keys().copied().filter(|number| *number > 0));
         numbers.into_iter().collect()
+    }
+
+    /// Changelists offered by the Shelve dialog. The default changelist is
+    /// always offered; choosing it first creates a numbered changelist.
+    fn shelve_target_numbers(&self) -> Vec<u32> {
+        let mut numbers: BTreeSet<u32> =
+            self.pending.iter().map(|file| file.change).collect();
+        numbers.insert(0);
+        numbers.into_iter().collect()
+    }
+
+    fn shelf_file_count(&self, change: u32) -> Option<usize> {
+        self.shelves.get(&change).map(|shelf| shelf.files.len())
+    }
+
+    fn shelf_has_files(&self, change: u32) -> bool {
+        self.shelves.contains_key(&change)
+    }
+
+    fn shelf_files(&self, change: u32) -> Vec<String> {
+        if let Some(shelf) = self.shelves.get(&change) {
+            if !shelf.files.is_empty() {
+                return shelf.files.clone();
+            }
+        }
+        self.pending
+            .iter()
+            .filter(|file| file.change == change)
+            .map(|file| file.depot.clone())
+            .collect()
+    }
+
+    fn selected_shelf_change(&self) -> Option<u32> {
+        let row_change = self
+            .selected_row[self.active_tab.index()]
+            .and_then(|index| self.visible_rows(self.active_tab).into_iter().nth(index))
+            .and_then(|row| row.change);
+        let selected = row_change.or(self.selected_change);
+        if let Some(change) = selected {
+            if self.shelves.contains_key(&change) {
+                return Some(change);
+            }
+        }
+        if self.shelves.len() == 1 {
+            return self.shelves.keys().copied().next();
+        }
+        None
+    }
+
+    fn shelve_paths_in_pending(&self, paths: &[String]) -> Vec<FileEntry> {
+        let mut seen = BTreeSet::new();
+        paths
+            .iter()
+            .filter(|path| seen.insert((*path).clone()))
+            .filter_map(|path| self.pending.iter().find(|file| file.depot == *path).cloned())
+            .collect()
+    }
+
+    fn shelve_reason_for_paths(&self, paths: &[String]) -> Option<String> {
+        if self.busy.is_some() || self.shelf_stage != ShelfStage::Idle {
+            return Some("Another operation is running.".to_string());
+        }
+        if paths.is_empty() {
+            if self.pending.is_empty() {
+                return Some("No open files are available to shelve.".to_string());
+            }
+            return None;
+        }
+        let entries = self.shelve_paths_in_pending(paths);
+        if entries.is_empty() {
+            return Some("Selected file(s) are not open in a pending changelist.".to_string());
+        }
+        let changes: BTreeSet<u32> = entries.iter().map(|file| file.change).collect();
+        if changes.len() > 1 {
+            return Some(
+                "Selected files span more than one changelist; shelve one changelist at a time."
+                    .to_string(),
+            );
+        }
+        None
+    }
+
+    fn shelve_reason(&self) -> Option<String> {
+        if self.busy.is_some() || self.shelf_stage != ShelfStage::Idle {
+            return Some("Another operation is running.".to_string());
+        }
+        let paths = self.selection_paths(self.active_tab);
+        let reason = self.shelve_reason_for_paths(&paths);
+        if reason.is_some() && self.active_tab == MainTab::Pending {
+            if let Some(change) = self.selected_change {
+                if self.pending.iter().any(|file| file.change == change) {
+                    return None;
+                }
+            }
+        }
+        reason
+    }
+
+    fn unshelve_reason(&self) -> Option<String> {
+        if self.busy.is_some() || self.shelf_stage != ShelfStage::Idle {
+            return Some("Another operation is running.".to_string());
+        }
+        if self.shelves.is_empty() {
+            return Some("No shelved changelists are loaded; refresh Pending first.".to_string());
+        }
+        None
+    }
+
+    fn delete_shelved_reason(&self) -> Option<String> {
+        if self.busy.is_some() || self.shelf_stage != ShelfStage::Idle {
+            return Some("Another operation is running.".to_string());
+        }
+        if self.selected_shelf_change().is_none() {
+            if self.shelves.is_empty() {
+                return Some("No shelved changelists are loaded; refresh Pending first.".to_string());
+            }
+            return Some("Select a changelist with shelved files first.".to_string());
+        }
+        None
     }
 
     fn pending_change_file_count(&self, number: u32) -> usize {
@@ -4179,10 +4643,12 @@ impl App {
     }
 
     fn pending_change_owned(&self, number: u32) -> bool {
-        self.pending_changes
-            .iter()
-            .find(|entry| entry.number == number)
-            .map(|entry| entry.user == self.user)
+        if let Some(entry) = self.pending_changes.iter().find(|entry| entry.number == number) {
+            return entry.user == self.user;
+        }
+        self.shelves
+            .get(&number)
+            .map(|shelf| shelf.user.is_empty() || shelf.user == self.user)
             .unwrap_or(false)
     }
 
@@ -4961,6 +5427,469 @@ impl App {
         }
         self.deleting_change = Some(number);
         self.start(Job::DeleteChange, "user-change", vec!["-d".into(), number.to_string()]);
+    }
+
+    fn refresh_after_shelf(&mut self, select: Option<u32>) {
+        self.refresh_workspace_after_shelf = true;
+        self.refresh_pending(select);
+    }
+
+    fn open_shelve_dialog(&mut self, paths: Vec<String>, requested: Option<u32>) {
+        let entries = self.shelve_paths_in_pending(&paths);
+        let path_changes: BTreeSet<u32> = entries.iter().map(|file| file.change).collect();
+        let target = if path_changes.len() == 1 {
+            path_changes.iter().next().copied().unwrap_or(0)
+        } else if let Some(change) = requested {
+            change
+        } else if let Some(change) = self.selected_change {
+            change
+        } else {
+            self.pending.first().map(|file| file.change).unwrap_or(0)
+        };
+        let target = if self.pending.iter().any(|file| file.change == target) {
+            target
+        } else {
+            self.pending
+                .first()
+                .map(|file| file.change)
+                .unwrap_or(target)
+        };
+        let all: BTreeSet<String> = self
+            .pending
+            .iter()
+            .filter(|file| file.change == target)
+            .map(|file| file.depot.clone())
+            .collect();
+        if all.is_empty() {
+            self.status = format!(
+                "Change {} has no open files to shelve",
+                if target == 0 {
+                    "default".to_string()
+                } else {
+                    target.to_string()
+                }
+            );
+            return;
+        }
+        let mut included = all.clone();
+        if !entries.is_empty() {
+            let chosen: BTreeSet<String> = entries
+                .iter()
+                .filter(|file| file.change == target)
+                .map(|file| file.depot.clone())
+                .collect();
+            if !chosen.is_empty() {
+                included = chosen;
+            }
+        }
+        self.shelve = Some(ShelveDialog {
+            target,
+            included,
+            revert_after: self.shelve_revert_after,
+            overwrite: true,
+            completed: false,
+            error: None,
+        });
+    }
+
+    fn build_shelve_spec(&self, paths: &[String]) -> String {
+        let mut text = format!(
+            "Change:\tnew\n\nDate:\t\n\nClient:\t{}\n\nUser:\t{}\n\nStatus:\tnew\n\nDescription:\n",
+            self.client, self.user
+        );
+        text.push_str("\tShelved files\n\nFiles:\n");
+        for path in paths {
+            text.push('\t');
+            text.push_str(path);
+            text.push('\n');
+        }
+        text
+    }
+
+    fn apply_shelve(&mut self) {
+        let Some(dialog) = self.shelve.as_ref() else {
+            return;
+        };
+        if dialog.completed {
+            return;
+        }
+        let target = dialog.target;
+        let all: BTreeSet<String> = self
+            .pending
+            .iter()
+            .filter(|file| file.change == target)
+            .map(|file| file.depot.clone())
+            .collect();
+        if all.is_empty() {
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error = Some("No open files remain in this changelist.".to_string());
+            }
+            return;
+        }
+        if dialog.included != all {
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error = Some(
+                    "The client core shelves every open file in a changelist. Include all files or move the others first."
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        if self.shelves.contains_key(&target) && !dialog.overwrite {
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error = Some(
+                    "An existing shelf can only be replaced; the client core has no keep-existing option."
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        let paths: Vec<String> = all.iter().cloned().collect();
+        let revert_after = dialog.revert_after;
+        self.shelve_revert_after = revert_after;
+        if target == 0 {
+            let spec = self.build_shelve_spec(&paths);
+            self.shelf_errors.clear();
+            self.shelf_stage = ShelfStage::Saving;
+            self.start_with(
+                Job::SaveChange,
+                "user-change",
+                vec!["-i".to_string()],
+                Some(spec),
+            );
+            if self.busy.is_none() {
+                self.shelf_stage = ShelfStage::Idle;
+                if let Some(dialog) = self.shelve.as_mut() {
+                    dialog.error =
+                        Some("Could not start the changelist save.".to_string());
+                }
+            }
+        } else {
+            self.start_shelve_command(target);
+        }
+    }
+
+    fn start_shelve_command(&mut self, change: u32) {
+        if self.busy.is_some() {
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error = Some("Another operation is still running.".to_string());
+            }
+            return;
+        }
+        self.shelf_errors.clear();
+        if let Some(shelf) = self.shelves.get_mut(&change) {
+            // A successful shelve replaces the shelf; collect the new file
+            // report rather than appending it to the previous contents.
+            shelf.files.clear();
+        }
+        self.shelf_stage = ShelfStage::Shelving;
+        self.start(
+            Job::Shelve,
+            "user-shelve",
+            vec!["-c".to_string(), change.to_string()],
+        );
+        if self.busy.is_none() {
+            self.shelf_stage = ShelfStage::Idle;
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error = Some("Could not start the shelve.".to_string());
+            }
+        }
+    }
+
+    fn take_shelf_errors(&mut self, fallback: &str) -> String {
+        let errors = std::mem::take(&mut self.shelf_errors);
+        if errors.is_empty() {
+            fallback.to_string()
+        } else {
+            errors.join("\n")
+        }
+    }
+
+    fn finish_shelve_save(&mut self, error: bool) {
+        self.shelf_stage = ShelfStage::Idle;
+        if error {
+            let message = self.take_shelf_errors("The server rejected the new changelist.");
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error = Some(message);
+            }
+            return;
+        }
+        let created = self.created_change.take();
+        let Some(number) = created else {
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error = Some("The server did not return a changelist number.".to_string());
+            }
+            return;
+        };
+        if let Some(dialog) = self.shelve.as_mut() {
+            dialog.target = number;
+            dialog.error = None;
+        }
+        // The server moved every default-changelist file into the new change.
+        // Keep the working copy aligned so a failed shelve can be retried.
+        for file in &mut self.pending {
+            if file.change == 0 {
+                file.change = number;
+            }
+        }
+        self.start_shelve_command(number);
+    }
+
+    fn finish_shelve(&mut self, error: bool) {
+        self.shelf_stage = ShelfStage::Idle;
+        if error {
+            let message = self.take_shelf_errors("The server rejected the shelve.");
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error = Some(message);
+            }
+            return;
+        }
+        let (target, revert_after, included) = match self.shelve.as_ref() {
+            Some(dialog) => (dialog.target, dialog.revert_after, dialog.included.clone()),
+            None => return,
+        };
+        let paths: Vec<String> = if included.is_empty() {
+            self.shelf_files(target)
+        } else {
+            included.into_iter().collect()
+        };
+        if let Some(shelf) = self.shelves.get_mut(&target) {
+            shelf.change = target;
+            if shelf.files.is_empty() {
+                shelf.files = paths.clone();
+            }
+        } else {
+            let mut shelf = ShelfInfo::default();
+            shelf.change = target;
+            shelf.files = paths.clone();
+            self.shelves.insert(target, shelf);
+        }
+        self.shelf_errors.clear();
+        if revert_after && !paths.is_empty() {
+            self.shelf_stage = ShelfStage::Reverting;
+            self.start(Job::Revert, "user-revert", paths);
+            if self.busy.is_none() {
+                self.shelf_stage = ShelfStage::Idle;
+                if let Some(dialog) = self.shelve.as_mut() {
+                    dialog.completed = true;
+                    dialog.error = Some(format!(
+                        "Shelf created for change {target}, but the revert could not be started."
+                    ));
+                }
+                self.refresh_after_shelf(Some(target));
+            }
+            return;
+        }
+        self.shelve = None;
+        self.status = format!("Shelved files in change {target}");
+        self.refresh_after_shelf(Some(target));
+    }
+
+    fn finish_shelve_revert(&mut self, error: bool) {
+        self.shelf_stage = ShelfStage::Idle;
+        let target = self.shelve.as_ref().map(|dialog| dialog.target).unwrap_or(0);
+        if error {
+            let message = self.take_shelf_errors("The server rejected the revert.");
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.completed = true;
+                dialog.error = Some(format!(
+                    "Shelf created for change {target}, but the revert failed:\n{message}"
+                ));
+            }
+            self.refresh_after_shelf(Some(target));
+            return;
+        }
+        self.shelf_errors.clear();
+        self.shelve = None;
+        self.status = format!("Shelved change {target} and reverted the included files");
+        self.refresh_after_shelf(Some(target));
+    }
+
+    fn open_unshelve_dialog(&mut self, source: Option<u32>) {
+        let source = source
+            .filter(|change| self.shelves.contains_key(change))
+            .or_else(|| self.selected_shelf_change())
+            .or_else(|| self.shelves.keys().copied().next());
+        let Some(source) = source else {
+            self.status =
+                "No shelved changelists are loaded; refresh Pending first".to_string();
+            return;
+        };
+        let files = self.shelf_files(source);
+        let included: BTreeSet<String> = files.iter().cloned().collect();
+        self.unshelve = Some(UnshelveDialog {
+            source,
+            target: 0,
+            included,
+            delete_after: self.unshelve_delete_after,
+            completed: false,
+            error: None,
+        });
+    }
+
+    fn apply_unshelve(&mut self) {
+        let Some(dialog) = self.unshelve.as_ref() else {
+            return;
+        };
+        if dialog.completed {
+            return;
+        }
+        if !self.shelves.contains_key(&dialog.source) {
+            if let Some(dialog) = self.unshelve.as_mut() {
+                dialog.error =
+                    Some("The shelf is no longer loaded; refresh Pending and retry.".to_string());
+            }
+            return;
+        }
+        let files = self.shelf_files(dialog.source);
+        let all: BTreeSet<String> = files.iter().cloned().collect();
+        if !all.is_empty() && dialog.included != all {
+            if let Some(dialog) = self.unshelve.as_mut() {
+                dialog.error = Some(
+                    "The client core unshelves every file in a shelf. Include all files or split the shelf first."
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        let source = dialog.source;
+        let target = dialog.target;
+        let delete_after = dialog.delete_after;
+        self.unshelve_delete_after = delete_after;
+        if self.busy.is_some() {
+            if let Some(dialog) = self.unshelve.as_mut() {
+                dialog.error = Some("Another operation is still running.".to_string());
+            }
+            return;
+        }
+        self.shelf_errors.clear();
+        self.shelf_stage = ShelfStage::Unshelving;
+        self.start(
+            Job::Unshelve,
+            "user-unshelve",
+            vec![
+                "-s".to_string(),
+                source.to_string(),
+                "-c".to_string(),
+                target.to_string(),
+            ],
+        );
+        if self.busy.is_none() {
+            self.shelf_stage = ShelfStage::Idle;
+            if let Some(dialog) = self.unshelve.as_mut() {
+                dialog.error = Some("Could not start the unshelve.".to_string());
+            }
+        }
+    }
+
+    fn finish_unshelve(&mut self, error: bool) {
+        self.shelf_stage = ShelfStage::Idle;
+        if error {
+            let message = self.take_shelf_errors("The server rejected the unshelve.");
+            if let Some(dialog) = self.unshelve.as_mut() {
+                dialog.error = Some(message);
+            }
+            return;
+        }
+        let (source, target, delete_after) = match self.unshelve.as_ref() {
+            Some(dialog) => (dialog.source, dialog.target, dialog.delete_after),
+            None => return,
+        };
+        self.shelf_errors.clear();
+        if delete_after {
+            self.delete_shelf_confirm = None;
+            if self.start_delete_shelf(source) {
+                if let Some(dialog) = self.unshelve.as_mut() {
+                    dialog.error = None;
+                }
+                return;
+            }
+            if let Some(dialog) = self.unshelve.as_mut() {
+                dialog.completed = true;
+                dialog.error = Some(format!(
+                    "Unshelved change {source}, but the shelf could not be deleted."
+                ));
+            }
+            self.refresh_after_shelf(Some(target));
+            return;
+        }
+        self.unshelve = None;
+        self.status = format!("Unshelved change {source} into changelist {target}");
+        self.refresh_after_shelf(Some(target));
+    }
+
+    fn open_delete_shelf_dialog(&mut self, change: Option<u32>) {
+        let change = change
+            .filter(|change| self.shelves.contains_key(change))
+            .or_else(|| self.selected_shelf_change());
+        let Some(change) = change else {
+            self.status = "Select a changelist with shelved files first".to_string();
+            return;
+        };
+        self.delete_shelf_confirm = Some(DeleteShelfConfirm {
+            change,
+            error: None,
+        });
+    }
+
+    fn start_delete_shelf(&mut self, change: u32) -> bool {
+        if self.busy.is_some() {
+            return false;
+        }
+        self.shelf_errors.clear();
+        self.shelf_stage = ShelfStage::DeletingShelf;
+        self.start(
+            Job::DeleteShelf,
+            "user-shelve",
+            vec!["-c".to_string(), change.to_string(), "-d".to_string()],
+        );
+        if self.busy.is_none() {
+            self.shelf_stage = ShelfStage::Idle;
+            return false;
+        }
+        true
+    }
+
+    fn finish_delete_shelf(&mut self, error: bool) {
+        self.shelf_stage = ShelfStage::Idle;
+        let change = self
+            .unshelve
+            .as_ref()
+            .map(|dialog| dialog.source)
+            .or_else(|| self.delete_shelf_confirm.as_ref().map(|confirm| confirm.change));
+        let Some(change) = change else {
+            return;
+        };
+        if error {
+            let message = self.take_shelf_errors("The server rejected the shelf deletion.");
+            if self.unshelve.is_some() {
+                if let Some(dialog) = self.unshelve.as_mut() {
+                    dialog.completed = true;
+                    dialog.error = Some(format!(
+                        "Unshelved change {change}, but deleting the shelf failed:\n{message}"
+                    ));
+                }
+            } else if let Some(confirm) = self.delete_shelf_confirm.as_mut() {
+                confirm.error = Some(message);
+            }
+            return;
+        }
+        self.shelf_errors.clear();
+        self.shelves.remove(&change);
+        if self.unshelve.is_some() {
+            let target = self
+                .unshelve
+                .as_ref()
+                .map(|dialog| dialog.target)
+                .unwrap_or(change);
+            self.unshelve = None;
+            self.status = format!("Unshelved change {change} and deleted the shelf");
+            self.refresh_after_shelf(Some(target));
+        } else if self.delete_shelf_confirm.is_some() {
+            self.delete_shelf_confirm = None;
+            self.status = format!("Deleted the shelved files in change {change}");
+            self.refresh_pending(Some(change));
+        }
     }
 
     fn depot_target(&self) -> String {
@@ -5807,6 +6736,9 @@ impl App {
             || self.submit.is_some()
             || self.pending_editor.is_some()
             || self.pending_move.is_some()
+            || self.shelve.is_some()
+            || self.unshelve.is_some()
+            || self.delete_shelf_confirm.is_some()
             || self.confirm_delete_change.is_some()
             || self.confirm_delete.is_some()
             || self.add_open
@@ -5931,6 +6863,16 @@ impl App {
                 self.start_selected_paths(Job::Sync, "user-sync", &["-f"]);
             }
             Action::SubmitDialog => self.open_submit_dialog(),
+            Action::ShelveFiles => {
+                let paths = self.selection_paths(self.active_tab);
+                self.open_shelve_dialog(paths, None);
+            }
+            Action::Unshelve => self.open_unshelve_dialog(None),
+            Action::DeleteShelved => self.open_delete_shelf_dialog(None),
+            Action::MakeShelfGlobal => {
+                self.status =
+                    "Global shelf promotion is not supported by the client core".to_string();
+            }
             Action::NewChange => self.open_pending_editor(None),
             Action::CtxOpen
             | Action::CtxMarkAdd
@@ -6046,6 +6988,9 @@ impl App {
             .as_ref()
             .map(|selection| selection.name.clone())
             .unwrap_or_else(|| "configuration".to_string());
+        let shelve_reason = self.shelve_reason();
+        let unshelve_reason = self.unshelve_reason();
+        let delete_shelved_reason = self.delete_shelved_reason();
 
         let file = vec![
             submenu_w(
@@ -6100,6 +7045,7 @@ impl App {
                 checked: false,
                 icon: None,
                 action: Action::Noop,
+                reason: None,
             },
             MenuNode::Item {
                 label: dynamic_delete,
@@ -6112,6 +7058,7 @@ impl App {
                 } else {
                     Action::Delete
                 },
+                reason: None,
             },
             separator(),
             item("Preferences...", Action::Preferences),
@@ -6371,12 +7318,35 @@ impl App {
             item("Reconcile Offline Work...", Action::ReconcileDialog),
             submenu_w(
                 "Shelving",
-                165.0,
+                285.0,
                 vec![
-                    item("Shelve Files...", Action::Noop),
-                    item_disabled("Unshelve...", ""),
-                    item_disabled("Delete Shelved...", ""),
-                    item_disabled("Make Shelf Global", ""),
+                    item_sc_reason(
+                        "Shelve Files...",
+                        "",
+                        Action::ShelveFiles,
+                        shelve_reason,
+                    ),
+                    item_sc_reason(
+                        "Unshelve...",
+                        "",
+                        Action::Unshelve,
+                        unshelve_reason,
+                    ),
+                    item_sc_reason(
+                        "Delete Shelved...",
+                        "",
+                        Action::DeleteShelved,
+                        delete_shelved_reason,
+                    ),
+                    item_sc_reason(
+                        "Make Shelf Global",
+                        "",
+                        Action::MakeShelfGlobal,
+                        Some(
+                            "Global/promoted shelves are not supported by this client core."
+                                .to_string(),
+                        ),
+                    ),
                 ],
             ),
             item_disabled("Change Filetype...", ""),
@@ -9421,6 +10391,9 @@ impl App {
         for entry in &self.pending_changes {
             changes.entry(entry.number).or_default();
         }
+        for number in self.shelves.keys() {
+            changes.entry(*number).or_default();
+        }
         for (change, files) in changes {
             let expanded = self.expanded_changes.contains(&change);
             let label = if change == 0 {
@@ -9464,15 +10437,35 @@ impl App {
                         .indent(1, Some(change)),
                     );
                 }
+                let shelf = self.shelves.get(&change);
+                let shelf_label = match shelf {
+                    Some(shelf) if !shelf.files.is_empty() => {
+                        format!("Shelved Items ({})", shelf.files.len())
+                    }
+                    Some(_) => "Shelved Items (shelf present; files not listed)".to_string(),
+                    None => "Shelved Items (0)".to_string(),
+                };
                 rows.push(
-                    TableRow::new(
-                        vec![cell("Shelved Items (0)")],
-                        Some("folder"),
-                    )
-                    .span_all()
-                    .with_change(change)
-                    .indent(1, Some(change)),
+                    TableRow::new(vec![cell(shelf_label)], Some("folder"))
+                        .span_all()
+                        .with_change(change)
+                        .indent(1, Some(change)),
                 );
+                if let Some(shelf) = shelf {
+                    for path in &shelf.files {
+                        rows.push(
+                            TableRow::new(
+                                vec![cell(format!("{path}  (shelved)"))],
+                                Some(file_icon(
+                                    path.rsplit('/').next().unwrap_or("file"),
+                                )),
+                            )
+                            .span_all()
+                            .with_change(change)
+                            .indent(2, Some(change)),
+                        );
+                    }
+                }
             }
         }
         rows
@@ -9504,6 +10497,22 @@ impl App {
                 entry.description.clone(),
                 entry.date.clone(),
                 entry.client.clone(),
+            );
+        }
+        if let Some(shelf) = self.shelves.get(&change) {
+            return (
+                if shelf.user.is_empty() {
+                    self.user.clone()
+                } else {
+                    shelf.user.clone()
+                },
+                shelf.description.clone(),
+                String::new(),
+                if shelf.client.is_empty() {
+                    self.client.clone()
+                } else {
+                    shelf.client.clone()
+                },
             );
         }
         (
@@ -10018,10 +11027,21 @@ impl App {
             FontId::proportional(13.0),
             TEXT_DIM,
         );
+        let shelf_count = self.shelf_file_count(change);
+        let status_text = if change == 0 {
+            "default".to_string()
+        } else if self.shelf_has_files(change) {
+            match shelf_count.unwrap_or(0) {
+                0 => "pending; shelved (files not listed)".to_string(),
+                count => format!("pending; {count} shelved file(s)"),
+            }
+        } else {
+            "pending".to_string()
+        };
         painter.text(
             Pos2::new(value_x, y + 8.0),
             Align2::LEFT_CENTER,
-            if change == 0 { "default" } else { "pending" },
+            status_text,
             FontId::proportional(13.0),
             TEXT,
         );
@@ -11604,6 +12624,32 @@ impl App {
     }
 
     fn context_entries(&self, menu: &CtxMenu) -> Vec<MenuNode> {
+        let mut context_paths = menu.paths.clone();
+        if context_paths.is_empty()
+            && menu.kind != CtxKind::TreeFolder
+            && !menu.depot_path.is_empty()
+        {
+            context_paths.push(menu.depot_path.clone());
+        }
+        let shelve_context_reason = if menu.kind == CtxKind::TreeFolder {
+            self.shelve_reason()
+        } else {
+            self.shelve_reason_for_paths(&context_paths)
+        };
+        let unshelve_context_reason = if menu.change.is_some()
+            && !menu.change.is_some_and(|change| self.shelves.contains_key(&change))
+        {
+            Some("This changelist has no shelved files.".to_string())
+        } else {
+            self.unshelve_reason()
+        };
+        let delete_shelved_context_reason = if menu.change.is_some()
+            && !menu.change.is_some_and(|change| self.shelves.contains_key(&change))
+        {
+            Some("This changelist has no shelved files.".to_string())
+        } else {
+            self.delete_shelved_reason()
+        };
         match menu.kind {
             CtxKind::TreeFolder => vec![
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
@@ -11621,7 +12667,12 @@ impl App {
                 separator(),
                 item("Resolve Files...", Action::Noop),
                 item("Reconcile Offline Work...", Action::ReconcileDialog),
-                item("Shelve Files...", Action::Noop),
+                item_sc_reason(
+                    "Shelve Files...",
+                    "",
+                    Action::ShelveFiles,
+                    shelve_context_reason.clone(),
+                ),
                 separator(),
                 item(MainTab::Files.label(), Action::SelectTab(MainTab::Files)),
                 item_sc("Folder History", "Ctrl+T", Action::SelectTab(MainTab::History)),
@@ -11669,6 +12720,12 @@ impl App {
                 item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
                 item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                item_sc_reason(
+                    "Shelve Files...",
+                    "",
+                    Action::ShelveFiles,
+                    shelve_context_reason.clone(),
+                ),
                 item("Bookmark...", Action::Noop),
                 submenu_w(
                     "Show In",
@@ -11699,6 +12756,12 @@ impl App {
                 item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
                 item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                item_sc_reason(
+                    "Shelve Files...",
+                    "",
+                    Action::ShelveFiles,
+                    shelve_context_reason.clone(),
+                ),
                 item("Bookmark...", Action::Noop),
                 submenu_w(
                     "Show In",
@@ -11722,6 +12785,11 @@ impl App {
                 let number = menu.change.unwrap_or(0);
                 let has_files = !menu.paths.is_empty();
                 let idle = self.busy.is_none();
+                let row_shelve_reason = if has_files {
+                    shelve_context_reason.clone()
+                } else {
+                    Some("This changelist has no open files to shelve.".to_string())
+                };
                 vec![
                     item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
                     item(format!("View Pending Changelist '{}'", menu.name), Action::Noop),
@@ -11737,7 +12805,24 @@ impl App {
                         has_files && idle,
                         Action::PendingMoveFiles,
                     ),
-                    item_disabled("Shelve Files…", ""),
+                    item_sc_reason(
+                        "Shelve Files…",
+                        "",
+                        Action::ShelveFiles,
+                        row_shelve_reason,
+                    ),
+                    item_sc_reason(
+                        "Unshelve…",
+                        "",
+                        Action::Unshelve,
+                        unshelve_context_reason.clone(),
+                    ),
+                    item_sc_reason(
+                        "Delete Shelved…",
+                        "",
+                        Action::DeleteShelved,
+                        delete_shelved_context_reason.clone(),
+                    ),
                     separator(),
                     item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
                     separator(),
@@ -11769,6 +12854,11 @@ impl App {
                 let number = menu.change.unwrap_or(0);
                 let has_paths = !menu.paths.is_empty();
                 let idle = self.busy.is_none();
+                let file_shelve_reason = if has_paths {
+                    shelve_context_reason.clone()
+                } else {
+                    Some("No open file is selected to shelve.".to_string())
+                };
                 vec![
                     item("Open", Action::CtxOpen),
                     separator(),
@@ -11786,6 +12876,25 @@ impl App {
                         "",
                         has_paths && idle && number > 0,
                         Action::PendingRemoveFiles,
+                    ),
+                    separator(),
+                    item_sc_reason(
+                        "Shelve Files…",
+                        "",
+                        Action::ShelveFiles,
+                        file_shelve_reason,
+                    ),
+                    item_sc_reason(
+                        "Unshelve…",
+                        "",
+                        Action::Unshelve,
+                        unshelve_context_reason.clone(),
+                    ),
+                    item_sc_reason(
+                        "Delete Shelved…",
+                        "",
+                        Action::DeleteShelved,
+                        delete_shelved_context_reason.clone(),
                     ),
                     separator(),
                     item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
@@ -11992,6 +13101,26 @@ impl App {
                 let number = menu.change.unwrap_or(0);
                 self.open_delete_change_dialog(number);
             }
+            Action::ShelveFiles => {
+                let mut paths = menu.paths.clone();
+                if paths.is_empty()
+                    && menu.kind != CtxKind::TreeFolder
+                    && !menu.depot_path.is_empty()
+                {
+                    paths.push(menu.depot_path.clone());
+                }
+                self.open_shelve_dialog(paths, menu.change);
+            }
+            Action::Unshelve => {
+                self.open_unshelve_dialog(menu.change);
+            }
+            Action::DeleteShelved => {
+                self.open_delete_shelf_dialog(menu.change);
+            }
+            Action::MakeShelfGlobal => {
+                self.status =
+                    "Global shelf promotion is not supported by the client core".to_string();
+            }
             Action::ShowIn(tab) => {
                 let target = if tab == LeftTab::Depot {
                     &menu.depot_path
@@ -12165,6 +13294,7 @@ impl App {
                     checked: true,
                     icon: None,
                     action: Action::Noop,
+                    reason: None,
                 },
                 item(self.cwd.clone(), Action::Noop),
                 item(self.address.clone(), Action::Noop),
@@ -12208,6 +13338,7 @@ impl App {
                         checked: false,
                         icon: Some(tab.icon()),
                         action: Action::AddTab(*tab),
+                        reason: None,
                     })
                     .collect();
                 // Wide enough for the longest reference label plus its
@@ -13283,6 +14414,677 @@ impl App {
         }
     }
 
+    fn shelve_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.shelve.take() else {
+            return;
+        };
+        let targets = self.shelve_target_numbers();
+        let files: Vec<FileEntry> = self
+            .pending
+            .iter()
+            .filter(|file| file.change == dialog.target)
+            .cloned()
+            .collect();
+        let all: BTreeSet<String> = files.iter().map(|file| file.depot.clone()).collect();
+        dialog.included.retain(|path| all.contains(path));
+        let shelf_exists = self.shelves.contains_key(&dialog.target);
+        let idle = self.busy.is_none() && self.shelf_stage == ShelfStage::Idle;
+        let target_label = if dialog.target == 0 {
+            "default".to_string()
+        } else {
+            dialog.target.to_string()
+        };
+        let title = format!("Shelve Files: {target_label}");
+        let progress_text = self.status.clone();
+        let revert_before = dialog.revert_after;
+        let geometry = self.shelve_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(SHELVE_DEFAULT_POS.0, SHELVE_DEFAULT_POS.1),
+                Vec2::new(SHELVE_DEFAULT_SIZE.0, SHELVE_DEFAULT_SIZE.1),
+            )
+        });
+        let mut open = true;
+        let mut apply = false;
+        let mut close = false;
+        let mut new_target = None;
+        let response = egui::Window::new(title)
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([520.0, 360.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Target changelist:");
+                    egui::ComboBox::from_id_salt("shelve-target")
+                        .selected_text(if dialog.target == 0 {
+                            "default".to_string()
+                        } else {
+                            dialog.target.to_string()
+                        })
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for target in &targets {
+                                let label = if *target == 0 {
+                                    "default".to_string()
+                                } else {
+                                    target.to_string()
+                                };
+                                if ui
+                                    .selectable_value(
+                                        &mut dialog.target,
+                                        *target,
+                                        format!(
+                                            "{label}  ({} open file(s))",
+                                            self.pending
+                                                .iter()
+                                                .filter(|file| file.change == *target)
+                                                .count()
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    new_target = Some(*target);
+                                }
+                            }
+                        });
+                });
+                if dialog.target == 0 {
+                    ui.label(
+                        RichText::new(
+                            "Shelving from the default changelist first saves a new numbered changelist.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                }
+                let (_, description, _, _) = self.pending_change_meta(dialog.target);
+                if !description.is_empty() {
+                    ui.label(
+                        RichText::new(truncate_text(
+                            ui.ctx(),
+                            &description,
+                            13.0,
+                            ui.available_width(),
+                        ))
+                        .color(TEXT_DIM),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "Files ({} of {} included):",
+                    dialog.included.len(),
+                    files.len()
+                ));
+                if files.is_empty() {
+                    ui.label(
+                        RichText::new("No open files remain in this changelist.").color(TEXT_DIM),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Select All").clicked() {
+                            dialog.included = all.clone();
+                        }
+                        if ui.small_button("Select None").clicked() {
+                            dialog.included.clear();
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("shelve-files")
+                        .max_height(200.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for file in &files {
+                                let mut checked = dialog.included.contains(&file.depot);
+                                let label = format!("{}  [{}]", file.depot, file.action);
+                                if ui.checkbox(&mut checked, label).changed() {
+                                    if checked {
+                                        dialog.included.insert(file.depot.clone());
+                                    } else {
+                                        dialog.included.remove(&file.depot);
+                                    }
+                                }
+                            }
+                        });
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("Options").strong());
+                if ui
+                    .checkbox(
+                        &mut dialog.revert_after,
+                        "Revert checked out files after shelving them",
+                    )
+                    .changed()
+                {
+                    self.shelve_revert_after = dialog.revert_after;
+                    self.mark_ui_dirty();
+                }
+                if shelf_exists {
+                    ui.checkbox(
+                        &mut dialog.overwrite,
+                        "Replace the existing shelf (required by the client core)",
+                    );
+                }
+                ui.label(
+                    RichText::new(
+                        "The client core shelves every open file in the selected changelist; a per-file subset cannot be honoured. Skip-unchanged and revert+delete options are not exposed by this core.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                if !all.is_empty() && dialog.included != all {
+                    ui.label(
+                        RichText::new(
+                            "Include all files in the changelist to enable Shelve, or move the others first.",
+                        )
+                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                    );
+                }
+                if shelf_exists && !dialog.overwrite {
+                    ui.label(
+                        RichText::new("The existing shelf would be kept, which this core cannot do.")
+                            .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                    );
+                }
+                if dialog.completed {
+                    ui.label(
+                        RichText::new(
+                            "The shelf was created. Correct the reported post-shelve error, then close this window.",
+                        )
+                        .color(RED),
+                    );
+                }
+                if let Some(error) = dialog.error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("shelve-error")
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(RED));
+                        });
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                if self.busy.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(&progress_text).color(TEXT_DIM));
+                    });
+                }
+                let can_shelve = idle
+                    && !dialog.completed
+                    && !all.is_empty()
+                    && dialog.included == all
+                    && (!shelf_exists || dialog.overwrite);
+                ui.horizontal(|ui| {
+                    if dialog.completed {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    } else {
+                        if ui
+                            .add_enabled(can_shelve, egui::Button::new("Shelve"))
+                            .on_disabled_hover_text(
+                                "Include the whole changelist and resolve any option error first.",
+                            )
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    }
+                });
+            });
+        if let Some(target) = new_target {
+            dialog.target = target;
+            dialog.included = self
+                .pending
+                .iter()
+                .filter(|file| file.change == target)
+                .map(|file| file.depot.clone())
+                .collect();
+            dialog.error = None;
+        }
+        if dialog.revert_after != revert_before {
+            self.shelve_revert_after = dialog.revert_after;
+            self.mark_ui_dirty();
+        }
+        if apply {
+            self.shelve = Some(dialog);
+            self.apply_shelve();
+            return;
+        }
+        if close || !open {
+            self.shelve = None;
+            return;
+        }
+        self.shelve = Some(dialog);
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .shelve_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.shelve_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
+    fn unshelve_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.unshelve.take() else {
+            return;
+        };
+        let sources: Vec<u32> = self.shelves.keys().copied().collect();
+        let files = self.shelf_files(dialog.source);
+        let all: BTreeSet<String> = files.iter().cloned().collect();
+        dialog.included.retain(|path| all.contains(path));
+        let shelf_exists = self.shelves.contains_key(&dialog.source);
+        let idle = self.busy.is_none() && self.shelf_stage == ShelfStage::Idle;
+        let targets = self.pending_change_numbers();
+        let target_label = if dialog.target == 0 {
+            "default".to_string()
+        } else {
+            dialog.target.to_string()
+        };
+        let title = format!("Unshelve: {target_label}");
+        let progress_text = self.status.clone();
+        let delete_before = dialog.delete_after;
+        let geometry = self.unshelve_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(UNSHELVE_DEFAULT_POS.0, UNSHELVE_DEFAULT_POS.1),
+                Vec2::new(UNSHELVE_DEFAULT_SIZE.0, UNSHELVE_DEFAULT_SIZE.1),
+            )
+        });
+        let target_conflicts = files
+            .iter()
+            .filter(|path| {
+                self.pending
+                    .iter()
+                    .any(|file| file.depot.as_str() == path.as_str() && file.change == dialog.target)
+            })
+            .count();
+        let local_overwrites = files
+            .iter()
+            .filter(|path| {
+                std::path::Path::new(&self.cwd)
+                    .join(basename(path.as_str()))
+                    .exists()
+            })
+            .count();
+        let mut open = true;
+        let mut apply = false;
+        let mut close = false;
+        let mut new_source = None;
+        let response = egui::Window::new(title)
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([540.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Shelf:");
+                    egui::ComboBox::from_id_salt("unshelve-source")
+                        .selected_text(if dialog.source == 0 {
+                            "none".to_string()
+                        } else {
+                            dialog.source.to_string()
+                        })
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for source in &sources {
+                                let shelf = self.shelves.get(source);
+                                let description = shelf
+                                    .map(|shelf| shelf.description.as_str())
+                                    .unwrap_or("");
+                                if ui
+                                    .selectable_value(
+                                        &mut dialog.source,
+                                        *source,
+                                        format!(
+                                            "{source}{}",
+                                            if description.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!("  {description}")
+                                            }
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    new_source = Some(*source);
+                                }
+                            }
+                        });
+                });
+                if let Some(shelf) = self.shelves.get(&dialog.source) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Source change {} by {}@{}",
+                            shelf.change,
+                            if shelf.user.is_empty() {
+                                &self.user
+                            } else {
+                                &shelf.user
+                            },
+                            if shelf.client.is_empty() {
+                                &self.client
+                            } else {
+                                &shelf.client
+                            }
+                        ))
+                        .color(TEXT_DIM),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Target changelist:");
+                    egui::ComboBox::from_id_salt("unshelve-target")
+                        .selected_text(if dialog.target == 0 {
+                            "default".to_string()
+                        } else {
+                            dialog.target.to_string()
+                        })
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut dialog.target, 0, "default");
+                            for target in &targets {
+                                ui.selectable_value(&mut dialog.target, *target, target.to_string());
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "Files ({} of {} included):",
+                    dialog.included.len(),
+                    files.len()
+                ));
+                if files.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "This client core does not enumerate the shelf; the server will unshelve every shelved file.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Select All").clicked() {
+                            dialog.included = all.clone();
+                        }
+                        if ui.small_button("Select None").clicked() {
+                            dialog.included.clear();
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("unshelve-files")
+                        .max_height(190.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for path in &files {
+                                let mut checked = dialog.included.contains(path);
+                                if ui.checkbox(&mut checked, path.as_str()).changed() {
+                                    if checked {
+                                        dialog.included.insert(path.clone());
+                                    } else {
+                                        dialog.included.remove(path);
+                                    }
+                                }
+                            }
+                        });
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("Preview / status").strong());
+                ui.label(format!(
+                    "Shelf files: {}{}",
+                    files.len(),
+                    if files.is_empty() {
+                        " (not listed by the server)"
+                    } else {
+                        ""
+                    }
+                ));
+                if target_conflicts > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{target_conflicts} file(s) are already open in the target changelist and will be overwritten.",
+                        ))
+                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                    );
+                }
+                if local_overwrites > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{local_overwrites} local workspace file(s) already exist and will be overwritten.",
+                        ))
+                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                    );
+                }
+                ui.label(
+                    RichText::new(
+                        "Conflict detection is limited: the client core has no shelf-revision query. Unshelve writes the shelf contents over the workspace files and opens them in the target changelist.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.separator();
+                ui.label(RichText::new("Options").strong());
+                let mut forced_overwrite = true;
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(
+                        &mut forced_overwrite,
+                        "Overwrite workspace files (required by the client core)",
+                    ),
+                );
+                if ui
+                    .checkbox(
+                        &mut dialog.delete_after,
+                        "Delete the shelved files after a successful unshelve",
+                    )
+                    .changed()
+                {
+                    self.unshelve_delete_after = dialog.delete_after;
+                    self.mark_ui_dirty();
+                }
+                ui.label(
+                    RichText::new(
+                        "Per-file subsets and revert-before-unshelve are not supported by this client core.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                if !all.is_empty() && dialog.included != all {
+                    ui.label(
+                        RichText::new(
+                            "Include all shelved files to enable Unshelve, or split the shelf first.",
+                        )
+                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                    );
+                }
+                if dialog.completed {
+                    ui.label(
+                        RichText::new(
+                            "The unshelve completed. Correct the reported post-unshelve error, then close this window.",
+                        )
+                        .color(RED),
+                    );
+                }
+                if let Some(error) = dialog.error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("unshelve-error")
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(RED));
+                        });
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                if self.busy.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(&progress_text).color(TEXT_DIM));
+                    });
+                }
+                let can_unshelve = idle
+                    && !dialog.completed
+                    && shelf_exists
+                    && (all.is_empty() || dialog.included == all);
+                ui.horizontal(|ui| {
+                    if dialog.completed {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    } else {
+                        if ui
+                            .add_enabled(can_unshelve, egui::Button::new("Unshelve"))
+                            .on_disabled_hover_text(
+                                "Choose a loaded shelf and include every file it reports.",
+                            )
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    }
+                });
+            });
+        if let Some(source) = new_source {
+            dialog.source = source;
+            dialog.included = self.shelf_files(source).into_iter().collect();
+            dialog.error = None;
+        }
+        if dialog.delete_after != delete_before {
+            self.unshelve_delete_after = dialog.delete_after;
+            self.mark_ui_dirty();
+        }
+        if apply {
+            self.unshelve = Some(dialog);
+            self.apply_unshelve();
+            return;
+        }
+        if close || !open {
+            self.unshelve = None;
+            return;
+        }
+        self.unshelve = Some(dialog);
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .unshelve_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.unshelve_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+    }
+
+    fn delete_shelf_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut confirm) = self.delete_shelf_confirm.take() else {
+            return;
+        };
+        let count = self.shelf_file_count(confirm.change);
+        let idle = self.busy.is_none() && self.shelf_stage == ShelfStage::Idle;
+        let mut open = true;
+        let mut delete = false;
+        let mut cancel = false;
+        egui::Window::new("Delete Shelved Files")
+            .open(&mut open)
+            .fixed_size([480.0, 210.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Delete the shelved files in change {}? This cannot be undone.",
+                    confirm.change
+                ));
+                match count {
+                    Some(0) => {
+                        ui.label(
+                            RichText::new(
+                                "The shelf is present but the client core did not list its files.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    }
+                    Some(count) => {
+                        ui.label(
+                            RichText::new(format!("{count} shelved file(s) will be removed."))
+                                .color(TEXT_DIM),
+                        );
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("No shelf is loaded for this changelist.")
+                                .color(TEXT_DIM),
+                        );
+                    }
+                }
+                if let Some(error) = confirm.error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(idle && count.is_some(), egui::Button::new("Delete"))
+                        .clicked()
+                    {
+                        delete = true;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Cancel"))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        if delete {
+            let change = confirm.change;
+            if self.start_delete_shelf(change) {
+                self.delete_shelf_confirm = Some(confirm);
+            } else {
+                confirm.error = Some("Could not start the shelf deletion.".to_string());
+                self.delete_shelf_confirm = Some(confirm);
+            }
+            return;
+        }
+        if cancel || !open {
+            self.delete_shelf_confirm = None;
+            return;
+        }
+        self.delete_shelf_confirm = Some(confirm);
+    }
+
     fn delete_change_confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(number) = self.confirm_delete_change else {
             return;
@@ -14212,6 +16014,9 @@ impl eframe::App for App {
         self.submit_dialog(ctx);
         self.pending_edit_dialog(ctx);
         self.pending_move_dialog(ctx);
+        self.shelve_dialog(ctx);
+        self.unshelve_dialog(ctx);
+        self.delete_shelf_confirm_dialog(ctx);
         self.delete_change_confirm_dialog(ctx);
         self.delete_confirm_dialog(ctx);
         self.add_files_dialog(ctx);

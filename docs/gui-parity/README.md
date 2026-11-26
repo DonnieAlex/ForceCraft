@@ -222,6 +222,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-4 implemented: in-app diff window (combined/side-by-side, chunk navigation, whitespace modes, counts, revision pairs where supported), persisted geometry/mode, large/binary guards. Build clean; live visual check pending.
 
+- 2026-11-26: P0-5 implemented: shelve/unshelve/delete-shelved dialogs with file inclusion, default→numbered promotion, revert/replace options, real shelf rows in Pending, shared routing and persisted dialog state. Core-only limitations documented (subset, skip-unchanged, global shelf, stream specs, conflict preview). Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
