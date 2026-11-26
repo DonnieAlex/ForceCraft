@@ -1679,6 +1679,7 @@ struct App {
 
     selected_row: [Option<usize>; 10],
     selected_rows: [BTreeSet<usize>; 10],
+    selection_anchor: [Option<usize>; 10],
     selected_change: Option<u32>,
     selected_change_row: Option<usize>,
     selected_tree: Option<TreeSelection>,
@@ -1714,6 +1715,7 @@ struct App {
     spec_text: String,
 
     submit_open: bool,
+    submit_paths: Vec<String>,
     pending_edit_open: Option<String>,
     confirm_delete: Option<String>,
     add_open: bool,
@@ -1905,6 +1907,7 @@ impl App {
             streams: Vec::new(),
             selected_row: [None; 10],
             selected_rows: std::array::from_fn(|_| BTreeSet::new()),
+            selection_anchor: [None; 10],
             selected_change: None,
             selected_change_row: None,
             selected_tree: None,
@@ -1948,6 +1951,7 @@ impl App {
             description: String::new(),
             spec_text: String::new(),
             submit_open: false,
+            submit_paths: Vec::new(),
             pending_edit_open: None,
             confirm_delete: None,
             add_open: false,
@@ -2364,33 +2368,21 @@ impl App {
         match job {
             Job::Files => {
                 self.files.clear();
-                self.selected_row[MainTab::Files.index()] = None;
-                self.selected_rows[MainTab::Files.index()].clear();
             }
             Job::Opened => {
                 self.pending.clear();
                 self.selected_change = None;
-                self.selected_rows[MainTab::Pending.index()].clear();
-                self.selected_row[MainTab::Pending.index()] = None;
             }
             Job::Have => self.have.clear(),
             Job::Changes => {
                 self.changes.clear();
                 self.selected_change_row = None;
-                self.selected_rows[MainTab::History.index()].clear();
-                self.selected_rows[MainTab::Submitted.index()].clear();
-                self.selected_row[MainTab::History.index()] = None;
-                self.selected_row[MainTab::Submitted.index()] = None;
             }
             Job::Clients => {
                 self.workspaces.clear();
-                self.selected_row[MainTab::Workspaces.index()] = None;
-                self.selected_rows[MainTab::Workspaces.index()].clear();
             }
             Job::Streams => {
                 self.streams.clear();
-                self.selected_row[MainTab::Streams.index()] = None;
-                self.selected_rows[MainTab::Streams.index()].clear();
             }
             Job::GetClientSpec => self.spec_text.clear(),
             _ => {}
@@ -2703,6 +2695,284 @@ impl App {
         }
     }
 
+    /// Rows exactly as `draw_table` renders them for this tab, so selection
+    /// indices and the paths used by bulk actions stay in sync.
+    fn visible_rows(&self, tab: MainTab) -> Vec<TableRow> {
+        if tab == MainTab::History && self.history_is_file() {
+            self.history_file_rows()
+        } else if tab == MainTab::Pending {
+            self.pending_rows()
+        } else {
+            self.sorted_rows(tab)
+        }
+    }
+
+    /// Drop indices that no longer exist after a filter, refresh or tab switch.
+    /// A valid anchor is preserved so Shift-selection keeps its origin.
+    fn prune_selection(&mut self, tab: MainTab, row_count: usize) {
+        let index = tab.index();
+        if row_count == 0 {
+            // Keep the selection while a refresh is in flight; the next
+            // populated row set prunes it against the new bounds.
+            if self.busy.is_none() {
+                self.selected_rows[index].clear();
+                self.selected_row[index] = None;
+                self.selection_anchor[index] = None;
+            }
+            return;
+        }
+        let last = row_count - 1;
+        self.selected_rows[index].retain(|selected| *selected <= last);
+        if !self.selected_row[index].is_some_and(|row| row <= last) {
+            self.selected_row[index] = self.selected_rows[index].iter().next().copied();
+        }
+        if !self.selection_anchor[index].is_some_and(|row| row <= last) {
+            self.selection_anchor[index] = self.selected_row[index];
+        }
+    }
+
+    fn select_single(&mut self, tab: MainTab, index: usize) {
+        let slot = tab.index();
+        self.selected_rows[slot].clear();
+        self.selected_rows[slot].insert(index);
+        self.selected_row[slot] = Some(index);
+        self.selection_anchor[slot] = Some(index);
+    }
+
+    fn toggle_row(&mut self, tab: MainTab, index: usize) {
+        let slot = tab.index();
+        let removed = self.selected_rows[slot].remove(&index);
+        if !removed {
+            self.selected_rows[slot].insert(index);
+        }
+        self.selected_row[slot] = if removed && self.selected_rows[slot].is_empty() {
+            None
+        } else {
+            Some(index)
+        };
+        if self.selection_anchor[slot].is_none() {
+            self.selection_anchor[slot] = Some(index);
+        }
+    }
+
+    fn extend_selection_to(&mut self, tab: MainTab, index: usize) {
+        let slot = tab.index();
+        let anchor = self.selection_anchor[slot]
+            .or(self.selected_row[slot])
+            .unwrap_or(index);
+        let (first, last) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
+        self.selected_rows[slot].clear();
+        for row in first..=last {
+            self.selected_rows[slot].insert(row);
+        }
+        self.selected_row[slot] = Some(index);
+        self.selection_anchor[slot] = Some(anchor);
+    }
+
+    fn select_all_visible(&mut self, tab: MainTab, row_count: usize) {
+        if row_count == 0 {
+            return;
+        }
+        let slot = tab.index();
+        self.selected_rows[slot] = (0..row_count).collect();
+        self.selected_row[slot] = Some(0);
+        self.selection_anchor[slot] = Some(0);
+    }
+
+    fn clear_selection(&mut self, tab: MainTab) {
+        let slot = tab.index();
+        self.selected_rows[slot].clear();
+        self.selected_row[slot] = None;
+        self.selection_anchor[slot] = None;
+    }
+
+    /// Paths represented by the current multi-selection, falling back to the
+    /// single lead row and then to the legacy selection path.
+    fn selection_paths(&self, tab: MainTab) -> Vec<String> {
+        let rows = self.visible_rows(tab);
+        let mut paths = Vec::new();
+        for index in self.selected_rows[tab.index()].iter().copied() {
+            if let Some(path) = rows.get(index).and_then(|row| row.path.as_ref()) {
+                if !path.is_empty() && !paths.contains(path) {
+                    paths.push(path.clone());
+                }
+            }
+        }
+        if paths.is_empty() {
+            if let Some(index) = self.selected_row[tab.index()] {
+                if let Some(path) = rows.get(index).and_then(|row| row.path.as_ref()) {
+                    if !path.is_empty() {
+                        paths.push(path.clone());
+                    }
+                }
+            }
+        }
+        if paths.is_empty() && tab == self.active_tab {
+            if let Some(path) = self.target_path() {
+                if !path.is_empty() {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
+
+    fn start_selected_paths(&mut self, job: Job, func: &str, leading: &[&str]) {
+        let mut args: Vec<String> = leading.iter().map(|value| value.to_string()).collect();
+        let paths = self.selection_paths(self.active_tab);
+        if paths.is_empty() {
+            self.status = "No files selected".to_string();
+            return;
+        }
+        args.extend(paths);
+        self.start(job, func, args);
+    }
+
+    fn open_table_row(&mut self, index: usize, rows: &[TableRow]) {
+        let Some(row) = rows.get(index) else {
+            return;
+        };
+        if let Some(path) = row.path.clone() {
+            self.open_external(&path);
+        } else if row.expandable {
+            match row.toggle {
+                RowToggle::Change(change) => {
+                    if !self.expanded_changes.remove(&change) {
+                        self.expanded_changes.insert(change);
+                    }
+                }
+                RowToggle::HistoryRoot => {
+                    self.history_root_expanded = !self.history_root_expanded;
+                }
+                RowToggle::None => {}
+            }
+        } else {
+            self.status = "No file selected to open".to_string();
+        }
+    }
+
+    /// Keyboard navigation for the focused data table. Returns the row that
+    /// should be scrolled into view, if any.
+    fn handle_table_keyboard(
+        &mut self,
+        ctx: &egui::Context,
+        tab: MainTab,
+        rows: &[TableRow],
+        page: usize,
+    ) -> Option<usize> {
+        if rows.is_empty() {
+            return None;
+        }
+        // Focus is checked by the caller (the table body id), so text fields
+        // and dialogs keep their own keys even though egui reports keyboard
+        // "wants" for any focused widget.
+        let (shift, ctrl) = ctx.input(|input| {
+            (
+                input.modifiers.shift,
+                input.modifiers.ctrl || input.modifiers.command,
+            )
+        });
+        let pressed = |key: egui::Key| ctx.input(|input| input.key_pressed(key));
+        if pressed(egui::Key::Escape) {
+            self.clear_selection(tab);
+            return None;
+        }
+        if ctrl && pressed(egui::Key::A) {
+            self.select_all_visible(tab, rows.len());
+            let lead = self.selected_row[tab.index()];
+            if let Some(index) = lead {
+                if let Some(row) = rows.get(index) {
+                    self.on_row_selected(tab, index, row);
+                }
+            }
+            return lead;
+        }
+        let len = rows.len();
+        let lead_opt = self.selected_row[tab.index()].or(self.selection_anchor[tab.index()]);
+        let lead = lead_opt.unwrap_or(0).min(len - 1);
+        let mut target = lead;
+        let mut navigate = false;
+        if pressed(egui::Key::ArrowDown) {
+            target = match lead_opt {
+                Some(current) => (current + 1).min(len - 1),
+                None => 0,
+            };
+            navigate = true;
+        } else if pressed(egui::Key::ArrowUp) {
+            target = match lead_opt {
+                Some(current) => current.saturating_sub(1),
+                None => len - 1,
+            };
+            navigate = true;
+        } else if pressed(egui::Key::Home) {
+            target = 0;
+            navigate = true;
+        } else if pressed(egui::Key::End) {
+            target = len - 1;
+            navigate = true;
+        } else if pressed(egui::Key::PageDown) {
+            target = (lead + page).min(len - 1);
+            navigate = true;
+        } else if pressed(egui::Key::PageUp) {
+            target = lead.saturating_sub(page);
+            navigate = true;
+        }
+        if navigate {
+            if let Some(row) = rows.get(target) {
+                self.on_row_selected(tab, target, row);
+            }
+            if shift {
+                self.extend_selection_to(tab, target);
+            } else if ctrl {
+                // Move the anchor/lead without discarding the selected set.
+                self.selection_anchor[tab.index()] = Some(target);
+                if self.selected_rows[tab.index()].is_empty() {
+                    self.selected_rows[tab.index()].insert(target);
+                }
+            } else {
+                self.select_single(tab, target);
+            }
+            return Some(target);
+        }
+        if pressed(egui::Key::Enter) {
+            self.open_table_row(lead, rows);
+        } else if pressed(egui::Key::Space) {
+            self.toggle_row(tab, lead);
+        }
+        None
+    }
+
+    /// True while a menu, popup or dialog owns the keyboard. Table shortcuts
+    /// must not run behind another surface.
+    fn modal_open(&self) -> bool {
+        self.open_menu.is_some()
+            || self.context.is_some()
+            || self.nav_popup.is_some()
+            || self.workspace_combo_open
+            || self.address_combo_open
+            || self.add_tab_open
+            || self.view_mode_open
+            || self.activity_open
+            || self.connection_open
+            || self.preferences_open
+            || self.search_open
+            || self.submit_open
+            || self.pending_edit_open.is_some()
+            || self.confirm_delete.is_some()
+            || self.add_open
+            || self.reconcile_open
+            || self.client_spec_open
+            || self.about_open
+            || self.log_filter_open
+            || self.new_workspace_open
+            || self.new_change_open
+            || self.unloaded_open
+    }
+
     fn handle_action(&mut self, action: Action) {
         match action {
             Action::Noop => {}
@@ -2825,11 +3095,12 @@ impl App {
                 self.bottom_tab = BottomTab::Dashboard;
             }
             Action::GetLatest => {
-                if let Some(path) = self.target_path() {
-                    self.start(Job::Sync, "user-sync", vec!["-f".into(), path]);
-                }
+                self.start_selected_paths(Job::Sync, "user-sync", &["-f"]);
             }
-            Action::SubmitDialog => self.submit_open = true,
+            Action::SubmitDialog => {
+                self.submit_paths = self.selection_paths(self.active_tab);
+                self.submit_open = true;
+            }
             Action::NewChange => self.new_change_open = true,
             Action::CtxOpen
             | Action::CtxMarkAdd
@@ -2861,9 +3132,7 @@ impl App {
             }
             Action::ShowUnloadedStreams => self.unloaded_open = true,
             Action::Checkout => {
-                if let Some(path) = self.target_path() {
-                    self.start(Job::Edit, "user-edit", vec![path]);
-                }
+                self.start_selected_paths(Job::Edit, "user-edit", &[]);
             }
             Action::Add => {
                 self.add_open = true;
@@ -2875,9 +3144,7 @@ impl App {
                     .unwrap_or_default();
             }
             Action::Delete => {
-                if let Some(path) = self.target_path() {
-                    self.start(Job::Delete, "user-delete", vec![path]);
-                }
+                self.start_selected_paths(Job::Delete, "user-delete", &[]);
             }
             Action::DeleteStreamSpec => {
                 if let Some(name) = self.selected_stream_name() {
@@ -2899,24 +3166,16 @@ impl App {
                 self.pending_edit_open = Some(name);
             }
             Action::Revert => {
-                if let Some(path) = self.target_path() {
-                    self.start(Job::Revert, "user-revert", vec![path]);
-                }
+                self.start_selected_paths(Job::Revert, "user-revert", &[]);
             }
             Action::Diff => {
-                if let Some(path) = self.target_path() {
-                    self.start(Job::Diff, "user-diff", vec![path]);
-                }
+                self.start_selected_paths(Job::Diff, "user-diff", &[]);
             }
             Action::Lock => {
-                if let Some(path) = self.target_path() {
-                    self.start(Job::Lock, "user-lock", vec![path]);
-                }
+                self.start_selected_paths(Job::Lock, "user-lock", &[]);
             }
             Action::Unlock => {
-                if let Some(path) = self.target_path() {
-                    self.start(Job::Unlock, "user-unlock", vec![path]);
-                }
+                self.start_selected_paths(Job::Unlock, "user-unlock", &[]);
             }
             Action::ReconcileDialog => self.reconcile_open = true,
             Action::RevertAll => self.start(Job::RevertAll, "user-revert", vec!["-a".into()]),
@@ -5413,18 +5672,23 @@ impl App {
             rect.right_bottom(),
         );
         let file_history = tab == MainTab::History && self.history_is_file();
-        let rows = if file_history {
-            self.history_file_rows()
-        } else if tab == MainTab::Pending {
-            self.pending_rows()
-        } else {
-            self.sorted_rows(tab)
-        };
+        let rows = self.visible_rows(tab);
         let row_height = if file_history { 21.0 } else { tab.row_height() };
+        self.prune_selection(tab, rows.len());
+        let table_focus_id = Id::new(("fc-table-body", tab.index()));
+        let table_focused =
+            !self.modal_open() && ui.memory(|memory| memory.has_focus(table_focus_id));
+        let mut scroll_to = None;
+        if table_focused {
+            let page = ((body_rect.height() / row_height).floor() as usize).max(1);
+            scroll_to = self.handle_table_keyboard(ui.ctx(), tab, &rows, page);
+        }
         let selected_row = self.selected_row[tab.index()];
         let selected_set = self.selected_rows[tab.index()].clone();
         let mut clicked = None;
         let mut clicked_additive = false;
+        let mut clicked_shift = false;
+        let mut opened = None;
         let mut secondary = None;
         let mut toggled = None;
         let child = ui.allocate_new_ui(
@@ -5432,6 +5696,9 @@ impl App {
             |ui| {
                 ui.set_clip_rect(body_rect);
                 ui.set_width(body_rect.width());
+                // Register a stable id for the table body so row-click focus
+                // survives egui's per-frame focus validation.
+                let _ = ui.interact(body_rect, table_focus_id, Sense::hover());
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -5442,14 +5709,17 @@ impl App {
                                 Sense::click(),
                             );
                             let response = response.interact(Sense::click());
+                            if scroll_to == Some(index) {
+                                response.scroll_to_me(Some(Align::Center));
+                            }
                             if row.toggle == RowToggle::HistoryRoot {
                                 ui.painter().rect_filled(row_rect, 0.0, BG_ALT);
                             }
-                            let selected = (selected_row == Some(index)
-                                || selected_set.contains(&index))
+                            let selected = (selected_set.contains(&index)
+                                || (selected_set.is_empty() && selected_row == Some(index)))
                                 && !(row.span_all && row.toggle == RowToggle::HistoryRoot);
                             if selected {
-                                let fill = if response.has_focus() {
+                                let fill = if table_focused || response.has_focus() {
                                     SELECTION
                                 } else {
                                     SELECTION_UNFOCUSED
@@ -5564,12 +5834,21 @@ impl App {
                                     || response.double_clicked())
                             {
                                 toggled = Some(row.toggle);
-                            } else if response.clicked() {
-                                response.request_focus();
+                            } else if response.double_clicked() {
+                                ui.memory_mut(|memory| memory.request_focus(table_focus_id));
                                 clicked = Some(index);
-                                clicked_additive = ui.input(|input| {
-                                    input.modifiers.command || input.modifiers.ctrl
+                                opened = Some(index);
+                            } else if response.clicked() {
+                                ui.memory_mut(|memory| memory.request_focus(table_focus_id));
+                                clicked = Some(index);
+                                let (ctrl, shift) = ui.input(|input| {
+                                    (
+                                        input.modifiers.command || input.modifiers.ctrl,
+                                        input.modifiers.shift,
+                                    )
                                 });
+                                clicked_additive = ctrl;
+                                clicked_shift = shift;
                             }
                             if response.secondary_clicked() {
                                 secondary = Some((index, row_rect));
@@ -5597,15 +5876,16 @@ impl App {
             if let Some(row) = rows.get(index) {
                 self.on_row_selected(tab, index, row);
             }
-            let selections = &mut self.selected_rows[tab.index()];
-            if clicked_additive {
-                if !selections.remove(&index) {
-                    selections.insert(index);
-                }
+            if clicked_shift {
+                self.extend_selection_to(tab, index);
+            } else if clicked_additive {
+                self.toggle_row(tab, index);
             } else {
-                selections.clear();
-                selections.insert(index);
+                self.select_single(tab, index);
             }
+        }
+        if let Some(index) = opened {
+            self.open_table_row(index, &rows);
         }
         if let Some((index, row_rect)) = secondary {
             let row = rows.get(index).cloned();
@@ -5644,10 +5924,9 @@ impl App {
                 }
             };
             if !self.selected_rows[tab.index()].contains(&index) {
-                self.selected_rows[tab.index()].clear();
-                self.selected_rows[tab.index()].insert(index);
-                self.selected_row[tab.index()] = Some(index);
+                self.select_single(tab, index);
             }
+            ui.memory_mut(|memory| memory.request_focus(table_focus_id));
             let mut paths: Vec<String> = self.selected_rows[tab.index()]
                 .iter()
                 .filter_map(|selected| rows.get(*selected))
@@ -9142,6 +9421,12 @@ impl App {
                 if let Some(change) = self.selected_change.filter(|change| *change > 0) {
                     ui.label(format!("Using changelist {change}"));
                 }
+                if !self.submit_paths.is_empty() {
+                    ui.label(format!(
+                        "Using {} selected file(s)",
+                        self.submit_paths.len()
+                    ));
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -9157,15 +9442,20 @@ impl App {
                         }
                         args.push("-d".to_string());
                         args.push(self.description.trim().to_string());
+                        args.extend(std::mem::take(&mut self.submit_paths));
                         self.start(Job::Submit, "user-submit", args);
                         self.submit_open = false;
                     }
                     if ui.button("Cancel").clicked() {
+                        self.submit_paths.clear();
                         self.submit_open = false;
                     }
                 });
             });
         self.submit_open = open && self.submit_open;
+        if !self.submit_open {
+            self.submit_paths.clear();
+        }
     }
 
     fn reconcile_dialog(&mut self, ctx: &egui::Context) {
