@@ -251,60 +251,90 @@ impl MainTab {
         }
     }
 
+    /// Canonical column schema for the view. Order here is the default order
+    /// and row cells are indexed by this order, independent of what the user
+    /// has hidden or moved. Persisted state refers to `Column::id`, never to a
+    /// positional index, so schema edits do not corrupt saved layouts.
     fn columns(self) -> Vec<Column> {
         match self {
             MainTab::Files => vec![
-                Column::new("File", 343.0),
-                Column::new("Revision", 100.0),
-                Column::new("Date Modified", 100.0),
-                Column::new("Size", 100.0),
-                Column::new("Ext.", 100.0),
-                Column::flex("FileType", 200.0),
+                Column::new("file", "File", 343.0),
+                Column::new("revision", "Revision", 100.0),
+                Column::new("date_modified", "Date Modified", 100.0),
+                Column::new("size", "Size", 100.0),
+                Column::new("ext", "Ext.", 100.0),
+                Column::flex("filetype", "FileType", 200.0),
+                Column::new("depot_location", "Depot Location", 200.0),
+                Column::new("have_revision", "Have Revision", 100.0),
+                Column::new("revision_status", "Revision Status", 110.0),
+                Column::new("pending_action", "Pending Action", 100.0),
+                Column::new("latest_changelist", "Latest Changelist", 110.0),
             ],
             MainTab::Pending => vec![
-                Column::new("Change", 100.0),
-                Column::new("User", 100.0),
-                Column::flex("Description", 1559.0),
+                Column::new("change", "Change", 100.0),
+                Column::new("user", "User", 100.0),
+                Column::flex("description", "Description", 1559.0),
+                // TODO(P0-14): pending rows come from the `opened` file list,
+                // which has no changelist description/user/date/client/
+                // stream/shelved/job metadata. Files is available from the
+                // grouped rows; the missing columns wait for a change-spec
+                // fetch instead of being filled with placeholders.
+                Column::new("files", "Files", 60.0),
             ],
             MainTab::History => vec![
-                Column::new("Revision (Changelist)", 100.0),
-                Column::new("Date Submitted", 201.0),
-                Column::new("Submitted By", 100.0),
-                Column::flex("Description", 1358.0),
+                Column::new("change", "Revision (Changelist)", 100.0),
+                Column::new("date_submitted", "Date Submitted", 201.0),
+                Column::new("submitted_by", "Submitted By", 100.0),
+                Column::flex("description", "Description", 1358.0),
             ],
             MainTab::Workspaces => vec![
-                Column::new("Workspace", 429.0),
-                Column::new("Date accessed", 100.0),
-                Column::new("Owner", 221.0),
-                Column::flex("Host", 1009.0),
+                Column::new("workspace", "Workspace", 429.0),
+                Column::new("date_accessed", "Date accessed", 100.0),
+                Column::new("owner", "Owner", 221.0),
+                Column::flex("host", "Host", 1009.0),
+                Column::new("root", "Root", 180.0),
+                // TODO(P0-14): `user-clients` returns only name/date/root/title;
+                // Stream and Options need a client-spec fetch and are not
+                // guessed from the current workspace.
             ],
             MainTab::Submitted => vec![
-                Column::new("Change", 100.0),
-                Column::new("Date Submitted", 100.0),
-                Column::new("Submitted By", 100.0),
-                Column::flex("Description", 1445.0),
+                Column::new("change", "Change", 100.0),
+                Column::new("date_submitted", "Date Submitted", 100.0),
+                Column::new("submitted_by", "Submitted By", 100.0),
+                Column::flex("description", "Description", 1445.0),
+                Column::new("client", "Client", 100.0),
+                // TODO(P0-14): the `changes` reply carries no stream/spec or
+                // per-change file/job data, so those columns are not added
+                // until the server reply is extended. Values are never
+                // synthesized.
             ],
             MainTab::Streams => vec![
-                Column::new("Stream", 203.0),
-                Column::new("Stream Root", 125.0),
-                Column::new("Parent", 100.0),
-                Column::new("Type", 100.0),
-                Column::flex("Description", 1231.0),
+                Column::new("stream", "Stream", 203.0),
+                Column::new("stream_root", "Stream Root", 125.0),
+                Column::new("parent", "Parent", 100.0),
+                Column::new("type", "Type", 100.0),
+                Column::flex("description", "Description", 1231.0),
+                // TODO(P0-14): `user-streams` only returns name/type/parent/
+                // title, so Owner, Date and Options cannot be populated yet.
             ],
+            // TODO(P0-14): Branches/Labels/Jobs have no live model or fetch at
+            // all. Their reference columns (Description/Options, User/Date,
+            // Global) must wait for their own view models rather than being
+            // filled with placeholders.
             MainTab::Branches => vec![
-                Column::new("Branch Mapping", 100.0),
-                Column::new("Date accessed", 100.0),
-                Column::flex("Owner", 1559.0),
+                Column::new("branch_mapping", "Branch Mapping", 100.0),
+                Column::new("date_accessed", "Date accessed", 100.0),
+                Column::flex("owner", "Owner", 1559.0),
             ],
             MainTab::Labels => vec![
-                Column::new("Label", 100.0),
-                Column::new("Date accessed", 100.0),
-                Column::flex("Owner", 1559.0),
+                Column::new("label", "Label", 100.0),
+                Column::new("date_accessed", "Date accessed", 100.0),
+                Column::flex("owner", "Owner", 1559.0),
             ],
             MainTab::Jobs => vec![
-                Column::new("Job", 100.0),
-                Column::new("Status", 100.0),
-                Column::flex("Description", 1559.0),
+                Column::new("job", "Job", 100.0),
+                Column::new("status", "Status", 100.0),
+                Column::flex("description", "Description", 1559.0),
             ],
             MainTab::StreamGraph => Vec::new(),
         }
@@ -313,15 +343,22 @@ impl MainTab {
 
 #[derive(Clone, Copy)]
 struct Column {
+    /// Stable persistence/sort key. Never derive this from the title or index.
+    id: &'static str,
     title: &'static str,
     width: f32,
     flexible: bool,
+    default_visible: bool,
 }
 
-// TODO(P0-14): columns carry no visibility/order state yet, so the settings
-// store persists widths keyed by tab only. When a column chooser/visibility
-// model lands, add per-column names and migrate the comma-separated width
-// lists by name (see docs/re/p4v-client/03-views-columns-filters.md §2–3).
+/// One persisted column preference. The order of these entries is the user's
+/// column order and is persisted implicitly by their sequence in the value.
+#[derive(Clone, Debug)]
+struct ColumnState {
+    id: String,
+    width: f32,
+    visible: bool,
+}
 
 /// Reference shortcut shown in both the View menu and the "+" menu. Views
 /// without a reserved shortcut return an empty string.
@@ -341,29 +378,33 @@ fn tab_shortcut(tab: MainTab) -> &'static str {
 
 fn history_file_columns() -> Vec<Column> {
     vec![
-        Column::new("Revision", 100.0),
-        Column::new("Changelist", 100.0),
-        Column::new("Date Submitted", 100.0),
-        Column::new("Submitted By", 100.0),
-        Column::new("FileType", 100.0),
-        Column::flex("Description", 1363.0),
+        Column::new("revision", "Revision", 100.0),
+        Column::new("changelist", "Changelist", 100.0),
+        Column::new("date_submitted", "Date Submitted", 100.0),
+        Column::new("submitted_by", "Submitted By", 100.0),
+        Column::new("filetype", "FileType", 100.0),
+        Column::flex("description", "Description", 1363.0),
     ]
 }
 
 impl Column {
-    const fn new(title: &'static str, width: f32) -> Self {
+    const fn new(id: &'static str, title: &'static str, width: f32) -> Self {
         Self {
+            id,
             title,
             width,
             flexible: false,
+            default_visible: true,
         }
     }
 
-    const fn flex(title: &'static str, width: f32) -> Self {
+    const fn flex(id: &'static str, title: &'static str, width: f32) -> Self {
         Self {
+            id,
             title,
             width,
             flexible: true,
+            default_visible: true,
         }
     }
 }
@@ -502,6 +543,7 @@ struct ChangeEntry {
     number: u32,
     date: String,
     user: String,
+    client: String,
     description: String,
 }
 
@@ -580,19 +622,29 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.current_tab=pending                 stable tab key, validated on load
 //   ui.window_w=2560 / ui.window_h=1391    best-effort inner window size
 //   ui.left_width=789 / ui.bottom_height=273
-//   ui.view.<tab>.cols=343.0,100.0,...     per-view column widths, in order
-//   ui.view.historyfile.cols=...           History's per-file column set
-//   ui.view.<tab>.sort=0:1                 column index + ascending flag
+//   ui.view.<tab>.columns=<name>:<width>:<visible>;...  column order/width/visibility
+//   ui.view.historyfile.columns=...        History's per-file column set
+//   ui.view.<tab>.cols=343.0,100.0,...     legacy positional widths (load-only)
+//   ui.view.historyfile.cols=...           legacy History per-file widths
+//   ui.view.<tab>.sort=<column-name>:1     sort column id + ascending flag
+//   ui.view.historyfile.sort=...           History per-file sort
 //   ui.view.<tab>.details=1                details pane expanded
 //   ui.view.<tab>.filter=1;0;1;1;0:0:foo   expanded;flags;ws;ctx;rows
 //
-// Filter rows use `field:op:value` separated by `|`; values escape `\`, `|`
-// and newlines. Unknown keys are preserved by `save_settings`' load-merge-write
-// flow. Column visibility/order is not modelled yet (see the Column TODO).
-// The details pane is a fixed-height expand/collapse, not a splitter, so its
-// height is not a separate value.
+// Column entries are stored in display order, so the sequence supplies the
+// order and an explicit `:<order>` field is unnecessary. Names are the stable
+// `Column::id` values; unknown saved names are dropped and newly added schema
+// columns are appended with their defaults. The old `.cols` key and the old
+// numeric `.sort` form are still read and migrated on the next save. Filter
+// rows use `field:op:value` separated by `|`; values escape `\`, `|` and
+// newlines. Unknown keys are preserved by `save_settings`' load-merge-write
+// flow. The details pane is a fixed-height expand/collapse, not a splitter, so
+// its height is not a separate value.
 // ---------------------------------------------------------------------------
 
+// The name-based column encoding is additive and every older key is still
+// read, so the schema version does not change. A future incompatible encoding
+// must bump this so `restore_ui_state` falls back to defaults instead.
 const UI_VERSION: &str = "1";
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (2560.0, 1391.0);
 
@@ -613,20 +665,6 @@ fn parse_f32_list(text: &str) -> Option<Vec<f32>> {
     Some(values)
 }
 
-fn format_f32_list(values: &[f32]) -> String {
-    values
-        .iter()
-        .map(|value| {
-            if value.is_finite() {
-                format!("{:.1}", *value)
-            } else {
-                "0.0".to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 fn parse_bool(text: &str) -> Option<bool> {
     match text.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" => Some(true),
@@ -635,10 +673,176 @@ fn parse_bool(text: &str) -> Option<bool> {
     }
 }
 
-fn parse_sort_state(text: &str) -> Option<(usize, bool)> {
-    let (column, ascending) = text.split_once(':')?;
-    let column = column.trim().parse::<usize>().ok()?;
-    Some((column, parse_bool(ascending)?))
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SortKey {
+    /// Legacy `ui.view.<tab>.sort=<index>:<asc>` value.
+    Index(usize),
+    /// Current form: the stable `Column::id` name.
+    Name(String),
+}
+
+fn parse_sort_state(text: &str) -> Option<(SortKey, bool)> {
+    // Use the last separator: column ids never contain ':', but being lenient
+    // here keeps an accidentally quoted title from breaking the flag.
+    let (column, ascending) = text.rsplit_once(':')?;
+    let column = column.trim();
+    let ascending = parse_bool(ascending)?;
+    if let Ok(index) = column.parse::<usize>() {
+        Some((SortKey::Index(index), ascending))
+    } else if column.is_empty() {
+        None
+    } else {
+        Some((SortKey::Name(column.to_string()), ascending))
+    }
+}
+
+fn resolve_sort_key(key: &SortKey, columns: &[Column]) -> Option<usize> {
+    match key {
+        SortKey::Index(index) => (*index < columns.len()).then_some(*index),
+        SortKey::Name(name) => columns
+            .iter()
+            .position(|column| column.id == name.as_str())
+            // Tolerate a save written with a display title by mistake.
+            .or_else(|| columns.iter().position(|column| column.title == name.as_str())),
+    }
+}
+
+fn default_column_state(columns: &[Column]) -> Vec<ColumnState> {
+    columns
+        .iter()
+        .map(|column| ColumnState {
+            id: column.id.to_string(),
+            width: column.width,
+            visible: column.default_visible,
+        })
+        .collect()
+}
+
+/// Parses `<name>:<width>:<visible>[;...]`. Bad entries are skipped; a value
+/// that parses to nothing is treated as "no saved state" and reconciled to the
+/// schema defaults by the caller.
+fn parse_column_state(text: &str) -> Option<Vec<ColumnState>> {
+    let mut state = Vec::new();
+    for entry in text.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let mut fields = entry.split(':');
+        let Some(id) = fields.next().map(|id| id.trim()) else {
+            continue;
+        };
+        let Some(width) = fields
+            .next()
+            .and_then(|width| width.trim().parse::<f32>().ok())
+        else {
+            continue;
+        };
+        let Some(visible) = fields.next().and_then(parse_bool) else {
+            continue;
+        };
+        if id.is_empty() || !width.is_finite() {
+            continue;
+        }
+        state.push(ColumnState {
+            id: id.to_string(),
+            width: width.clamp(50.0, 10000.0),
+            visible,
+        });
+    }
+    Some(state)
+}
+
+/// Reconciles a saved column list against the current schema by name: unknown
+/// names are dropped, missing schema columns are appended at their default
+/// position/width/visibility, and at least one column stays visible.
+fn reconcile_column_state(
+    columns: &[Column],
+    saved: Option<Vec<ColumnState>>,
+) -> Vec<ColumnState> {
+    let mut state: Vec<ColumnState> = Vec::with_capacity(columns.len());
+    if let Some(saved) = saved {
+        for entry in saved {
+            if state.iter().any(|existing| existing.id == entry.id) {
+                continue;
+            }
+            let Some(column) = columns.iter().find(|column| entry.id == column.id) else {
+                continue;
+            };
+            let width = if entry.width.is_finite() {
+                entry.width.clamp(50.0, 10000.0)
+            } else {
+                column.width
+            };
+            state.push(ColumnState {
+                id: column.id.to_string(),
+                width,
+                visible: entry.visible,
+            });
+        }
+    }
+    for column in columns {
+        if state.iter().any(|entry| entry.id == column.id) {
+            continue;
+        }
+        state.push(ColumnState {
+            id: column.id.to_string(),
+            width: column.width,
+            visible: column.default_visible,
+        });
+    }
+    if !state.is_empty() && !state.iter().any(|entry| entry.visible) {
+        state[0].visible = true;
+    }
+    state
+}
+
+fn format_column_state(state: &[ColumnState]) -> String {
+    state
+        .iter()
+        .map(|entry| {
+            let width = if entry.width.is_finite() {
+                entry.width.clamp(50.0, 10000.0)
+            } else {
+                50.0
+            };
+            format!("{}:{:.1}:{}", entry.id, width, entry.visible as u8)
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn format_sort_state(columns: &[Column], column: usize, ascending: bool) -> String {
+    // Keep the old numeric form only for a view with no columns (nothing can
+    // resolve it meaningfully, but the value remains parseable).
+    let name = columns
+        .get(column)
+        .map(|column| column.id)
+        .unwrap_or("0");
+    format!("{}:{}", name, ascending as u8)
+}
+
+fn load_column_state(
+    settings: &std::collections::HashMap<String, String>,
+    prefix: &str,
+    columns: &[Column],
+) -> Vec<ColumnState> {
+    if let Some(raw) = settings.get(&format!("{prefix}.columns")) {
+        return reconcile_column_state(columns, parse_column_state(raw));
+    }
+    // Migration from the positional width list. The legacy schema is a prefix
+    // of the current one (new columns are appended), so apply as many saved
+    // widths as still line up and leave any appended columns at their defaults.
+    let mut state = default_column_state(columns);
+    if let Some(widths) = settings
+        .get(&format!("{prefix}.cols"))
+        .and_then(|raw| parse_f32_list(raw))
+    {
+        for (entry, width) in state.iter_mut().zip(widths) {
+            entry.width = width;
+        }
+    }
+    state
 }
 
 /// Reads the saved inner window size only for a recognised schema version.
@@ -850,11 +1054,12 @@ fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
         .split_once(" '")
         .map(|(who, desc)| (who, desc.trim_end_matches('\'')))
         .unwrap_or((rest.as_str(), ""));
-    let (user, _client) = who.split_once('@').unwrap_or((who, ""));
+    let (user, client) = who.split_once('@').unwrap_or((who, ""));
     Some(ChangeEntry {
         number,
         date,
         user: user.to_string(),
+        client: client.to_string(),
         description: description.to_string(),
     })
 }
@@ -1424,6 +1629,22 @@ fn empty_items_row(columns: usize) -> Vec<TableRow> {
     vec![TableRow::new(cells, None)]
 }
 
+/// Builds a full-schema cell vector in canonical column order. Callers pass
+/// only the columns they can fill; every other column renders empty. This is
+/// what keeps cells aligned after columns are hidden or moved.
+fn cells_for(columns: &[Column], values: &[(&str, Cell)]) -> Vec<Cell> {
+    columns
+        .iter()
+        .map(|column| {
+            values
+                .iter()
+                .find(|(id, _)| *id == column.id)
+                .map(|(_, cell)| cell.clone())
+                .unwrap_or_else(|| cell(""))
+        })
+        .collect()
+}
+
 fn cell(text: impl Into<String>) -> Cell {
     Cell {
         text: text.into(),
@@ -1435,6 +1656,17 @@ fn cell_colored(text: impl Into<String>, color: Color32) -> Cell {
     Cell {
         text: text.into(),
         color,
+    }
+}
+
+fn file_status_label(status: FileStatus) -> &'static str {
+    match status {
+        FileStatus::Untracked => "untracked",
+        FileStatus::Current => "current",
+        FileStatus::NotLatest => "not latest",
+        FileStatus::CheckedOut => "checked out",
+        FileStatus::MarkedAdd => "add",
+        FileStatus::MarkedDelete => "delete",
     }
 }
 
@@ -1708,10 +1940,13 @@ struct App {
 
     filters: [FilterState; 10],
     expanded: BTreeSet<String>,
-    col_widths: [Vec<f32>; 10],
-    history_file_widths: Vec<f32>,
+    column_state: [Vec<ColumnState>; 10],
+    history_file_state: Vec<ColumnState>,
     sort_col: [usize; 10],
     sort_asc: [bool; 10],
+    history_file_sort_col: usize,
+    history_file_sort_asc: bool,
+    column_chooser: Option<ColumnChooser>,
 
     description: String,
     spec_text: String,
@@ -1840,6 +2075,15 @@ struct NavPopup {
     entries: Vec<MenuNode>,
 }
 
+/// A stay-open column chooser opened from a table header. The schema is locked
+/// to the set that was active when the menu opened (History has two).
+#[derive(Clone, Copy)]
+struct ColumnChooser {
+    tab: MainTab,
+    history_file: bool,
+    pos: Pos2,
+}
+
 impl App {
     fn new(ctx: egui::Context) -> Self {
         install_fonts(&ctx);
@@ -1853,15 +2097,26 @@ impl App {
         let filters: [FilterState; 10] = std::array::from_fn(|index| {
             FilterState::new(MainTab::ALL_TABS[index])
         });
-        let mut col_widths: [Vec<f32>; 10] = Default::default();
+        let ui_version_ok =
+            settings.get("ui.version").map(String::as_str) == Some(UI_VERSION);
+        let mut column_state: [Vec<ColumnState>; 10] = Default::default();
         for tab in MainTab::ALL_TABS {
-            col_widths[tab.index()] =
-                tab.columns().iter().map(|column| column.width).collect();
+            let columns = tab.columns();
+            column_state[tab.index()] = if ui_version_ok {
+                load_column_state(
+                    &settings,
+                    &format!("ui.view.{}", tab.persist_key()),
+                    &columns,
+                )
+            } else {
+                default_column_state(&columns)
+            };
         }
-        let history_file_widths = history_file_columns()
-            .iter()
-            .map(|column| column.width)
-            .collect();
+        let history_file_state = if ui_version_ok {
+            load_column_state(&settings, "ui.view.historyfile", &history_file_columns())
+        } else {
+            default_column_state(&history_file_columns())
+        };
         let mut expanded = BTreeSet::new();
         expanded.insert("depot:".to_string());
         expanded.insert("ws:".to_string());
@@ -1944,12 +2199,15 @@ impl App {
             stream_graph_checked: true,
             filters,
             expanded,
-            col_widths,
-            history_file_widths,
+            column_state,
+            history_file_state,
             sort_col: [0; 10],
             sort_asc: [
                 true, true, false, true, false, true, true, true, true, true,
             ],
+            history_file_sort_col: 0,
+            history_file_sort_asc: true,
+            column_chooser: None,
             description: String::new(),
             spec_text: String::new(),
             submit_open: false,
@@ -2152,25 +2410,12 @@ impl App {
 
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
-            // Widths are positional and validated against the current schema;
-            // a length mismatch (columns added/removed) falls back to defaults.
-            if let Some(raw) = settings.get(&format!("{prefix}.cols")) {
-                if let Some(widths) = parse_f32_list(raw) {
-                    if widths.len() == tab.columns().len() {
-                        self.col_widths[tab.index()] = widths;
-                    }
-                }
-            }
-            let column_count = if tab == MainTab::History {
-                // History reuses the same sort state for its folder and
-                // per-file column sets.
-                history_file_columns().len().max(tab.columns().len())
-            } else {
-                tab.columns().len()
-            };
+            // Column state was reconciled in `App::new` before the table can
+            // be drawn. Legacy positional widths are migrated there.
+            let columns = tab.columns();
             if let Some(raw) = settings.get(&format!("{prefix}.sort")) {
-                if let Some((column, ascending)) = parse_sort_state(raw) {
-                    if column < column_count {
+                if let Some((key, ascending)) = parse_sort_state(raw) {
+                    if let Some(column) = resolve_sort_key(&key, &columns) {
                         self.sort_col[tab.index()] = column;
                         self.sort_asc[tab.index()] = ascending;
                     }
@@ -2196,11 +2441,18 @@ impl App {
                 }
             }
         }
-        // History's per-file column set is a separate width vector.
-        if let Some(raw) = settings.get("ui.view.historyfile.cols") {
-            if let Some(widths) = parse_f32_list(raw) {
-                if widths.len() == history_file_columns().len() {
-                    self.history_file_widths = widths;
+        // History's per-file column set has its own order/widths and sort. The
+        // old per-folder key is a fallback when the file-specific key has not
+        // been written yet, matching the previous shared-sort behaviour.
+        let history_file_columns = history_file_columns();
+        if let Some(raw) = settings
+            .get("ui.view.historyfile.sort")
+            .or_else(|| settings.get("ui.view.history.sort"))
+        {
+            if let Some((key, ascending)) = parse_sort_state(raw) {
+                if let Some(column) = resolve_sort_key(&key, &history_file_columns) {
+                    self.history_file_sort_col = column;
+                    self.history_file_sort_asc = ascending;
                 }
             }
         }
@@ -2266,15 +2518,16 @@ impl App {
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             values.insert(
-                format!("{prefix}.cols"),
-                format_f32_list(&self.col_widths[tab.index()]),
+                format!("{prefix}.columns"),
+                format_column_state(&self.column_state[tab.index()]),
             );
+            let columns = tab.columns();
             values.insert(
                 format!("{prefix}.sort"),
-                format!(
-                    "{}:{}",
+                format_sort_state(
+                    &columns,
                     self.sort_col[tab.index()],
-                    self.sort_asc[tab.index()] as u8
+                    self.sort_asc[tab.index()],
                 ),
             );
             values.insert(
@@ -2286,9 +2539,18 @@ impl App {
                 encode_filter_state(&self.filters[tab.index()]),
             );
         }
+        let history_file_columns = history_file_columns();
         values.insert(
-            "ui.view.historyfile.cols".to_string(),
-            format_f32_list(&self.history_file_widths),
+            "ui.view.historyfile.columns".to_string(),
+            format_column_state(&self.history_file_state),
+        );
+        values.insert(
+            "ui.view.historyfile.sort".to_string(),
+            format_sort_state(
+                &history_file_columns,
+                self.history_file_sort_col,
+                self.history_file_sort_asc,
+            ),
         );
         if let Err(error) = save_settings(&values) {
             self.push(format!("fcc: {error}"), true);
@@ -2989,6 +3251,7 @@ impl App {
         self.open_menu.is_some()
             || self.context.is_some()
             || self.nav_popup.is_some()
+            || self.column_chooser.is_some()
             || self.workspace_combo_open
             || self.address_combo_open
             || self.add_tab_open
@@ -3390,10 +3653,11 @@ impl App {
             ]
         } else {
             let mut entries = Vec::new();
+            let (sort_column, _) = self.sort_state(self.active_tab);
             for (index, column) in self.columns_for(self.active_tab).iter().enumerate() {
                 entries.push(item_check(
                     column.title,
-                    self.sort_col[self.active_tab.index()] == index,
+                    sort_column == index,
                     Action::Noop,
                 ));
             }
@@ -5720,11 +5984,12 @@ impl App {
 
     fn draw_table(&mut self, ui: &mut egui::Ui, tab: MainTab, rect: Rect) {
         let columns = self.columns_for(tab);
-        let widths = self.column_widths(tab, &columns, rect.width());
+        let visible = self.visible_columns(tab, &columns);
+        let widths = self.column_widths(tab, &visible, rect.width());
         let header_height = 23.0;
         let header_rect =
             Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_height));
-        self.draw_table_header(ui, tab, &columns, header_rect, &widths);
+        self.draw_table_header(ui, tab, &visible, header_rect, &widths);
         let body_rect = Rect::from_min_max(
             Pos2::new(rect.left(), rect.top() + header_height),
             rect.right_bottom(),
@@ -5823,19 +6088,22 @@ impl App {
                                 }
                             } else {
                                 let mut x = row_rect.left();
-                                for (column_index, _column) in columns.iter().enumerate() {
+                                for (visible_index, (column_index, _column)) in
+                                    visible.iter().enumerate()
+                                {
+                                    let column_index = *column_index;
                                     let cell_rect = Rect::from_min_size(
                                         Pos2::new(x, row_rect.top()),
-                                        Vec2::new(widths[column_index], row_height),
+                                        Vec2::new(widths[visible_index], row_height),
                                     );
                                     if let Some(cell) = row.cells.get(column_index) {
-                                        let indent = if column_index == 0 {
+                                        let indent = if visible_index == 0 {
                                             row.depth as f32 * 20.0
                                         } else {
                                             0.0
                                         };
                                         let mut text_x = cell_rect.left() + 8.0 + indent;
-                                        if column_index == 0 {
+                                        if visible_index == 0 {
                                             if row.expandable {
                                                 draw_disclosure(
                                                     ui,
@@ -5877,7 +6145,7 @@ impl App {
                                             if selected { TEXT } else { cell.color },
                                         );
                                     }
-                                    x += widths[column_index];
+                                    x += widths[visible_index];
                                 }
                             }
                             let pointer = response.interact_pointer_pos();
@@ -6025,114 +6293,116 @@ impl App {
         }
     }
 
-    fn columns_for(&self, tab: MainTab) -> Vec<Column> {
-        if tab == MainTab::History && self.history_is_file() {
+    fn column_schema(&self, tab: MainTab, history_file: bool) -> Vec<Column> {
+        if tab == MainTab::History && history_file {
             history_file_columns()
         } else {
             tab.columns()
         }
     }
 
-    fn column_inventory(&self, tab: MainTab) -> Vec<&'static str> {
-        match tab {
-            MainTab::Files => vec![
-                "File",
-                "In Folder",
-                "Workspace Location",
-                "Depot Location",
-                "Revision",
-                "Revision Status",
-                "Date Modified",
-                "Size",
-                "Ext.",
-                "localDownloaded",
-                "FileType",
-                "Dimensions",
-                "Format",
-                "Resolution",
-                "Depth",
-                "Pending Changelist",
-                "Pending Action",
-                "Resolve Status",
-                "Checked Out By",
-                "Locked By",
-                "Latest Changelist",
-                "Date Last Submitted",
-                "Latest Submit Action",
-                "haveblob",
-                "headblob",
-                "Have Commit",
-                "Head Commit",
-                "Repo Name",
-            ],
-            MainTab::Streams => vec![
-                "Stream",
-                "Stream Root",
-                "Parent",
-                "Owner",
-                "Parent Root",
-                "Type",
-                "Description",
-                "Locked",
-                "Submit Access",
-                "ParentView",
-            ],
-            MainTab::History => {
-                if self.history_is_file() {
-                    vec![
-                        "Revision",
-                        "Changelist",
-                        "Date Submitted",
-                        "Submitted By",
-                        "FileType",
-                        "Description",
-                    ]
-                } else {
-                    vec![
-                        "Revision (Changelist)",
-                        "Date Submitted",
-                        "Submitted By",
-                        "Description",
-                    ]
-                }
-            }
-            _ => self.columns_for(tab).iter().map(|column| column.title).collect(),
+    fn columns_for(&self, tab: MainTab) -> Vec<Column> {
+        self.column_schema(tab, tab == MainTab::History && self.history_is_file())
+    }
+
+    fn column_state_for(&self, tab: MainTab, history_file: bool) -> &[ColumnState] {
+        if tab == MainTab::History && history_file {
+            &self.history_file_state
+        } else {
+            &self.column_state[tab.index()]
         }
+    }
+
+    fn column_state_for_mut(
+        &mut self,
+        tab: MainTab,
+        history_file: bool,
+    ) -> &mut Vec<ColumnState> {
+        if tab == MainTab::History && history_file {
+            &mut self.history_file_state
+        } else {
+            &mut self.column_state[tab.index()]
+        }
+    }
+
+    /// Schema positions of the visible columns, in saved display order. The
+    /// position is the index into `row.cells`; the returned `Column` supplies
+    /// the title/width metadata.
+    fn visible_columns_for(
+        &self,
+        tab: MainTab,
+        columns: &[Column],
+        history_file: bool,
+    ) -> Vec<(usize, Column)> {
+        self.column_state_for(tab, history_file)
+            .iter()
+            .filter(|entry| entry.visible)
+            .filter_map(|entry| {
+                columns
+                    .iter()
+                    .position(|column| entry.id == column.id)
+                    .map(|position| (position, columns[position]))
+            })
+            .collect()
+    }
+
+    fn visible_columns(&self, tab: MainTab, columns: &[Column]) -> Vec<(usize, Column)> {
+        self.visible_columns_for(
+            tab,
+            columns,
+            tab == MainTab::History && self.history_is_file(),
+        )
     }
 
     fn column_widths(
         &self,
         tab: MainTab,
-        columns: &[Column],
+        visible: &[(usize, Column)],
         available: f32,
     ) -> Vec<f32> {
-        let stored = if tab == MainTab::History && self.history_is_file() {
-            &self.history_file_widths
-        } else {
-            &self.col_widths[tab.index()]
-        };
-        let mut widths = Vec::with_capacity(columns.len());
+        let history_file = tab == MainTab::History && self.history_is_file();
+        let state = self.column_state_for(tab, history_file);
+        let mut widths = Vec::with_capacity(visible.len());
         let mut used = 0.0;
-        for (index, column) in columns.iter().enumerate() {
-            let width = if column.flexible {
-                0.0
-            } else {
-                stored.get(index).copied().unwrap_or(column.width)
-            };
+        for (_, column) in visible {
+            let stored = state
+                .iter()
+                .find(|entry| entry.id == column.id)
+                .map(|entry| entry.width)
+                .unwrap_or(column.width);
+            let width = if column.flexible { 0.0 } else { stored };
             used += width;
             widths.push(width);
         }
-        if let Some(last) = columns.iter().rposition(|column| column.flexible) {
+        if let Some(last) = visible.iter().rposition(|(_, column)| column.flexible) {
             widths[last] = (available - used).max(80.0);
         }
         widths
+    }
+
+    fn sort_state(&self, tab: MainTab) -> (usize, bool) {
+        if tab == MainTab::History && self.history_is_file() {
+            (self.history_file_sort_col, self.history_file_sort_asc)
+        } else {
+            (self.sort_col[tab.index()], self.sort_asc[tab.index()])
+        }
+    }
+
+    fn set_sort_state(&mut self, tab: MainTab, column: usize, ascending: bool) {
+        if tab == MainTab::History && self.history_is_file() {
+            self.history_file_sort_col = column;
+            self.history_file_sort_asc = ascending;
+        } else {
+            self.sort_col[tab.index()] = column;
+            self.sort_asc[tab.index()] = ascending;
+        }
     }
 
     fn draw_table_header(
         &mut self,
         ui: &mut egui::Ui,
         tab: MainTab,
-        columns: &[Column],
+        visible: &[(usize, Column)],
         rect: Rect,
         widths: &[f32],
     ) {
@@ -6140,20 +6410,22 @@ impl App {
         let painter = ui.painter();
         paint_table_header(painter, rect);
         let mut x = rect.left();
-        for (index, column) in columns.iter().enumerate() {
+        for (visible_index, (column_index, column)) in visible.iter().enumerate() {
+            let column_index = *column_index;
+            let column = *column;
             let cell_rect =
-                Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(widths[index], rect.height()));
+                Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(widths[visible_index], rect.height()));
             let response = ui.interact(
                 cell_rect,
-                Id::new(("table-header", tab.index(), index)),
+                Id::new(("table-header", tab.index(), file_history, column.id)),
                 Sense::click(),
             );
             if response.clicked() {
-                if self.sort_col[tab.index()] == index {
-                    self.sort_asc[tab.index()] = !self.sort_asc[tab.index()];
+                let (sorted_column, ascending) = self.sort_state(tab);
+                if sorted_column == column_index {
+                    self.set_sort_state(tab, column_index, !ascending);
                 } else {
-                    self.sort_col[tab.index()] = index;
-                    self.sort_asc[tab.index()] = true;
+                    self.set_sort_state(tab, column_index, true);
                 }
                 self.mark_ui_dirty();
             }
@@ -6161,20 +6433,14 @@ impl App {
                 let pointer = ui
                     .input(|input| input.pointer.interact_pos())
                     .unwrap_or(cell_rect.center());
-                self.context = Some(CtxMenu {
+                self.column_chooser = Some(ColumnChooser {
+                    tab,
+                    history_file: file_history,
                     pos: pointer,
-                    kind: CtxKind::TableHeader,
-                    target: tab.label().to_string(),
-                    name: tab.label().to_string(),
-                    workspace_path: String::new(),
-                    depot_path: String::new(),
-                    tracked: false,
-
-                    paths: Vec::new(),
-                    submenu: Vec::new(),
                 });
             }
-            let sort = self.sort_col[tab.index()] == index;
+            let (sort_column, sort_ascending) = self.sort_state(tab);
+            let sort = sort_column == column_index;
             let label_width = cell_rect.width() - if sort { 26.0 } else { 12.0 };
             ui.painter().with_clip_rect(cell_rect).text(
                 Pos2::new(cell_rect.left() + 8.0, cell_rect.center().y),
@@ -6185,7 +6451,7 @@ impl App {
             );
             if sort {
                 let center = Pos2::new(cell_rect.right() - 12.0, cell_rect.center().y);
-                let triangle = if self.sort_asc[tab.index()] {
+                let triangle = if sort_ascending {
                     vec![
                         Pos2::new(center.x - 4.0, center.y + 2.0),
                         Pos2::new(center.x + 4.0, center.y + 2.0),
@@ -6204,7 +6470,7 @@ impl App {
                     Stroke::NONE,
                 ));
             }
-            if index + 1 < widths.len() {
+            if visible_index + 1 < widths.len() {
                 ui.painter().line_segment(
                     [
                         Pos2::new(cell_rect.right() - 0.5, cell_rect.top() + 3.0),
@@ -6218,37 +6484,36 @@ impl App {
                 );
                 let divider_response = ui.interact(
                     divider_rect,
-                    Id::new(("col-resize", tab.index(), index)),
+                    Id::new(("col-resize", tab.index(), file_history, column.id)),
                     Sense::drag(),
                 );
                 if divider_response.dragged() {
                     let delta = ui.input(|input| input.pointer.delta().x);
                     if delta != 0.0 {
-                        let stored = if file_history {
-                            &mut self.history_file_widths[index]
-                        } else {
-                            &mut self.col_widths[tab.index()][index]
-                        };
-                        *stored = (*stored + delta).max(50.0);
+                        if let Some(entry) = self
+                            .column_state_for_mut(tab, file_history)
+                            .iter_mut()
+                            .find(|entry| entry.id == column.id)
+                        {
+                            entry.width = (entry.width + delta).max(50.0);
+                        }
                         self.mark_ui_dirty();
                     }
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 }
                 if divider_response.double_clicked() {
-                    let target = columns
-                        .get(index)
-                        .map(|column| text_width(ui.ctx(), column.title, 13.0) + 28.0)
-                        .unwrap_or(100.0);
-                    let stored = if file_history {
-                        &mut self.history_file_widths[index]
-                    } else {
-                        &mut self.col_widths[tab.index()][index]
-                    };
-                    *stored = target.max(60.0);
+                    let target = text_width(ui.ctx(), column.title, 13.0) + 28.0;
+                    if let Some(entry) = self
+                        .column_state_for_mut(tab, file_history)
+                        .iter_mut()
+                        .find(|entry| entry.id == column.id)
+                    {
+                        entry.width = target.max(60.0);
+                    }
                     self.mark_ui_dirty();
                 }
             }
-            x += widths[index];
+            x += widths[visible_index];
         }
     }
 
@@ -6258,9 +6523,8 @@ impl App {
             return rows;
         }
         let columns = self.columns_for(tab);
-        let column = self
-            .sort_col[tab.index()]
-            .min(columns.len().saturating_sub(1));
+        let (sort_column, sort_ascending) = self.sort_state(tab);
+        let column = sort_column.min(columns.len().saturating_sub(1));
         if rows.iter().all(|row| row.cells.len() > column) {
             let numeric = rows
                 .iter()
@@ -6279,7 +6543,7 @@ impl App {
                         .cmp(&right.cells[column].text.to_lowercase())
                 });
             }
-            if !self.sort_asc[tab.index()] {
+            if !sort_ascending {
                 rows.reverse();
             }
         }
@@ -6306,7 +6570,7 @@ impl App {
                         .map(|selection| selection.name == "cache")
                         .unwrap_or(false)
                     {
-                        empty_items_row(4)
+                        empty_items_row(self.columns_for(MainTab::History).len())
                     } else {
                         self.demo_changes(true)
                     }
@@ -6315,90 +6579,152 @@ impl App {
                 MainTab::Submitted => self.demo_changes(false),
                 MainTab::Streams => self.demo_streams(),
                 MainTab::Branches | MainTab::Labels | MainTab::Jobs => {
-                    empty_items_row(3)
+                    empty_items_row(tab.columns().len())
                 }
                 MainTab::StreamGraph => Vec::new(),
             };
         }
         match tab {
-            MainTab::Files => self
-                .files
-                .iter()
-                .map(|entry| {
-                    let name = entry
-                        .depot
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&entry.depot)
-                        .to_string();
-                    let (status, stale) = self.file_status(entry);
-                    TableRow::new(
-                        vec![
-                            cell(name.clone()),
-                            cell(format!("#{}/{}", entry.rev, entry.rev)),
-                            cell(""),
-                            cell(""),
-                            cell(extension(&name).to_uppercase()),
-                            cell(&entry.kind),
-                        ],
-                        Some(file_icon(&name)),
-                    )
-                    .with_status(status, stale)
-                    .with_path(entry.depot.clone())
-                })
-                .collect(),
+            MainTab::Files => {
+                let columns = self.columns_for(tab);
+                self.files
+                    .iter()
+                    .map(|entry| {
+                        let name = entry
+                            .depot
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&entry.depot)
+                            .to_string();
+                        let (status, stale) = self.file_status(entry);
+                        let have = self
+                            .have
+                            .get(&entry.depot)
+                            .map(|rev| format!("#{rev}"))
+                            .unwrap_or_default();
+                        // TODO(P0-14): local path, file date/size, checked-out
+                        // and locked-by data are not in the `files`/`have`
+                        // replies, so those columns stay empty rather than
+                        // guessing from the client spec.
+                        let pending_action = self
+                            .pending
+                            .iter()
+                            .find(|opened| opened.depot == entry.depot)
+                            .map(|opened| opened.action.clone())
+                            .unwrap_or_default();
+                        let latest_changelist = if entry.change > 0 {
+                            entry.change.to_string()
+                        } else {
+                            String::new()
+                        };
+                        TableRow::new(
+                            cells_for(
+                                &columns,
+                                &[
+                                    ("file", cell(name.clone())),
+                                    (
+                                        "revision",
+                                        cell(format!("#{}/{}", entry.rev, entry.rev)),
+                                    ),
+                                    ("ext", cell(extension(&name).to_uppercase())),
+                                    ("filetype", cell(&entry.kind)),
+                                    ("depot_location", cell(&entry.depot)),
+                                    ("have_revision", cell(have)),
+                                    (
+                                        "revision_status",
+                                        cell(file_status_label(status)),
+                                    ),
+                                    ("pending_action", cell(pending_action)),
+                                    ("latest_changelist", cell(latest_changelist)),
+                                ],
+                            ),
+                            Some(file_icon(&name)),
+                        )
+                        .with_status(status, stale)
+                        .with_path(entry.depot.clone())
+                    })
+                    .collect()
+            }
             MainTab::Pending => Vec::new(),
-            MainTab::History | MainTab::Submitted => self
-                .changes
-                .iter()
-                .map(|change| {
-                    TableRow::new(
-                        vec![
-                            cell(change.number.to_string()),
-                            cell(display_date(&change.date)),
-                            cell(&change.user),
-                            cell(&change.description),
-                        ],
-                        Some("changeset"),
-                    )
-                })
-                .collect(),
-            MainTab::Workspaces => self
-                .workspaces
-                .iter()
-                .map(|workspace| {
-                    TableRow::new(
-                        vec![
-                            cell(&workspace.name),
-                            cell(display_date(&workspace.accessed)),
-                            cell(if workspace.owner.is_empty() {
-                                self.demo_user()
-                            } else {
-                                &workspace.owner
-                            }),
-                            cell(&workspace.host),
-                        ],
-                        Some("workspaces"),
-                    )
-                })
-                .collect(),
-            MainTab::Streams => self
-                .streams
-                .iter()
-                .map(|stream| {
-                    TableRow::new(
-                        vec![
-                            cell(&stream.name),
-                            cell(&stream.root),
-                            cell(&stream.parent),
-                            cell(&stream.kind),
-                            cell(&stream.description),
-                        ],
-                        Some("streams"),
-                    )
-                })
-                .collect(),
-            MainTab::Branches | MainTab::Labels | MainTab::Jobs => empty_items_row(3),
+            MainTab::History | MainTab::Submitted => {
+                let columns = self.columns_for(tab);
+                self.changes
+                    .iter()
+                    .map(|change| {
+                        TableRow::new(
+                            cells_for(
+                                &columns,
+                                &[
+                                    ("change", cell(change.number.to_string())),
+                                    (
+                                        "date_submitted",
+                                        cell(display_date(&change.date)),
+                                    ),
+                                    ("submitted_by", cell(&change.user)),
+                                    ("client", cell(&change.client)),
+                                    ("description", cell(&change.description)),
+                                ],
+                            ),
+                            Some("changeset"),
+                        )
+                    })
+                    .collect()
+            }
+            MainTab::Workspaces => {
+                let columns = self.columns_for(tab);
+                self.workspaces
+                    .iter()
+                    .map(|workspace| {
+                        TableRow::new(
+                            cells_for(
+                                &columns,
+                                &[
+                                    ("workspace", cell(&workspace.name)),
+                                    (
+                                        "date_accessed",
+                                        cell(display_date(&workspace.accessed)),
+                                    ),
+                                    (
+                                        "owner",
+                                        cell(if workspace.owner.is_empty() {
+                                            self.demo_user()
+                                        } else {
+                                            &workspace.owner
+                                        }),
+                                    ),
+                                    ("host", cell(&workspace.host)),
+                                    ("root", cell(&workspace.root)),
+                                ],
+                            ),
+                            Some("workspaces"),
+                        )
+                    })
+                    .collect()
+            }
+            MainTab::Streams => {
+                let columns = self.columns_for(tab);
+                self.streams
+                    .iter()
+                    .map(|stream| {
+                        TableRow::new(
+                            cells_for(
+                                &columns,
+                                &[
+                                    ("stream", cell(&stream.name)),
+                                    ("stream_root", cell(&stream.root)),
+                                    ("parent", cell(&stream.parent)),
+                                    ("type", cell(&stream.kind)),
+                                    ("description", cell(&stream.description)),
+                                ],
+                            ),
+                            Some("streams"),
+                        )
+                    })
+                    .collect()
+            }
+            MainTab::Branches | MainTab::Labels | MainTab::Jobs => {
+                empty_items_row(tab.columns().len())
+            }
             MainTab::StreamGraph => Vec::new(),
         }
     }
@@ -6462,14 +6788,22 @@ impl App {
 
     fn pending_rows(&self) -> Vec<TableRow> {
         let mut rows = Vec::new();
+        let columns = MainTab::Pending.columns();
         if self.demo_mode() {
             rows.push(
                 TableRow::new(
-                    vec![
-                        cell("default"),
-                        cell(DEMO_USER),
-                        cell_colored("<enter description here>", ACCENT),
-                    ],
+                    cells_for(
+                        &columns,
+                        &[
+                            ("change", cell("default")),
+                            ("user", cell(DEMO_USER)),
+                            (
+                                "description",
+                                cell_colored("<enter description here>", ACCENT),
+                            ),
+                            ("files", cell("0")),
+                        ],
+                    ),
                     Some("change"),
                 )
                 .with_change(0),
@@ -6477,11 +6811,15 @@ impl App {
             let expanded = self.expanded_changes.contains(&233);
             rows.push(
                 TableRow::new(
-                    vec![
-                        cell("233"),
-                        cell(DEMO_USER),
-                        cell("sample change"),
-                    ],
+                    cells_for(
+                        &columns,
+                        &[
+                            ("change", cell("233")),
+                            ("user", cell(DEMO_USER)),
+                            ("description", cell("sample change")),
+                            ("files", cell("2")),
+                        ],
+                    ),
                     Some("change"),
                 )
                 .tree(0, expanded, RowToggle::Change(233), Some(233)),
@@ -6534,11 +6872,15 @@ impl App {
             };
             rows.push(
                 TableRow::new(
-                    vec![
-                        cell(label),
-                        cell(self.demo_user()),
-                        cell(""),
-                    ],
+                    cells_for(
+                        &columns,
+                        &[
+                            ("change", cell(label)),
+                            ("user", cell(self.demo_user())),
+                            ("description", cell("")),
+                            ("files", cell(files.len().to_string())),
+                        ],
+                    ),
                     Some("change"),
                 )
                 .tree(0, expanded, RowToggle::Change(change), Some(change)),
@@ -6594,6 +6936,7 @@ impl App {
     }
 
     fn demo_files(&self) -> Vec<TableRow> {
+        let columns = MainTab::Files.columns();
         [
             ("settings.json", "#5/5", "17/09/2026 15:32", "64.8 KB"),
             ("names.json", "#4/4", "01/09/2026 18:59", "649 Bytes"),
@@ -6608,14 +6951,17 @@ impl App {
         .into_iter()
         .map(|(name, revision, date, size)| {
             TableRow::new(
-                vec![
-                    cell(name),
-                    cell(revision),
-                    cell(date),
-                    cell(size),
-                    cell("JSON document"),
-                    cell("text"),
-                ],
+                cells_for(
+                    &columns,
+                    &[
+                        ("file", cell(name)),
+                        ("revision", cell(revision)),
+                        ("date_modified", cell(date)),
+                        ("size", cell(size)),
+                        ("ext", cell(extension(name).to_uppercase())),
+                        ("filetype", cell("text")),
+                    ],
+                ),
                 Some(file_icon(name)),
             )
         })
@@ -6658,16 +7004,24 @@ impl App {
         if history {
             selected.truncate(29);
         }
+        let columns = if history {
+            MainTab::History.columns()
+        } else {
+            MainTab::Submitted.columns()
+        };
         selected
             .into_iter()
             .map(|(number, date, description)| {
                 TableRow::new(
-                    vec![
-                        cell(number.to_string()),
-                        cell(date),
-                        cell("demo.user"),
-                        cell(description),
-                    ],
+                    cells_for(
+                        &columns,
+                        &[
+                            ("change", cell(number.to_string())),
+                            ("date_submitted", cell(date)),
+                            ("submitted_by", cell(DEMO_USER)),
+                            ("description", cell(description)),
+                        ],
+                    ),
                     Some("changeset"),
                 )
             })
@@ -6675,6 +7029,7 @@ impl App {
     }
 
     fn demo_workspaces(&self) -> Vec<TableRow> {
+        let columns = MainTab::Workspaces.columns();
         [
             ("demo_workspace_2", "23/07/2026 22:02"),
             (
@@ -6688,12 +7043,15 @@ impl App {
         .into_iter()
         .map(|(name, accessed)| {
             TableRow::new(
-                vec![
-                    cell(name),
-                    cell(accessed),
-                    cell(DEMO_USER),
-                    cell(DEMO_HOST),
-                ],
+                cells_for(
+                    &columns,
+                    &[
+                        ("workspace", cell(name)),
+                        ("date_accessed", cell(accessed)),
+                        ("owner", cell(DEMO_USER)),
+                        ("host", cell(DEMO_HOST)),
+                    ],
+                ),
                 Some("workspaces"),
             )
         })
@@ -6701,6 +7059,7 @@ impl App {
     }
 
     fn demo_streams(&self) -> Vec<TableRow> {
+        let columns = MainTab::Streams.columns();
         [
             (
                 "stream-a",
@@ -6746,13 +7105,16 @@ impl App {
         .into_iter()
         .map(|(name, root, parent, kind, description, _owner)| {
             TableRow::new(
-                vec![
-                    cell(name),
-                    cell(root),
-                    cell(parent),
-                    cell(kind),
-                    cell(description),
-                ],
+                cells_for(
+                    &columns,
+                    &[
+                        ("stream", cell(name)),
+                        ("stream_root", cell(root)),
+                        ("parent", cell(parent)),
+                        ("type", cell(kind)),
+                        ("description", cell(description)),
+                    ],
+                ),
                 Some("streams"),
             )
         })
@@ -8229,6 +8591,120 @@ impl App {
         self.context = Some(menu);
     }
 
+    /// Header right-click chooser. It stays open while columns are toggled and
+    /// reordered, and every change is queued for the normal debounced save.
+    fn draw_column_chooser(&mut self, ctx: &egui::Context) {
+        let Some(chooser) = self.column_chooser else {
+            return;
+        };
+        let columns = self.column_schema(chooser.tab, chooser.history_file);
+        let mut state = self
+            .column_state_for(chooser.tab, chooser.history_file)
+            .to_vec();
+        let mut open = true;
+        let mut changed = false;
+        let mut moved: Option<(String, isize)> = None;
+        let mut reset = false;
+        let title = if chooser.history_file {
+            "Columns — History (file)"
+        } else {
+            "Columns"
+        };
+        egui::Window::new(title)
+            .id(Id::new((
+                "column-chooser",
+                chooser.tab.index(),
+                chooser.history_file,
+            )))
+            .fixed_pos(chooser.pos)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.label("Show columns (in order):");
+                egui::ScrollArea::vertical()
+                    .max_height(380.0)
+                    .show(ui, |ui| {
+                        let visible_count =
+                            state.iter().filter(|entry| entry.visible).count();
+                        let state_len = state.len();
+                        for position in 0..state_len {
+                            let entry = &mut state[position];
+                            let column_title = columns
+                                .iter()
+                                .find(|column| entry.id == column.id)
+                                .map(|column| column.title)
+                                .unwrap_or(entry.id.as_str());
+                            ui.horizontal(|ui| {
+                                let can_toggle =
+                                    !(entry.visible && visible_count <= 1);
+                                let mut visible = entry.visible;
+                                if ui
+                                    .add_enabled(
+                                        can_toggle,
+                                        egui::Checkbox::new(&mut visible, column_title),
+                                    )
+                                    .changed()
+                                {
+                                    entry.visible = visible;
+                                    changed = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        position > 0,
+                                        egui::Button::new("◀").small(),
+                                    )
+                                    .on_hover_text("Move column left")
+                                    .clicked()
+                                {
+                                    moved = Some((entry.id.clone(), -1));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        position + 1 < state_len,
+                                        egui::Button::new("▶").small(),
+                                    )
+                                    .on_hover_text("Move column right")
+                                    .clicked()
+                                {
+                                    moved = Some((entry.id.clone(), 1));
+                                }
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Reset to defaults").clicked() {
+                        reset = true;
+                    }
+                    ui.label("Order and visibility are saved automatically.");
+                });
+            });
+        if reset {
+            state = default_column_state(&columns);
+            changed = true;
+        } else if let Some((id, delta)) = moved {
+            if let Some(from) = state.iter().position(|entry| entry.id == id) {
+                let to = (from as isize + delta)
+                    .clamp(0, state.len().saturating_sub(1) as isize)
+                    as usize;
+                if from != to {
+                    let entry = state.remove(from);
+                    state.insert(to, entry);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            *self.column_state_for_mut(chooser.tab, chooser.history_file) = state;
+            self.mark_ui_dirty();
+        }
+        if !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.column_chooser = None;
+        }
+    }
+
     fn context_entries(&self, menu: &CtxMenu) -> Vec<MenuNode> {
         match menu.kind {
             CtxKind::TreeFolder => vec![
@@ -8467,14 +8943,22 @@ impl App {
                     .copied()
                     .find(|tab| tab.label() == menu.target)
                     .unwrap_or(self.active_tab);
+                let history_file = tab == MainTab::History && self.history_is_file();
                 let visible: Vec<&str> = self
-                    .columns_for(tab)
+                    .column_state_for(tab, history_file)
                     .iter()
-                    .map(|column| column.title)
+                    .filter(|entry| entry.visible)
+                    .map(|entry| entry.id.as_str())
                     .collect();
-                self.column_inventory(tab)
+                self.column_schema(tab, history_file)
                     .into_iter()
-                    .map(|name| item_check(name, visible.contains(&name), Action::Noop))
+                    .map(|column| {
+                        item_check(
+                            column.title,
+                            visible.contains(&column.id),
+                            Action::Noop,
+                        )
+                    })
                     .collect()
             }
             CtxKind::RevisionCell => vec![
@@ -10362,6 +10846,7 @@ impl eframe::App for App {
         // Popups are drawn last so they sit above every panel.
         self.draw_main_menu(ctx);
         self.draw_context_menu(ctx);
+        self.draw_column_chooser(ctx);
         self.draw_nav_popup(ctx);
         self.draw_combo_popups(ctx);
         self.draw_activity_popup(ctx);
