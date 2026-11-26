@@ -38,6 +38,16 @@ Known temporary deviations, tracked as blockers, not precedent:
 - **P0-6 resolve UI** writes chosen source/merged content locally and keeps resolved state in-session because the core `user-resolve` is a stub. Replace with server-side resolve records when the core supports them.
 - **P0-8 rename/move** copies/removes local workspace files because core `move` does not. The server's move record remains authoritative; submit requires the source file to exist.
 
+### Branding policy (compatibility exception)
+
+All project text calls the vendor implementation “reference software/client/server”. The only allowed vendor references are **compatibility surfaces**:
+
+- `p4`/`p4d`/`fcc` command names, flags, environment variables and protocol identifiers;
+- verbatim command-output text required for byte-compatible responses (for example the spec comment blocks and `typemap -o` help);
+- evidence quoted as short identifiers while documenting reference behaviour.
+
+Those strings are isolated (for example `Server/src/spec_help.rs`) and marked compatibility-only. They must never be used for ForceCraft branding, UI labels, marketing or docs prose.
+
 ## 1. Purpose and rules of engagement
 
 1. **One row, one outcome.** Every row names a verifiable acceptance check. A
