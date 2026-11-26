@@ -220,6 +220,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-2 implemented: real Submit window with per-file inclusion, collapsible Files/Jobs/Shelved/Options, six unchanged options, Save-only path, validation block (description/files/sync/warnings, unchecked resolve/lock/shelve), recoverable failures, success refresh. Build clean; live submit check pending.
 
+- 2026-11-26: P0-4 implemented: in-app diff window (combined/side-by-side, chunk navigation, whitespace modes, counts, revision pairs where supported), persisted geometry/mode, large/binary guards. Build clean; live visual check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:

@@ -57,6 +57,20 @@ const ACTIVITY_BG: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
 const FIELD_BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 const FIELD_BORDER: Color32 = Color32::from_rgb(0x4A, 0x4B, 0x4D);
 
+// Integrated diff viewer (P0-4). Added/removed tints are derived from the
+// neutral panel palette and the existing red accent so the window keeps the
+// same visual language as the log/details panes.
+const DIFF_ADD: Color32 = Color32::from_rgb(0x86, 0xC0, 0x86);
+const DIFF_REMOVE: Color32 = Color32::from_rgb(0xE0, 0x7A, 0x76);
+const DIFF_ADD_BG: Color32 = Color32::from_rgb(0x2E, 0x3E, 0x2E);
+const DIFF_REMOVE_BG: Color32 = Color32::from_rgb(0x45, 0x2F, 0x2F);
+const DIFF_HUNK_BG: Color32 = Color32::from_rgb(0x2C, 0x35, 0x3A);
+const DIFF_GUTTER: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2C);
+const DIFF_MAX_LINES: usize = 50_000;
+const DIFF_MAX_BYTES: usize = 8 * 1024 * 1024;
+const DIFF_DEFAULT_SIZE: (f32, f32) = (1120.0, 720.0);
+const DIFF_DEFAULT_POS: (f32, f32) = (220.0, 120.0);
+
 // Demo/sample content used until a server reply populates the tables. The
 // strings mirror the observations recorded in docs/ui-spec so the shell can be
 // compared with the reference captures.
@@ -449,6 +463,7 @@ enum Action {
     Delete,
     Revert,
     Diff,
+    DiffPrevious,
     Lock,
     Unlock,
     ReconcileDialog,
@@ -712,6 +727,210 @@ struct StreamEntry {
     description: String,
 }
 
+// ---------------------------------------------------------------------------
+// Integrated diff viewer model (P0-4)
+// ---------------------------------------------------------------------------
+
+/// One side of a revision pair. `Workspace` is the local file; the other
+/// variants resolve to a numeric depot revision. The client supports
+/// workspace-vs-head through `user-diff` and arbitrary revision pairs through
+/// `user-diff2`; combinations the core cannot express are disabled in the UI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiffSide {
+    Workspace,
+    Have,
+    Head,
+    Previous,
+    Selected,
+}
+
+impl DiffSide {
+    const ALL: [DiffSide; 5] = [
+        DiffSide::Head,
+        DiffSide::Have,
+        DiffSide::Previous,
+        DiffSide::Selected,
+        DiffSide::Workspace,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            DiffSide::Workspace => "Workspace",
+            DiffSide::Have => "Have Revision",
+            DiffSide::Head => "Head Revision",
+            DiffSide::Previous => "Previous Revision",
+            DiffSide::Selected => "Selected Revision",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiffWhitespace {
+    ShowAll,
+    IgnoreLineEndings,
+    IgnoreWhitespaceChanges,
+    IgnoreWhitespace,
+}
+
+impl DiffWhitespace {
+    const ALL: [DiffWhitespace; 4] = [
+        DiffWhitespace::ShowAll,
+        DiffWhitespace::IgnoreLineEndings,
+        DiffWhitespace::IgnoreWhitespaceChanges,
+        DiffWhitespace::IgnoreWhitespace,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            DiffWhitespace::ShowAll => "Show all differences",
+            DiffWhitespace::IgnoreLineEndings => "Ignore Line Endings",
+            DiffWhitespace::IgnoreWhitespaceChanges => "Ignore Whitespace Changes",
+            DiffWhitespace::IgnoreWhitespace => "Ignore Whitespace",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            DiffWhitespace::ShowAll => "show_all",
+            DiffWhitespace::IgnoreLineEndings => "ignore_line_endings",
+            DiffWhitespace::IgnoreWhitespaceChanges => "ignore_whitespace_changes",
+            DiffWhitespace::IgnoreWhitespace => "ignore_whitespace",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "show_all" | "all" => Some(DiffWhitespace::ShowAll),
+            "ignore_line_endings" | "line_endings" => {
+                Some(DiffWhitespace::IgnoreLineEndings)
+            }
+            "ignore_whitespace_changes" | "whitespace_changes" => {
+                Some(DiffWhitespace::IgnoreWhitespaceChanges)
+            }
+            "ignore_whitespace" | "whitespace" => {
+                Some(DiffWhitespace::IgnoreWhitespace)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffLineKind {
+    Context,
+    Add,
+    Remove,
+    Hunk,
+}
+
+#[derive(Clone)]
+struct DiffRow {
+    kind: DiffLineKind,
+    left_no: Option<u32>,
+    right_no: Option<u32>,
+    text: String,
+}
+
+#[derive(Clone)]
+struct DiffChunk {
+    /// Row index of the `@@`/`NcM` header (or the first changed row when the
+    /// server output has no hunk header).
+    start: usize,
+    label: String,
+    added: usize,
+    removed: usize,
+}
+
+#[derive(Clone, Default)]
+struct DiffParse {
+    rows: Vec<DiffRow>,
+    binary: bool,
+    truncated: bool,
+    note: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct DiffTarget {
+    depot: String,
+    head: Option<u32>,
+    have: Option<u32>,
+    selected: Option<u32>,
+}
+
+struct DiffCommand {
+    func: &'static str,
+    args: Vec<String>,
+}
+
+struct DiffWindow {
+    open: bool,
+    loading: bool,
+    error: Option<String>,
+    capture: String,
+    capture_truncated: bool,
+
+    depot: String,
+    left: DiffSide,
+    right: DiffSide,
+    head: Option<u32>,
+    have: Option<u32>,
+    selected: Option<u32>,
+
+    raw_rows: Vec<DiffRow>,
+    rows: Vec<DiffRow>,
+    chunks: Vec<DiffChunk>,
+    added: usize,
+    removed: usize,
+    binary: bool,
+    truncated: bool,
+    note: Option<String>,
+
+    combined: bool,
+    whitespace: DiffWhitespace,
+    split: f32,
+    chunk: usize,
+    jump: String,
+    scroll_to: Option<usize>,
+    show_chunks: bool,
+    geometry: Option<Rect>,
+    pending_reload: bool,
+}
+
+impl Default for DiffWindow {
+    fn default() -> Self {
+        Self {
+            open: false,
+            loading: false,
+            error: None,
+            capture: String::new(),
+            capture_truncated: false,
+            depot: String::new(),
+            left: DiffSide::Head,
+            right: DiffSide::Workspace,
+            head: None,
+            have: None,
+            selected: None,
+            raw_rows: Vec::new(),
+            rows: Vec::new(),
+            chunks: Vec::new(),
+            added: 0,
+            removed: 0,
+            binary: false,
+            truncated: false,
+            note: None,
+            combined: true,
+            whitespace: DiffWhitespace::ShowAll,
+            split: 0.5,
+            chunk: 0,
+            jump: String::new(),
+            scroll_to: None,
+            show_chunks: true,
+            geometry: None,
+            pending_reload: false,
+        }
+    }
+}
+
 fn settings_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("FORCECRAFT_GUI_SETTINGS") {
         return std::path::PathBuf::from(path);
@@ -777,6 +996,9 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.view.historyfile.sort=...           History per-file sort
 //   ui.view.<tab>.details=1                details pane expanded
 //   ui.view.<tab>.filter=1;0;1;1;0:0:foo   expanded;flags;ws;ctx;rows
+//   ui.diff.x=220 / ui.diff.y=120 / ui.diff.w=1120 / ui.diff.h=720
+//   ui.diff.split=0.500 / ui.diff.combined=1 / ui.diff.whitespace=show_all
+//   ui.diff.chunks=1                     integrated diff window geometry/mode
 //
 // Column entries are stored in display order, so the sequence supplies the
 // order and an explicit `:<order>` field is unnecessary. Names are the stable
@@ -818,6 +1040,22 @@ fn parse_bool(text: &str) -> Option<bool> {
         "0" | "false" | "no" => Some(false),
         _ => None,
     }
+}
+
+/// Read one optional numeric UI setting and clamp it to the range the widget
+/// enforces. Missing, non-finite and unparseable values are indistinguishable
+/// to the caller, which supplies the built-in default.
+fn parse_setting_f32(
+    settings: &std::collections::HashMap<String, String>,
+    key: &str,
+    min: f32,
+    max: f32,
+) -> Option<f32> {
+    settings
+        .get(key)
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(min, max))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1329,6 +1567,437 @@ fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
         description: rest.join(" "),
     })
 }
+
+// ---------------------------------------------------------------------------
+// Diff parsing and client-side whitespace normalisation (P0-4)
+// ---------------------------------------------------------------------------
+
+fn basename(path: &str) -> &str {
+    path.rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .unwrap_or(path)
+}
+
+fn floor_char_boundary(text: &str, max: usize) -> usize {
+    let mut index = max.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Parse the first `#N` in a cell such as `#5/5` or
+/// `//depot/file #5/5 <text>`.
+fn parse_revision_token(text: &str) -> Option<u32> {
+    let (_, rest) = text.split_once('#')?;
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffParseMode {
+    None,
+    Unified,
+    Normal,
+}
+
+fn parse_diff_range(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut parts = text.split(',');
+    let start = parts.next()?.parse::<u32>().ok()?;
+    let count = match parts.next() {
+        Some(value) => value.parse::<u32>().ok()?,
+        None => 1,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((start, count))
+}
+
+fn parse_unified_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
+    let body = line.strip_prefix("@@ -")?;
+    let (left, right) = body.split_once(" +")?;
+    let right = right.split(" @@").next()?;
+    let (old_start, old_count) = parse_diff_range(left)?;
+    let (new_start, new_count) = parse_diff_range(right)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+fn parse_normal_hunk_header(line: &str) -> Option<(u32, u32, char, u32, u32)> {
+    let op_index = line
+        .char_indices()
+        .find(|(_, ch)| matches!(ch, 'a' | 'c' | 'd'))?
+        .0;
+    let op = line[op_index..].chars().next()?;
+    let left = &line[..op_index];
+    let right = &line[op_index + op.len_utf8()..];
+    let range_text = |value: &str| {
+        !value.is_empty()
+            && value
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ch == ',')
+    };
+    if !range_text(left) || !range_text(right) {
+        return None;
+    }
+    let (old_start, old_count) = parse_diff_range(left)?;
+    let (new_start, new_count) = parse_diff_range(right)?;
+    Some((old_start, old_count, op, new_start, new_count))
+}
+
+/// Parse both the client's normal (`12c13` / `<` / `>`) output and unified
+/// (`@@ -a,b +c,d @@`) output. The returned rows are the unfiltered model; the
+/// whitespace filter is applied by `build_diff_view`.
+fn parse_diff_text(raw: &str) -> DiffParse {
+    let mut parsed = DiffParse::default();
+    let binary_header = raw.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("Binary files") && line.contains("differ")
+    });
+    let replacement_count = raw
+        .chars()
+        .take(16_384)
+        .filter(|ch| *ch == '\u{FFFD}')
+        .count();
+    if raw.contains('\0') || binary_header || replacement_count > 16 {
+        parsed.binary = true;
+        parsed.note = Some(
+            "Binary or non-UTF-8 file: a text diff is not available. Use an external tool to inspect it."
+                .to_string(),
+        );
+        return parsed;
+    }
+
+    let text = if raw.len() > DIFF_MAX_BYTES {
+        parsed.truncated = true;
+        &raw[..floor_char_boundary(raw, DIFF_MAX_BYTES)]
+    } else {
+        raw
+    };
+    let mut lines: Vec<&str> = Vec::new();
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for line in body.split('\n') {
+        if lines.len() >= DIFF_MAX_LINES {
+            parsed.truncated = true;
+            break;
+        }
+        lines.push(line);
+    }
+    if parsed.truncated {
+        parsed.note = Some(format!(
+            "Output truncated at {} lines / {} MiB; only the first part is shown.",
+            DIFF_MAX_LINES,
+            DIFF_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let mut mode = DiffParseMode::None;
+    let mut old_line = 0u32;
+    let mut new_line = 0u32;
+    let mut old_remaining = 0u32;
+    let mut new_remaining = 0u32;
+
+    for raw_line in lines {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        // Unified hunk content. Header-looking content lines are unambiguous
+        // while the hunk's line counters still have room.
+        if mode == DiffParseMode::Unified && (old_remaining > 0 || new_remaining > 0) {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix(' ') {
+                parsed.rows.push(DiffRow {
+                    kind: DiffLineKind::Context,
+                    left_no: Some(old_line),
+                    right_no: Some(new_line),
+                    text: rest.to_string(),
+                });
+                old_line = old_line.saturating_add(1);
+                new_line = new_line.saturating_add(1);
+                old_remaining = old_remaining.saturating_sub(1);
+                new_remaining = new_remaining.saturating_sub(1);
+                if old_remaining == 0 && new_remaining == 0 {
+                    mode = DiffParseMode::None;
+                }
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix('+') {
+                parsed.rows.push(DiffRow {
+                    kind: DiffLineKind::Add,
+                    left_no: None,
+                    right_no: Some(new_line),
+                    text: rest.to_string(),
+                });
+                new_line = new_line.saturating_add(1);
+                new_remaining = new_remaining.saturating_sub(1);
+                if old_remaining == 0 && new_remaining == 0 {
+                    mode = DiffParseMode::None;
+                }
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix('-') {
+                parsed.rows.push(DiffRow {
+                    kind: DiffLineKind::Remove,
+                    left_no: Some(old_line),
+                    right_no: None,
+                    text: rest.to_string(),
+                });
+                old_line = old_line.saturating_add(1);
+                old_remaining = old_remaining.saturating_sub(1);
+                if old_remaining == 0 && new_remaining == 0 {
+                    mode = DiffParseMode::None;
+                }
+                continue;
+            }
+            mode = DiffParseMode::None;
+            old_remaining = 0;
+            new_remaining = 0;
+        }
+
+        if line.starts_with("@@") {
+            if let Some((old_start, old_count, new_start, new_count)) =
+                parse_unified_hunk_header(line)
+            {
+                parsed.rows.push(DiffRow {
+                    kind: DiffLineKind::Hunk,
+                    left_no: None,
+                    right_no: None,
+                    text: line.to_string(),
+                });
+                old_line = old_start;
+                new_line = new_start;
+                old_remaining = old_count;
+                new_remaining = new_count;
+                mode = if old_count == 0 && new_count == 0 {
+                    DiffParseMode::None
+                } else {
+                    DiffParseMode::Unified
+                };
+            }
+            continue;
+        }
+
+        if line.starts_with("==== ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+        {
+            continue;
+        }
+
+        if let Some((old_start, _old_count, _op, new_start, _new_count)) =
+            parse_normal_hunk_header(line)
+        {
+            parsed.rows.push(DiffRow {
+                kind: DiffLineKind::Hunk,
+                left_no: None,
+                right_no: None,
+                text: line.to_string(),
+            });
+            old_line = old_start;
+            new_line = new_start;
+            old_remaining = 0;
+            new_remaining = 0;
+            mode = DiffParseMode::Normal;
+            continue;
+        }
+
+        if mode == DiffParseMode::Normal {
+            if line == "---" {
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix("< ") {
+                parsed.rows.push(DiffRow {
+                    kind: DiffLineKind::Remove,
+                    left_no: Some(old_line),
+                    right_no: None,
+                    text: rest.to_string(),
+                });
+                old_line = old_line.saturating_add(1);
+                continue;
+            }
+            if let Some(rest) = raw_line.strip_prefix("> ") {
+                parsed.rows.push(DiffRow {
+                    kind: DiffLineKind::Add,
+                    left_no: None,
+                    right_no: Some(new_line),
+                    text: rest.to_string(),
+                });
+                new_line = new_line.saturating_add(1);
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            mode = DiffParseMode::None;
+        }
+    }
+
+    parsed
+}
+
+fn normalize_diff_line(text: &str, mode: DiffWhitespace) -> String {
+    match mode {
+        DiffWhitespace::ShowAll => text.to_string(),
+        DiffWhitespace::IgnoreLineEndings => text
+            .trim_end_matches(|ch| ch == '\r' || ch == '\n')
+            .to_string(),
+        DiffWhitespace::IgnoreWhitespaceChanges => {
+            let mut out = String::new();
+            let mut pending_space = false;
+            for ch in text.trim().chars() {
+                if ch.is_whitespace() {
+                    pending_space = true;
+                } else {
+                    if pending_space && !out.is_empty() {
+                        out.push(' ');
+                    }
+                    pending_space = false;
+                    out.push(ch);
+                }
+            }
+            out
+        }
+        DiffWhitespace::IgnoreWhitespace => text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect(),
+    }
+}
+
+fn filter_diff_section(section: &[DiffRow], mode: DiffWhitespace) -> Vec<DiffRow> {
+    if mode == DiffWhitespace::ShowAll {
+        return section.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < section.len() {
+        match section[index].kind {
+            DiffLineKind::Context | DiffLineKind::Hunk => {
+                out.push(section[index].clone());
+                index += 1;
+            }
+            DiffLineKind::Add | DiffLineKind::Remove => {
+                let start = index;
+                let mut removes = Vec::new();
+                let mut adds = Vec::new();
+                while index < section.len()
+                    && section[index].kind == DiffLineKind::Remove
+                {
+                    removes.push(section[index].clone());
+                    index += 1;
+                }
+                while index < section.len() && section[index].kind == DiffLineKind::Add {
+                    adds.push(section[index].clone());
+                    index += 1;
+                }
+                let whitespace_only = !removes.is_empty()
+                    && removes.len() == adds.len()
+                    && removes.iter().zip(&adds).all(|(remove, add)| {
+                        normalize_diff_line(&remove.text, mode)
+                            == normalize_diff_line(&add.text, mode)
+                    });
+                if whitespace_only {
+                    for (remove, add) in removes.iter().zip(&adds) {
+                        out.push(DiffRow {
+                            kind: DiffLineKind::Context,
+                            left_no: remove.left_no,
+                            right_no: add.right_no,
+                            text: add.text.clone(),
+                        });
+                    }
+                } else {
+                    out.extend_from_slice(&section[start..index]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_diff_view(
+    raw: &[DiffRow],
+    mode: DiffWhitespace,
+) -> (Vec<DiffRow>, Vec<DiffChunk>, usize, usize) {
+    let mut rows = Vec::new();
+    let mut index = 0;
+    while index < raw.len() {
+        let is_header = raw[index].kind == DiffLineKind::Hunk;
+        let end = raw[index + 1..]
+            .iter()
+            .position(|row| row.kind == DiffLineKind::Hunk)
+            .map(|offset| index + 1 + offset)
+            .unwrap_or(raw.len());
+        let section = &raw[index..end];
+        let filtered = filter_diff_section(section, mode);
+        let has_change = filtered
+            .iter()
+            .any(|row| matches!(row.kind, DiffLineKind::Add | DiffLineKind::Remove));
+        // Drop a hunk that became empty after whitespace filtering, but keep
+        // unheaded leading content even if it contains no explicit marker.
+        if has_change || (!is_header && !filtered.is_empty()) {
+            rows.extend(filtered);
+        }
+        index = end;
+    }
+
+    let mut chunks = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut start = 0;
+    while start < rows.len() {
+        let end = rows[start + 1..]
+            .iter()
+            .position(|row| row.kind == DiffLineKind::Hunk)
+            .map(|offset| start + 1 + offset)
+            .unwrap_or(rows.len());
+        let section_added = rows[start..end]
+            .iter()
+            .filter(|row| row.kind == DiffLineKind::Add)
+            .count();
+        let section_removed = rows[start..end]
+            .iter()
+            .filter(|row| row.kind == DiffLineKind::Remove)
+            .count();
+        if section_added + section_removed > 0 {
+            added += section_added;
+            removed += section_removed;
+            let label = if rows[start].kind == DiffLineKind::Hunk {
+                rows[start].text.clone()
+            } else {
+                format!("Change {}", chunks.len() + 1)
+            };
+            chunks.push(DiffChunk {
+                start,
+                label,
+                added: section_added,
+                removed: section_removed,
+            });
+        }
+        start = end;
+    }
+    (rows, chunks, added, removed)
+}
+
+fn diff_display_text(row: &DiffRow) -> &str {
+    let text = row.text.trim_end_matches('\r');
+    // Extremely long single lines (minified assets) are clipped before text
+    // layout so one row cannot stall the frame.
+    if text.len() > 4096 {
+        &text[..floor_char_boundary(text, 4096)]
+    } else {
+        text
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Menus
@@ -2169,6 +2838,7 @@ struct App {
     column_chooser: Option<ColumnChooser>,
 
     spec_text: String,
+    diff: DiffWindow,
 
     submit: Option<SubmitState>,
     submit_stage: SubmitStage,
@@ -2434,6 +3104,7 @@ impl App {
             history_file_sort_asc: true,
             column_chooser: None,
             spec_text: String::new(),
+            diff: DiffWindow::default(),
             submit: None,
             submit_stage: SubmitStage::Idle,
             submit_after_save: false,
@@ -2635,6 +3306,36 @@ impl App {
             self.bottom_height = height.clamp(120.0, 620.0);
         }
 
+        // Diff window geometry, splitter and mode. Each key falls back
+        // independently so one malformed value cannot discard the rest.
+        let diff_x = parse_setting_f32(settings, "ui.diff.x", -10000.0, 10000.0)
+            .unwrap_or(DIFF_DEFAULT_POS.0);
+        let diff_y = parse_setting_f32(settings, "ui.diff.y", -10000.0, 10000.0)
+            .unwrap_or(DIFF_DEFAULT_POS.1);
+        let diff_w = parse_setting_f32(settings, "ui.diff.w", 480.0, 5000.0)
+            .unwrap_or(DIFF_DEFAULT_SIZE.0);
+        let diff_h = parse_setting_f32(settings, "ui.diff.h", 280.0, 4000.0)
+            .unwrap_or(DIFF_DEFAULT_SIZE.1);
+        self.diff.geometry = Some(Rect::from_min_size(
+            Pos2::new(diff_x, diff_y),
+            Vec2::new(diff_w, diff_h),
+        ));
+        if let Some(mode) = settings
+            .get("ui.diff.whitespace")
+            .and_then(|value| DiffWhitespace::from_key(value))
+        {
+            self.diff.whitespace = mode;
+        }
+        if let Some(combined) = settings.get("ui.diff.combined").and_then(|value| parse_bool(value)) {
+            self.diff.combined = combined;
+        }
+        if let Some(split) = parse_setting_f32(settings, "ui.diff.split", 0.2, 0.8) {
+            self.diff.split = split;
+        }
+        if let Some(chunks) = settings.get("ui.diff.chunks").and_then(|value| parse_bool(value)) {
+            self.diff.show_chunks = chunks;
+        }
+
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             // Column state was reconciled in `App::new` before the table can
@@ -2741,6 +3442,38 @@ impl App {
         values.insert(
             "ui.bottom_height".to_string(),
             format!("{:.1}", self.bottom_height),
+        );
+        let diff_rect = self.diff.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(DIFF_DEFAULT_POS.0, DIFF_DEFAULT_POS.1),
+                Vec2::new(DIFF_DEFAULT_SIZE.0, DIFF_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.diff.x".to_string(), format!("{:.1}", diff_rect.min.x));
+        values.insert("ui.diff.y".to_string(), format!("{:.1}", diff_rect.min.y));
+        values.insert(
+            "ui.diff.w".to_string(),
+            format!("{:.1}", diff_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.diff.h".to_string(),
+            format!("{:.1}", diff_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.diff.split".to_string(),
+            format!("{:.3}", self.diff.split.clamp(0.2, 0.8)),
+        );
+        values.insert(
+            "ui.diff.combined".to_string(),
+            (self.diff.combined as u8).to_string(),
+        );
+        values.insert(
+            "ui.diff.whitespace".to_string(),
+            self.diff.whitespace.key().to_string(),
+        );
+        values.insert(
+            "ui.diff.chunks".to_string(),
+            (self.diff.show_chunks as u8).to_string(),
         );
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
@@ -3090,6 +3823,9 @@ impl App {
                         }
                         _ => {}
                     }
+                    if self.busy == Some(Job::Diff) && !error {
+                        self.append_diff_line(&text);
+                    }
                     self.push(text, error);
                 }
                 UiEvent::Text(data) => {
@@ -3104,6 +3840,20 @@ impl App {
                             if let Some(spec) = editor.spec.as_mut() {
                                 spec.raw.push_str(&text);
                             }
+                        }
+                    } else if self.busy == Some(Job::Diff) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        self.append_diff_capture(&text);
+                        if text.len() <= 64 * 1024 {
+                            self.push(text, false);
+                        } else {
+                            self.push(
+                                format!(
+                                    "fcc: diff output ({} lines) captured; see the Diff window",
+                                    text.lines().count().max(1)
+                                ),
+                                false,
+                            );
                         }
                     } else {
                         self.push(String::from_utf8_lossy(&data).into_owned(), false);
@@ -3203,6 +3953,9 @@ impl App {
             }
             if job == Job::DescribeChange {
                 self.finish_describe_change(error);
+            }
+            if job == Job::Diff {
+                self.finish_diff(error);
             }
             if job == Job::SaveChange && !error && !submit_handled {
                 let created = self.created_change.take();
@@ -4504,6 +5257,424 @@ impl App {
         self.start(job, func, args);
     }
 
+    // -----------------------------------------------------------------------
+    // Integrated diff viewer (P0-4)
+    // -----------------------------------------------------------------------
+
+    fn diff_target(&self) -> Option<DiffTarget> {
+        let mut path = self
+            .selected_tree
+            .as_ref()
+            .filter(|selection| selection.is_file)
+            .map(|selection| selection.depot_path.clone())
+            .unwrap_or_default();
+        if path.is_empty() {
+            path = self
+                .selection_paths(self.active_tab)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+        }
+        if path.is_empty() {
+            return None;
+        }
+        self.diff_target_for_path(path)
+    }
+
+    fn diff_target_for_path(&self, path: String) -> Option<DiffTarget> {
+        if path.is_empty() {
+            return None;
+        }
+        let depot = if path.starts_with("//") {
+            path
+        } else {
+            self.files
+                .iter()
+                .map(|entry| entry.depot.as_str())
+                .chain(self.pending.iter().map(|entry| entry.depot.as_str()))
+                .find(|candidate| {
+                    let candidate = *candidate;
+                    candidate.ends_with(&path)
+                        || basename(candidate) == basename(&path)
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| path.clone())
+        };
+        let head = self
+            .files
+            .iter()
+            .find(|entry| entry.depot == depot)
+            .map(|entry| entry.rev);
+        let have = self.have.get(&depot).copied();
+        let selected = self.selected_revision_for(&depot).or(head);
+        Some(DiffTarget {
+            depot,
+            head,
+            have,
+            selected,
+        })
+    }
+
+    fn selected_revision_for(&self, depot: &str) -> Option<u32> {
+        let tab = self.active_tab;
+        let index = self.selected_row[tab.index()]?;
+        let rows = self.visible_rows(tab);
+        let row = rows.get(index)?;
+        if row.path.as_deref().is_some_and(|path| path != depot) {
+            return None;
+        }
+        row.cells
+            .iter()
+            .find_map(|cell| parse_revision_token(&cell.text))
+    }
+
+    fn open_diff_for_selection(&mut self, left: DiffSide, right: DiffSide) {
+        let Some(target) = self.diff_target() else {
+            self.status = "Select a file to diff".to_string();
+            return;
+        };
+        self.open_diff_target(target, left, right);
+    }
+
+    fn open_diff_for_path(&mut self, path: &str, left: DiffSide, right: DiffSide) {
+        let Some(target) = self.diff_target_for_path(path.to_string()) else {
+            self.status = "Select a file to diff".to_string();
+            return;
+        };
+        self.open_diff_target(target, left, right);
+    }
+
+    fn open_diff_target(&mut self, target: DiffTarget, left: DiffSide, right: DiffSide) {
+        self.diff.open = true;
+        self.diff.depot = target.depot;
+        self.diff.head = target.head;
+        self.diff.have = target.have;
+        self.diff.selected = target.selected;
+        self.diff.left = left;
+        self.diff.right = right;
+        self.diff.error = None;
+        self.diff.note = None;
+        self.diff.binary = false;
+        self.diff.truncated = false;
+        self.diff.raw_rows.clear();
+        self.diff.rows.clear();
+        self.diff.chunks.clear();
+        self.diff.added = 0;
+        self.diff.removed = 0;
+        self.diff.chunk = 0;
+        self.diff.jump.clear();
+        self.diff.pending_reload = false;
+        self.diff.capture.clear();
+        self.diff.capture_truncated = false;
+        self.start_diff();
+    }
+
+    fn reload_diff(&mut self) {
+        if self.diff.depot.is_empty() {
+            return;
+        }
+        self.diff.error = None;
+        self.start_diff();
+    }
+
+    fn start_diff(&mut self) {
+        if self.busy.is_some() {
+            self.diff.loading = false;
+            self.diff.error = Some("Another operation is running; try again when it finishes.".to_string());
+            self.diff.raw_rows.clear();
+            self.diff.rows.clear();
+            self.diff.chunks.clear();
+            self.diff.added = 0;
+            self.diff.removed = 0;
+            return;
+        }
+        let command = match self.diff_command() {
+            Ok(command) => command,
+            Err(reason) => {
+                self.diff.loading = false;
+                self.diff.error = Some(reason);
+                self.diff.raw_rows.clear();
+                self.diff.rows.clear();
+                self.diff.chunks.clear();
+                self.diff.added = 0;
+                self.diff.removed = 0;
+                self.diff.binary = false;
+                self.diff.truncated = false;
+                self.diff.note = None;
+                return;
+            }
+        };
+        self.diff.capture.clear();
+        self.diff.capture_truncated = false;
+        self.diff.raw_rows.clear();
+        self.diff.rows.clear();
+        self.diff.chunks.clear();
+        self.diff.added = 0;
+        self.diff.removed = 0;
+        self.diff.binary = false;
+        self.diff.truncated = false;
+        self.diff.note = None;
+        self.diff.error = None;
+        self.diff.chunk = 0;
+        self.diff.scroll_to = Some(0);
+        self.diff.loading = true;
+        let left = self.diff_side_label(self.diff.left);
+        let right = self.diff_side_label(self.diff.right);
+        self.push(
+            format!(
+                "fcc: {} {} [{} vs {}]",
+                command.func,
+                command.args.join(" "),
+                left,
+                right
+            ),
+            false,
+        );
+        self.start(Job::Diff, command.func, command.args);
+        if self.busy != Some(Job::Diff) {
+            self.diff.loading = false;
+            self.diff.error = Some("Could not start the diff command; see the Log pane.".to_string());
+        }
+    }
+
+    fn diff_command(&self) -> Result<DiffCommand, String> {
+        if self.diff.depot.is_empty() {
+            return Err("No file selected for diff.".to_string());
+        }
+        if self.diff.left == DiffSide::Workspace {
+            return Err(
+                "The workspace can only be the right side; user-diff compares head with the local file."
+                    .to_string(),
+            );
+        }
+        if self.diff.right == DiffSide::Workspace {
+            if self.diff.left != DiffSide::Head {
+                return Err(format!(
+                    "Workspace comparison is only available against Head Revision; user-diff always uses head ({} is not supported).",
+                    self.diff.left.label()
+                ));
+            }
+            return Ok(DiffCommand {
+                func: "user-diff",
+                args: vec!["-du".to_string(), self.diff.depot.clone()],
+            });
+        }
+        let left = self.side_revision(self.diff.left)?;
+        let right = self.side_revision(self.diff.right)?;
+        if left == right {
+            return Err(format!(
+                "Both sides are revision #{left}; choose two different revisions."
+            ));
+        }
+        Ok(DiffCommand {
+            func: "user-diff2",
+            args: vec![
+                format!("{}#{left}", self.diff.depot),
+                format!("{}#{right}", self.diff.depot),
+            ],
+        })
+    }
+
+    fn side_revision(&self, side: DiffSide) -> Result<u32, String> {
+        match side {
+            DiffSide::Workspace => Err("Workspace is not a depot revision.".to_string()),
+            DiffSide::Have => self
+                .diff
+                .have
+                .ok_or_else(|| "The have revision is unknown for this file.".to_string()),
+            DiffSide::Head => self
+                .diff
+                .head
+                .ok_or_else(|| "The head revision is unknown for this file.".to_string()),
+            DiffSide::Previous => {
+                let head = self
+                    .diff
+                    .head
+                    .ok_or_else(|| "The head revision is unknown for this file.".to_string())?;
+                if head <= 1 {
+                    Err("This file has no previous revision.".to_string())
+                } else {
+                    Ok(head - 1)
+                }
+            }
+            DiffSide::Selected => self
+                .diff
+                .selected
+                .ok_or_else(|| "No selected revision is known for this file.".to_string()),
+        }
+    }
+
+    fn diff_side_available(&self, side: DiffSide, is_left: bool) -> Result<(), String> {
+        if is_left {
+            if side == DiffSide::Workspace {
+                return Err(
+                    "The workspace can only be the right side of a diff.".to_string(),
+                );
+            }
+            if self.diff.right == DiffSide::Workspace {
+                if side != DiffSide::Head {
+                    return Err(
+                        "Workspace comparison is only available against Head Revision (user-diff)."
+                            .to_string(),
+                    );
+                }
+                return Ok(());
+            }
+            let revision = self.side_revision(side)?;
+            if let Ok(right) = self.side_revision(self.diff.right) {
+                if right == revision {
+                    return Err(format!("Same revision as the right side (#{right})."));
+                }
+            }
+            return Ok(());
+        }
+        if side == DiffSide::Workspace {
+            if self.diff.left != DiffSide::Head {
+                return Err(
+                    "user-diff compares the workspace with head; choose Head Revision on the left."
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        let revision = self.side_revision(side)?;
+        if let Ok(left) = self.side_revision(self.diff.left) {
+            if left == revision {
+                return Err(format!("Same revision as the left side (#{left})."));
+            }
+        }
+        Ok(())
+    }
+
+    fn diff_side_label(&self, side: DiffSide) -> String {
+        match self.side_revision(side) {
+            Ok(revision) => format!("{} #{revision}", side.label()),
+            Err(_) => side.label().to_string(),
+        }
+    }
+
+    fn diff_side_combo(&mut self, ui: &mut egui::Ui, is_left: bool) -> Option<DiffSide> {
+        let current = if is_left {
+            self.diff.left
+        } else {
+            self.diff.right
+        };
+        let mut chosen = current;
+        let mut entries = Vec::new();
+        for side in DiffSide::ALL {
+            entries.push((
+                side,
+                self.diff_side_label(side),
+                self.diff_side_available(side, is_left),
+            ));
+        }
+        egui::ComboBox::from_id_salt(if is_left { "diff-left-side" } else { "diff-right-side" })
+            .selected_text(self.diff_side_label(current))
+            .width(188.0)
+            .show_ui(ui, |ui| {
+                for (side, label, availability) in entries {
+                    match availability {
+                        Ok(()) => {
+                            if ui.selectable_label(current == side, label).clicked() {
+                                chosen = side;
+                            }
+                        }
+                        Err(reason) => {
+                            ui.add_enabled(
+                                false,
+                                egui::SelectableLabel::new(current == side, label),
+                            )
+                            .on_disabled_hover_text(reason);
+                        }
+                    }
+                }
+            });
+        if chosen != current {
+            Some(chosen)
+        } else {
+            None
+        }
+    }
+
+    fn append_diff_capture(&mut self, text: &str) {
+        if self.diff.capture_truncated {
+            return;
+        }
+        let room = DIFF_MAX_BYTES.saturating_sub(self.diff.capture.len());
+        if room == 0 {
+            self.diff.capture_truncated = true;
+            return;
+        }
+        if text.len() > room {
+            let cut = floor_char_boundary(text, room);
+            self.diff.capture.push_str(&text[..cut]);
+            self.diff.capture_truncated = true;
+        } else {
+            self.diff.capture.push_str(text);
+        }
+    }
+
+    fn append_diff_line(&mut self, text: &str) {
+        let mut line = String::with_capacity(text.len() + 1);
+        line.push_str(text);
+        line.push('\n');
+        self.append_diff_capture(&line);
+    }
+
+    fn finish_diff(&mut self, error: bool) {
+        self.diff.loading = false;
+        if self.diff.capture.trim().is_empty() {
+            self.diff.error = Some(if error {
+                "The diff command failed; see the Log pane.".to_string()
+            } else {
+                "No differences.".to_string()
+            });
+            return;
+        }
+        let parsed = parse_diff_text(&self.diff.capture);
+        self.diff.raw_rows = parsed.rows;
+        self.diff.binary = parsed.binary;
+        self.diff.truncated = parsed.truncated || self.diff.capture_truncated;
+        self.diff.note = parsed.note;
+        if error {
+            self.diff.error =
+                Some("The diff command reported an error; see the Log pane.".to_string());
+        }
+        self.rebuild_diff_view();
+        if self.diff.rows.is_empty()
+            && !self.diff.binary
+            && self.diff.error.is_none()
+            && self.diff.note.is_none()
+        {
+            self.diff.note = Some("No differences.".to_string());
+        }
+    }
+
+    fn rebuild_diff_view(&mut self) {
+        let (rows, chunks, added, removed) =
+            build_diff_view(&self.diff.raw_rows, self.diff.whitespace);
+        self.diff.rows = rows;
+        self.diff.chunks = chunks;
+        self.diff.added = added;
+        self.diff.removed = removed;
+        if self.diff.chunks.is_empty() {
+            self.diff.chunk = 0;
+            self.diff.scroll_to = Some(0);
+        } else {
+            self.diff.chunk = self.diff.chunk.min(self.diff.chunks.len() - 1);
+            self.diff.scroll_to = Some(self.diff.chunks[self.diff.chunk].start);
+        }
+    }
+
+    fn jump_to_diff_chunk(&mut self, index: usize) {
+        if self.diff.chunks.is_empty() {
+            return;
+        }
+        let index = index.min(self.diff.chunks.len() - 1);
+        self.diff.chunk = index;
+        self.diff.scroll_to = Some(self.diff.chunks[index].start);
+    }
+
     fn open_table_row(&mut self, index: usize, rows: &[TableRow]) {
         let Some(row) = rows.get(index) else {
             return;
@@ -4835,7 +6006,10 @@ impl App {
                 self.start_selected_paths(Job::Revert, "user-revert", &[]);
             }
             Action::Diff => {
-                self.start_selected_paths(Job::Diff, "user-diff", &[]);
+                self.open_diff_for_selection(DiffSide::Head, DiffSide::Workspace);
+            }
+            Action::DiffPrevious => {
+                self.open_diff_for_selection(DiffSide::Previous, DiffSide::Head);
             }
             Action::Lock => {
                 self.start_selected_paths(Job::Lock, "user-lock", &[]);
@@ -9477,6 +10651,305 @@ impl App {
         }
     }
 
+    fn draw_diff_window(&mut self, ctx: &egui::Context) {
+        if !self.diff.open {
+            return;
+        }
+        let mut open = self.diff.open;
+        let mut close_requested = false;
+        let mut window = egui::Window::new("Diff")
+            .id(Id::new("diff-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(Pos2::new(DIFF_DEFAULT_POS.0, DIFF_DEFAULT_POS.1))
+            .default_size(Vec2::new(DIFF_DEFAULT_SIZE.0, DIFF_DEFAULT_SIZE.1));
+        if let Some(rect) = self.diff.geometry {
+            window = window.default_pos(rect.min).default_size(rect.size());
+        }
+        let response = window.open(&mut open).show(ctx, |ui| {
+            close_requested = self.draw_diff_window_body(ui);
+        });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .diff
+                .geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.diff.geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if close_requested || !open {
+            self.diff.open = false;
+            self.diff.pending_reload = false;
+            self.mark_ui_dirty();
+        }
+        if self.diff.open && self.diff.pending_reload {
+            self.diff.pending_reload = false;
+            self.reload_diff();
+        }
+    }
+
+    fn draw_diff_window_body(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut close = false;
+        ui.set_min_width(620.0);
+        let file_name = basename(&self.diff.depot).to_string();
+        let depot = self.diff.depot.clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(file_name).strong().size(15.0).color(TEXT));
+            ui.label(
+                RichText::new(depot)
+                    .monospace()
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+                if ui.button("Refresh").clicked() {
+                    self.diff.pending_reload = true;
+                }
+            });
+        });
+
+        let mut pair_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Left:");
+            if let Some(side) = self.diff_side_combo(ui, true) {
+                self.diff.left = side;
+                pair_changed = true;
+            }
+            ui.label("Right:");
+            if let Some(side) = self.diff_side_combo(ui, false) {
+                self.diff.right = side;
+                pair_changed = true;
+            }
+            ui.separator();
+            ui.label(
+                RichText::new(format!("+{} / −{}", self.diff.added, self.diff.removed))
+                    .monospace()
+                    .color(TEXT_SOFT),
+            );
+            if self.diff.right == DiffSide::Workspace {
+                if let (Some(have), Some(head)) = (self.diff.have, self.diff.head) {
+                    if have != head {
+                        ui.label(
+                            RichText::new(format!(
+                                "(workspace has #{have}; user-diff compares with head #{head})"
+                            ))
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                        );
+                    }
+                }
+            }
+        });
+        if pair_changed {
+            self.diff.pending_reload = true;
+        }
+
+        ui.horizontal(|ui| {
+            let combined = self.diff.combined;
+            if ui.selectable_label(combined, "Combined").clicked() && !combined {
+                self.diff.combined = true;
+                self.mark_ui_dirty();
+            }
+            if ui
+                .selectable_label(!combined, "Side-by-side")
+                .clicked()
+                && combined
+            {
+                self.diff.combined = false;
+                self.mark_ui_dirty();
+            }
+            ui.separator();
+            ui.label("Whitespace:");
+            let current = self.diff.whitespace;
+            let mut chosen = current;
+            egui::ComboBox::from_id_salt("diff-whitespace-mode")
+                .selected_text(current.label())
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for mode in DiffWhitespace::ALL {
+                        if ui.selectable_label(chosen == mode, mode.label()).clicked() {
+                            chosen = mode;
+                        }
+                    }
+                });
+            if chosen != current {
+                self.diff.whitespace = chosen;
+                self.rebuild_diff_view();
+                self.mark_ui_dirty();
+            }
+        });
+
+        let chunk_count = self.diff.chunks.len();
+        let current_chunk = if chunk_count == 0 {
+            0
+        } else {
+            self.diff.chunk.min(chunk_count - 1)
+        };
+        let mut jump_to: Option<usize> = None;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(current_chunk > 0, egui::Button::new("◀ Prev"))
+                .on_hover_text("Previous difference")
+                .clicked()
+            {
+                jump_to = Some(current_chunk.saturating_sub(1));
+            }
+            if ui
+                .add_enabled(
+                    current_chunk + 1 < chunk_count,
+                    egui::Button::new("Next ▶"),
+                )
+                .on_hover_text("Next difference")
+                .clicked()
+            {
+                jump_to = Some(current_chunk + 1);
+            }
+            if chunk_count > 0 {
+                ui.label(format!(
+                    "Difference {} of {}",
+                    current_chunk + 1,
+                    chunk_count
+                ));
+            } else {
+                ui.label("No differences");
+            }
+            ui.separator();
+            ui.label("Go to:");
+            let response =
+                ui.add(egui::TextEdit::singleline(&mut self.diff.jump).desired_width(48.0));
+            let go = ui.button("Go").clicked()
+                || (response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            if go && chunk_count > 0 {
+                if let Ok(number) = self.diff.jump.trim().parse::<usize>() {
+                    jump_to = Some(number.saturating_sub(1).min(chunk_count - 1));
+                }
+            }
+            if ui
+                .checkbox(&mut self.diff.show_chunks, "Chunk list")
+                .changed()
+            {
+                self.mark_ui_dirty();
+            }
+        });
+        if let Some(index) = jump_to {
+            self.jump_to_diff_chunk(index);
+        }
+
+        if self.diff.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Comparing…");
+            });
+        }
+        if let Some(error) = &self.diff.error {
+            ui.label(RichText::new(error).color(DIFF_REMOVE));
+        }
+        if self.diff.truncated {
+            ui.label(
+                RichText::new(format!(
+                    "Output truncated at {} lines / {} MiB; only the first part is shown.",
+                    DIFF_MAX_LINES,
+                    DIFF_MAX_BYTES / (1024 * 1024)
+                ))
+                .color(ACCENT),
+            );
+        } else if let Some(note) = &self.diff.note {
+            if !self.diff.binary {
+                ui.label(RichText::new(note).color(TEXT_DIM));
+            }
+        }
+
+        if self.diff.binary {
+            diff_message(
+                ui,
+                self.diff
+                    .note
+                    .as_deref()
+                    .unwrap_or("Binary file: a text diff is not available."),
+                TEXT_DIM,
+            );
+            return close;
+        }
+        if self.diff.rows.is_empty() {
+            if !self.diff.loading {
+                diff_message(ui, "No differences to show.", TEXT_DIM);
+            }
+            return close;
+        }
+
+        let content_height = (ui.available_height() - 4.0).max(80.0);
+        let chunks = self.diff.chunks.clone();
+        let current = self.diff.chunk.min(chunks.len().saturating_sub(1));
+        let show_chunks = self.diff.show_chunks;
+        let target_row = self.diff.scroll_to.take();
+        let rows = &self.diff.rows;
+        let combined = self.diff.combined;
+        let split = &mut self.diff.split;
+        let mut clicked_chunk = None;
+        let mut split_changed = false;
+        ui.horizontal_top(|ui| {
+            if show_chunks {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(238.0, content_height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.label(RichText::new("Chunks").strong().color(TEXT_SOFT));
+                        egui::ScrollArea::vertical()
+                            .id_salt("diff-chunk-list")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if chunks.is_empty() {
+                                    ui.label(RichText::new("No differences").color(TEXT_DIM));
+                                }
+                                for (index, chunk) in chunks.iter().enumerate() {
+                                    let label = format!(
+                                        "{}  +{} −{}",
+                                        truncate_text(ui.ctx(), &chunk.label, 11.0, 156.0),
+                                        chunk.added,
+                                        chunk.removed
+                                    );
+                                    let response = ui.selectable_label(
+                                        index == current,
+                                        RichText::new(label).monospace().size(11.0),
+                                    );
+                                    if response.clicked() {
+                                        clicked_chunk = Some(index);
+                                    }
+                                }
+                            });
+                    },
+                );
+                ui.separator();
+            }
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), content_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    split_changed =
+                        draw_diff_rows(ui, rows, combined, split, target_row);
+                },
+            );
+        });
+        if split_changed {
+            self.mark_ui_dirty();
+        }
+        if let Some(index) = clicked_chunk {
+            self.jump_to_diff_chunk(index);
+        }
+        close
+    }
+
     fn draw_diff_summary(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter().clone();
         let left = rect.left() + 20.0;
@@ -9510,6 +10983,27 @@ impl App {
         let lines = ["1", "3", "6", "12", "25", "50", "100"]
             [self.filters[self.active_tab.index()].context_lines.min(6)];
         self.draw_combo_box(ui, context, lines, Id::new("diff-context"));
+        let summary = if !self.diff.depot.is_empty() {
+            let left = self.diff_side_label(self.diff.left);
+            let right = self.diff_side_label(self.diff.right);
+            format!(
+                "In-app diff: {}  +{} / −{}   ({}; {})",
+                self.diff.depot, self.diff.added, self.diff.removed, left, right
+            )
+        } else {
+            "No diff loaded. Use Diff to open the in-app viewer.".to_string()
+        };
+        painter.text(
+            Pos2::new(left, y + 48.0),
+            Align2::LEFT_TOP,
+            summary,
+            FontId::monospace(12.0),
+            if self.diff.depot.is_empty() {
+                TEXT_DIM
+            } else {
+                TEXT_SOFT
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -10411,9 +11905,9 @@ impl App {
                 separator(),
                 item_sc("Revision Graph", "Ctrl+Shift+R", Action::Noop),
                 item_sc("Time-lapse View", "Ctrl+Shift+T", Action::Noop),
-                item_sc("Diff Against Previous Revision", "Ctrl+D", Action::Noop),
-                item("Diff Against Workspace File", Action::Noop),
-                item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Noop),
+                item_sc("Diff Against Previous Revision", "Ctrl+D", Action::DiffPrevious),
+                item("Diff Against Workspace File", Action::Diff),
+                item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item("View Changelist", Action::Noop),
                 submenu(
                     "Show In",
@@ -10507,6 +12001,18 @@ impl App {
                 self.show_in_tree(tab, target);
             }
             Action::ShowInBrowser => self.open_file_browser(&menu.workspace_path),
+            Action::Diff | Action::DiffPrevious => {
+                let path = if !menu.depot_path.is_empty() {
+                    menu.depot_path.clone()
+                } else {
+                    menu.paths.first().cloned().unwrap_or_default()
+                };
+                if matches!(action, Action::DiffPrevious) {
+                    self.open_diff_for_path(&path, DiffSide::Previous, DiffSide::Head);
+                } else {
+                    self.open_diff_for_path(&path, DiffSide::Head, DiffSide::Workspace);
+                }
+            }
             _ => {
                 match menu.kind {
                     CtxKind::Tab => {
@@ -12715,6 +14221,7 @@ impl eframe::App for App {
         self.new_workspace_dialog(ctx);
         self.unloaded_dialog(ctx);
         self.log_filter_dialog(ctx);
+        self.draw_diff_window(ctx);
 
         // Popups are drawn last so they sit above every panel.
         self.draw_main_menu(ctx);
@@ -12968,6 +14475,293 @@ fn paint_table_header(painter: &egui::Painter, rect: Rect) {
         0.0,
         HEADER_LINE_BOTTOM,
     );
+}
+
+fn draw_diff_rows(
+    ui: &mut egui::Ui,
+    rows: &[DiffRow],
+    combined: bool,
+    split: &mut f32,
+    target: Option<usize>,
+) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    let row_height = 18.0;
+    let mut split_changed = false;
+    if !combined {
+        let width = ui.available_width().max(120.0);
+        let left = ui.max_rect().left();
+        let clip = ui.clip_rect();
+        let x = left + width * (*split).clamp(0.2, 0.8);
+        let divider = Rect::from_min_max(
+            Pos2::new(x - 2.0, clip.top()),
+            Pos2::new(x + 2.0, clip.bottom()),
+        );
+        let response = ui.interact(divider, Id::new("diff-splitter"), Sense::drag());
+        if response.dragged() {
+            if let Some(pos) = ui.input(|input| input.pointer.interact_pos()) {
+                *split = ((pos.x - left) / width).clamp(0.2, 0.8);
+                split_changed = true;
+            }
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+    }
+
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt("diff-rows")
+        .auto_shrink([false, false]);
+    if let Some(row) = target {
+        let offset = (row as f32 * row_height - row_height * 2.0).max(0.0);
+        area = area.vertical_scroll_offset(offset);
+    }
+    area.show_rows(ui, row_height, rows.len(), |ui, range| {
+        for index in range {
+            let Some(row) = rows.get(index) else {
+                continue;
+            };
+            if combined {
+                paint_diff_combined(ui, row, row_height);
+            } else {
+                paint_diff_side(ui, row, row_height, *split);
+            }
+        }
+    });
+    split_changed
+}
+
+fn paint_diff_combined(ui: &mut egui::Ui, row: &DiffRow, row_height: f32) {
+    let width = ui.available_width().max(80.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    let (background, foreground) = diff_row_colors(row.kind);
+    painter.rect_filled(rect, 0.0, background);
+    if row.kind == DiffLineKind::Hunk {
+        painter.text(
+            Pos2::new(rect.left() + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            diff_display_text(row),
+            FontId::monospace(12.0),
+            foreground,
+        );
+        return;
+    }
+    let gutter = 116.0;
+    painter.rect_filled(
+        Rect::from_min_size(rect.min, Vec2::new(gutter, row_height)),
+        0.0,
+        DIFF_GUTTER,
+    );
+    let font = FontId::monospace(12.0);
+    let left = row.left_no.map(|value| value.to_string()).unwrap_or_default();
+    let right = row.right_no.map(|value| value.to_string()).unwrap_or_default();
+    painter.text(
+        Pos2::new(rect.left() + 44.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        left,
+        font.clone(),
+        TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 96.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        right,
+        font.clone(),
+        TEXT_MUTED,
+    );
+    let marker = match row.kind {
+        DiffLineKind::Add => "+",
+        DiffLineKind::Remove => "-",
+        _ => " ",
+    };
+    painter.text(
+        Pos2::new(rect.left() + 104.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        marker,
+        font.clone(),
+        foreground,
+    );
+    painter.text(
+        Pos2::new(rect.left() + gutter + 4.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        diff_display_text(row),
+        font,
+        foreground,
+    );
+}
+
+fn paint_diff_side(ui: &mut egui::Ui, row: &DiffRow, row_height: f32, split: f32) {
+    let width = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    if row.kind == DiffLineKind::Hunk {
+        painter.rect_filled(rect, 0.0, DIFF_HUNK_BG);
+        painter.text(
+            Pos2::new(rect.left() + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            diff_display_text(row),
+            FontId::monospace(12.0),
+            TEXT_DIM,
+        );
+        return;
+    }
+    let divider_x = rect.left() + width * split.clamp(0.2, 0.8);
+    let left_rect = Rect::from_min_max(
+        rect.min,
+        Pos2::new(divider_x - 1.0, rect.bottom()),
+    );
+    let right_rect = Rect::from_min_max(
+        Pos2::new(divider_x + 1.0, rect.top()),
+        rect.max,
+    );
+    painter.rect_filled(
+        left_rect,
+        0.0,
+        if row.kind == DiffLineKind::Remove {
+            DIFF_REMOVE_BG
+        } else {
+            BG
+        },
+    );
+    painter.rect_filled(
+        right_rect,
+        0.0,
+        if row.kind == DiffLineKind::Add {
+            DIFF_ADD_BG
+        } else {
+            BG_ALT
+        },
+    );
+    painter.line_segment(
+        [
+            Pos2::new(divider_x, rect.top()),
+            Pos2::new(divider_x, rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, HAIRLINE),
+    );
+
+    let font = FontId::monospace(12.0);
+    let left_text = if row.kind == DiffLineKind::Add {
+        None
+    } else {
+        Some(diff_display_text(row))
+    };
+    let right_text = if row.kind == DiffLineKind::Remove {
+        None
+    } else {
+        Some(diff_display_text(row))
+    };
+
+    if let Some(number) = row.left_no.filter(|_| left_text.is_some()) {
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(left_rect.left(), left_rect.top()),
+                Vec2::new(52.0, row_height),
+            ),
+            0.0,
+            DIFF_GUTTER,
+        );
+        painter.text(
+            Pos2::new(left_rect.left() + 44.0, left_rect.center().y),
+            Align2::RIGHT_CENTER,
+            number.to_string(),
+            font.clone(),
+            TEXT_MUTED,
+        );
+        painter.text(
+            Pos2::new(left_rect.left() + 56.0, left_rect.center().y),
+            Align2::LEFT_CENTER,
+            if row.kind == DiffLineKind::Remove { "-" } else { " " },
+            font.clone(),
+            if row.kind == DiffLineKind::Remove {
+                DIFF_REMOVE
+            } else {
+                foreground_for_side(row.kind)
+            },
+        );
+    }
+    if let Some(text) = left_text {
+        let clip = Rect::from_min_max(
+            Pos2::new(left_rect.left() + 66.0, left_rect.top()),
+            left_rect.max,
+        );
+        painter.with_clip_rect(clip).text(
+            Pos2::new(left_rect.left() + 66.0, left_rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            font.clone(),
+            foreground_for_side(row.kind),
+        );
+    }
+
+    if let Some(number) = row.right_no.filter(|_| right_text.is_some()) {
+        let gutter_left = right_rect.left();
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(gutter_left, right_rect.top()),
+                Vec2::new(52.0, row_height),
+            ),
+            0.0,
+            DIFF_GUTTER,
+        );
+        painter.text(
+            Pos2::new(gutter_left + 44.0, right_rect.center().y),
+            Align2::RIGHT_CENTER,
+            number.to_string(),
+            font.clone(),
+            TEXT_MUTED,
+        );
+        painter.text(
+            Pos2::new(gutter_left + 56.0, right_rect.center().y),
+            Align2::LEFT_CENTER,
+            if row.kind == DiffLineKind::Add { "+" } else { " " },
+            font.clone(),
+            if row.kind == DiffLineKind::Add {
+                DIFF_ADD
+            } else {
+                foreground_for_side(row.kind)
+            },
+        );
+    }
+    if let Some(text) = right_text {
+        let clip = Rect::from_min_max(
+            Pos2::new(right_rect.left() + 66.0, right_rect.top()),
+            right_rect.max,
+        );
+        painter.with_clip_rect(clip).text(
+            Pos2::new(right_rect.left() + 66.0, right_rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            font,
+            foreground_for_side(row.kind),
+        );
+    }
+}
+
+fn diff_row_colors(kind: DiffLineKind) -> (Color32, Color32) {
+    match kind {
+        DiffLineKind::Add => (DIFF_ADD_BG, DIFF_ADD),
+        DiffLineKind::Remove => (DIFF_REMOVE_BG, DIFF_REMOVE),
+        DiffLineKind::Hunk => (DIFF_HUNK_BG, TEXT_DIM),
+        DiffLineKind::Context => (BG, TEXT_SOFT),
+    }
+}
+
+fn foreground_for_side(kind: DiffLineKind) -> Color32 {
+    match kind {
+        DiffLineKind::Add => DIFF_ADD,
+        DiffLineKind::Remove => DIFF_REMOVE,
+        _ => TEXT_SOFT,
+    }
+}
+
+fn diff_message(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(text).color(color));
+    });
 }
 
 fn draw_disclosure(ui: &egui::Ui, center: Pos2, expanded: bool, color: Color32) {
