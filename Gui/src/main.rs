@@ -165,6 +165,19 @@ const DEPOT_TYPES: [&str; 6] = [
 const SPEC_DEFAULT_SIZE: (f32, f32) = (780.0, 660.0);
 const SPEC_DEFAULT_POS: (f32, f32) = (210.0, 100.0);
 
+// Stream actions (P1-6). Populate and stream-spec copy/merge are focused
+// dialogs on top of the real `user-populate`/`user-stream` commands.
+const STREAM_POPULATE_DEFAULT_SIZE: (f32, f32) = (620.0, 430.0);
+const STREAM_POPULATE_DEFAULT_POS: (f32, f32) = (260.0, 140.0);
+const STREAM_SPEC_DEFAULT_SIZE: (f32, f32) = (720.0, 560.0);
+const STREAM_SPEC_DEFAULT_POS: (f32, f32) = (230.0, 120.0);
+const STREAM_UNLOAD_REASON: &str =
+    "The client core has no unload-stream command; nothing would be sent.";
+const STREAM_RELOAD_REASON: &str =
+    "The client core has no reload-stream command; nothing would be sent.";
+const STREAM_RESOLVE_REASON: &str =
+    "The client core has no stream-resolve command (p4 resolve -S); resolve files individually.";
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum SpecType {
     Label,
@@ -553,6 +566,10 @@ struct SpecEditor {
     load_error: Option<String>,
     server_error: Option<String>,
     advanced: bool,
+    /// Values applied after the server's `-o` template arrives. Used by the
+    /// "new child stream" flow to prefill Parent while reusing the generic
+    /// descriptor editor.
+    presets: Vec<(&'static str, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -648,6 +665,10 @@ enum Job {
     GroupSpecs,
     ListRepos,
     RepoSpecs,
+    StreamSpecRead,
+    StreamSpecSave,
+    PopulateStream,
+    SwitchStream,
 }
 
 /// Number of entries in `MainTab::ALL_TABS`. Every fixed-size per-view array
@@ -1095,6 +1116,14 @@ enum Action {
     OpenSpec(SpecType),
     EditSpec(SpecType),
     DeleteSpec(SpecType),
+    NewChildStream,
+    CopyStreamSpec,
+    MergeStreamSpec,
+    PopulateStream,
+    SwitchStream,
+    UnloadStream,
+    ReloadStream,
+    ResolveStream,
     ShowUnloadedStreams,
     NewChange,
     CtxOpen,
@@ -1671,11 +1700,79 @@ impl Default for WorkspaceSections {
 
 #[derive(Clone, Default)]
 struct StreamEntry {
+    /// Short stream name shown in the Stream column.
     name: String,
+    /// Full stream depot path (`//depot/name`); every command uses this.
     root: String,
     parent: String,
     kind: String,
     description: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamSpecMode {
+    Copy,
+    Merge,
+}
+
+impl StreamSpecMode {
+    fn label(self) -> &'static str {
+        match self {
+            StreamSpecMode::Copy => "Copy Stream Spec",
+            StreamSpecMode::Merge => "Merge Stream Spec",
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            StreamSpecMode::Copy => "Copied",
+            StreamSpecMode::Merge => "Merged",
+        }
+    }
+
+    fn action_label(self) -> &'static str {
+        match self {
+            StreamSpecMode::Copy => "Copy Spec",
+            StreamSpecMode::Merge => "Merge Spec",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamSpecStage {
+    Idle,
+    Loading,
+    Preview,
+    Saving,
+}
+
+#[derive(Clone)]
+struct StreamSpecDialog {
+    mode: StreamSpecMode,
+    source: String,
+    target: String,
+    target_parent: String,
+    raw: Option<String>,
+    spec: Option<String>,
+    stage: StreamSpecStage,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct PopulateDialog {
+    stream: String,
+    parent: String,
+    /// This core's `user-populate` maps the default direction from `-S` to the
+    /// stream's parent; `-r` is the parent -> child direction. The dialog names
+    /// both ends explicitly so the flag is never a silent transform.
+    into_stream: bool,
+    preview: bool,
+    force: bool,
+    sparse: bool,
+    max_files: String,
+    description: String,
+    running: bool,
+    error: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -3885,6 +3982,12 @@ fn validate_spec_form(
                         name_key,
                         "Stream path must start with //.".to_string(),
                     );
+                } else if name.trim_start_matches("//").split('/').count() < 2 {
+                    spec_field_error(
+                        form,
+                        name_key,
+                        "Stream path must be //depot/name.".to_string(),
+                    );
                 }
             }
             SpecType::Repo => {
@@ -3920,6 +4023,50 @@ fn validate_spec_form(
                     spec_type.label().to_lowercase(),
                     name.trim()
                 ),
+            );
+        }
+    }
+    if spec_type == SpecType::Stream {
+        let kind = form
+            .values
+            .get("Type")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let parent = form
+            .values
+            .get("Parent")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default();
+        if !kind.is_empty()
+            && !matches!(
+                kind.as_str(),
+                "mainline" | "development" | "release" | "task"
+            )
+        {
+            spec_field_error(
+                form,
+                "Type",
+                "Type must be mainline, development, release or task.".to_string(),
+            );
+        }
+        let has_parent = !parent.is_empty() && !parent.eq_ignore_ascii_case("none");
+        if kind == "mainline" && has_parent {
+            spec_field_error(
+                form,
+                "Parent",
+                "A mainline stream cannot have a parent.".to_string(),
+            );
+        } else if !kind.is_empty() && kind != "mainline" && !has_parent {
+            spec_field_error(
+                form,
+                "Parent",
+                format!("A {kind} stream requires a parent stream."),
+            );
+        } else if has_parent && !parent.starts_with("//") {
+            spec_field_error(
+                form,
+                "Parent",
+                "Parent must be a stream path starting with // or none.".to_string(),
             );
         }
     }
@@ -4570,31 +4717,115 @@ fn parse_workspace_entry(line: &str) -> Option<WorkspaceEntry> {
 
 fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
     let trimmed = line.trim();
-    if !trimmed.starts_with("//") && !trimmed.starts_with("Stream ") {
+    // The core (and p4) print:
+    //   Stream //depot/dev development //depot/main 'dev'
+    // Older/demo-shaped lines omit the leading "Stream" keyword. Keep both
+    // forms accepted, but parse the fields in wire order: type before parent.
+    let rest = if let Some(rest) = trimmed.strip_prefix("Stream ") {
+        rest.trim_start()
+    } else if trimmed.starts_with("//") {
+        trimmed
+    } else {
+        return None;
+    };
+    let mut parts = rest.split_whitespace();
+    let path = parts.next()?.to_string();
+    if !path.starts_with("//") {
         return None;
     }
-    let mut parts = trimmed.split_whitespace();
-    let first = parts.next()?;
-    let name = if first == "Stream" {
-        parts.next()?.to_string()
-    } else {
-        first.to_string()
+    let tokens: Vec<&str> = parts.collect();
+    let kind = tokens.first().copied().unwrap_or("").to_string();
+    let parent = match tokens.get(1).copied().unwrap_or("") {
+        "" | "none" | "None" => String::new(),
+        value => value.to_string(),
     };
-    let rest: Vec<&str> = parts.collect();
-    let root = rest
+    // The remainder is the quoted short name plus an optional `[ status]`.
+    let mut description = tokens
         .iter()
-        .find(|value| value.starts_with("//"))
+        .skip(2)
         .copied()
-        .unwrap_or("")
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(index) = description.find('[') {
+        description.truncate(index);
+    }
+    let description = description
+        .trim()
+        .trim_matches('\'')
+        .trim_matches('"')
+        .trim()
         .to_string();
     Some(StreamEntry {
-        name,
-        root,
-        parent: rest.get(1).copied().unwrap_or("").to_string(),
-        kind: rest.get(2).copied().unwrap_or("").to_string(),
-        description: rest.join(" "),
+        name: path.rsplit('/').next().unwrap_or(&path).to_string(),
+        root: path,
+        parent,
+        kind,
+        description,
     })
 }
+
+/// Short name for a full stream path.
+fn stream_short_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+/// Rewrite the identity fields of a stream spec while preserving comments,
+/// unknown fields and every descriptor field the copy/merge did not change.
+fn stream_spec_variant(
+    raw: &str,
+    target: &str,
+    target_parent: &str,
+    mode: StreamSpecMode,
+) -> Result<String, String> {
+    let body = spec_body(raw);
+    if spec_value(&body, "Stream").is_none() {
+        return Err("The source stream spec has no Stream: field.".to_string());
+    }
+    let mut editor = SpecEditor {
+        spec_type: SpecType::Stream,
+        form: parse_spec_form(&body, SpecType::Stream, false),
+        editing_name: String::new(),
+        is_new: false,
+        loading: false,
+        saving: false,
+        deleting: false,
+        confirm_delete: false,
+        load_error: None,
+        server_error: None,
+        advanced: false,
+        presets: Vec::new(),
+    };
+    let set = |editor: &mut SpecEditor, key: &str, value: &str| {
+        editor
+            .form
+            .values
+            .insert(key.to_string(), value.to_string());
+        editor.form.present.insert(key.to_string());
+    };
+    set(&mut editor, "Stream", target);
+    set(&mut editor, "Name", stream_short_name(target));
+    set(
+        &mut editor,
+        "Parent",
+        if target_parent.trim().is_empty() {
+            "none"
+        } else {
+            target_parent.trim()
+        },
+    );
+    if mode == StreamSpecMode::Merge {
+        // A merged child spec always hangs off the source stream and starts as
+        // a development stream; path rules and options come from the parent.
+        set(&mut editor, "Parent", target_parent.trim());
+        if editor.form.values.get("Type").map(String::as_str).unwrap_or("").trim()
+            == "mainline"
+        {
+            set(&mut editor, "Type", "development");
+        }
+    }
+    Ok(render_spec_form(&editor))
+}
+
 
 fn spec_list_owned(value: Option<&String>) -> Vec<String> {
     value
@@ -6383,6 +6614,20 @@ struct App {
     spec_name_dialog: Option<SpecNameDialog>,
     spec_geometry: BTreeMap<SpecType, Rect>,
     spec_sections: BTreeMap<SpecType, SpecSections>,
+    stream_spec_dialog: Option<StreamSpecDialog>,
+    stream_spec_geometry: Option<Rect>,
+    populate_dialog: Option<PopulateDialog>,
+    populate_geometry: Option<Rect>,
+    populate_into_stream: bool,
+    populate_sparse: bool,
+    populate_max_files: String,
+    /// Stream path to select when the next `user-streams` reply arrives.
+    stream_reselect: Option<String>,
+    /// Chain a `user-clients` refresh after the stream list refresh. The queue
+    /// supersedes same-view refreshes, so the workspace refresh is issued from
+    /// the stream completion instead of being dropped.
+    refresh_workspaces_after_streams: bool,
+    pending_stream_switch: Option<String>,
     branches: Vec<SpecListEntry>,
     labels: Vec<SpecListEntry>,
     jobs: Vec<SpecListEntry>,
@@ -6720,6 +6965,16 @@ impl App {
             spec_name_dialog: None,
             spec_geometry: BTreeMap::new(),
             spec_sections: BTreeMap::new(),
+            stream_spec_dialog: None,
+            stream_spec_geometry: None,
+            populate_dialog: None,
+            populate_geometry: None,
+            populate_into_stream: true,
+            populate_sparse: false,
+            populate_max_files: "1000".to_string(),
+            stream_reselect: None,
+            refresh_workspaces_after_streams: false,
+            pending_stream_switch: None,
             branches: Vec::new(),
             labels: Vec::new(),
             jobs: Vec::new(),
@@ -7256,6 +7511,49 @@ impl App {
             self.spec_sections.insert(spec, sections);
         }
 
+        // Stream action dialogs (P1-6): geometry plus the last populate mode.
+        let populate_x = parse_setting_f32(settings, "ui.stream.populate.x", -10000.0, 10000.0)
+            .unwrap_or(STREAM_POPULATE_DEFAULT_POS.0);
+        let populate_y = parse_setting_f32(settings, "ui.stream.populate.y", -10000.0, 10000.0)
+            .unwrap_or(STREAM_POPULATE_DEFAULT_POS.1);
+        let populate_w = parse_setting_f32(settings, "ui.stream.populate.w", 500.0, 5000.0)
+            .unwrap_or(STREAM_POPULATE_DEFAULT_SIZE.0);
+        let populate_h = parse_setting_f32(settings, "ui.stream.populate.h", 320.0, 4000.0)
+            .unwrap_or(STREAM_POPULATE_DEFAULT_SIZE.1);
+        self.populate_geometry = Some(Rect::from_min_size(
+            Pos2::new(populate_x, populate_y),
+            Vec2::new(populate_w, populate_h),
+        ));
+        if let Some(value) = settings
+            .get("ui.stream.populate.into_stream")
+            .and_then(|value| parse_bool(value))
+        {
+            self.populate_into_stream = value;
+        }
+        if let Some(value) = settings
+            .get("ui.stream.populate.sparse")
+            .and_then(|value| parse_bool(value))
+        {
+            self.populate_sparse = value;
+        }
+        if let Some(value) = settings.get("ui.stream.populate.max_files") {
+            if value.trim().parse::<usize>().is_ok() {
+                self.populate_max_files = value.trim().to_string();
+            }
+        }
+        let spec_x = parse_setting_f32(settings, "ui.stream.spec.x", -10000.0, 10000.0)
+            .unwrap_or(STREAM_SPEC_DEFAULT_POS.0);
+        let spec_y = parse_setting_f32(settings, "ui.stream.spec.y", -10000.0, 10000.0)
+            .unwrap_or(STREAM_SPEC_DEFAULT_POS.1);
+        let spec_w = parse_setting_f32(settings, "ui.stream.spec.w", 520.0, 5000.0)
+            .unwrap_or(STREAM_SPEC_DEFAULT_SIZE.0);
+        let spec_h = parse_setting_f32(settings, "ui.stream.spec.h", 360.0, 4000.0)
+            .unwrap_or(STREAM_SPEC_DEFAULT_SIZE.1);
+        self.stream_spec_geometry = Some(Rect::from_min_size(
+            Pos2::new(spec_x, spec_y),
+            Vec2::new(spec_w, spec_h),
+        ));
+
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             // Column state was reconciled in `App::new` before the table can
@@ -7648,6 +7946,62 @@ impl App {
                 (sections.advanced as u8).to_string(),
             );
         }
+        let populate_rect = self.populate_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(STREAM_POPULATE_DEFAULT_POS.0, STREAM_POPULATE_DEFAULT_POS.1),
+                Vec2::new(STREAM_POPULATE_DEFAULT_SIZE.0, STREAM_POPULATE_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.stream.populate.x".to_string(),
+            format!("{:.1}", populate_rect.min.x),
+        );
+        values.insert(
+            "ui.stream.populate.y".to_string(),
+            format!("{:.1}", populate_rect.min.y),
+        );
+        values.insert(
+            "ui.stream.populate.w".to_string(),
+            format!("{:.1}", populate_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.stream.populate.h".to_string(),
+            format!("{:.1}", populate_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.stream.populate.into_stream".to_string(),
+            (self.populate_into_stream as u8).to_string(),
+        );
+        values.insert(
+            "ui.stream.populate.sparse".to_string(),
+            (self.populate_sparse as u8).to_string(),
+        );
+        values.insert(
+            "ui.stream.populate.max_files".to_string(),
+            self.populate_max_files.clone(),
+        );
+        let stream_spec_rect = self.stream_spec_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(STREAM_SPEC_DEFAULT_POS.0, STREAM_SPEC_DEFAULT_POS.1),
+                Vec2::new(STREAM_SPEC_DEFAULT_SIZE.0, STREAM_SPEC_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.stream.spec.x".to_string(),
+            format!("{:.1}", stream_spec_rect.min.x),
+        );
+        values.insert(
+            "ui.stream.spec.y".to_string(),
+            format!("{:.1}", stream_spec_rect.min.y),
+        );
+        values.insert(
+            "ui.stream.spec.w".to_string(),
+            format!("{:.1}", stream_spec_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.stream.spec.h".to_string(),
+            format!("{:.1}", stream_spec_rect.height().max(1.0)),
+        );
         for tab in MainTab::ALL_TABS {
             let prefix = format!("ui.view.{}", tab.persist_key());
             values.insert(
@@ -7924,6 +8278,10 @@ impl App {
             Job::GroupSpecs => "Loading group specs…",
             Job::ListRepos => "Listing repos…",
             Job::RepoSpecs => "Loading repo specs…",
+            Job::StreamSpecRead => "Reading stream spec…",
+            Job::StreamSpecSave => "Saving stream spec…",
+            Job::PopulateStream => "Populating stream…",
+            Job::SwitchStream => "Switching stream…",
         }
         .to_string();
         match job {
@@ -7984,6 +8342,14 @@ impl App {
                 if let Some(editor) = self.workspace_editor.as_mut() {
                     editor.loading = true;
                     editor.load_error = None;
+                }
+            }
+            Job::StreamSpecRead => {
+                if let Some(dialog) = self.stream_spec_dialog.as_mut() {
+                    dialog.raw = None;
+                    dialog.spec = None;
+                    dialog.stage = StreamSpecStage::Loading;
+                    dialog.error = None;
                 }
             }
             Job::Shelves => self.shelf_scan.clear(),
@@ -8494,6 +8860,21 @@ impl App {
                                 self.repos.push(entry);
                             }
                         }
+                        Some(Job::PopulateStream) if error => {
+                            if let Some(dialog) = self.populate_dialog.as_mut() {
+                                dialog.error = Some(text.clone());
+                            }
+                        }
+                        Some(Job::StreamSpecRead) if error => {
+                            if let Some(dialog) = self.stream_spec_dialog.as_mut() {
+                                dialog.error = Some(text.clone());
+                            }
+                        }
+                        Some(Job::StreamSpecSave) if error => {
+                            if let Some(dialog) = self.stream_spec_dialog.as_mut() {
+                                dialog.error = Some(text.clone());
+                            }
+                        }
                         Some(Job::SaveSpec(_)) | Some(Job::DeleteSpec(_)) if error => {
                             if let Some(editor) = self.spec_editor.as_mut() {
                                 editor.server_error = Some(text.clone());
@@ -8524,6 +8905,11 @@ impl App {
                                 editor.load_error = None;
                             }
                         }
+                    } else if self.busy == Some(Job::StreamSpecRead) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(dialog) = self.stream_spec_dialog.as_mut() {
+                            dialog.raw = Some(text);
+                        }
                     } else if let Some(spec_type) = match self.busy {
                         Some(Job::GetSpec(spec)) => Some(spec),
                         _ => None,
@@ -8539,7 +8925,16 @@ impl App {
                                     editor.loading = false;
                                 } else {
                                     let is_new = editor.is_new;
-                                    let parsed = parse_spec_form(&text, spec_type, is_new);
+                                    let mut parsed = parse_spec_form(&text, spec_type, is_new);
+                                    if is_new && !editor.presets.is_empty() {
+                                        for (key, value) in &editor.presets {
+                                            parsed
+                                                .values
+                                                .insert((*key).to_string(), value.clone());
+                                            parsed.present.insert((*key).to_string());
+                                        }
+                                        parsed.notice = editor.form.notice.take();
+                                    }
                                     editor.form = parsed;
                                     editor.loading = false;
                                     editor.load_error = None;
@@ -8931,6 +9326,7 @@ impl App {
             }
             if let Job::SaveSpec(spec) = job {
                 if !error {
+                    let mut saved_name = None;
                     if let Some(editor) = self.spec_editor.take() {
                         let name = editor
                             .form
@@ -8938,12 +9334,17 @@ impl App {
                             .get(spec.name_key())
                             .map(|value| value.trim().to_string())
                             .unwrap_or_else(|| editor.editing_name.clone());
+                        saved_name = Some(name.clone());
                         self.push(
                             format!("{} '{}' saved.", spec.label(), name),
                             false,
                         );
                     }
-                    self.refresh_spec_view(spec);
+                    if spec == SpecType::Stream {
+                        self.refresh_stream_lists(saved_name);
+                    } else {
+                        self.refresh_spec_view(spec);
+                    }
                 } else if let Some(editor) = self.spec_editor.as_mut() {
                     editor.saving = false;
                     editor.form.notice = Some(
@@ -8954,7 +9355,9 @@ impl App {
             }
             if let Job::DeleteSpec(spec) = job {
                 if !error {
+                    let mut deleted_name = None;
                     if let Some(editor) = self.spec_editor.take() {
+                        deleted_name = Some(editor.editing_name.trim().to_string());
                         self.push(
                             format!(
                                 "{} '{}' deleted.",
@@ -8964,7 +9367,11 @@ impl App {
                             false,
                         );
                     }
-                    self.refresh_spec_view(spec);
+                    if spec == SpecType::Stream {
+                        self.refresh_stream_lists(deleted_name);
+                    } else {
+                        self.refresh_spec_view(spec);
+                    }
                 } else if let Some(editor) = self.spec_editor.as_mut() {
                     editor.deleting = false;
                     editor.form.notice = Some(
@@ -8982,6 +9389,134 @@ impl App {
                                 .to_string(),
                         );
                     }
+                }
+            }
+            if job == Job::Streams {
+                if let Some(path) = self.stream_reselect.take() {
+                    let rows = self.visible_rows(MainTab::Streams);
+                    if let Some(index) = rows.iter().position(|row| {
+                        row.path.as_deref() == Some(path.as_str())
+                            || row
+                                .cells
+                                .first()
+                                .map(|cell| cell.text.eq_ignore_ascii_case(&path))
+                                .unwrap_or(false)
+                    }) {
+                        self.select_single(MainTab::Streams, index);
+                    }
+                }
+                if self.refresh_workspaces_after_streams && self.busy.is_none() {
+                    self.refresh_workspaces_after_streams = false;
+                    self.start(Job::Clients, "user-clients", vec![]);
+                }
+            }
+            if job == Job::StreamSpecRead {
+                let raw = self
+                    .stream_spec_dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.raw.clone());
+                if error {
+                    if let Some(dialog) = self.stream_spec_dialog.as_mut() {
+                        dialog.stage = StreamSpecStage::Idle;
+                        if dialog.error.is_none() {
+                            dialog.error = Some(
+                                "Could not read the source stream spec. The server error is shown in the Log."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                } else if let Some(dialog) = self.stream_spec_dialog.as_mut() {
+                    match raw {
+                        Some(raw) if !raw.trim().is_empty() => {
+                            match stream_spec_variant(
+                                &raw,
+                                dialog.target.trim(),
+                                dialog.target_parent.trim(),
+                                dialog.mode,
+                            ) {
+                                Ok(spec) => {
+                                    dialog.spec = Some(spec);
+                                    dialog.stage = StreamSpecStage::Preview;
+                                    dialog.error = None;
+                                }
+                                Err(message) => {
+                                    dialog.stage = StreamSpecStage::Idle;
+                                    dialog.error = Some(message);
+                                }
+                            }
+                        }
+                        _ => {
+                            dialog.stage = StreamSpecStage::Idle;
+                            dialog.error =
+                                Some("The server returned an empty stream spec.".to_string());
+                        }
+                    }
+                }
+            }
+            if job == Job::StreamSpecSave {
+                let target = self
+                    .stream_spec_dialog
+                    .as_ref()
+                    .map(|dialog| dialog.target.trim().to_string())
+                    .unwrap_or_default();
+                let mode = self
+                    .stream_spec_dialog
+                    .as_ref()
+                    .map(|dialog| dialog.mode);
+                if !error {
+                    if let Some(dialog) = self.stream_spec_dialog.take() {
+                        self.push(
+                            format!(
+                                "{} '{}' to '{}'.",
+                                dialog.mode.verb(),
+                                dialog.source,
+                                target
+                            ),
+                            false,
+                        );
+                        self.refresh_stream_lists(Some(target));
+                    }
+                } else if let Some(dialog) = self.stream_spec_dialog.as_mut() {
+                    dialog.stage = StreamSpecStage::Preview;
+                    if dialog.error.is_none() {
+                        dialog.error = Some(format!(
+                            "{} failed. The server error is shown in the Log; the preview is kept.",
+                            mode.map(StreamSpecMode::label).unwrap_or("Stream spec save")
+                        ));
+                    }
+                }
+            }
+            if job == Job::PopulateStream {
+                if !error {
+                    if let Some(dialog) = self.populate_dialog.take() {
+                        self.push(
+                            format!(
+                                "Populate of '{}' finished; the stream and workspace lists are refreshed.",
+                                dialog.stream
+                            ),
+                            false,
+                        );
+                        self.refresh_stream_lists(Some(dialog.stream));
+                    }
+                } else if let Some(dialog) = self.populate_dialog.as_mut() {
+                    dialog.running = false;
+                    if dialog.error.is_none() {
+                        dialog.error = Some(
+                            "Populate failed. The server error is shown in the Log; the dialog keeps your options."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if job == Job::SwitchStream {
+                let target = self.pending_stream_switch.take();
+                if !error {
+                    if let Some(target) = target {
+                        self.push(format!("Switched to stream '{target}'."), false);
+                        self.refresh_stream_lists(Some(target));
+                    }
+                } else {
+                    self.status = "Switch Stream failed; see the Log".to_string();
                 }
             }
             if job == Job::SaveClientSpec {
@@ -9109,6 +9644,638 @@ impl App {
                 self.start(Job::ListRepos, "user-repos", vec![])
             }
             _ => {}
+        }
+    }
+
+    /// Refresh the stream list regardless of the active tab, remember the row
+    /// to reselect, and chain a workspace refresh because stream edits and
+    /// switches change workspace metadata too.
+    fn refresh_stream_lists(&mut self, select: Option<String>) {
+        self.stream_reselect = select;
+        self.refresh_workspaces_after_streams = true;
+        self.start(Job::Streams, "user-streams", vec![]);
+    }
+
+    fn selected_stream_entry(&self) -> Option<&StreamEntry> {
+        if self.active_tab != MainTab::Streams {
+            return None;
+        }
+        let row = self.selected_row[MainTab::Streams.index()]?;
+        let rows = self.visible_rows(MainTab::Streams);
+        let selected = rows.get(row)?;
+        if selected.span_all {
+            return None;
+        }
+        let path = selected
+            .path
+            .clone()
+            .or_else(|| selected.cells.first().map(|cell| cell.text.clone()))
+            .unwrap_or_default();
+        self.streams
+            .iter()
+            .find(|entry| entry.root.eq_ignore_ascii_case(&path))
+    }
+
+    fn stream_by_path(&self, path: &str) -> Option<&StreamEntry> {
+        self.streams
+            .iter()
+            .find(|entry| entry.root.eq_ignore_ascii_case(path))
+    }
+
+    /// Common gating for stream actions. Ownership/super-user checks are made
+    /// by the core on save/delete; the UI only disables what it can prove.
+    fn stream_action_blocker(&self) -> Option<String> {
+        if !self.connected {
+            return Some("Not connected to a server.".to_string());
+        }
+        if self.busy.is_some() {
+            return Some("A command is already running; wait for it to finish.".to_string());
+        }
+        if self.active_tab != MainTab::Streams || self.selected_stream_entry().is_none() {
+            return Some("Select a stream row first.".to_string());
+        }
+        None
+    }
+
+    fn stream_action_blocker_for(&self, path: &str) -> Option<String> {
+        if let Some(reason) = self.stream_action_blocker() {
+            return Some(reason);
+        }
+        if self.stream_by_path(path).is_none() {
+            return Some("The selected stream is no longer in the stream list.".to_string());
+        }
+        None
+    }
+
+    fn new_child_stream_blocker(&self, path: &str) -> Option<String> {
+        if let Some(reason) = self.stream_action_blocker_for(path) {
+            return Some(reason);
+        }
+        match self.stream_by_path(path) {
+            Some(entry) if entry.kind.eq_ignore_ascii_case("task") => {
+                Some("Task streams cannot have child streams.".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    fn populate_stream_blocker(&self, path: &str) -> Option<String> {
+        if let Some(reason) = self.stream_action_blocker_for(path) {
+            return Some(reason);
+        }
+        match self.stream_by_path(path) {
+            Some(entry) if entry.kind.eq_ignore_ascii_case("task") => Some(
+                "Task streams are not populated; use Work in this Stream instead.".to_string(),
+            ),
+            Some(entry) if entry.parent.trim().is_empty()
+                || entry.parent.eq_ignore_ascii_case("none") => Some(
+                "Only a child stream (one with a Parent) can be populated.".to_string(),
+            ),
+            _ => None,
+        }
+    }
+
+    fn stream_delete_reason(&self, path: &str) -> Option<String> {
+        if let Some(reason) = self.stream_action_blocker_for(path) {
+            return Some(reason);
+        }
+        self.stream_delete_blocker(path)
+    }
+
+    fn open_populate_dialog(&mut self, path: String) {
+        if let Some(reason) = self.populate_stream_blocker(&path) {
+            self.status = reason;
+            return;
+        }
+        let Some(entry) = self.stream_by_path(&path).cloned() else {
+            self.status = "Select a stream row first".to_string();
+            return;
+        };
+        self.populate_dialog = Some(PopulateDialog {
+            stream: entry.root.clone(),
+            parent: entry.parent.clone(),
+            into_stream: self.populate_into_stream,
+            preview: false,
+            force: false,
+            sparse: self.populate_sparse,
+            max_files: self.populate_max_files.clone(),
+            description: format!("Populate {} from {}.", entry.root, entry.parent),
+            running: false,
+            error: None,
+        });
+    }
+
+    fn open_stream_spec_dialog(&mut self, mode: StreamSpecMode, source: String) {
+        if let Some(reason) = self.stream_action_blocker_for(&source) {
+            self.status = reason;
+            return;
+        }
+        let Some(entry) = self.stream_by_path(&source).cloned() else {
+            self.status = "Select a stream row first".to_string();
+            return;
+        };
+        if mode == StreamSpecMode::Merge && entry.kind.eq_ignore_ascii_case("task") {
+            self.status = "Task streams cannot be used as a merge parent".to_string();
+            return;
+        };
+        let target = match mode {
+            StreamSpecMode::Copy => String::new(),
+            StreamSpecMode::Merge => {
+                let base = format!("{}/newstream", entry.root.trim_end_matches('/'));
+                if self.stream_by_path(&base).is_some() {
+                    format!("{base}2")
+                } else {
+                    base
+                }
+            }
+        };
+        let target_parent = match mode {
+            StreamSpecMode::Copy => entry.parent.clone(),
+            StreamSpecMode::Merge => entry.root.clone(),
+        };
+        self.stream_spec_dialog = Some(StreamSpecDialog {
+            mode,
+            source: entry.root.clone(),
+            target,
+            target_parent,
+            raw: None,
+            spec: None,
+            stage: StreamSpecStage::Idle,
+            error: None,
+        });
+    }
+
+    fn switch_stream(&mut self, path: String) {
+        if let Some(reason) = self.stream_action_blocker_for(&path) {
+            self.status = reason;
+            return;
+        }
+        self.pending_stream_switch = Some(path.clone());
+        self.status = format!("Switching to stream '{path}'…");
+        self.start(Job::SwitchStream, "user-switch", vec![path]);
+    }
+
+    /// P1-6 stream populate dialog. The core exposes `user-populate`; the
+    /// dialog names the source and target explicitly and translates the
+    /// direction into the flag this core expects.
+    fn populate_stream_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.populate_dialog.take() else {
+            return;
+        };
+        let geometry = self.populate_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(STREAM_POPULATE_DEFAULT_POS.0, STREAM_POPULATE_DEFAULT_POS.1),
+                Vec2::new(STREAM_POPULATE_DEFAULT_SIZE.0, STREAM_POPULATE_DEFAULT_SIZE.1),
+            )
+        });
+        let parent = if dialog.parent.trim().is_empty() {
+            "none".to_string()
+        } else {
+            dialog.parent.clone()
+        };
+        let (source, target) = if dialog.into_stream {
+            (parent.clone(), dialog.stream.clone())
+        } else {
+            (dialog.stream.clone(), parent.clone())
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut preview = false;
+        let mut populate = false;
+        let response = egui::Window::new("Populate Stream")
+            .id(Id::new("stream-populate"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([520.0, 380.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!("Stream: {}", dialog.stream)).monospace());
+                ui.label(
+                    RichText::new("This core maps `-S` and `-r` as follows:").color(TEXT_DIM),
+                );
+                egui::Grid::new("stream-populate-summary")
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Source:").color(TEXT_SOFT));
+                        ui.label(RichText::new(&source).monospace());
+                        ui.end_row();
+                        ui.label(RichText::new("Target:").color(TEXT_SOFT));
+                        ui.label(RichText::new(&target).monospace());
+                        ui.end_row();
+                    });
+                ui.checkbox(
+                    &mut dialog.into_stream,
+                    "Populate from the parent into this stream (-r)",
+                )
+                .on_hover_text(
+                    "Unchecked copies this stream into its parent with no flag. The core's \
+                     `-r` is the parent -> child direction.",
+                );
+                ui.checkbox(&mut dialog.preview, "Preview only (-n; no files created)");
+                ui.checkbox(&mut dialog.force, "Overwrite/force deleted source files (-f)");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut dialog.sparse, "Sparse: limit files (-m)");
+                    ui.add_enabled(
+                        dialog.sparse,
+                        egui::TextEdit::singleline(&mut dialog.max_files).desired_width(90.0),
+                    );
+                    ui.label(RichText::new("max files").color(TEXT_DIM));
+                });
+                ui.label(
+                    RichText::new(
+                        "Sparse populate limits the number of files branched; leave it off to \
+                         populate the whole stream.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Description:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.description)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                if let Some(error) = &dialog.error {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("stream-populate-error")
+                        .max_height(90.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(RED));
+                        });
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if dialog.running {
+                        ui.spinner();
+                        ui.label(RichText::new("Populating…").color(TEXT_DIM));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!dialog.running, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        if ui
+                            .add_enabled(!dialog.running, egui::Button::new("Populate"))
+                            .clicked()
+                        {
+                            populate = true;
+                        }
+                        if ui
+                            .add_enabled(!dialog.running, egui::Button::new("Preview"))
+                            .clicked()
+                        {
+                            preview = true;
+                        }
+                    });
+                });
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .populate_geometry
+                .map(|saved| saved != rect)
+                .unwrap_or(true);
+            if changed {
+                self.populate_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if self.populate_into_stream != dialog.into_stream
+            || self.populate_sparse != dialog.sparse
+            || self.populate_max_files != dialog.max_files
+        {
+            self.populate_into_stream = dialog.into_stream;
+            self.populate_sparse = dialog.sparse;
+            self.populate_max_files = dialog.max_files.clone();
+            self.mark_ui_dirty();
+        }
+        if close || !open {
+            if dialog.running {
+                self.populate_dialog = Some(dialog);
+                return;
+            }
+            self.populate_dialog = None;
+            return;
+        }
+        if preview || populate {
+            let mut args = vec!["-S".to_string(), dialog.stream.clone()];
+            if dialog.into_stream {
+                args.push("-r".to_string());
+            }
+            if preview || dialog.preview {
+                args.push("-n".to_string());
+            }
+            if !preview && dialog.force {
+                args.push("-f".to_string());
+            }
+            if dialog.sparse {
+                match dialog.max_files.trim().parse::<usize>() {
+                    Ok(max) if max > 0 => {
+                        args.push("-m".to_string());
+                        args.push(max.to_string());
+                    }
+                    _ => {
+                        dialog.error =
+                            Some("Enter a positive file limit for sparse populate.".to_string());
+                        self.populate_dialog = Some(dialog);
+                        return;
+                    }
+                }
+            }
+            if !dialog.description.trim().is_empty() {
+                args.push("-d".to_string());
+                args.push(dialog.description.trim().to_string());
+            }
+            dialog.error = None;
+            dialog.running = true;
+            self.populate_dialog = Some(dialog);
+            self.start(Job::PopulateStream, "user-populate", args);
+            if !self.spec_command_started() {
+                if let Some(dialog) = self.populate_dialog.as_mut() {
+                    dialog.running = false;
+                    dialog.error = Some(
+                        "Could not start populate; check the server/workspace connection."
+                            .to_string(),
+                    );
+                }
+            }
+            return;
+        }
+        if open {
+            self.populate_dialog = Some(dialog);
+        } else {
+            self.populate_dialog = None;
+        }
+    }
+
+    /// P1-6 copy/merge stream spec. Reads the source with `user-stream -o`,
+    /// rewrites only the identity fields (plus the merge parent), then saves the
+    /// generated spec with `user-stream -i`.
+    fn stream_spec_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.stream_spec_dialog.take() else {
+            return;
+        };
+        let geometry = self.stream_spec_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(STREAM_SPEC_DEFAULT_POS.0, STREAM_SPEC_DEFAULT_POS.1),
+                Vec2::new(STREAM_SPEC_DEFAULT_SIZE.0, STREAM_SPEC_DEFAULT_SIZE.1),
+            )
+        });
+        let busy = dialog.stage == StreamSpecStage::Loading
+            || dialog.stage == StreamSpecStage::Saving
+            || self.busy.is_some();
+        let mut open = true;
+        let mut close = false;
+        let mut generate = false;
+        let mut save = false;
+        let target_exists = self
+            .streams
+            .iter()
+            .any(|entry| entry.root.eq_ignore_ascii_case(dialog.target.trim()));
+        let response = egui::Window::new(dialog.mode.label())
+            .id(Id::new("stream-spec-dialog"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([560.0, 440.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label("Source (read with user-stream -o):");
+                ui.label(RichText::new(&dialog.source).monospace());
+                ui.horizontal(|ui| {
+                    ui.label("Target stream:");
+                    let changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut dialog.target)
+                                .desired_width(430.0)
+                                .hint_text("//depot/newstream"),
+                        )
+                        .changed();
+                    if changed {
+                        dialog.spec = None;
+                        dialog.stage = StreamSpecStage::Idle;
+                        dialog.error = None;
+                    }
+                });
+                if dialog.mode == StreamSpecMode::Merge {
+                    ui.label(
+                        RichText::new(format!(
+                            "Merge parent (fixed to the selected stream): {}",
+                            dialog.target_parent
+                        ))
+                        .color(TEXT_DIM),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Target parent:");
+                        let changed = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut dialog.target_parent)
+                                    .desired_width(430.0)
+                                    .hint_text("none or //depot/parent"),
+                            )
+                            .changed();
+                        if changed {
+                            dialog.spec = None;
+                            dialog.stage = StreamSpecStage::Idle;
+                            dialog.error = None;
+                        }
+                    });
+                }
+                if target_exists {
+                    ui.label(
+                        RichText::new(
+                            "The target already exists; saving replaces its stream spec. The core \
+                             does not ask again.",
+                        )
+                        .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                    );
+                }
+                ui.label(
+                    RichText::new(match dialog.mode {
+                        StreamSpecMode::Copy => {
+                            "Copy keeps the source Type/Options/ParentView/Paths/Description and \
+                             rewrites Stream, Name and Parent for the target."
+                        }
+                        StreamSpecMode::Merge => {
+                            "Merge generates a child spec under the selected stream: Parent is the \
+                             source, Type becomes development (unless it already is a child type), \
+                             and paths/options are copied."
+                        }
+                    })
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(4.0);
+                ui.separator();
+                if dialog.stage == StreamSpecStage::Loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Reading source spec…").color(TEXT_DIM));
+                    });
+                }
+                if let Some(spec) = dialog.spec.as_mut() {
+                    ui.label("Generated spec (saved verbatim with user-stream -i):");
+                    egui::ScrollArea::vertical()
+                        .id_salt("stream-spec-preview")
+                        .max_height(230.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(spec)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(14)
+                                    .interactive(false),
+                            );
+                        });
+                }
+                if let Some(error) = &dialog.error {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("stream-spec-error")
+                        .max_height(90.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(RED));
+                        });
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if dialog.stage == StreamSpecStage::Saving {
+                        ui.spinner();
+                        ui.label(RichText::new("Saving stream spec…").color(TEXT_DIM));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy && dialog.spec.is_some(),
+                                egui::Button::new(dialog.mode.action_label()),
+                            )
+                            .on_hover_text("Save the generated spec with user-stream -i")
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Generate Preview"))
+                            .clicked()
+                        {
+                            generate = true;
+                        }
+                    });
+                });
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .stream_spec_geometry
+                .map(|saved| saved != rect)
+                .unwrap_or(true);
+            if changed {
+                self.stream_spec_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if close || !open {
+            if busy {
+                self.stream_spec_dialog = Some(dialog);
+                return;
+            }
+            self.stream_spec_dialog = None;
+            return;
+        }
+        if save {
+            let Some(spec) = dialog.spec.clone() else {
+                self.stream_spec_dialog = Some(dialog);
+                return;
+            };
+            dialog.stage = StreamSpecStage::Saving;
+            dialog.error = None;
+            self.stream_spec_dialog = Some(dialog);
+            self.start_with(
+                Job::StreamSpecSave,
+                "user-stream",
+                vec!["-i".to_string()],
+                Some(spec),
+            );
+            if !self.spec_command_started() {
+                if let Some(dialog) = self.stream_spec_dialog.as_mut() {
+                    dialog.stage = StreamSpecStage::Preview;
+                    dialog.error = Some(
+                        "Could not start the stream spec save; check the server/workspace connection."
+                            .to_string(),
+                    );
+                }
+            }
+            return;
+        }
+        if generate {
+            let target = dialog.target.trim().to_string();
+            if target.is_empty() || !target.starts_with("//") || target == dialog.source {
+                dialog.error = Some(format!(
+                    "Enter a different target stream path starting with // (source is {}).",
+                    dialog.source
+                ));
+                self.stream_spec_dialog = Some(dialog);
+                return;
+            }
+            if dialog.mode == StreamSpecMode::Merge && dialog.target_parent.trim().is_empty() {
+                dialog.error = Some("The merge parent is missing.".to_string());
+                self.stream_spec_dialog = Some(dialog);
+                return;
+            }
+            let target_parent = dialog.target_parent.trim().to_string();
+            if !target_parent.is_empty()
+                && !target_parent.eq_ignore_ascii_case("none")
+                && !target_parent.starts_with("//")
+            {
+                dialog.error =
+                    Some("Target parent must be a stream path starting with // or none.".to_string());
+                self.stream_spec_dialog = Some(dialog);
+                return;
+            }
+            let source = dialog.source.clone();
+            dialog.stage = StreamSpecStage::Loading;
+            dialog.error = None;
+            dialog.spec = None;
+            self.stream_spec_dialog = Some(dialog);
+            self.start(
+                Job::StreamSpecRead,
+                "user-stream",
+                vec!["-o".to_string(), source],
+            );
+            if !self.spec_command_started() {
+                if let Some(dialog) = self.stream_spec_dialog.as_mut() {
+                    dialog.stage = StreamSpecStage::Idle;
+                    dialog.error = Some(
+                        "Could not start the source spec read; check the server/workspace connection."
+                            .to_string(),
+                    );
+                }
+            }
+            return;
+        }
+        if open {
+            self.stream_spec_dialog = Some(dialog);
+        } else {
+            self.stream_spec_dialog = None;
         }
     }
 
@@ -13569,6 +14736,8 @@ impl App {
             || self.workspace_editor.is_some()
             || self.spec_editor.is_some()
             || self.spec_name_dialog.is_some()
+            || self.stream_spec_dialog.is_some()
+            || self.populate_dialog.is_some()
             || self.about_open
             || self.log_filter_open
             || self.filter_dialog.is_some()
@@ -13778,6 +14947,44 @@ impl App {
                     self.status = format!("Select a {} row first", spec.label().to_lowercase());
                 }
             }
+            Action::NewChildStream => {
+                if let Some(path) = self.selected_stream_name() {
+                    self.open_child_stream_editor(path);
+                } else {
+                    self.status = "Select a stream row first".to_string();
+                }
+            }
+            Action::CopyStreamSpec => {
+                if let Some(path) = self.selected_stream_name() {
+                    self.open_stream_spec_dialog(StreamSpecMode::Copy, path);
+                } else {
+                    self.status = "Select a stream row first".to_string();
+                }
+            }
+            Action::MergeStreamSpec => {
+                if let Some(path) = self.selected_stream_name() {
+                    self.open_stream_spec_dialog(StreamSpecMode::Merge, path);
+                } else {
+                    self.status = "Select a stream row first".to_string();
+                }
+            }
+            Action::PopulateStream => {
+                if let Some(path) = self.selected_stream_name() {
+                    self.open_populate_dialog(path);
+                } else {
+                    self.status = "Select a stream row first".to_string();
+                }
+            }
+            Action::SwitchStream => {
+                if let Some(path) = self.selected_stream_name() {
+                    self.switch_stream(path);
+                } else {
+                    self.status = "Select a stream row first".to_string();
+                }
+            }
+            Action::UnloadStream => self.status = STREAM_UNLOAD_REASON.to_string(),
+            Action::ReloadStream => self.status = STREAM_RELOAD_REASON.to_string(),
+            Action::ResolveStream => self.status = STREAM_RESOLVE_REASON.to_string(),
             Action::ShowUnloadedStreams => self.unloaded_open = true,
             Action::Checkout => {
                 self.start_selected_paths(Job::Edit, "user-edit", &[]);
@@ -14503,10 +15710,15 @@ impl App {
             return None;
         }
         let row = self.selected_row[MainTab::Streams.index()]?;
-        let rows = self.table_rows(MainTab::Streams);
-        rows.get(row)
-            .and_then(|entry| entry.cells.first())
-            .map(|cell| cell.text.clone())
+        let rows = self.visible_rows(MainTab::Streams);
+        let selected = rows.get(row)?;
+        if selected.span_all {
+            return None;
+        }
+        selected
+            .path
+            .clone()
+            .or_else(|| selected.cells.first().map(|cell| cell.text.clone()))
     }
 
     fn selected_spec_row(&self) -> Option<(SpecType, String)> {
@@ -14520,11 +15732,21 @@ impl App {
             _ => return None,
         };
         let row = self.selected_row[self.active_tab.index()]?;
-        let rows = self.table_rows(self.active_tab);
-        rows.get(row)
-            .filter(|entry| !entry.span_all)
-            .and_then(|entry| entry.cells.first())
-            .map(|cell| (spec, cell.text.clone()))
+        let rows = if spec == SpecType::Stream {
+            self.visible_rows(MainTab::Streams)
+        } else {
+            self.table_rows(self.active_tab)
+        };
+        let entry = rows.get(row).filter(|entry| !entry.span_all)?;
+        let name = if spec == SpecType::Stream {
+            entry
+                .path
+                .clone()
+                .or_else(|| entry.cells.first().map(|cell| cell.text.clone()))?
+        } else {
+            entry.cells.first()?.text.clone()
+        };
+        Some((spec, name))
     }
 
     // -----------------------------------------------------------------------
@@ -17219,6 +18441,15 @@ impl App {
                 row.as_ref()
                     .and_then(|row| row.path.clone())
                     .unwrap_or_default()
+            } else if tab == MainTab::Streams {
+                row.as_ref()
+                    .and_then(|row| row.path.clone())
+                    .or_else(|| {
+                        row.as_ref()
+                            .and_then(|row| row.cells.first())
+                            .map(|cell| cell.text.clone())
+                    })
+                    .unwrap_or_default()
             } else {
                 row.as_ref()
                     .and_then(|row| row.cells.first())
@@ -17756,6 +18987,7 @@ impl App {
                             ),
                             Some("streams"),
                         )
+                        .with_path(stream.root.clone())
                     })
                     .collect()
             }
@@ -19960,7 +21192,7 @@ impl App {
     fn draw_stream_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter();
         let row = self.selected_row[MainTab::Streams.index()]
-            .and_then(|index| self.table_rows(MainTab::Streams).into_iter().nth(index));
+            .and_then(|index| self.visible_rows(MainTab::Streams).into_iter().nth(index));
         let (name, root, parent, kind, description) = match &row {
             Some(row) => (
                 row.cells[0].text.as_str(),
@@ -19972,7 +21204,7 @@ impl App {
             None => ("", "", "", "", ""),
         };
         let left = [
-            ("Stream:", name),
+            ("Stream:", root),
             ("Stream Root:", root),
             ("Owner:", self.user.as_str()),
             ("Name:", name),
@@ -22899,60 +24131,118 @@ impl App {
                     item("Refresh", Action::Refresh),
                 ]
             }
-            CtxKind::StreamRow => vec![
-                item(format!("View Stream '{}'", menu.name), Action::Noop),
-                item("Show in Stream Graph", Action::Noop),
-                item("Copy Stream Location", Action::Noop),
-                separator(),
-                item(
-                    format!("Merge/Integrate Files to '{}'...", menu.name),
-                    Action::Noop,
-                ),
-                item(format!("Copy Files to '{}'...", menu.name), Action::Noop),
-                item_disabled("Branch Files...", ""),
-                separator(),
-                item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
-                separator(),
-                item("Work in this Stream...", Action::Noop),
-                item("New Workspace...", Action::NewWorkspace),
-                separator(),
-                item(
-                    format!("Create New Stream from '{}'...", menu.name),
-                    Action::Noop,
-                ),
-                item(
-                    format!("Edit Stream '{}'", menu.name),
-                    Action::EditSpec(SpecType::Stream),
-                ),
-                item(
-                    format!("Delete Stream '{}'…", menu.name),
-                    Action::DeleteSpec(SpecType::Stream),
-                ),
-                item(
-                    format!("Merge Stream Spec to {}...", menu.name),
-                    Action::Noop,
-                ),
-                item(format!("Copy Stream Spec to '{}'...", menu.name), Action::Noop),
-                separator(),
-                item_sc(
-                    "Diff Stream Against Have Revision...",
-                    "Ctrl+D",
-                    Action::Noop,
-                ),
-                item_sc("Stream History", "Ctrl+T", Action::Noop),
-                item("Stream Revision Graph...", Action::Noop),
-                separator(),
-                item("Tag with Label...", Action::Noop),
-                item("Show in Depot Tree", Action::Noop),
-                separator(),
-                item("Refresh All Streams", Action::Refresh),
-                item(
-                    format!("Refresh Stream '{}'", menu.name),
-                    Action::Refresh,
-                ),
-                separator(),
-                item("SetEnvironment", Action::Noop),
-            ],
+            CtxKind::StreamRow => {
+                let path = menu.name.clone();
+                let select_reason = self.stream_action_blocker_for(&path);
+                let switch_reason = select_reason.clone();
+                let new_child_reason = self.new_child_stream_blocker(&path);
+                let copy_reason = select_reason.clone();
+                let merge_reason = select_reason.clone().or_else(|| {
+                    self.stream_by_path(&path)
+                        .filter(|entry| entry.kind.eq_ignore_ascii_case("task"))
+                        .map(|_| "Task streams cannot be used as a merge parent.".to_string())
+                });
+                let populate_reason = self.populate_stream_blocker(&path);
+                let delete_reason = self.stream_delete_reason(&path);
+                let edit_reason = select_reason;
+                vec![
+                    item(format!("View Stream '{}'", menu.name), Action::Noop),
+                    item("Show in Stream Graph", Action::Noop),
+                    item("Copy Stream Location", Action::Noop),
+                    separator(),
+                    item(
+                        format!("Merge/Integrate Files to '{}'...", menu.name),
+                        Action::Noop,
+                    ),
+                    item(format!("Copy Files to '{}'...", menu.name), Action::Noop),
+                    item_disabled("Branch Files...", ""),
+                    separator(),
+                    item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                    separator(),
+                    item_sc_reason(
+                        "Work in this Stream...",
+                        "",
+                        Action::SwitchStream,
+                        switch_reason,
+                    ),
+                    item("New Workspace...", Action::NewWorkspace),
+                    separator(),
+                    item_sc_reason(
+                        format!("Create New Stream from '{}'...", menu.name),
+                        "",
+                        Action::NewChildStream,
+                        new_child_reason,
+                    ),
+                    item_sc_reason(
+                        format!("Edit Stream '{}'", menu.name),
+                        "",
+                        Action::EditSpec(SpecType::Stream),
+                        edit_reason,
+                    ),
+                    item_sc_reason(
+                        format!("Delete Stream '{}'…", menu.name),
+                        "",
+                        Action::DeleteSpec(SpecType::Stream),
+                        delete_reason,
+                    ),
+                    item_sc_reason(
+                        format!("Merge Stream Spec to {}...", menu.name),
+                        "",
+                        Action::MergeStreamSpec,
+                        merge_reason,
+                    ),
+                    item_sc_reason(
+                        format!("Copy Stream Spec to '{}'...", menu.name),
+                        "",
+                        Action::CopyStreamSpec,
+                        copy_reason,
+                    ),
+                    item_sc_reason(
+                        "Populate Stream...",
+                        "",
+                        Action::PopulateStream,
+                        populate_reason,
+                    ),
+                    separator(),
+                    item_sc_reason(
+                        "Unload Stream...",
+                        "",
+                        Action::UnloadStream,
+                        Some(STREAM_UNLOAD_REASON.to_string()),
+                    ),
+                    item_sc_reason(
+                        "Reload Stream...",
+                        "",
+                        Action::ReloadStream,
+                        Some(STREAM_RELOAD_REASON.to_string()),
+                    ),
+                    item_sc_reason(
+                        "Resolve Stream...",
+                        "",
+                        Action::ResolveStream,
+                        Some(STREAM_RESOLVE_REASON.to_string()),
+                    ),
+                    separator(),
+                    item_sc(
+                        "Diff Stream Against Have Revision...",
+                        "Ctrl+D",
+                        Action::Noop,
+                    ),
+                    item_sc("Stream History", "Ctrl+T", Action::Noop),
+                    item("Stream Revision Graph...", Action::Noop),
+                    separator(),
+                    item("Tag with Label...", Action::Noop),
+                    item("Show in Depot Tree", Action::Noop),
+                    separator(),
+                    item("Refresh All Streams", Action::Refresh),
+                    item(
+                        format!("Refresh Stream '{}'", menu.name),
+                        Action::Refresh,
+                    ),
+                    separator(),
+                    item("SetEnvironment", Action::Noop),
+                ]
+            }
             CtxKind::WorkspaceRow => vec![
                 item(
                     format!("Edit Workspace '{}'...", menu.name),
@@ -23219,6 +24509,44 @@ impl App {
                     self.open_spec_delete(spec, menu.name.clone());
                 }
             }
+            Action::NewChildStream => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a stream row first".to_string();
+                } else {
+                    self.open_child_stream_editor(menu.name.clone());
+                }
+            }
+            Action::CopyStreamSpec => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a stream row first".to_string();
+                } else {
+                    self.open_stream_spec_dialog(StreamSpecMode::Copy, menu.name.clone());
+                }
+            }
+            Action::MergeStreamSpec => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a stream row first".to_string();
+                } else {
+                    self.open_stream_spec_dialog(StreamSpecMode::Merge, menu.name.clone());
+                }
+            }
+            Action::PopulateStream => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a stream row first".to_string();
+                } else {
+                    self.open_populate_dialog(menu.name.clone());
+                }
+            }
+            Action::SwitchStream => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a stream row first".to_string();
+                } else {
+                    self.switch_stream(menu.name.clone());
+                }
+            }
+            Action::UnloadStream => self.status = STREAM_UNLOAD_REASON.to_string(),
+            Action::ReloadStream => self.status = STREAM_RELOAD_REASON.to_string(),
+            Action::ResolveStream => self.status = STREAM_RESOLVE_REASON.to_string(),
             Action::Diff | Action::DiffPrevious => {
                 let path = if !menu.depot_path.is_empty() {
                     menu.depot_path.clone()
@@ -26216,7 +27544,7 @@ impl App {
             SpecType::Branch => self.branches.iter().map(|entry| entry.name.clone()).collect(),
             SpecType::Label => self.labels.iter().map(|entry| entry.name.clone()).collect(),
             SpecType::Job => self.jobs.iter().map(|entry| entry.name.clone()).collect(),
-            SpecType::Stream => self.streams.iter().map(|entry| entry.name.clone()).collect(),
+            SpecType::Stream => self.streams.iter().map(|entry| entry.root.clone()).collect(),
             SpecType::Group => self.groups.iter().map(|entry| entry.name.clone()).collect(),
             SpecType::Repo => self.repos.iter().map(|entry| entry.name.clone()).collect(),
             SpecType::Depot | SpecType::User => Vec::new(),
@@ -26243,6 +27571,16 @@ impl App {
     /// `-o` template so defaults and field layout come from the core; existing
     /// specs are loaded by name with the same command.
     fn open_spec_editor(&mut self, spec_type: SpecType, name: Option<String>, is_new: bool) {
+        self.open_spec_editor_with_presets(spec_type, name, is_new, Vec::new());
+    }
+
+    fn open_spec_editor_with_presets(
+        &mut self,
+        spec_type: SpecType,
+        name: Option<String>,
+        is_new: bool,
+        presets: Vec<(&'static str, String)>,
+    ) {
         let requested = name
             .unwrap_or_else(|| spec_type.default_name(&self.user))
             .trim()
@@ -26269,6 +27607,7 @@ impl App {
             load_error: None,
             server_error: None,
             advanced,
+            presets,
         });
         self.start(
             Job::GetSpec(spec_type),
@@ -26280,7 +27619,87 @@ impl App {
         );
     }
 
+    /// Create a child stream from the selected parent. The generic spec editor
+    /// is reused so validation, save (`user-stream -i`) and refresh stay in one
+    /// place; the Parent/Type presets are applied after the template loads.
+    fn open_child_stream_editor(&mut self, parent: String) {
+        let parent = parent.trim().to_string();
+        if !parent.starts_with("//") {
+            self.status = "Select a stream row first".to_string();
+            return;
+        }
+        if self
+            .streams
+            .iter()
+            .find(|entry| entry.root == parent)
+            .map(|entry| entry.kind.eq_ignore_ascii_case("task"))
+            .unwrap_or(false)
+        {
+            self.status = "Task streams cannot have child streams".to_string();
+            return;
+        }
+        let base = format!("{}/newstream", parent.trim_end_matches('/'));
+        let mut candidate = base.clone();
+        let mut ordinal = 2;
+        while self
+            .streams
+            .iter()
+            .any(|entry| entry.root.eq_ignore_ascii_case(&candidate))
+        {
+            candidate = format!("{base}{ordinal}");
+            ordinal += 1;
+        }
+        self.open_spec_editor_with_presets(
+            SpecType::Stream,
+            Some(candidate),
+            true,
+            vec![
+                ("Parent", parent),
+                ("Type", "development".to_string()),
+            ],
+        );
+        if let Some(editor) = self.spec_editor.as_mut() {
+            editor.form.notice = Some(
+                "Parent and Type are prefilled for a child stream; edit Stream to choose the new name."
+                    .to_string(),
+            );
+        }
+    }
+
+    /// True when the stream has children in the current list. The core does not
+    /// validate this on delete, so the UI refuses a spec-only delete that would
+    /// orphan children.
+    fn stream_child_names(&self, path: &str) -> Vec<String> {
+        self.streams
+            .iter()
+            .filter(|entry| entry.parent.eq_ignore_ascii_case(path))
+            .map(|entry| entry.root.clone())
+            .collect()
+    }
+
+    fn stream_delete_blocker(&self, path: &str) -> Option<String> {
+        let children = self.stream_child_names(path);
+        if children.is_empty() {
+            None
+        } else {
+            let mut list = children.join(", ");
+            if list.len() > 160 {
+                list.truncate(157);
+                list.push_str("...");
+            }
+            Some(format!(
+                "Stream '{path}' has child stream(s): {list}. Delete or reparent the children first."
+            ))
+        }
+    }
+
     fn open_spec_delete(&mut self, spec_type: SpecType, name: String) {
+        if spec_type == SpecType::Stream {
+            if let Some(reason) = self.stream_delete_blocker(&name) {
+                self.status = reason;
+                return;
+            }
+        }
         self.open_spec_editor(spec_type, Some(name), false);
         if let Some(editor) = self.spec_editor.as_mut() {
             editor.confirm_delete = true;
@@ -26416,6 +27835,14 @@ impl App {
             editor.form.errors = vec!["No spec name to delete.".to_string()];
             self.spec_editor = Some(editor);
             return;
+        }
+        if editor.spec_type == SpecType::Stream {
+            if let Some(reason) = self.stream_delete_blocker(&name) {
+                editor.confirm_delete = false;
+                editor.form.errors = vec![reason];
+                self.spec_editor = Some(editor);
+                return;
+            }
         }
         editor.confirm_delete = false;
         editor.deleting = true;
@@ -26845,6 +28272,14 @@ impl App {
                                 ))
                                 .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
                             );
+                            if spec_type == SpecType::Stream {
+                                ui.label(
+                                    RichText::new(
+                                        "The core deletes only the stream spec; it does not check for stream files or children. The UI refuses a parent that still has children.",
+                                    )
+                                    .color(TEXT_DIM),
+                                );
+                            }
                             ui.horizontal(|ui| {
                                 if ui.button("Delete").clicked() {
                                     delete_requested = true;
@@ -28314,6 +29749,8 @@ impl eframe::App for App {
         self.client_spec_dialog(ctx);
         self.spec_editor_dialog(ctx);
         self.draw_spec_name_dialog(ctx);
+        self.populate_stream_dialog(ctx);
+        self.stream_spec_dialog(ctx);
         self.about_dialog(ctx);
         self.unloaded_dialog(ctx);
         self.log_filter_dialog(ctx);

@@ -256,6 +256,8 @@ None recorded at baseline.
 
 - 2026-11-26: P1-4 implemented: Groups/Remote Mappings/Repos/Git References views; 14-tab arrays and persistence extended; Groups and Repos live lists + spec editing, Remotes/Git refs explicit unsupported states. Build clean; live check pending.
 
+- 2026-11-26: P1-6 implemented: child stream creation via spec presets, stream spec copy/merge, populate dialog (direction/-n/-f/-d/-m), switch, delete blocking, corrected stream parsing/columns, disabled unload/reload/resolve with core reasons. Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
