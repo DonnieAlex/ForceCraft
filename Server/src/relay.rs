@@ -1342,7 +1342,7 @@ pub fn reset_sigpipe() {
     }
 }
 
-/// Resolve an environment variable that follows the p4 `P4...` naming.
+/// Resolve an environment variable that follows the reference client's naming.
 ///
 /// The clean-room `FCC...` spelling takes precedence, so `env_p4("P4PORT")`
 /// reads `FCCPORT` first and falls back to `P4PORT`. This keeps every
@@ -1577,9 +1577,9 @@ mod tests {
             }
         );
         assert_eq!(
-            Endpoint::parse("ssl:perforce.example.com:1667").unwrap(),
+            Endpoint::parse("ssl:reference.example.com:1667").unwrap(),
             Endpoint {
-                host: "perforce.example.com".to_string(),
+                host: "reference.example.com".to_string(),
                 port: 1667,
                 tls: true
             }

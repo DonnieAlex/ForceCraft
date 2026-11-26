@@ -71,7 +71,7 @@ link. Addresses are Ghidra virtual addresses; evidence IDs are REA
 | Header persistence: `HeaderState` blob + ordered `VisibleProperties` + `ShownPropertiesHidden`, keyed by object name | `PreferenceHeaderView::saveHeaderState` `0xaada00` | `ev_45b537ee…` | P0-1 |
 | Restore hides columns not in the saved name list, re-saves when the column count changed, no saved list → capture defaults | `restoreHeaderState` `0xaae6e0` | `ev_e91f1efe…` | P0-1 |
 | Per-view splitter state at `%:SpecLists/<page>/Splitter`; filter editor values at `%:SpecLists/<page>/FilterEditorValues/<field>` | `0x79df70`; string table | `ev_fe5ed6af…` | P0-11 |
-| Saved filters keyed by object type × kind (named/last/checkbox) in `p4vfilters*.xml`; named menu built from `QueryDef`/`QueryFolder` | `P4VFilters`, `NamedFiltersMenu` | string table + symbols | P0-11 |
+| Saved filters keyed by object type × kind (named/last/checkbox) in `reference clientfilters*.xml`; named menu built from `QueryDef`/`QueryFolder` | `reference clientFilters`, `NamedFiltersMenu` | string table + symbols | P0-11 |
 | Query model supports comparison/compound expressions, aggregates, variable substitution, per-view editor delegates | `QueryExpression`, delegates | symbols | P0-11 |
 | Sorting via `SortMenuItems` and `WorkspaceViewOptions` sort signals | `Gui::SortMenuItems::addFileDetailItems` `0xad54a0` | string table | P0-11 |
 | Details strip = `RevDetails` with pane subclasses, `DetailTabs`, `DetailButtonBar`, details-scoped quick filter | `UISpecList::init` `0x79df70` | `ev_fe5ed6af…` | P0-3 |
@@ -103,7 +103,7 @@ link. Addresses are Ghidra virtual addresses; evidence IDs are REA
 | Mechanics | Function / address | Evidence | Roadmap |
 |---|---|---|---|
 | Settings engine with app/connection scopes, listeners, cascading, overrides, XML modules | `Prefs::Manager` methods | symbols | P0-1 |
-| Preferences page creation order (21 pages, HTMLTools feature-gated) | `P4VPreferencesDialog::addTabWidgets` `0xc60420` | `ev_9e4cc566…` | P0-11, §6 |
+| Preferences page creation order (21 pages, HTMLTools feature-gated) | `reference clientPreferencesDialog::addTabWidgets` `0xc60420` | `ev_9e4cc566…` | P0-11, §6 |
 | 285 application-wide keys observed across 40+ groups | string table | `search_strings` | P0-1 |
 | Window/column/tab/splitter path families and defaults | see `05-preferences-and-persistence.md` | mixed | P0-1, P0-12 |
 | Feature names gate pages, panes and restore (`Jobs`, `HTMLTools`, `CustomTools`, …) | `Gui::Features*` | symbols | P1-4, P1-10 |
@@ -129,10 +129,10 @@ link. Addresses are Ghidra virtual addresses; evidence IDs are REA
 7. **Details pane is a mask-driven splitter** with feature- and diff-aware pane
    sets, plus a details-scoped quick filter. (P0-3)
 8. **Submit has a real validation state block** (sync/resolve/lock/move/delete)
-   and a separate Swarm review blocker block; failure is recoverable in place.
+   and a separate code review service review blocker block; failure is recoverable in place.
    (P0-2)
 9. **Resolve is a two-page wizard** with five auto strategies and an embedded
    diff interactive page, not a single dialog. (P0-6)
 10. **Saved filters are keyed by object type × kind** with a separate store for
-    the P4 Search engine, and the filter editor remembers per-field values.
+    the reference search engine, and the filter editor remembers per-field values.
     (P0-11)

@@ -224,7 +224,7 @@ message "This key combination is reserved for %1 shortcuts".
   `checkShortcutStatus`).
 * Overrides live in `ApplicationShortcuts.xml` under
   `ApplicationShortcuts.xml:<command-or-tool>`.
-* The custom-tool shortcut list is refreshed from `P4VTools` and
+* The custom-tool shortcut list is refreshed from `reference clientTools` and
   `ToolsShortcuts` (`getUnlinkedShortcutList`), so custom tools participate in
   the same conflict checking.
 * The editor supports use-default, clear, undo/redo, conflict reassignment and
@@ -236,8 +236,8 @@ Grouped by the tables and handlers in the binary:
 
 * **Application**: open/add/manage connections, connection wizard, environment
   settings, customize, HTML action/window/tab/alert managers, go-to, reload.
-* **Window**: bookmarks manager, admin, close/logoff/reconnect (incl. Swarm and
-  P4Search reconnect), charset, password, tear-off, toggles (address bar, detail
+* **Window**: bookmarks manager, admin, close/logoff/reconnect (incl. code review service and
+  reference search reconnect), charset, password, tear-off, toggles (address bar, detail
   pane, tabs, tooltips), info/debug/what's-new/MOTD, dock/undock/remove tab,
   add-files wizard.
 * **Tab/View**: the 19 tab descriptors above, plus show-tab-and-query variants

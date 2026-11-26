@@ -1,4 +1,4 @@
-# ForceCraft desktop GUI — parity roadmap vs. P4V 2025.4
+# ForceCraft desktop GUI — parity roadmap vs. reference client 2025.4
 
 Status: draft · 2026-11-26 · client UI only (server and `fcc` CLI parity are
 tracked separately in `PARITY.md`).
@@ -16,14 +16,14 @@ confident that observation is, and what ForceCraft still needs.
 
 | Item | Value |
 |---|---|
-| File analysed | `/home/alessio/p4v-2025.4.2881463/bin/p4v.bin` |
+| File analysed | `/home/alessio/reference client-2025.4.2881463/bin/reference-client binary` |
 | SHA-256 (REA `open_binary`) | `8c0915d7e2d000b0ce8c368fb31bc6b6797a288c43b2889f1b92e7505303aec4` |
 | Format | ELF64 x86-64, PIE, dynamically linked, **not stripped** |
 | Size | 32,066,496 bytes |
 | Symbols / vtables | 92,201 defined symbols; 1,498 distinct `vtable for …` names |
 | Qt | Qt 6 widgets + Qt WebEngine (bundled `libQt6*.so.6`, `.qtversion`) |
-| Identity strings | `P4 Visual Client`, `2025.4`, build `2881463`, `LINUX26X86_64` |
-| Wrapper | `bin/p4v` is a shell launcher only (sets `QT_QPA_PLATFORM=xcb`, `P4VRES`, `LD_LIBRARY_PATH`, then `exec`s `p4v.bin`); it was not analysed as the target |
+| Identity strings | `reference client`, `2025.4`, build `2881463`, `LINUX26X86_64` |
+| Wrapper | `bin/reference client` is a shell launcher only (sets `QT_QPA_PLATFORM=xcb`, `reference clientRES`, `LD_LIBRARY_PATH`, then `exec`s `reference-client binary`); it was not analysed as the target |
 
 ### What was actually run
 
@@ -35,7 +35,7 @@ confident that observation is, and what ForceCraft still needs.
 * Fallback static analysis (read-only): `nm -C`, `readelf`, demangled symbol and
   vtable inventory, `.rodata` string tables, adjacent-literal clustering,
   Qt resource-path strings, bundled settings-key tables, and the shipped
-  resource *names* (`lib/P4VResources`, listing only).
+  resource *names* (`lib/reference clientResources`, listing only).
 * No binary was executed, no client/network/service was started, and nothing
   outside this report was modified (no source edits, no commit).
 
@@ -61,7 +61,7 @@ The reference is a multi-window Qt application, not a single fixed frame.
 |---|---|
 | `Gui::MainWindow`, `Gui::WindowManager`, `Gui::WindowsMenuItems` | Per-connection main window; window registry; Window-menu entries |
 | `P4TitleFrame`, `globalMenuBar` | Custom title frame and the single menu bar |
-| `P4VToolBar`, `mTabToolbar`, `UberToolbar`, `toolbarStack` | Main toolbar, tab-context toolbar, per-view “uber” toolbar; toolbar stack |
+| `reference clientToolBar`, `mTabToolbar`, `UberToolbar`, `toolbarStack` | Main toolbar, tab-context toolbar, per-view “uber” toolbar; toolbar stack |
 | `UIWorkspaceWidget` (`dirViewContainer`, `workspaceTitle`, `depotDirWidget`, `localDirWidget`, `depotDirToolbar`, `localDirToolbar`, `centralSplitter`) | Connection workspace: titled navigation pane with separate Depot and Workspace trees and their own toolbars, split against the tabbed content area |
 | `ExtendedTabWidget`, `HideableTabWidget`/`HideableTabBar`, `UITabWidget`, `UITabTitleWidget`, `UITabFloater`, `AddTabButton` | Main tab strip; hideable/scrollable tab bar; tear-off tab as a floating window; “+” add-view button |
 | `Gui::DockWindowMenu`, `undockTab`, `tearOff`, `&Dock Tab`, `&Undock Tab`, `&Tear Off`, `Tear off pane into separate window` | Dock/undock and tear-off for tabs, folder views, revision history, diff |
@@ -149,8 +149,8 @@ Representative commands (exact reference labels):
   `Manage Tools` (`Custom Tools…`, `HTML Windows…`, `HTML Tabs…`,
   `HTML Actions…`), environment settings.
 * **Window:** `Dock Window`, `Undock Tab`, `Close Tab`, `Tear Off`.
-* **Help:** `Help`, `What's New in P4V`, `Show Message of the Day`,
-  `System Info`, `Debugging Info`, `Check for Updates`, `About P4V`.
+* **Help:** `Help`, `What's New in reference client`, `Show Message of the Day`,
+  `System Info`, `Debugging Info`, `Check for Updates`, `About reference client`.
 
 Dynamic labels observed: `New %1…`, `Create %1 '%2'…`, `Create %1 from '%2'…`,
 `Create/Update %1 from '%2'…`, `Edit %1`, `Delete %1`, `Refresh %1`,
@@ -172,7 +172,7 @@ Context menus are **data-driven and user-editable**:
 * Preferences → `Context Menus`: `&Context menu for:` + type combo, item list,
   `Insert &Items…`, `Insert &Separator`, remove/move up/move down,
   `Reset to De&fault`.
-* Strings: `Add to applicable P4V context menus`,
+* Strings: `Add to applicable reference client context menus`,
   `Include folder in context menus`, `Add to applicable context menus`,
   `The context menu configuration contains no valid items…`.
 
@@ -231,12 +231,12 @@ Reference tab/menu labels (high confidence) and ForceCraft status.
 | 15 | **Log** | `Lo&g`, gutter/sniffer classes | Streaming log + text filter; no gutters, command classification or links |
 | 16 | **Dashboard** | `D&ashboard`, dashboard widget settings | Static demo text and fixed timestamp |
 | 17 | **Unloaded** | `Unloaded…`, `Show unloaded %1`, `Unloaded %1s (%2)` | Dialog for streams only; no workspaces/labels |
-| 18 | **File / Folder History** | `Perforce Revision History`, `File History`, `Folder History` | Implemented as a main “History” tab with file/folder toggle; reference uses a dedicated viewer plus per-file history in details |
-| 19 | **Revision Graph** | `Perforce Revision Graph`, `Revision Graph toolbar` | Missing |
+| 18 | **File / Folder History** | `reference software Revision History`, `File History`, `Folder History` | Implemented as a main “History” tab with file/folder toggle; reference uses a dedicated viewer plus per-file history in details |
+| 19 | **Revision Graph** | `reference software Revision Graph`, `Revision Graph toolbar` | Missing |
 | 20 | **Time-lapse View** | `Time-lapse View - %1 (%2, %3)`, image TLV | Missing |
 | 21 | **File Viewer / Preview** | `UIFileViewer`, `Show Files as List`, thumbnail sizes | Preview tab is a placeholder; no image/media/Markdown |
 | 22 | **Diff / Merge** | `P4Diff::*`, `MergeDialog`, `Merge` page | External `fcc` diff text only; no viewer/merge |
-| 23 | **Administration** | `A&dministration Tool` (launches `p4admin`) | Missing |
+| 23 | **Administration** | `A&dministration Tool` (launches `reference admin tool`) | Missing |
 
 ### 4.1 Per-view surface
 
@@ -277,9 +277,9 @@ Column sets below are **inferred (medium confidence)** from the reference
   `word ending with`, `Checked` / `Unchecked` / `Partial`, `Any Field`.
 * Modifiers: whole-word, case sensitivity (`Match case when filtering by
   name`, `Server is case insensitive`, `Impossible to do case sensitive
-  searching`), search-engine chooser (P4 Search vs local), “Save Filter…”,
+  searching`), search-engine chooser (reference search vs local), “Save Filter…”,
   “Manage Filters…”, named filters per view, `Filter Options…`.
-* Filter types in `p4vfilters.xml`: `Expression List`, `Path List`, `User
+* Filter types in `reference clientfilters.xml`: `Expression List`, `Path List`, `User
   List`, `Client List`, `Name Contains List`, `Depot List`, `Stream List`,
   `Stream Type List`, `Limit by options`, `Limit by pending`,
   `Limit by workspace`, `Remote Specs List`, `Last Used`.
@@ -367,7 +367,7 @@ High confidence (class names + labels). Grouped by area.
   `IgnoredFilesWarningDialog`, `CleanWarningDialog`,
   `ConfirmRevertDeleteDialog`.
 * **Views / app:** `UIFloatWindow`, `UITextWindow`, `P4WebWindow`,
-  `UILogWindow`, `UIPreferencesDialog`, `P4VPreferencesDialog`,
+  `UILogWindow`, `UIPreferencesDialog`, `reference clientPreferencesDialog`,
   `UIAboutDialog`, `Gui::UpdateDialog`, `Gui::ProgressDialog`,
   `SyncProgressDialog`, `SubmitProgressDialog`,
   `ParallelSyncProgressDialog`, `PrePageDialog`, `PrintOptionsWindow`,
@@ -390,12 +390,12 @@ page tree (24 entries); only Connections, Display and Fonts are live.
 
 | Page | Representative controls / strings |
 |---|---|
-| Connections | launch behaviour (`Show the Perforce Connection dialog`, `Restore all previously opened connections`, `Open the connection specified by your Perforce environment settings`), `Use IP-specific tickets when logging in`, `Automatically log off when closing a connection`, `Don't expand Workspace and Depot trees…`, update check, anonymous usage data, reconnect delay |
+| Connections | launch behaviour (`Show the reference software Connection dialog`, `Restore all previously opened connections`, `Open the connection specified by your reference software environment settings`), `Use IP-specific tickets when logging in`, `Automatically log off when closing a connection`, `Don't expand Workspace and Depot trees…`, update check, anonymous usage data, reconnect delay |
 | Behavior | warn before revert/checkout/delete/remove limits, prompt for changelist, prompt to get latest, sync-on-edit, reconcile move detection, P4IGNORE, auto-resolve options |
 | Streams | work-in-this-stream behavior, drag workspace onto stream behavior, switch behavior (`standard`, `legacy`), include deleted on branch, sparse handling, pending merge/copy hints |
 | Performance | `refreshRatePollingLineedit` minutes, max changelist files, `maxPreviewSizeLineedit`, `formFetchNumberLineedit`, `pageSizeEdit` (Fstat page size), dashboard file limit, parallel sync/submit/shelve, parallel reconcile threads |
 | Merge-Integrate / Integrate Flags / Copy / Branch | default options tab, remember last choice, resolve method, integration flags (`Force`, `Baseless`, `-d`, `-i`, `-s`, `-t`, `-h`, `-v`…), auto-submit after branch/copy/resolve, copy extras, skip cherry-picked |
-| Diff | default diff app (P4Merge / other), arguments, per-extension association table |
+| Diff | default diff app (external merge tool / other), arguments, per-extension association table |
 | Merge | default merge app, base/source/target argument validation, per-extension table |
 | Drag and Drop | drop-on-file behavior, move-to-changelist, directory integration |
 | Double Click | grid of 17 object types × behaviors |
@@ -405,11 +405,11 @@ page tree (24 entries); only Connections, Display and Fonts are live.
 | Display | theme `Light`/`Dark` (+ system), date format, time zone (`Server time`/`Local time`), icon scale (auto/custom), language, charset, item counts |
 | Files and History | default revision-graph scope (ancestors only / full), default time-lapse mode (direct/branch/originating changelist), filetype/revision info in trees, integrated folder history, hide task-stream items, Maya thumbnails |
 | Fonts | application font, content font, style/size, fixed-width only |
-| Features | feature toggles: Labeling, Jobs, Streams, Unload/Reload, Repos, Connection Wizard, Custom Tools, HTML Tools, Time-lapse, Administration, DVCS, Markdown, Diff Summary, Merge/Copy/Branch dialogs, Revision Graph, Swarm/Code Review |
+| Features | feature toggles: Labeling, Jobs, Streams, Unload/Reload, Repos, Connection Wizard, Custom Tools, HTML Tools, Time-lapse, Administration, DVCS, Markdown, Diff Summary, Merge/Copy/Branch dialogs, Revision Graph, code review service/Code Review |
 | Tools | custom-tool list, export/import, context-menu inclusion |
 | Image Timelapse | enable image TLV, per-extension mapping, interval, snap-to-rev |
 | File Editors | per-extension editor associations (add/edit/remove) |
-| Terminal and File Manager | terminal app (gnome-terminal/konsole/…), file manager (dolphin/nautilus/…), P4V choice vs. explicit |
+| Terminal and File Manager | terminal app (gnome-terminal/konsole/…), file manager (dolphin/nautilus/…), reference client choice vs. explicit |
 | HTML Tools | HTML tab/window/action managers, demo mode, examples |
 
 ---
@@ -428,7 +428,7 @@ page tree (24 entries); only Connections, Display and Fonts are live.
   * mapping markers `mapping_included|excluded|implicit_*|star|filebase|text`;
   * stream nodes `stream_node_main|dev|release|sparse_*|task|virtual|unknown`, `parent_stream_*`, `mainline_stream`;
   * Git `git-icon|git-branch|git-commit|git-tag|git-lightweight-tag`;
-  * Swarm `swarm_badge|swarm_upvote|swarm_tasks|swarm_blocking_tests|swarm_menu`;
+  * code review service `review_badge|review_upvote|review_tasks|review_blocking_tests|review_menu`;
   * navigation/tab icons `depot_tree_tab_icon`, `workspace_tree_tab_icon`,
     `file_tab_icon`, `revision_tab_icon`, `log_tab_icon`, `dashboard_icon`,
     `stream_graph`, `find_file_icon`, `goto_icon`, `pending_icon`,
@@ -436,12 +436,12 @@ page tree (24 entries); only Connections, Display and Fonts are live.
     `repos_icon`, `remotespec_icon`, `group_icon`;
   * diff/TLV `diff_button`, `merge_*`, `slider_*`, `image_play|pause`,
     `lifetimes`, `aging_*`, `snap_to_rev`, `line_numbers`, `syntax_highlighting`.
-* **Window titles:** product string `P4 Visual Client`; generic window title
+* **Window titles:** product string `reference client`; generic window title
   `%1 - %2 (%3)` (file, server/port, user); `Time-lapse View - %1 (%2, %3)`;
-  `Perforce Revision Graph`; `Perforce Revision History`;
+  `reference software Revision Graph`; `reference software Revision History`;
   `Stream Revision Graph - %1 (%2)`.
 * **Status/tooltip text:** `<< Disconnected >>`, `Server time`,
-  `Toggles the activity display`, `There is a new version available for P4V`,
+  `Toggles the activity display`, `There is a new version available for reference client`,
   `Not in workspace`, `not latest`, `Workspace may be locked or unloaded.`
 * **Text that differs in ForceCraft:**
   * tab names `Files` / `Pending` / `Submitted` / `Branches` vs. reference
@@ -449,7 +449,7 @@ page tree (24 entries); only Connections, Display and Fonts are live.
     `Branch Mappings`;
   * window title uses `"<workspace>,  <server>,  <user> - ForceCraft"` instead
     of the `file - server (user)` family;
-  * activity/update tooltips reference ForceCraft rather than P4V;
+  * activity/update tooltips reference ForceCraft rather than reference client;
   * preferred shortcuts differ (we use `Ctrl+1…7` and `Alt+7`; reference
     reserves `Ctrl+Shift+1…9` and `Ctrl+Alt+1…9`).
 
@@ -465,11 +465,11 @@ page tree (24 entries); only Connections, Display and Fonts are live.
 | `WorkspaceSettings.xml` (per connection) | main splitter, depot/workspace tree state, per-client charset |
 | `ConnectionSettings.xml`, `ApplicationStateSettings`, `applicationState.xml` | recent/favourite connections, last connection/tab |
 | `DoubleClickBehavior.xml` | 17 per-object double-click actions |
-| `filters.xml`, `p4vfilters.xml`, `p4vfilters_p4search.xml`, `streamGraphFilter.xml`, `WSStreamGraphFilters` | saved/named filters, last-used filters, stream-graph filter state |
+| `filters.xml`, `reference clientfilters.xml`, `reference clientfilters_p4search.xml`, `streamGraphFilter.xml`, `WSStreamGraphFilters` | saved/named filters, last-used filters, stream-graph filter state |
 | `printformatting.xml` | print field exclusions / skip-empty per format |
 | `ApplicationShortcuts.xml` | custom shortcuts |
 | `MergeSettings` / `MergeWindowSettings` (`.p4qt`) | merge dialog prefs and window state |
-| `p4vcookies.xml` (`SavedCookies`) | web/HTML cookie store |
+| `reference clientcookies.xml` (`SavedCookies`) | web/HTML cookie store |
 | `%:Windows/%1/{Geometry,Size,Splitter,HeaderState,VisibleProperties,ShownPropertiesHidden}` | per-window geometry, splitter, column state |
 | `Tabs/VisibleTabs`, `Tabs/CurrentTab` | open tab set and active tab |
 | `%:/RecentlyUsedWorkspaces`, `%:Connection/{RefreshRate,FstatPageSize,TryReconnect,ReconnectDelayInSeconds}` | recents, refresh/reconnect tuning |
@@ -485,8 +485,8 @@ page tree (24 entries); only Connections, Display and Fonts are live.
   commands. Do you want to stop those commands?”); retry on reconnect.
 * Progress dialogs for sync, submit, parallel sync, reconcile, populate stream.
 * Notifications: Message of the Day (`Show Message of the Day`), What's New
-  tab, update check (“No update available.” / “Updates available for P4V.”),
-  P4 Search/Swarm reconnect messages, error window.
+  tab, update check (“No update available.” / “Updates available for reference client.”),
+  reference search/code review service reconnect messages, error window.
 
 ---
 
@@ -529,11 +529,11 @@ page tree (24 entries); only Connections, Display and Fonts are live.
 | Dashboard | Configurable widgets with live counts, manual refresh rate | **Static demo** | No data or settings |
 | Log | Structured gutters, command classification, links, font dialog, verbose | **Partial** | Text + filter |
 | Activity / progress | Queue view, progress widgets, cancel, per-command status | **Demo entries** | No real activity model |
-| Notifications | MOTD, What's New, update check, P4 Search/Swarm status | **Missing** | No notification surface |
+| Notifications | MOTD, What's New, update check, reference search/code review service status | **Missing** | No notification surface |
 | UI persistence | Geometry, splitters, tabs, columns, sort, filters, recents | **Minimal** | Only server/user/client/cwd/insecure are saved |
 | Theming | Light/Dark/system, icon scale, app/content/log fonts, item counts | **Partial** | Fixed palette, font install, no theme picker |
 | Multi-select / DnD | Extended selection, drag-drop diff/move/integrate, configurable double-click | **Partial** | Ctrl multi-select only; no DnD; double-click fixed |
-| Administration | Launches `p4admin` | **Missing** | External tool not integrated |
+| Administration | Launches `reference admin tool` | **Missing** | External tool not integrated |
 
 ---
 
@@ -584,9 +584,9 @@ Each item has a one-line acceptance check. Effort is relative, not in days.
 | P2-3 | Image diff (slider/overlay/tween) and folder diff with filters | Compare two image revisions in-app; run a folder diff with identical/unique/moved filters. |
 | P2-4 | File viewer thumbnails (list/80/120/160) and Maya thumbnail option | Switch a folder to thumbnail mode and see generated thumbnails. |
 | P2-5 | DVCS: init/clone/fetch/push dialogs and progress | Clone a repo, fetch, and push a changelist from the UI. |
-| P2-6 | Administration integration: launch `p4admin` for the current connection | `Tools > Administration` opens the admin tool on the active server. |
+| P2-6 | Administration integration: launch `reference admin tool` for the current connection | `Tools > Administration` opens the admin tool on the active server. |
 | P2-7 | Theming parity: Light/Dark/system, icon scaling, app/content/log font pickers, item counts | Switch theme and icon scale without restart surprises (or with the documented restart). |
-| P2-8 | P4 Search and Swarm/Code Review integration: search engine chooser, review actions, status links | Search indexed content and open/add a changelist to a review from the UI. |
+| P2-8 | reference search and code review service/Code Review integration: search engine chooser, review actions, status links | Search indexed content and open/add a changelist to a review from the UI. |
 | P2-9 | Localisation/encoding/date-time parity: language picker, charset propagation, server/local time, date formats | Switch language and date format; dates render identically in all views. |
 | P2-10 | Update check and analytics toggles with MOTD persistence | “Check for Updates” reports up-to-date/available and honours the admin version cap. |
 
@@ -626,12 +626,12 @@ Each item has a one-line acceptance check. Effort is relative, not in days.
 This comparison deliberately used **names, labels and roles only**. Do not
 import into this repository:
 
-* any `P4VResources/images.rcc` / `images-dark.rcc` contents, PNG/SVG icons,
+* any `reference clientResources/images.rcc` / `images-dark.rcc` contents, PNG/SVG icons,
   toolbar sprites or badges;
 * `Default.qss` / `DarkTheme.qss` stylesheets or any extracted colour/font
   declarations;
 * `.qm` translation binaries, HTML templates, example pages or JS API files;
-* vendor logos, product names presented as our branding, or P4V UI text copied
+* vendor logos, product names presented as our branding, or reference client UI text copied
   wholesale.
 
 Keep ForceCraft icons original and re-derive styling from our own palette in
@@ -654,8 +654,8 @@ Keep ForceCraft icons original and re-derive styling from our own palette in
    roles were recovered from strings; the `.rcc` tree was not enumerated (no
    need, and unpacking is out of clean-room scope).
 4. **Translation coverage.** Only English source strings and the plural-only
-   `p4v_en.qm` were available; other locales were not assessed.
-5. **Reference version.** Findings apply to P4V **2025.4/2881463**; newer
+   `reference client_en.qm` were available; other locales were not assessed.
+5. **Reference version.** Findings apply to reference client **2025.4/2881463**; newer
    releases may add views or rename labels.
 
 Suggested follow-ups, in order: (a) confirm P0 column/filter defaults with a
@@ -677,6 +677,6 @@ extracted labels and close the `Noop` gaps by priority.
 | Preferences pages/controls | `.rodata` preference block (`Connections`, `Behavior`, `Streams`, `Performance`, `Merge-Integrate`, `Integrate Flags`, `Copy`, `Branch`, `Drag and Drop`, `Double Click`, `Context Menus`, `Shortcuts`, `Logging`, `Display`, `Files and History`, `Fonts`, `Features`, `Tools`, `Image Timelapse`, `File Editors`, `Terminal and File Manager`, `Diff`, `Merge`, `HTML Tools`) |
 | Settings keys (376 extracted) | `.rodata` `ApplicationSettings.xml:*` and `%:*` keys listed in §8 |
 | Double-click matrix | `DoubleClickBehavior.xml:DoubleClick…` keys (17 object types) |
-| Icon names/roles (~505 image paths) | `.rodata` `:/…` strings; shipped `lib/P4VResources` listing (names only) |
-| Shipped themes/translations | `lib/P4VResources/skins/{Default,DarkTheme}.qss`, `translations/p4v_en.qm` (names/roles only) |
-| Wrapper exclusion | `bin/p4v` shell script inspected; target is `bin/p4v.bin` |
+| Icon names/roles (~505 image paths) | `.rodata` `:/…` strings; shipped `lib/reference clientResources` listing (names only) |
+| Shipped themes/translations | `lib/reference clientResources/skins/{Default,DarkTheme}.qss`, `translations/reference client_en.qm` (names/roles only) |
+| Wrapper exclusion | `bin/reference client` shell script inspected; target is `bin/reference-client binary` |

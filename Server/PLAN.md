@@ -164,10 +164,10 @@ request to the wrong server is worse than no broker.
 - [ ] Transport compression, full `-l`/`-m` admin protocol, cache size eviction
 - [ ] Automated end-to-end tests in CI; integrated topology tests
 
-### Phase 7 — `p4p` (P4 Proxy) parity (IN PROGRESS)
+### Phase 7 — `p4p` (reference proxy) parity (IN PROGRESS)
 
 Deliverable: `forcecraft-p4p` (installable/aliasable as `p4p`). It must work in
-front of any Perforce-compatible server, including the official `p4d`, so it can
+front of any reference software-compatible server, including the official `p4d`, so it can
 be validated independently of ForceCraft.
 
 **7.0 — Relay foundation**
@@ -184,7 +184,7 @@ be validated independently of ForceCraft.
 > representation; monitor snapshots are not an official `pdb.monitor`
 > database.
 
-- [ ] Accept `p4` client connections on `-p` / `$P4PORT` and connect upstream to `-t` / `$P4TARGET` (default `perforce:1666`)
+- [ ] Accept `p4` client connections on `-p` / `$P4PORT` and connect upstream to `-t` / `$P4TARGET` (default `reference:1666`)
 - [ ] Opaque frame relay for handshake, commands, progress, file content, and `release`; preserve message boundaries and ordering
 - [ ] Correct half-close/error propagation: client abort, upstream close, `Connect to server failed; check $P4PORT.`
 - [ ] Forward negotiated protocol level, compression, and authentication/tickets without minting credentials
@@ -245,7 +245,7 @@ be validated independently of ForceCraft.
 - [ ] Cache purge, size threshold, case-folding, and monitoring modes
 - [ ] Proxy restart reuses cache and preserves correctness
 
-### Phase 8 — `p4broker` (P4 Broker) parity (IN PROGRESS)
+### Phase 8 — `p4broker` (reference broker) parity (IN PROGRESS)
 
 Deliverable: `forcecraft-broker` (installable/aliasable as `p4broker`). It listens
 on its own port and forwards to `target`, applying per-command policy. Default
@@ -271,7 +271,7 @@ behavior with no rules is transparent pass-through.
 - [ ] `compress`, `service-user`, `ticket-file`, `redirection`, `checkauth`
 - [ ] Validate `target`/`listen` are distinct, altserver names are unique, `random` is reserved
 - [ ] Target server version check (`server too old for this broker`)
-- [ ] Reject an upstream peer that is not a Perforce server (`partner ... is not a Perforce Server`)
+- [ ] Reject an upstream peer that is not a reference server (`partner ... is not a reference software Server`)
 - [ ] Startup banner: broker serverID, version, encryption, listen address, certificate expiry
 
 **8.1 — Command policy engine**

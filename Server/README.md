@@ -79,7 +79,7 @@ reverse-proxy setup guide.
 
 The server workspace also builds two protocol-aware proxies:
 
-- [`forcecraft-p4p`](SERVER_PROXY.md) — a caching P4 proxy. It relays between
+- [`forcecraft-p4p`](SERVER_PROXY.md) — a caching reference-protocol proxy. It relays between
   clients and an upstream server and caches file bodies by digest.
 - [`forcecraft-broker`](SERVER_BROKER.md) — a command broker. It applies
   `pass`/`reject`/`redirect`/`filter` policies per p4 command.

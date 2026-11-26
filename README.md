@@ -48,7 +48,7 @@ Documentation:
 - [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
 - [Cross-machine test](docs/CROSS_MACHINE_TEST.md) — install, connect two
   clients, populate a depot, and verify sync/submit end to end.
-- [PARITY.md](PARITY.md) — measured server/client parity against official Helix Core.
+- [PARITY.md](PARITY.md) — measured server/client parity against official reference server.
 - [PLAN.md](Server/PLAN.md) — parity roadmap.
 - [docs/agent-status.md](docs/agent-status.md) — current client work, the
   remaining password-mangling investigation, and hand-off notes.
@@ -78,7 +78,7 @@ No proprietary source was decompiled or copied. The protocol implementation and
 both programs were written from black-box observation of traffic between the
 official `p4` client and a running server, plus public documentation. The
 `p4` command names are used only for wire compatibility; the server and client
-never require or bundle Perforce code.
+never require or bundle reference software code.
 
 ## License
 

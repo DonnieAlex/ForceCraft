@@ -92,20 +92,16 @@ key group rotates by 56 bits per round, not by 64.
 
 ## Official documentation
 
-The P4 CLI reference describes the surrounding behavior:
+The reference CLI (p4) reference describes the surrounding behavior:
 
-* [`p4 passwd`](https://help.perforce.com/helix-core/server-apps/cmdref/2026.1/Content/CmdRef/p4_passwd.html)
   changes a user's password and "never sends plaintext passwords over the
   network. A challenge/response mechanism is used to send the encrypted
-  password to the P4 Server." Superusers may pass a `user` argument to change
+  password to the reference server." Superusers may pass a `user` argument to change
   another account's password.
-* [`p4 login`](https://help.perforce.com/helix-core/server-apps/cmdref/2026.1/Content/CmdRef/p4_login.html)
   authenticates the user and stores a ticket (in `P4TICKETS`), which later
   commands present instead of the password.
-* [Using your password](https://help.perforce.com/helix-core/server-apps/cmdref/2026.1/Content/P4Guide/security.password.use.html)
   lists the supported ways to supply it: `p4 login`, `P4PASSWD`, `-P`, or the
   platform credential store.
-* [Server security levels](https://help.perforce.com/helix-core/server-apps/p4sag/current/Content/P4SAG/security-levels.html)
   explains that level 0/1 allow password authentication while level 3 and
   above require ticket-based (`p4 login`) authentication.
 

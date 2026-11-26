@@ -1,6 +1,6 @@
-# ForceCraft P4 Proxy — `forcecraft-p4p`
+# ForceCraft reference proxy — `forcecraft-p4p`
 
-`forcecraft-p4p` is the ForceCraft clean-room implementation of the Perforce
+`forcecraft-p4p` is the ForceCraft clean-room implementation of the reference software
 Proxy (`p4p`). It is a protocol-aware reverse proxy that sits between `p4`
 clients and an upstream server, forwarding every request and caching file
 bodies by their p4 digest.
@@ -11,7 +11,7 @@ supported by the same relay.
 
 - Source: `Server/src/proxy.rs`, `Server/src/cache.rs`, `Server/src/relay.rs`
 - Binary: `target/release/forcecraft-p4p`
-- Reference behavior: `p4p` 2025.2 embedded help, the official P4 Proxy
+- Reference behavior: `p4p` 2025.2 embedded help, the official reference proxy
   administration documentation, black-box wire observation, and Ghidra
   confirmation of shipped `p4p` code paths (see [Reference confirmation](#reference-confirmation)).
   No proprietary source is used and no vendor code was copied.
@@ -23,7 +23,7 @@ cargo build --release -p forcecraft
 
 ./target/release/forcecraft-p4p \
   -p 1667 \
-  -t ssl:perforce.example.com:1666 \
+  -t ssl:reference.example.com:1666 \
   --ssl-ca /etc/forcecraft/ca.pem \
   -r /var/cache/forcecraft-proxy
 ```
@@ -44,7 +44,7 @@ caching and transport compression possible.
 | Option | Meaning |
 |---|---|
 | `-p PORT` | Port the proxy listens on (default `$P4PORT`, then `1666`). `ssl:PORT` or `ssl:host:port` serves TLS. |
-| `-t TARGET` | Upstream server (default `$P4TARGET`, then `perforce:1666`). `ssl:host:port` uses TLS upstream. |
+| `-t TARGET` | Upstream server (default `$P4TARGET`, then `reference:1666`). `ssl:host:port` uses TLS upstream. |
 | `-r DIR` | Cache directory (default `$P4PCACHE`, then `./p4p-cache`). |
 | `-R DIR` | Proxy database root (default `$P4PROOT`, otherwise the cache directory). Holds `serverid`, the case-mode marker, and the monitor snapshot. |
 | `-e SIZE` | Cache only files at least this large. Default `$P4PFSIZE`, or zero (cache everything). |
@@ -280,11 +280,11 @@ The proxy supports TLS in both directions:
 forcecraft-p4p -p ssl:1667 --ssl-cert proxy.pem --ssl-key proxy-key.pem
 
 # plaintext client -> TLS upstream
-forcecraft-p4p -p 1667 -t ssl:perforce.example.com:1666 --ssl-ca ca.pem
+forcecraft-p4p -p 1667 -t ssl:reference.example.com:1666 --ssl-ca ca.pem
 
 # TLS both ways
 forcecraft-p4p -p ssl:1667 --ssl-cert proxy.pem --ssl-key proxy-key.pem \
-  -t ssl:perforce.example.com:1666 --ssl-ca ca.pem
+  -t ssl:reference.example.com:1666 --ssl-ca ca.pem
 ```
 
 `-Gc` uses the system `openssl` binary to create a self-signed certificate with
@@ -308,7 +308,7 @@ fingerprint model. `--ssl-insecure` remains a lab-only escape hatch.
 
 ```ini
 [Unit]
-Description=ForceCraft P4 Proxy
+Description=ForceCraft reference proxy
 After=network-online.target
 
 [Service]
@@ -364,12 +364,9 @@ WantedBy=multi-user.target
 
 Primary references (accessed 2026-11-23):
 
-- P4 Proxy chapter:
-  <https://help.perforce.com/helix-core/server-apps/p4sag/current/Content/P4SAG/chapter.proxy.html>
+- reference proxy chapter:
 - P4P options:
-  <https://ftp.perforce.com/perforce/r18.2/doc/manuals/p4dist/Content/P4Dist/proxy.options.html>
 - Configurables reference:
-  <https://help.perforce.com/helix-core/server-apps/cmdref/current/Content/CmdRef/configurables.alphabetical.html>
 
 Documented facts used here: `lbr.proxy.case` defaults to `1`; `net.maxfaultpub`
 defaults to `100` MB and limits faults published per `p4 sync`; monitoring is

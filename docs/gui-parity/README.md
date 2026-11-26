@@ -76,7 +76,7 @@ Workstreams are:
 |---|---|---|
 | **A** | Shell & state | Window, tabs, persistence, selection, keyboard, menus/action routing, activity, refresh, notifications, theming, localisation pipeline, help surface, OS integration. |
 | **B** | Views & data | Files/pending/submitted/history/streams/workspaces and secondary views, filters, columns, details panes, parsers/data models, stream graph, preview, dashboard, navigation trees, thumbnails, search results. |
-| **C** | Workflows & dialogs | Submit, changelist editing, shelve, resolve, diff/merge, workspace/spec editors, preferences, connection manager, rename/move, unloaded, custom tools, print/export, DVCS, administration, Swarm/search actions, context-menu/double-click/DnD preferences. |
+| **C** | Workflows & dialogs | Submit, changelist editing, shelve, resolve, diff/merge, workspace/spec editors, preferences, connection manager, rename/move, unloaded, custom tools, print/export, DVCS, administration, code review service/search actions, context-menu/double-click/DnD preferences. |
 
 Ownership is by **file**, not by feature. A workstream that needs a change in a
 file it does not own requests it through a handoff; see
@@ -187,9 +187,9 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P2-3 | C | Image diff (slider/overlay/tween) and folder diff with filters | Todo | unassigned (C) | Compare two image revisions in-app; run a folder diff with identical/unique/moved filters. | EV-001 §10 P2-3 | `workflows/diff.rs` | P0-4 |
 | P2-4 | B | File viewer thumbnails (list/80/120/160) and Maya thumbnail option | Todo | unassigned (B) | Switch a folder to thumbnail mode and see generated thumbnails. | EV-001 §10 P2-4; EV-002 `file_view_list` | `views/files.rs`, `views/thumbnails.rs` | P1-3 |
 | P2-5 | C | DVCS: init/clone/fetch/push dialogs and progress | Todo | unassigned (C) | Clone a repo, fetch, push a changelist from the UI. | EV-001 §10 P2-5 | `workflows/dvcs.rs` | P0-10 |
-| P2-6 | C | Administration integration: launch `p4admin` for the current connection | Todo | unassigned (C) | Tools > Administration opens the admin tool on the active server. | EV-001 §10 P2-6 | `workflows/admin.rs` | P1-7 |
+| P2-6 | C | Administration integration: launch `reference admin tool` for the current connection | Todo | unassigned (C) | Tools > Administration opens the admin tool on the active server. | EV-001 §10 P2-6 | `workflows/admin.rs` | P1-7 |
 | P2-7 | A | Theming parity: Light/Dark/system, icon scaling, app/content/log fonts, item counts | In progress | unassigned (A) | Switch theme and icon scale without unexpected restart surprises. | EV-001 §10 P2-7; EV-002 `configure_style`, Display prefs | `theme.rs`, `workflows/preferences.rs`; now `main.rs:9433`, `main.rs:8260` | P0-1 |
-| P2-8 | C | P4 Search and Swarm/Code Review: engine chooser, review actions, status links | Todo | unassigned (C) | Search indexed content; open/add a changelist to a review from the UI. | EV-001 §10 P2-8 | `workflows/swarm.rs` | P1-14 |
+| P2-8 | C | reference search and code review service/Code Review: engine chooser, review actions, status links | Todo | unassigned (C) | Search indexed content; open/add a changelist to a review from the UI. | EV-001 §10 P2-8 | `workflows/code_review.rs` | P1-14 |
 | P2-9 | A | Localisation/encoding/date-time parity: language, charset propagation, server/local time, date formats | Todo | unassigned (A) | Switch language and date format; dates render consistently in all views. | EV-001 §10 P2-9; EV-002 `display_date`, Display prefs | `state/locale.rs`, `theme.rs`; now `main.rs:9667` | P0-1 |
 | P2-10 | A | Update check and analytics toggles with MOTD persistence | Todo | unassigned (A) | Check for Updates reports up-to-date/available and honours the admin version cap. | EV-001 §10 P2-10 | `state/updates.rs` | P1-17 |
 | P2-11 † | A | Help surface: System Info, Debugging Info, What's New, help links | Todo | unassigned (A) | Help menu opens System Info and Debugging Info with copyable diagnostics. | EV-001 §3.1 Help; EV-002 `about_dialog` | `workflows/help.rs`; now `main.rs:8614` | P1-17 |
@@ -258,9 +258,12 @@ None recorded at baseline.
 
 - 2026-11-26: P1-6 implemented: child stream creation via spec presets, stream spec copy/merge, populate dialog (direction/-n/-f/-d/-m), switch, delete blocking, corrected stream parsing/columns, disabled unload/reload/resolve with core reasons. Build clean; live check pending.
 
+- 2026-11-26: P1-1 implemented: revision-graph window from filelog, single-lane deterministic layout, zoom/pan/fit, node details, live filters (date/change/client/branch-derived/deleted/integration/ancestors/limit) and SVG export; PNG/PDF disabled with reasons; persisted state. Core lacks branch/integration source data, so true lanes are not possible yet. Build clean; live check pending.
+- 2026-11-26: brand purge completed for all non-command text; remaining references are compatibility-only command output blocks (`spec help`, `typemap -o`) documented in code.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
-The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
+The deep Ghidra pass (see [`../re/reference-client/06-mechanics-index.md`](../re/reference-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
 
 1. The per-connection window is `UIWorkspace2`; menu bar, toolbar, address bar, status bar, nav pane and tab widgets are built there. Plan ownership around it, not `Gui::MainWindow`.
 2. Tab shortcuts: Ctrl+0…9 = views; Alt+7/8/9 = Stream Graph/Repos/Git refs; Ctrl+Shift+1…9 = bookmarks; Ctrl+Alt+1…9 = favourite connections. Remap P0-9 accordingly.
@@ -269,9 +272,9 @@ The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-c
 5. Per-tab toolbars are a corner-widget swap (one toolbar visible at a time).
 6. Column persistence is name-based (`VisibleProperties`, `ShownPropertiesHidden`, `HeaderState`) with schema migration — use it for P0-1.
 7. The details strip is mask-driven (object type × feature × diff state) with a details-scoped quick filter.
-8. Submit is a validation state machine (sync/resolve/lock/moved/deleted, Swarm blockers, save-only path, recoverable failure). P0-2 must model the states, not one form.
+8. Submit is a validation state machine (sync/resolve/lock/moved/deleted, code review service blockers, save-only path, recoverable failure). P0-2 must model the states, not one form.
 9. Resolve is a two-page wizard (auto strategies + interactive embedded diff), not a single dialog.
-10. Saved filters are keyed by object type × kind, with a separate P4 Search store and per-field remembered values.
+10. Saved filters are keyed by object type × kind, with a separate reference search store and per-field remembered values.
 
 ### Decision log
 

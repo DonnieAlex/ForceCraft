@@ -1,4 +1,4 @@
-# P4V 2025.4 client — method and evidence
+# reference client 2025.4 client — method and evidence
 
 Status: REA/Ghidra static pass · 2026-11-26 · companion to
 `docs/gui-parity-roadmap.md` (the roadmap remains the product document; this
@@ -11,7 +11,7 @@ launched, no server contacted, no vendor asset was extracted or reused.
 
 | Item | Value |
 |---|---|
-| Path | `/home/alessio/p4v-2025.4.2881463/bin/p4v.bin` |
+| Path | `/home/alessio/reference client-2025.4.2881463/bin/reference-client binary` |
 | SHA-256 | `8c0915d7e2d000b0ce8c368fb31bc6b6797a288c43b2889f1b92e7505303aec4` |
 | Size | 32,066,496 bytes |
 | Format | ELF64 x86-64, PIE, dynamically linked, not stripped |
@@ -107,7 +107,7 @@ Addresses are Ghidra default-space virtual addresses.
 | `ResolveDialog::init` | `0x859c00` | `ev_0109f9e6a0d857e1395a5daaf6ca9b44c794e9f4e0b44268ea66d104cb82d2dc` |
 | `TLVWindow::init` | `0x961b80` | `ev_137dff81a6fe39fdb8ab0e1dc116657d27404cd5aa76f9814fceb3b5100f2cce` |
 | `UIDiffDialog::UIDiffDialog` | `0xc0c500` | `ev_a79d63a8bf2c61f4c6b5bc2b3e27dabe8ea831c6cb875e5c141f86db02502923` |
-| `P4VPreferencesDialog::addTabWidgets` | `0xc60420` | `ev_9e4cc56687315c2ae131899adc4a5c329e323088c53ba998d8fc944a8d38c842` |
+| `reference clientPreferencesDialog::addTabWidgets` | `0xc60420` | `ev_9e4cc56687315c2ae131899adc4a5c329e323088c53ba998d8fc944a8d38c842` |
 | `Gui::ShortcutManager::populateStaticList` | `0xa8cf10` | `ev_fdc17e40a2825a0b87d2fc0288a9ae22382ea82a50e09d4be40d129d08ab3a38` |
 | `UITabWidget::handleCommand` | `0xd60570` | `ev_54b182a9bf19e745e658c2333febfba652e4f0798a84ccb49b4f288809e67e44` |
 | `ExtendedTabWidget::keyPressEvent` | `0xe35a20` | `ev_12b3e6e1c3b4c0da811a0c0afef2c9e26cec3750211154bc10725f6ea6acbe5f` |

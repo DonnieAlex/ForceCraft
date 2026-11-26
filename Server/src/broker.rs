@@ -1,4 +1,4 @@
-//! `forcecraft-broker` — a clean-room Perforce command broker.
+//! `forcecraft-broker` — a clean-room reference software command broker.
 //!
 //! The broker accepts p4 client connections and forwards each command to a
 //! configured target or alternate server after applying a command policy. It
@@ -2880,7 +2880,7 @@ fn generate_certificate(
             "-days",
             "3650",
             "-subj",
-            "/CN=ForceCraft P4 Broker",
+            "/CN=ForceCraft Broker",
             "-addext",
             "subjectAltName=DNS:localhost,IP:127.0.0.1",
             "-keyout",
@@ -2952,7 +2952,7 @@ listen      = 1667;
 directory   = ./p4broker;
 logfile     = broker.log;
 debug-level = server=1;
-admin-name  = "P4 Admins";
+admin-name  = "Admins";
 admin-phone = 999/911;
 admin-email = p4-admins@example.com;
 server.id   = brokerSvrID;
@@ -3034,7 +3034,7 @@ mod tests {
 target = localhost:1666;
 listen = 1667;
 directory = /tmp/p4broker;
-admin-name = "P4 Admins";
+admin-name = "Admins";
 admin-phone = 999/911;
 admin-email = p4-admins@example.com;
 redirection = selective;
@@ -3149,7 +3149,7 @@ listen = 1667;
 directory = ./p4broker;
 logfile = broker.log;
 debug-level = server=1;
-admin-name = "P4 Admins";
+admin-name = "Admins";
 admin-phone = 999/911;
 admin-email = p4-admins@example.com;
 server.id = brokerSvrID;

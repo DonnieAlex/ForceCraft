@@ -115,7 +115,7 @@ Gui/src/
     print_export.rs       print/export                                        [C]
     dvcs.rs               init/clone/fetch/push                               [C]
     admin.rs              administration launch                                [C]
-    swarm.rs              P4 Search/Swarm                                      [C]
+    code_review.rs              reference search/code review service                                      [C]
     preferences.rs        Preferences dialog + pages                          [C]
     help.rs               System/Debugging Info, What's New                   [A]
   file_status.rs          status overlay (existing)                          [B]
@@ -221,13 +221,13 @@ P1-15, P1-16, P2-4.
 **Charter:** write/mutating workflows and the dialogs/editors that drive them.
 Submit, changelists, shelve, resolve, diff interaction, spec/workspace editors,
 connection manager, rename/move, unloaded, tools/HTML, print/export, DVCS,
-administration, Swarm and the preference pages that alter behaviour.
+administration, code review service and the preference pages that alter behaviour.
 
 **Owns (exclusive):**
 
 | Area | Files |
 |---|---|
-| Workflows | `Gui/src/workflows/changelist.rs`, `submit.rs`, `shelve.rs`, `resolve.rs`, `diff.rs`, `specs.rs`, `streams.rs`, `connection.rs`, `rename.rs`, `unloaded.rs`, `jobview.rs`, `custom_tools.rs`, `print_export.rs`, `dvcs.rs`, `admin.rs`, `swarm.rs`, `preferences.rs` |
+| Workflows | `Gui/src/workflows/changelist.rs`, `submit.rs`, `shelve.rs`, `resolve.rs`, `diff.rs`, `specs.rs`, `streams.rs`, `connection.rs`, `rename.rs`, `unloaded.rs`, `jobview.rs`, `custom_tools.rs`, `print_export.rs`, `dvcs.rs`, `admin.rs`, `code_review.rs`, `preferences.rs` |
 | Panes | `Gui/src/views/image_diff.rs` (renderer), `Gui/src/shell/dnd.rs` (routing) |
 
 **Owns tasks:** P0-0.4, P0-2, P0-3, P0-4, P0-5, P0-6, P0-7, P0-8, P1-5, P1-6, P1-7,

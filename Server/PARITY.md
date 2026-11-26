@@ -1,7 +1,7 @@
 # Server parity against the official `p4d`
 
 This document records a black-box comparison of the ForceCraft server against
-the official Perforce server (`p4d`), with both servers driven by the official
+the official reference server (`p4d`), with both servers driven by the official
 `p4` client. The harness is
 [`scripts/parity-server.sh`](../scripts/parity-server.sh).
 
@@ -12,7 +12,7 @@ Run on **2026-11-25** on Linux x86_64 after the divergence fixes:
 | Item | Value |
 |---|---|
 | Reference server | official `p4d` `P4D/LINUX26X86_64/2025.2/2882317` |
-| Reference client | official `p4` `P4/LINUX26X86_64/2025.2/2882317` (2026/01/27) |
+| Reference client | `p4` build 2025.2/2882317 (2026/01/27) |
 | Subject | ForceCraft `ForceCraft/LINUX26X86_64/0.1.0` (2026/11/22) |
 | Compared cases | **73** |
 | Matched | **73** |
@@ -81,7 +81,7 @@ used to inspect the remaining diffs. The confirmation run produced the same
 - **Isolation:** `env -i` with explicit `P4PORT`, `P4USER`, `P4CLIENT`,
   `P4TICKETS`, `P4ENVIRO`, `P4CONFIG`, `HOME`, and `TMPDIR`; a `trap` stops
   only the two servers this run started; no `pkill`/`killall`; free ports avoid
-  P4V and long-lived lab daemons. On the supported Linux images, coreutils
+  reference client and long-lived lab daemons. On the supported Linux images, coreutils
   `timeout` bounds every client command, so a hang is a failure rather than a
   silent wait.
 
@@ -194,7 +194,7 @@ one server reports `localhost`, another reports a loopback address, and the
 peer port is ephemeral. The version and license lines are normalized as whole
 values as required for a reference-vs-subject comparison.
 
-**Not normalized:** spec help/comment text (`Perforce` vs `ForceCraft` headers),
+**Not normalized:** spec help/comment text (`reference software` vs `ForceCraft` headers),
 default protection tables, internal p4d counters, the `configure` key set and
 any non-environment values in it, error wording, exit status, counts, flags,
 ordering, spacing, blank lines, and stdout/stderr placement. In particular,
@@ -315,7 +315,7 @@ for installed-table and denial coverage.
 
 ### D3 — `typemap -o` help text and trailing blank line differ
 
-The reference emits the Perforce typemap help block and a final blank line;
+The reference emits the reference software typemap help block and a final blank line;
 ForceCraft emits a shorter ForceCraft-specific help block and an extra trailing
 blank line. The actual `TypeMap:` body is empty on both. Known spec/help-text
 divergence.
@@ -358,7 +358,7 @@ close but not byte-identical around the header.
 `spec label`, `spec branch`, `spec job`, `spec depot`, and `spec user` differ
 primarily because the embedded help/comment block is ForceCraft-specific
 (`# A ForceCraft ... Specification.` and shorter field descriptions) instead of
-the Perforce block. `spec job` also has one extra trailing blank line. The
+the reference software block. `spec job` also has one extra trailing blank line. The
 actual field values below the header otherwise correspond. This is the
 "server-specific text" category; it is not normalized because the reference and
 subject are supposed to be interchangeable for the official client.

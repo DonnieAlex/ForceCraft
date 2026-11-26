@@ -28,7 +28,7 @@ EDIT-009,Edit,Edit,Delete... / Delete Stream '<name>'...,Delete,yes,miswired,Str
 EDIT-010,Edit,Edit,Preferences...,Preferences,yes,live-dialog,,Preferences,"Dialog opens with 24 entries; only Connections, Display, Fonts have live pages",
 SEARCH-001,Search,Search,Find...,Search,yes,partial,Files,Find,"Opens Find dialog; Find writes the text into the address bar and lists files, not a query",P0-11
 SEARCH-002,Search,Search,Find File...,FindFile,yes,partial,Files,Find,Same dialog and same address-jump behaviour as Find...,P1-4
-SEARCH-003,Search,Search,Find in Streams...,Noop,no,stub,Streams,,Displayed Ctrl+Shift+X; no handler; P4 Search/Swarm chooser absent,"P1-6,P2-8"
+SEARCH-003,Search,Search,Find in Streams...,Noop,no,stub,Streams,,Displayed Ctrl+Shift+X; no handler; reference search/code review service chooser absent,"P1-6,P2-8"
 SEARCH-004,Search,Search,Go To...,Noop,no,stub,,,Displayed Ctrl+G; no handler,P1-9
 SEARCH-005,Search,Search > Filter Depot,Show Deleted Depot Files,Noop,no,stub,Depot tree,,Painted check state only,P0-11
 SEARCH-006,Search,Search > Filter Depot,Hide Deleted Depot Files,Noop,no,stub,Depot tree,,Painted checked=true; no effect,P0-11
@@ -134,7 +134,7 @@ CONNEC-011,Connection,Connection,Edit Current Workspace...,EditClientSpec,yes,pa
 CONNEC-012,Connection,Connection,New Workspace...,NewWorkspace,yes,live-dialog,Workspaces,New Workspace,Creates root dir and saves a spec with a hardcoded //depot/... view,P0-7
 CONNEC-013,Connection,Connection,Edit Current User...,Noop,no,stub,,,No handler,P1-7
 CONNEC-014,Connection,Connection,Change Password...,Noop,no,stub,,,No handler,P1-7
-TOOLS-001,Tools,Tools,Administration,Noop,no,stub,,,No p4admin/administration launch,P2-6
+TOOLS-001,Tools,Tools,Administration,Noop,no,stub,,,No reference admin tool/administration launch,P2-6
 TOOLS-002,Tools,Tools,Diff Files Against...,Diff,yes,live-command,Files,,"user-diff; output is streamed to the Log, no viewer",P0-4
 TOOLS-003,Tools,Tools,Revision Graph,Noop,no,stub,,,No graph window,P1-1
 TOOLS-004,Tools,Tools,Time-lapse View,Noop,no,disabled,,,item_disabled,P1-2

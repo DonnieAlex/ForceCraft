@@ -8,7 +8,7 @@
 //!
 //! Every p4-style environment variable has an interchangeable `FCC` spelling
 //! (`P4USER` / `FCCUSER`, `P4PORT` / `FCCPORT`, ...). The `FCC` form wins when
-//! both are set; the `P4` form remains a fallback for interoperability.
+//! both are set; the reference-prefixed form remains a fallback for interoperability.
 
 use std::collections::BTreeMap;
 use std::env;

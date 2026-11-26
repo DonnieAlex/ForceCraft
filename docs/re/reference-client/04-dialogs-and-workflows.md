@@ -33,9 +33,9 @@ code, exact widget metrics and vendor text.
   `%:SubmitWindow/ShowOptionsPane` and `%:SubmitWindow/ShowJobPane`
   (files/shelved/jobs/options section state is also part of the generic
   pending-change dialog keys; see §3).
-* A **Swarm review block**: a blocker label (`swarmBlockersLabel`), a message
-  browser (`swarmMessagesTextBrowser`) and an "open review" button
-  (`openSwarmReviewButton`), populated from the Swarm review relation. This is
+* A **code review service review block**: a blocker label (`reviewBlockersLabel`), a message
+  browser (`reviewMessagesTextBrowser`) and an "open review" button
+  (`opencode review serviceReviewButton`), populated from the code review service review relation. This is
   separate from the submit validation block.
 * Validation/status labels:
   * `filesNeedSync` — files not at head
@@ -141,7 +141,7 @@ Composition (from layout construction):
   `addUserListWidget`, `addSelectedUsers`, group browse) used by stream shelves
   and review assignment.
 * A review block (`ReviewDescription`, `reviewersWidget`,
-  `addChangeToReview`) for Swarm.
+  `addChangeToReview`) for code review service.
 * Checked-out-file warning (`displayCheckedOutDialog`) and an
   unshelve-sideways affordance (`UnshelveSideways`).
 * Source detection (`findPotentialSource`, `doInitialSelection`,

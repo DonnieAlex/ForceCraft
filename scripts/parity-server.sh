@@ -2,7 +2,7 @@
 #
 # ForceCraft server parity harness.
 #
-# Starts one fresh official Perforce server (p4d) and one fresh ForceCraft
+# Starts one fresh official reference server (p4d) and one fresh ForceCraft
 # server on free loopback ports with independent temporary roots, drives both
 # with the official `p4` client through the same user/client/workspace setup and
 # write flow, then compares a matrix of read commands byte-for-byte (after
@@ -442,7 +442,7 @@ capture_stdin() {
 #   HH:MM:SS(.fraction), including uptime         -> <TIME>
 #   trailing +HHMM GMT/UTC                        -> <TZ>
 #
-# Deliberately NOT normalized: spec help/comment text (`Perforce` vs
+# Deliberately NOT normalized: spec help/comment text (`reference software` vs
 # `ForceCraft` headers), default protection tables, internal p4d counters,
 # configure keys/values, error wording, counts, and exit status.
 

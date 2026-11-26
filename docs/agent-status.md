@@ -221,7 +221,7 @@ in the client limitation list is already implemented and tested.
 
 ## Server-work
 
-### 2026-11-23 — P4 proxy (`forcecraft-p4p`) and broker (`forcecraft-broker`)
+### 2026-11-23 — reference proxy (`forcecraft-p4p`) and broker (`forcecraft-broker`)
 
 Status: **core implementation complete and manually verified**; advanced parity
 items remain (see "Next work").
@@ -431,7 +431,7 @@ the latest commit; the sections above describe the earlier baseline.
   and uses it in user-facing messages (`p4` vs `fcc`), with reference-identical
   text per client. Verified with `p4 dirs ...` / `fcc dirs ...`.
 - **Environment aliases.** Every `P4*` variable has an interchangeable `FCC*`
-  spelling across client, proxy, and broker (FCC wins, P4 falls back), including
+  spelling across client, proxy, and broker (FCC wins, reference-prefixed fallback), including
   settings files, tickets, trust, and trigger/filter child environments.
 - **Authentication hardening.** Ticket validation fails closed (the old
   trust-on-first-use path was an authentication bypass), tickets are random
@@ -672,7 +672,7 @@ derivation used `objdump`/`gdb` directly on the same binary.
 
 ## 2026-11-23 — GUI parity pass (`Gui/`)
 
-The egui client was rebuilt around the captured P4V specification in
+The egui client was rebuilt around the captured reference client specification in
 `docs/ui-spec/` while retaining the existing worker, connection, trust, ticket,
 settings and log architecture.
 
@@ -727,7 +727,7 @@ settings and log architecture.
   rows; and the menu/context label corrections.
 - Added the dialog milestone: Open Connection, Preferences (Connections,
   Display, Fonts + stubbed pages), New Workspace, New Pending Changelist, About
-  P4V and Unloaded Streams, all wired from the corresponding menu entries.
+  reference client and Unloaded Streams, all wired from the corresponding menu entries.
   OK/Apply are non-mutating stubs; explicit connection commands remain in the
   Connections dropdown.
 - Build remains warning-free.
@@ -741,7 +741,7 @@ settings and log architecture.
   durable path. Four store tests cover roundtrip, torn-primary fallback,
   missing sidecar and named snapshots.
 - **Server parity.** Closed all 11 documented server divergences, using a
-  static reverse-engineering study of the bundled Helix Core `p4d` for the
+  static reverse-engineering study of the bundled reference server `p4d` for the
   exact reference strings and layout:
   - `counters` now exposes `graphDepotRefcountState` (0) and `upgrade` (58);
     `change` is created by the first submit.

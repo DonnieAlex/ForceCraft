@@ -73,6 +73,16 @@ const DIFF_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DIFF_DEFAULT_SIZE: (f32, f32) = (1120.0, 720.0);
 const DIFF_DEFAULT_POS: (f32, f32) = (220.0, 120.0);
 
+// Revision graph (P1-1). `user-filelog` reports a linear revision list and no
+// branch/integration source, so the graph keeps one lane and marks integration
+// actions without inventing ancestry. Geometry, zoom and filters persist with
+// the other UI keys.
+const REVGRAPH_DEFAULT_SIZE: (f32, f32) = (1160.0, 760.0);
+const REVGRAPH_DEFAULT_POS: (f32, f32) = (170.0, 80.0);
+const REVGRAPH_MAX_NODES: usize = 5_000;
+const REVGRAPH_INTEGRATION: Color32 = Color32::from_rgb(0xE0, 0xA8, 0x4E);
+const REVGRAPH_MOVE: Color32 = Color32::from_rgb(0xB4, 0x8E, 0xDE);
+
 // File preview pane (P1-3). Text is capped after decoding; the byte cap is a
 // second guard so a single selection can never pull an unbounded payload into
 // memory. Depot fetches use the same cap and abort the command when exceeded.
@@ -495,7 +505,7 @@ static USER_FIELDS: [SpecField; 10] = [
         "AuthMethod",
         "AuthMethod",
         "",
-        "perforce or ldap; append +2fa for multi-factor.",
+        "native or LDAP; append +2fa for multi-factor.",
     ),
     spec_list(
         "Reviews",
@@ -621,6 +631,7 @@ enum Job {
     Logout,
     Trust,
     Diff,
+    Filelog,
     GetClientSpec,
     SaveClientSpec,
     Edit,
@@ -1071,6 +1082,7 @@ enum Action {
     Revert,
     Diff,
     DiffPrevious,
+    RevisionGraph,
     Lock,
     Unlock,
     ReconcileDialog,
@@ -1994,6 +2006,130 @@ impl Default for DiffWindow {
             geometry: None,
             pending_reload: false,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Revision graph model (P1-1)
+// ---------------------------------------------------------------------------
+
+/// One revision parsed from the `user-filelog` reply. The core reports rev,
+/// change, action, date, user and client, but not the integration source or
+/// per-revision filetype; `filetype` is the server's reported type and
+/// `integration` only flags the action.
+#[derive(Clone, Default)]
+struct RevisionNode {
+    rev: u32,
+    change: u32,
+    date: String,
+    user: String,
+    client: String,
+    action: String,
+    filetype: String,
+    description: String,
+    depot: String,
+    integration: bool,
+    deleted: bool,
+    /// Reserved for a branch lane when a future core reply reports one. The
+    /// current server has no branch/integration source, so every node is lane 0.
+    lane: usize,
+}
+
+struct RevisionGraphWindow {
+    open: bool,
+    loading: bool,
+    error: Option<String>,
+    note: Option<String>,
+    depot: String,
+    nodes: Vec<RevisionNode>,
+    /// Header currently being captured. A basename pattern can match several
+    /// files; only the requested depot path is kept.
+    capture_file: String,
+    capture_active: bool,
+    selected_rev: Option<u32>,
+    zoom: f32,
+    pan: Vec2,
+    fit_requested: bool,
+    geometry: Option<Rect>,
+    date_from: String,
+    date_to: String,
+    change_filter: String,
+    client_filter: String,
+    branch_filter: String,
+    show_deleted: bool,
+    integration_only: bool,
+    ancestors_only: bool,
+    limit: u32,
+    export_path: String,
+    export_status: Option<(bool, String)>,
+}
+
+impl Default for RevisionGraphWindow {
+    fn default() -> Self {
+        Self {
+            open: false,
+            loading: false,
+            error: None,
+            note: None,
+            depot: String::new(),
+            nodes: Vec::new(),
+            capture_file: String::new(),
+            capture_active: false,
+            selected_rev: None,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            fit_requested: false,
+            geometry: None,
+            date_from: String::new(),
+            date_to: String::new(),
+            change_filter: String::new(),
+            client_filter: String::new(),
+            branch_filter: String::new(),
+            show_deleted: true,
+            integration_only: false,
+            ancestors_only: false,
+            limit: 200,
+            export_path: "revision-graph.svg".to_string(),
+            export_status: None,
+        }
+    }
+}
+
+struct RevisionGraphLayout {
+    rects: Vec<Rect>,
+    width: f32,
+    height: f32,
+}
+
+/// Deterministic top-down layout: newest revision first, one node per row.
+/// `lane` is included so a future integration-capable reply can place branch
+/// lanes without changing the renderer or the export.
+fn revgraph_layout(nodes: &[RevisionNode]) -> RevisionGraphLayout {
+    const LEFT: f32 = 40.0;
+    const TOP: f32 = 30.0;
+    const NODE_W: f32 = 268.0;
+    const NODE_H: f32 = 54.0;
+    const ROW_H: f32 = 82.0;
+    const LANE_W: f32 = 224.0;
+    let max_lane = nodes.iter().map(|node| node.lane).max().unwrap_or(0);
+    let mut rects = Vec::with_capacity(nodes.len());
+    for (index, node) in nodes.iter().enumerate() {
+        let x = LEFT + node.lane as f32 * LANE_W;
+        let y = TOP + index as f32 * ROW_H;
+        rects.push(Rect::from_min_size(
+            Pos2::new(x, y),
+            Vec2::new(NODE_W, NODE_H),
+        ));
+    }
+    let height = if nodes.is_empty() {
+        TOP * 2.0 + NODE_H
+    } else {
+        TOP * 2.0 + (nodes.len() as f32 - 1.0) * ROW_H + NODE_H
+    };
+    RevisionGraphLayout {
+        rects,
+        width: LEFT * 2.0 + NODE_W + max_lane as f32 * LANE_W,
+        height,
     }
 }
 
@@ -3130,6 +3266,15 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.diff.x=220 / ui.diff.y=120 / ui.diff.w=1120 / ui.diff.h=720
 //   ui.diff.split=0.500 / ui.diff.combined=1 / ui.diff.whitespace=show_all
 //   ui.diff.chunks=1                     integrated diff window geometry/mode
+//   ui.revgraph.x/y/w/h                  revision graph window geometry
+//   ui.revgraph.zoom=1.000               graph zoom (0.02..4.0)
+//   ui.revgraph.mode=full|ancestors      ancestors-only mode
+//   ui.revgraph.deleted=1                show delete/purge/archive revisions
+//   ui.revgraph.integration_only=0       show only branch/integrate actions
+//   ui.revgraph.limit=200                server-side `filelog -m` limit
+//   ui.revgraph.date_from/date_to        date range filters (YYYY/MM/DD)
+//   ui.revgraph.change/client/branch     revision filters
+//   ui.revgraph.export=revision-graph.svg  default export path
 //   ui.preview.markdown=1                Markdown rendering enabled in Preview
 //   ui.preview.image_fit=1               image preview fit-to-pane flag
 //   ui.preview.zoom=1.000                image preview zoom (0.1..8.0)
@@ -3642,6 +3787,203 @@ fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
     })
 }
 
+/// The client prints history records with a `... ` indent prefix (see
+/// `Client::show_message`). Strip it before parsing.
+fn strip_record_indent(line: &str) -> &str {
+    let mut raw = line.trim();
+    while let Some(rest) = raw.strip_prefix("... ") {
+        raw = rest.trim_start();
+    }
+    raw
+}
+
+/// `user-filelog` prints one header line per depot path and then one line per
+/// revision. The header carries no ` change ` or revision marker.
+fn parse_filelog_header(line: &str) -> Option<String> {
+    let raw = strip_record_indent(line);
+    if raw.starts_with("//") && !raw.contains(" change ") && !raw.contains('#') {
+        Some(raw.to_string())
+    } else {
+        None
+    }
+}
+
+/// Parse the core's filelog revision line:
+/// `#3 change 12 edit on 2026/11/26 by alice@ws1 (text) 'description'`.
+fn parse_filelog_line(line: &str) -> Option<RevisionNode> {
+    let raw = strip_record_indent(line);
+    let (head, rest) = raw.split_once(" on ")?;
+    let (date, rest) = rest.split_once(" by ")?;
+    let mut head = head.split_whitespace();
+    let rev = head.next()?.strip_prefix('#')?.parse::<u32>().ok()?;
+    if !head.next()?.eq_ignore_ascii_case("change") {
+        return None;
+    }
+    let change = head.next()?.parse::<u32>().ok()?;
+    let action = head.next()?.to_string();
+    let (who, rest) = rest.split_once(' ')?;
+    let (user, client) = who.split_once('@').unwrap_or((who, ""));
+    let rest = rest.trim();
+    let (filetype, rest) = if let Some(inner) = rest.strip_prefix('(') {
+        let (kind, tail) = inner.split_once(')')?;
+        (kind.trim().to_string(), tail.trim())
+    } else {
+        (String::new(), rest)
+    };
+    let description = rest
+        .trim()
+        .trim_start_matches('\'')
+        .trim_end_matches('\'')
+        .trim()
+        .to_string();
+    let integration = revgraph_is_integration(&action);
+    let deleted = revgraph_is_delete(&action);
+    Some(RevisionNode {
+        rev,
+        change,
+        date: date.trim().to_string(),
+        user: user.to_string(),
+        client: client.to_string(),
+        action,
+        filetype,
+        description,
+        depot: String::new(),
+        integration,
+        deleted,
+        lane: 0,
+    })
+}
+
+fn revgraph_is_integration(action: &str) -> bool {
+    matches!(
+        action.to_ascii_lowercase().as_str(),
+        "branch" | "integrate" | "copy" | "merge"
+    )
+}
+
+fn revgraph_is_delete(action: &str) -> bool {
+    let action = action.to_ascii_lowercase();
+    action.contains("delete") || action.contains("purge") || action.contains("archive")
+}
+
+fn revgraph_action_color(action: &str) -> Color32 {
+    if revgraph_is_delete(action) {
+        RED
+    } else if revgraph_is_integration(action) {
+        REVGRAPH_INTEGRATION
+    } else if action.eq_ignore_ascii_case("add") {
+        DIFF_ADD
+    } else if action.to_ascii_lowercase().contains("move") {
+        REVGRAPH_MOVE
+    } else if action.eq_ignore_ascii_case("edit") {
+        ACCENT
+    } else {
+        TEXT_DIM
+    }
+}
+
+/// The core reports no branch names. This is the derived lane label the branch
+/// filter matches: mainline, integration/branch action, or a deleted revision.
+fn revgraph_lane_label(node: &RevisionNode) -> &'static str {
+    if node.integration {
+        "integrated"
+    } else if node.deleted {
+        "deleted"
+    } else {
+        "main"
+    }
+}
+
+/// Accept `YYYY/MM/DD` and `YYYY-MM-DD` (including unpadded fields) and return
+/// a zero-padded value so date ranges compare lexicographically.
+fn normalize_graph_date(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split(|ch: char| ch == '/' || ch == '-');
+    let year = parts.next()?.trim().parse::<u32>().ok()?;
+    let month = parts.next()?.trim().parse::<u32>().ok()?;
+    let day = parts.next()?.trim().parse::<u32>().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(format!("{year:04}/{month:02}/{day:02}"))
+}
+
+fn sanitize_graph_text(value: &str, max: usize) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max)
+        .collect()
+}
+
+fn svg_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn svg_color(color: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
+fn short_svg_text(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+fn graph_detail(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.label(RichText::new(label).size(10.0).color(TEXT_DIM));
+    if value.is_empty() {
+        ui.label(RichText::new("—").size(12.0).color(TEXT_MUTED));
+    } else {
+        ui.label(RichText::new(value).size(12.0).color(TEXT));
+    }
+}
+
+fn draw_revgraph_legend(painter: &egui::Painter, canvas: Rect) {
+    let entries = [
+        ("add", DIFF_ADD),
+        ("edit", ACCENT),
+        ("delete", RED),
+        ("branch/integrate", REVGRAPH_INTEGRATION),
+        ("move", REVGRAPH_MOVE),
+    ];
+    let height = 8.0 + entries.len() as f32 * 16.0;
+    let rect = Rect::from_min_size(
+        Pos2::new(canvas.left() + 10.0, canvas.bottom() - height - 10.0),
+        Vec2::new(190.0, height),
+    );
+    painter.rect_filled(rect, 3.0, BG_POPUP);
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+    for (index, (label, color)) in entries.iter().enumerate() {
+        let y = rect.top() + 8.0 + index as f32 * 16.0;
+        painter.circle_filled(Pos2::new(rect.left() + 12.0, y + 4.0), 4.0, *color);
+        painter.text(
+            Pos2::new(rect.left() + 24.0, y + 4.0),
+            Align2::LEFT_CENTER,
+            *label,
+            FontId::proportional(10.0),
+            TEXT_DIM,
+        );
+    }
+}
+
 /// Read a field from a change specification, including indented multi-line
 /// values such as `Description:`.
 fn spec_value(spec: &str, key: &str) -> Option<String> {
@@ -3734,9 +4076,7 @@ fn client_spec_body(text: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .map(str::trim)
         .unwrap_or("");
-    if header != "# A Perforce Client Specification."
-        && header != "# A ForceCraft Client Specification."
-    {
+    if !(header.starts_with("# A ") && header.ends_with("Specification.")) {
         return text.to_string();
     }
     let mut out = Vec::new();
@@ -3758,16 +4098,16 @@ fn client_spec_body(text: &str) -> String {
 }
 
 /// Strip the reference help block. The server prefixes every spec form with a
-/// `# A Perforce ...` (or ForceCraft) comment block; it is documentation, not
-/// spec data, so the editor stores only the body and never echoes it back on
-/// save. User comments after the first field are preserved.
+/// `# A <type> Specification.` comment block; it is documentation, not spec
+/// data, so the editor stores only the body and never echoes it back on save.
+/// User comments after the first field are preserved.
 fn spec_body(text: &str) -> String {
     let header = text
         .lines()
         .find(|line| !line.trim().is_empty())
         .map(str::trim)
         .unwrap_or("");
-    if !header.starts_with("# A Perforce ") && !header.starts_with("# A ForceCraft ") {
+    if !(header.starts_with("# A ") && header.ends_with("Specification.")) {
         return text.to_string();
     }
     let mut out = Vec::new();
@@ -4593,7 +4933,7 @@ fn resolve_client_view(view: &[ClientViewLine], sample: &str) -> Result<String, 
             continue;
         }
         if let Some(captures) = view_pattern_captures(depot, sample) {
-            // Most specific literal prefix wins, matching Perforce's view order.
+            // Most specific literal prefix wins, matching the reference view order.
             let score = depot.find('*').unwrap_or(depot.len());
             if best.as_ref().map(|(current, _, _)| score > *current).unwrap_or(true) {
                 best = Some((score, line, captures));
@@ -6634,6 +6974,7 @@ struct App {
     groups: Vec<GroupEntry>,
     repos: Vec<RepoEntry>,
     diff: DiffWindow,
+    revision_graph: RevisionGraphWindow,
     resolve: ResolveWindow,
     preview: PreviewState,
     preview_cache: BTreeMap<String, PreviewContent>,
@@ -6981,6 +7322,7 @@ impl App {
             groups: Vec::new(),
             repos: Vec::new(),
             diff: DiffWindow::default(),
+            revision_graph: RevisionGraphWindow::default(),
             resolve: ResolveWindow::default(),
             preview: PreviewState::default(),
             preview_cache: BTreeMap::new(),
@@ -7284,6 +7626,73 @@ impl App {
         }
         if let Some(chunks) = settings.get("ui.diff.chunks").and_then(|value| parse_bool(value)) {
             self.diff.show_chunks = chunks;
+        }
+
+        // Revision graph geometry, zoom, filters and mode. Every value is
+        // independent, so one malformed key keeps only its own default.
+        let revgraph_x = parse_setting_f32(settings, "ui.revgraph.x", -10000.0, 10000.0)
+            .unwrap_or(REVGRAPH_DEFAULT_POS.0);
+        let revgraph_y = parse_setting_f32(settings, "ui.revgraph.y", -10000.0, 10000.0)
+            .unwrap_or(REVGRAPH_DEFAULT_POS.1);
+        let revgraph_w = parse_setting_f32(settings, "ui.revgraph.w", 760.0, 5000.0)
+            .unwrap_or(REVGRAPH_DEFAULT_SIZE.0);
+        let revgraph_h = parse_setting_f32(settings, "ui.revgraph.h", 480.0, 4000.0)
+            .unwrap_or(REVGRAPH_DEFAULT_SIZE.1);
+        self.revision_graph.geometry = Some(Rect::from_min_size(
+            Pos2::new(revgraph_x, revgraph_y),
+            Vec2::new(revgraph_w, revgraph_h),
+        ));
+        if let Some(zoom) = parse_setting_f32(settings, "ui.revgraph.zoom", 0.02, 4.0) {
+            self.revision_graph.zoom = zoom;
+        }
+        if let Some(limit) = settings
+            .get("ui.revgraph.limit")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            self.revision_graph.limit = limit.clamp(1, REVGRAPH_MAX_NODES as u32);
+        }
+        if let Some(mode) = settings.get("ui.revgraph.mode") {
+            self.revision_graph.ancestors_only =
+                mode.trim().eq_ignore_ascii_case("ancestors");
+        }
+        if let Some(value) = settings
+            .get("ui.revgraph.deleted")
+            .and_then(|value| parse_bool(value))
+        {
+            self.revision_graph.show_deleted = value;
+        }
+        if let Some(value) = settings
+            .get("ui.revgraph.integration_only")
+            .and_then(|value| parse_bool(value))
+        {
+            self.revision_graph.integration_only = value;
+        }
+        if let Some(value) = settings.get("ui.revgraph.date_from") {
+            let value = sanitize_graph_text(value, 10);
+            if value.is_empty() || normalize_graph_date(&value).is_some() {
+                self.revision_graph.date_from = value;
+            }
+        }
+        if let Some(value) = settings.get("ui.revgraph.date_to") {
+            let value = sanitize_graph_text(value, 10);
+            if value.is_empty() || normalize_graph_date(&value).is_some() {
+                self.revision_graph.date_to = value;
+            }
+        }
+        if let Some(value) = settings.get("ui.revgraph.change") {
+            let value = sanitize_graph_text(value, 32);
+            if value.is_empty() || value.parse::<u32>().is_ok() {
+                self.revision_graph.change_filter = value;
+            }
+        }
+        if let Some(value) = settings.get("ui.revgraph.client") {
+            self.revision_graph.client_filter = sanitize_graph_text(value, 64);
+        }
+        if let Some(value) = settings.get("ui.revgraph.branch") {
+            self.revision_graph.branch_filter = sanitize_graph_text(value, 64);
+        }
+        if let Some(value) = settings.get("ui.revgraph.export") {
+            self.revision_graph.export_path = sanitize_graph_text(value, 512);
         }
 
         // Preview display mode. Each key is independent so a malformed value
@@ -7712,6 +8121,80 @@ impl App {
         values.insert(
             "ui.diff.chunks".to_string(),
             (self.diff.show_chunks as u8).to_string(),
+        );
+        let revgraph_rect = self.revision_graph.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(REVGRAPH_DEFAULT_POS.0, REVGRAPH_DEFAULT_POS.1),
+                Vec2::new(REVGRAPH_DEFAULT_SIZE.0, REVGRAPH_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.revgraph.x".to_string(),
+            format!("{:.1}", revgraph_rect.min.x),
+        );
+        values.insert(
+            "ui.revgraph.y".to_string(),
+            format!("{:.1}", revgraph_rect.min.y),
+        );
+        values.insert(
+            "ui.revgraph.w".to_string(),
+            format!("{:.1}", revgraph_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.revgraph.h".to_string(),
+            format!("{:.1}", revgraph_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.revgraph.zoom".to_string(),
+            format!("{:.3}", self.revision_graph.zoom.clamp(0.02, 4.0)),
+        );
+        values.insert(
+            "ui.revgraph.mode".to_string(),
+            (if self.revision_graph.ancestors_only {
+                "ancestors"
+            } else {
+                "full"
+            })
+            .to_string(),
+        );
+        values.insert(
+            "ui.revgraph.deleted".to_string(),
+            (self.revision_graph.show_deleted as u8).to_string(),
+        );
+        values.insert(
+            "ui.revgraph.integration_only".to_string(),
+            (self.revision_graph.integration_only as u8).to_string(),
+        );
+        values.insert(
+            "ui.revgraph.limit".to_string(),
+            self.revision_graph
+                .limit
+                .clamp(1, REVGRAPH_MAX_NODES as u32)
+                .to_string(),
+        );
+        values.insert(
+            "ui.revgraph.date_from".to_string(),
+            self.revision_graph.date_from.clone(),
+        );
+        values.insert(
+            "ui.revgraph.date_to".to_string(),
+            self.revision_graph.date_to.clone(),
+        );
+        values.insert(
+            "ui.revgraph.change".to_string(),
+            self.revision_graph.change_filter.clone(),
+        );
+        values.insert(
+            "ui.revgraph.client".to_string(),
+            self.revision_graph.client_filter.clone(),
+        );
+        values.insert(
+            "ui.revgraph.branch".to_string(),
+            self.revision_graph.branch_filter.clone(),
+        );
+        values.insert(
+            "ui.revgraph.export".to_string(),
+            self.revision_graph.export_path.clone(),
         );
         values.insert(
             "ui.preview.markdown".to_string(),
@@ -8233,6 +8716,7 @@ impl App {
             Job::Login => "Logging in…",
             Job::Logout => "Logging out…",
             Job::Diff => "Comparing file…",
+            Job::Filelog => "Reading file history…",
             Job::Trust => "Pinning server certificate…",
             Job::GetClientSpec => "Loading client spec…",
             Job::SaveClientSpec => "Saving client spec…",
@@ -8353,6 +8837,14 @@ impl App {
                 }
             }
             Job::Shelves => self.shelf_scan.clear(),
+            Job::Filelog => {
+                self.revision_graph.loading = true;
+                self.revision_graph.error = None;
+                self.revision_graph.note = None;
+                self.revision_graph.nodes.clear();
+                self.revision_graph.capture_file.clear();
+                self.revision_graph.capture_active = false;
+            }
             Job::FstatProps => {
                 self.fstat_buf.clear();
                 self.fstat_records.clear();
@@ -8537,6 +9029,7 @@ impl App {
             Job::ListGroups => Some(self.groups.len()),
             Job::ListRepos => Some(self.repos.len()),
             Job::Shelves => Some(self.shelf_scan.len()),
+            Job::Filelog => Some(self.revision_graph.nodes.len()),
             Job::Fixes => self
                 .pending_editor
                 .as_ref()
@@ -8622,7 +9115,7 @@ impl App {
     }
 
     fn auto_refresh_paused(&self) -> bool {
-        self.modal_open() || self.diff.open
+        self.modal_open() || self.diff.open || self.revision_graph.open
     }
 
     /// Runs one coalesced active-view refresh when the timer expires. A busy
@@ -8721,6 +9214,26 @@ impl App {
                                     self.have_local.insert(depot.clone(), local);
                                 }
                                 self.have.insert(depot, rev);
+                            }
+                        }
+                        Some(Job::Filelog) => {
+                            if error {
+                                self.revision_graph.error = Some(text.clone());
+                            } else if let Some(header) = parse_filelog_header(&text) {
+                                // A basename pattern can match several files.
+                                // Only the requested depot path contributes
+                                // nodes; its header may not be first.
+                                self.revision_graph.capture_file = header.clone();
+                                self.revision_graph.capture_active =
+                                    self.revision_graph.depot.is_empty()
+                                        || header == self.revision_graph.depot;
+                            } else if self.revision_graph.capture_active {
+                                if let Some(mut node) = parse_filelog_line(&text) {
+                                    node.depot = self.revision_graph.capture_file.clone();
+                                    if self.revision_graph.nodes.len() < REVGRAPH_MAX_NODES {
+                                        self.revision_graph.nodes.push(node);
+                                    }
+                                }
                             }
                         }
                         Some(Job::Changes) => {
@@ -9241,6 +9754,9 @@ impl App {
             }
             if job == Job::Diff {
                 self.finish_diff(error);
+            }
+            if job == Job::Filelog {
+                self.finish_revision_graph(error);
             }
             if job == Job::Move {
                 self.finish_move(error);
@@ -15022,6 +15538,7 @@ impl App {
             Action::DiffPrevious => {
                 self.open_diff_for_selection(DiffSide::Previous, DiffSide::Head);
             }
+            Action::RevisionGraph => self.open_revision_graph(),
             Action::Lock => {
                 self.start_selected_paths(Job::Lock, "user-lock", &[]);
             }
@@ -15068,6 +15585,7 @@ impl App {
         let rename_reason = self.rename_reason();
         let filetype_reason = self.change_filetype_reason();
         let properties_reason = self.properties_reason();
+        let revgraph_reason = self.revision_graph_reason();
 
         let file = vec![
             submenu_w(
@@ -15632,7 +16150,12 @@ impl App {
                 Action::Diff,
             ),
             separator(),
-            item_sc("Revision Graph", "Ctrl+Shift+R", Action::Noop),
+            item_sc_reason(
+                "Revision Graph",
+                "Ctrl+Shift+R",
+                Action::RevisionGraph,
+                revgraph_reason,
+            ),
             item_disabled("Time-lapse View", "Ctrl+Shift+T"),
             separator(),
             submenu_w(
@@ -16004,7 +16527,7 @@ impl App {
                         73.0,
                         "Revision graph (Ctrl+Shift+R)",
                         !busy && is_file,
-                        Action::Noop,
+                        Action::RevisionGraph,
                     ),
                     (
                         "Cancel",
@@ -21571,6 +22094,1043 @@ impl App {
         close
     }
 
+    fn finish_revision_graph(&mut self, error: bool) {
+        self.revision_graph.loading = false;
+        if error {
+            if self.revision_graph.error.is_none() {
+                self.revision_graph.error = Some(
+                    "Could not read the file history. The server error is shown in the Log."
+                        .to_string(),
+                );
+            }
+            return;
+        }
+        if self.revision_graph.nodes.is_empty() {
+            self.revision_graph.note =
+                Some("The server returned no revisions for this file.".to_string());
+        } else {
+            self.status = format!(
+                "Revision graph: {} revision(s)",
+                self.revision_graph.nodes.len()
+            );
+            if self.revision_graph.selected_rev.is_none() {
+                self.revision_graph.selected_rev =
+                    self.revision_graph.nodes.iter().map(|node| node.rev).max();
+            }
+        }
+    }
+
+    fn revision_graph_reason(&self) -> Option<String> {
+        match self.selected_file_target() {
+            Ok(target) if target.depot.is_empty() => {
+                Some("The selected file has no depot path in this workspace.".to_string())
+            }
+            Ok(_) => None,
+            Err(reason) => Some(reason),
+        }
+    }
+
+    fn revision_graph_context_reason(&self, menu: &CtxMenu) -> Option<String> {
+        if !matches!(menu.kind, CtxKind::TreeFile | CtxKind::FileRow) {
+            return Some("Select a file to open the revision graph.".to_string());
+        }
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        let target = self.file_target_from_menu(menu);
+        if target.depot.is_empty() {
+            Some("The file's depot path could not be resolved in this workspace.".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn open_revision_graph(&mut self) {
+        match self.selected_file_target() {
+            Ok(target) if !target.depot.is_empty() => {
+                self.open_revision_graph_for_path(&target.depot)
+            }
+            Ok(_) => {
+                self.status = "The selected file has no depot path in this workspace.".to_string()
+            }
+            Err(reason) => self.status = reason,
+        }
+    }
+
+    fn open_revision_graph_for_path(&mut self, path: &str) {
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        let path = path.trim();
+        let depot = if path.starts_with("//") {
+            path.to_string()
+        } else {
+            self.file_target_for_raw(path).depot
+        };
+        if depot.is_empty() {
+            self.status =
+                "The selected file's depot path could not be resolved in this workspace."
+                    .to_string();
+            return;
+        }
+        self.revision_graph.open = true;
+        self.revision_graph.depot = depot;
+        self.revision_graph.selected_rev = None;
+        self.revision_graph.pan = Vec2::ZERO;
+        self.revision_graph.export_status = None;
+        self.start_revision_graph_fetch();
+    }
+
+    fn start_revision_graph_fetch(&mut self) {
+        let depot = self.revision_graph.depot.trim().to_string();
+        if depot.is_empty() {
+            self.revision_graph.error = Some("No file is selected for the graph.".to_string());
+            return;
+        }
+        if self.busy.is_some() {
+            self.revision_graph.loading = false;
+            self.revision_graph.error =
+                Some("Another operation is running; try again when it finishes.".to_string());
+            return;
+        }
+        let limit = self
+            .revision_graph
+            .limit
+            .clamp(1, REVGRAPH_MAX_NODES as u32);
+        self.revision_graph.limit = limit;
+        self.revision_graph.loading = true;
+        self.revision_graph.error = None;
+        self.revision_graph.note = None;
+        self.revision_graph.nodes.clear();
+        self.revision_graph.capture_file.clear();
+        self.revision_graph.capture_active = false;
+        self.push(
+            format!("fcc: user-filelog -m {limit} {depot}"),
+            false,
+        );
+        self.start(
+            Job::Filelog,
+            "user-filelog",
+            vec!["-m".to_string(), limit.to_string(), depot],
+        );
+        if self.busy != Some(Job::Filelog) {
+            self.revision_graph.loading = false;
+            self.revision_graph.error =
+                Some("Could not start the history command; see the Log pane.".to_string());
+        }
+    }
+
+    fn revision_graph_filtered(&self) -> Vec<RevisionNode> {
+        let from = normalize_graph_date(&self.revision_graph.date_from);
+        let to = normalize_graph_date(&self.revision_graph.date_to);
+        let change = self.revision_graph.change_filter.trim().parse::<u32>().ok();
+        let client = self.revision_graph.client_filter.trim().to_ascii_lowercase();
+        let branch = self.revision_graph.branch_filter.trim().to_ascii_lowercase();
+        let cutoff = if self.revision_graph.ancestors_only {
+            self.revision_graph
+                .selected_rev
+                .or_else(|| self.revision_graph.nodes.iter().map(|node| node.rev).max())
+        } else {
+            None
+        };
+        let mut nodes: Vec<RevisionNode> = self
+            .revision_graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                if !self.revision_graph.show_deleted && node.deleted {
+                    return false;
+                }
+                if self.revision_graph.integration_only && !node.integration {
+                    return false;
+                }
+                if let Some(change) = change {
+                    if node.change != change {
+                        return false;
+                    }
+                }
+                if !client.is_empty()
+                    && !node.client.to_ascii_lowercase().contains(client.as_str())
+                {
+                    return false;
+                }
+                if !branch.is_empty()
+                    && !revgraph_lane_label(node).contains(branch.as_str())
+                    && !node.action.to_ascii_lowercase().contains(branch.as_str())
+                    && !node.depot.to_ascii_lowercase().contains(branch.as_str())
+                {
+                    return false;
+                }
+                if let Some(from) = &from {
+                    if node.date.is_empty() || node.date.as_str() < from.as_str() {
+                        return false;
+                    }
+                }
+                if let Some(to) = &to {
+                    if node.date.is_empty() || node.date.as_str() > to.as_str() {
+                        return false;
+                    }
+                }
+                if let Some(cutoff) = cutoff {
+                    if node.rev > cutoff {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        nodes.sort_by(|left, right| right.rev.cmp(&left.rev));
+        nodes
+    }
+
+    fn revision_graph_filter_summary(&self, shown: usize) -> String {
+        let mut parts = vec![format!(
+            "{shown}/{} revision(s)",
+            self.revision_graph.nodes.len()
+        )];
+        if !self.revision_graph.date_from.trim().is_empty()
+            || !self.revision_graph.date_to.trim().is_empty()
+        {
+            parts.push(format!(
+                "dates {}..{}",
+                if self.revision_graph.date_from.trim().is_empty() {
+                    "*"
+                } else {
+                    self.revision_graph.date_from.trim()
+                },
+                if self.revision_graph.date_to.trim().is_empty() {
+                    "*"
+                } else {
+                    self.revision_graph.date_to.trim()
+                }
+            ));
+        }
+        if !self.revision_graph.change_filter.trim().is_empty() {
+            parts.push(format!(
+                "change {}",
+                self.revision_graph.change_filter.trim()
+            ));
+        }
+        if !self.revision_graph.client_filter.trim().is_empty() {
+            parts.push(format!(
+                "client {}",
+                self.revision_graph.client_filter.trim()
+            ));
+        }
+        if !self.revision_graph.branch_filter.trim().is_empty() {
+            parts.push(format!(
+                "lane {}",
+                self.revision_graph.branch_filter.trim()
+            ));
+        }
+        if !self.revision_graph.show_deleted {
+            parts.push("deleted hidden".to_string());
+        }
+        if self.revision_graph.integration_only {
+            parts.push("integration only".to_string());
+        }
+        if self.revision_graph.ancestors_only {
+            parts.push("ancestors only".to_string());
+        }
+        if self.revision_graph.limit < REVGRAPH_MAX_NODES as u32 {
+            parts.push(format!("limit {}", self.revision_graph.limit));
+        }
+        parts.join(" · ")
+    }
+
+    fn revision_graph_svg(&self, nodes: &[RevisionNode]) -> String {
+        let layout = revgraph_layout(nodes);
+        let header_h = 88.0;
+        let legend_h = 34.0;
+        let width = layout.width.max(700.0);
+        let height = header_h + layout.height + legend_h;
+        let mut svg = String::new();
+        svg.push_str(&format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\">\n"
+        ));
+        svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n");
+        let file_name = basename(&self.revision_graph.depot);
+        svg.push_str(&format!(
+            "<text x=\"24\" y=\"28\" font-family=\"sans-serif\" font-size=\"16\" font-weight=\"bold\" fill=\"#1e1e1e\">Revision Graph — {}</text>\n",
+            svg_escape(file_name)
+        ));
+        svg.push_str(&format!(
+            "<text x=\"24\" y=\"48\" font-family=\"monospace\" font-size=\"11\" fill=\"#555555\">{}</text>\n",
+            svg_escape(&short_svg_text(&self.revision_graph.depot, 90))
+        ));
+        svg.push_str(&format!(
+            "<text x=\"24\" y=\"68\" font-family=\"sans-serif\" font-size=\"10\" fill=\"#666666\">{}</text>\n",
+            svg_escape(&self.revision_graph_filter_summary(nodes.len()))
+        ));
+        svg.push_str(&format!("<g transform=\"translate(0,{header_h:.0})\">\n"));
+        for index in 0..nodes.len().saturating_sub(1) {
+            let from = layout.rects[index].center_bottom();
+            let to = layout.rects[index + 1].center_top();
+            let integration = nodes[index].integration || nodes[index + 1].integration;
+            let color = if integration {
+                REVGRAPH_INTEGRATION
+            } else {
+                Color32::from_rgb(0x88, 0x88, 0x88)
+            };
+            svg.push_str(&format!(
+                "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"{:.1}\"/>\n",
+                from.x,
+                from.y,
+                to.x,
+                to.y,
+                svg_color(color),
+                if integration { 2.0 } else { 1.2 }
+            ));
+            if nodes[index].rev > nodes[index + 1].rev.saturating_add(1) {
+                svg.push_str(&format!(
+                    "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3\" fill=\"#999999\"/>\n",
+                    (from.x + to.x) * 0.5,
+                    (from.y + to.y) * 0.5
+                ));
+            }
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            let rect = layout.rects[index];
+            let selected = self.revision_graph.selected_rev == Some(node.rev);
+            let stroke = if selected {
+                ACCENT
+            } else {
+                revgraph_action_color(&node.action)
+            };
+            svg.push_str(&format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"4\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.1}\"/>\n",
+                rect.left(),
+                rect.top(),
+                rect.width(),
+                rect.height(),
+                if selected { "#eef6fb" } else { "#f7f7f7" },
+                svg_color(stroke),
+                if selected { 2.0 } else { 1.4 }
+            ));
+            svg.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"bold\" fill=\"#222222\">#{}{}</text>\n",
+                rect.left() + 12.0,
+                rect.top() + 20.0,
+                node.rev,
+                svg_escape(&format!("  {}", node.action))
+            ));
+            let detail = short_svg_text(
+                &format!(
+                    "change {} · {} · {}@{}",
+                    node.change, node.date, node.user, node.client
+                ),
+                46,
+            );
+            svg.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"10.5\" fill=\"#555555\">{}</text>\n",
+                rect.left() + 12.0,
+                rect.top() + 38.0,
+                svg_escape(&detail)
+            ));
+            if !node.description.is_empty() {
+                let desc = short_svg_text(&node.description, 46);
+                svg.push_str(&format!(
+                    "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"10\" fill=\"#777777\">{}</text>\n",
+                    rect.left() + 12.0,
+                    rect.top() + 50.0,
+                    svg_escape(&desc)
+                ));
+            }
+        }
+        svg.push_str("</g>\n");
+        let legend_y = header_h + layout.height + 14.0;
+        let legend = [
+            ("add", DIFF_ADD),
+            ("edit", ACCENT),
+            ("delete", RED),
+            ("branch/integrate", REVGRAPH_INTEGRATION),
+            ("move", REVGRAPH_MOVE),
+        ];
+        for (index, (label, color)) in legend.iter().enumerate() {
+            let x = 24.0 + index as f32 * 128.0;
+            svg.push_str(&format!(
+                "<rect x=\"{x:.1}\" y=\"{legend_y:.1}\" width=\"10\" height=\"10\" rx=\"2\" fill=\"{}\"/>\n",
+                svg_color(*color)
+            ));
+            svg.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"10\" fill=\"#555555\">{}</text>\n",
+                x + 16.0,
+                legend_y + 9.0,
+                svg_escape(*label)
+            ));
+        }
+        svg.push_str("</svg>\n");
+        svg
+    }
+
+    fn export_revision_graph(&mut self) {
+        let nodes = self.revision_graph_filtered();
+        if nodes.is_empty() {
+            self.revision_graph.export_status = Some((
+                false,
+                "Nothing to export: the current filters hide every revision.".to_string(),
+            ));
+            return;
+        }
+        let raw = self.revision_graph.export_path.trim();
+        let raw = if raw.is_empty() {
+            "revision-graph.svg"
+        } else {
+            raw
+        };
+        let mut path = std::path::PathBuf::from(raw);
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| !ext.eq_ignore_ascii_case("svg"))
+            .unwrap_or(true)
+        {
+            path.set_extension("svg");
+        }
+        if path.is_relative() && !self.cwd.trim().is_empty() {
+            path = std::path::Path::new(&self.cwd).join(path);
+        }
+        let svg = self.revision_graph_svg(&nodes);
+        match std::fs::write(&path, svg) {
+            Ok(()) => {
+                let message = format!("Exported revision graph to {}", path.display());
+                self.push(message.clone(), false);
+                self.status = message.clone();
+                self.revision_graph.export_status = Some((true, message));
+            }
+            Err(error) => {
+                let message = format!("Could not write {}: {error}", path.display());
+                self.push(message.clone(), true);
+                self.status = message.clone();
+                self.revision_graph.export_status = Some((false, message));
+            }
+        }
+    }
+
+    fn draw_revision_graph_window(&mut self, ctx: &egui::Context) {
+        if !self.revision_graph.open {
+            return;
+        }
+        let mut open = self.revision_graph.open;
+        let mut close_requested = false;
+        let title = if self.revision_graph.depot.is_empty() {
+            "Revision Graph".to_string()
+        } else {
+            format!(
+                "Revision Graph — {}",
+                basename(&self.revision_graph.depot)
+            )
+        };
+        let mut window = egui::Window::new(title)
+            .id(Id::new("revision-graph-window"))
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(Pos2::new(REVGRAPH_DEFAULT_POS.0, REVGRAPH_DEFAULT_POS.1))
+            .default_size(Vec2::new(REVGRAPH_DEFAULT_SIZE.0, REVGRAPH_DEFAULT_SIZE.1));
+        if let Some(rect) = self.revision_graph.geometry {
+            window = window.default_pos(rect.min).default_size(rect.size());
+        }
+        let response = window.open(&mut open).show(ctx, |ui| {
+            close_requested = self.draw_revision_graph_body(ui);
+        });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .revision_graph
+                .geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.revision_graph.geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if close_requested || !open {
+            self.revision_graph.open = false;
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn draw_revision_graph_body(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut close = false;
+        ui.set_min_width(780.0);
+        let mut nodes = self.revision_graph_filtered();
+        let total = self.revision_graph.nodes.len();
+        let file_name = basename(&self.revision_graph.depot).to_string();
+        let depot = self.revision_graph.depot.clone();
+        let loading = self.revision_graph.loading;
+        let busy = self.busy.is_some();
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(file_name).strong().size(15.0).color(TEXT));
+            ui.label(RichText::new(depot).monospace().size(11.0).color(TEXT_DIM));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+                if ui
+                    .add_enabled(!nodes.is_empty(), egui::Button::new("Fit"))
+                    .on_hover_text("Fit the graph to the window")
+                    .clicked()
+                {
+                    self.revision_graph.fit_requested = true;
+                }
+                let refresh = ui.add_enabled(!loading && !busy, egui::Button::new("Refresh"));
+                let refresh = if !loading && !busy {
+                    refresh
+                } else {
+                    refresh.on_disabled_hover_text(
+                        "Another operation is running; wait for it to finish.",
+                    )
+                };
+                if refresh
+                    .on_hover_text("Re-read the file history from the server")
+                    .clicked()
+                {
+                    self.start_revision_graph_fetch();
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} of {} revision(s)",
+                        nodes.len(),
+                        total
+                    ))
+                    .size(11.0)
+                    .color(TEXT_DIM),
+                );
+            });
+        });
+
+        let mut filters_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("From");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.revision_graph.date_from)
+                        .desired_width(82.0)
+                        .hint_text("YYYY/MM/DD"),
+                )
+                .changed()
+            {
+                filters_changed = true;
+            }
+            ui.label("To");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.revision_graph.date_to)
+                        .desired_width(82.0)
+                        .hint_text("YYYY/MM/DD"),
+                )
+                .changed()
+            {
+                filters_changed = true;
+            }
+            ui.label("Change");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.revision_graph.change_filter)
+                        .desired_width(64.0),
+                )
+                .changed()
+            {
+                filters_changed = true;
+            }
+            ui.label("Client");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.revision_graph.client_filter)
+                        .desired_width(112.0),
+                )
+                .changed()
+            {
+                filters_changed = true;
+            }
+            ui.label("Branch/lane");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.revision_graph.branch_filter)
+                        .desired_width(96.0)
+                        .hint_text("main / integrated"),
+                )
+                .on_hover_text(
+                    "The core's filelog reply carries no branch names; this matches the derived lane label (main, integrated, deleted), the action text, or the depot path.",
+                )
+                .changed()
+            {
+                filters_changed = true;
+            }
+            if ui
+                .checkbox(&mut self.revision_graph.show_deleted, "Deleted")
+                .on_hover_text("Show delete, purge and archive revisions.")
+                .changed()
+            {
+                filters_changed = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.revision_graph.integration_only,
+                    "Integration only",
+                )
+                .on_hover_text("Show only branch, integrate, copy and merge revisions.")
+                .changed()
+            {
+                filters_changed = true;
+            }
+            if ui
+                .checkbox(&mut self.revision_graph.ancestors_only, "Ancestors only")
+                .on_hover_text(
+                    "Show revisions up to the selected node (or head). The core reports a linear file history.",
+                )
+                .changed()
+            {
+                filters_changed = true;
+            }
+            ui.separator();
+            ui.label("Limit");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.revision_graph.limit)
+                        .range(1..=(REVGRAPH_MAX_NODES as u32)),
+                )
+                .on_hover_text("Server-side `filelog -m` limit; click Reload to apply")
+                .changed()
+            {
+                self.mark_ui_dirty();
+            }
+            let reload = ui.add_enabled(!loading && !busy, egui::Button::new("Reload"));
+            let reload = if !loading && !busy {
+                reload
+            } else {
+                reload.on_disabled_hover_text(
+                    "Another operation is running; wait for it to finish.",
+                )
+            };
+            if reload
+                .on_hover_text("Fetch the history again with this server-side limit")
+                .clicked()
+            {
+                self.start_revision_graph_fetch();
+            }
+        });
+        if filters_changed {
+            self.mark_ui_dirty();
+            nodes = self.revision_graph_filtered();
+        }
+        if !self.revision_graph.date_from.trim().is_empty()
+            && normalize_graph_date(&self.revision_graph.date_from).is_none()
+        {
+            ui.label(
+                RichText::new("From date must be YYYY/MM/DD.")
+                    .size(10.0)
+                    .color(RED),
+            );
+        }
+        if !self.revision_graph.date_to.trim().is_empty()
+            && normalize_graph_date(&self.revision_graph.date_to).is_none()
+        {
+            ui.label(
+                RichText::new("To date must be YYYY/MM/DD.")
+                    .size(10.0)
+                    .color(RED),
+            );
+        }
+        if !self.revision_graph.change_filter.trim().is_empty()
+            && self.revision_graph.change_filter.trim().parse::<u32>().is_err()
+        {
+            ui.label(
+                RichText::new("Change must be a numeric changelist.")
+                    .size(10.0)
+                    .color(RED),
+            );
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Export");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.revision_graph.export_path)
+                        .desired_width(260.0),
+                )
+                .on_hover_text("Relative paths are resolved against the workspace root.")
+                .changed()
+            {
+                self.mark_ui_dirty();
+            }
+            if ui
+                .add_enabled(!nodes.is_empty(), egui::Button::new("SVG…"))
+                .on_hover_text("Write the current filtered graph as an SVG text file")
+                .clicked()
+            {
+                self.export_revision_graph();
+            }
+            ui.add_enabled(false, egui::Button::new("PNG…"))
+                .on_disabled_hover_text(
+                    "No in-process rasterizer is bundled. Export SVG and convert it externally.",
+                );
+            ui.add_enabled(false, egui::Button::new("PDF…"))
+                .on_disabled_hover_text(
+                    "No in-process PDF writer is bundled. Export SVG and convert it externally.",
+                );
+            ui.label(
+                RichText::new("PNG/PDF need an in-process renderer; SVG is available.")
+                    .size(10.0)
+                    .color(TEXT_DIM),
+            );
+        });
+        if let Some((ok, message)) = &self.revision_graph.export_status {
+            ui.label(
+                RichText::new(message)
+                    .size(10.0)
+                    .color(if *ok { DIFF_ADD } else { DIFF_REMOVE }),
+            );
+        }
+
+        if self.revision_graph.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading file history…");
+            });
+        }
+        if let Some(error) = &self.revision_graph.error {
+            ui.label(RichText::new(error).color(DIFF_REMOVE));
+        }
+        if let Some(note) = &self.revision_graph.note {
+            ui.label(RichText::new(note).color(TEXT_DIM));
+        }
+
+        let content_height = (ui.available_height() - 4.0).max(240.0);
+        let graph_width = (ui.available_width() - 316.0).max(360.0);
+        let mut persisted_changed = false;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(graph_width, content_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    if self.draw_revision_graph_canvas(ui, &nodes) {
+                        persisted_changed = true;
+                    }
+                },
+            );
+            ui.separator();
+            ui.allocate_ui_with_layout(
+                Vec2::new(300.0, content_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("revgraph-details")
+                        .max_height(content_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.draw_revision_graph_details(ui, &nodes);
+                        });
+                },
+            );
+        });
+        if persisted_changed {
+            self.mark_ui_dirty();
+        }
+        close
+    }
+
+    /// Draws the graph canvas. Returns true when a persisted value (zoom/fit)
+    /// changed so the caller can schedule the debounced settings write.
+    fn draw_revision_graph_canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        nodes: &[RevisionNode],
+    ) -> bool {
+        let mut persisted_changed = false;
+        let size = Vec2::new(
+            ui.available_width().max(220.0),
+            ui.available_height().max(180.0),
+        );
+        let (canvas, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let painter = ui.painter_at(canvas);
+        painter.rect_filled(canvas, 0.0, BG_PRESSED);
+        painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+        if nodes.is_empty() {
+            painter.text(
+                canvas.center(),
+                Align2::CENTER_CENTER,
+                if self.revision_graph.loading {
+                    "Reading file history…"
+                } else {
+                    "No revisions match the current filters."
+                },
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            return false;
+        }
+        let layout = revgraph_layout(nodes);
+        if self.revision_graph.fit_requested {
+            let avail = Vec2::new(
+                (canvas.width() - 48.0).max(80.0),
+                (canvas.height() - 48.0).max(80.0),
+            );
+            let zoom = (avail.x / layout.width.max(1.0))
+                .min(avail.y / layout.height.max(1.0))
+                .clamp(0.02, 1.8);
+            self.revision_graph.zoom = zoom;
+            self.revision_graph.pan = Vec2::new(
+                (canvas.width() - layout.width * zoom) * 0.5,
+                (canvas.height() - layout.height * zoom) * 0.5,
+            );
+            self.revision_graph.fit_requested = false;
+            persisted_changed = true;
+        }
+
+        if response.contains_pointer() {
+            let scroll = ui.input(|input| input.raw_scroll_delta.y);
+            if scroll.abs() > 0.1 {
+                if let Some(pointer) = response.hover_pos() {
+                    let old = self.revision_graph.zoom;
+                    let factor = (1.0 + scroll * 0.0015).clamp(0.7, 1.4);
+                    let new = (old * factor).clamp(0.02, 4.0);
+                    if (new - old).abs() > 0.0001 {
+                        let local = (pointer - canvas.min - self.revision_graph.pan) / old;
+                        self.revision_graph.pan =
+                            pointer - canvas.min - local * new;
+                        self.revision_graph.zoom = new;
+                        persisted_changed = true;
+                    }
+                }
+            }
+        }
+        if response.dragged() {
+            let delta = ui.input(|input| input.pointer.delta());
+            if delta != Vec2::ZERO {
+                self.revision_graph.pan += delta;
+            }
+        }
+
+        let origin = canvas.min + self.revision_graph.pan;
+        let zoom = self.revision_graph.zoom;
+        let to_screen = |rect: Rect| {
+            Rect::from_min_size(
+                origin + rect.min.to_vec2() * zoom,
+                rect.size() * zoom,
+            )
+        };
+
+        if let (Some(first), Some(last)) = (layout.rects.first(), layout.rects.last()) {
+            let x = origin.x + first.center().x * zoom;
+            let y0 = origin.y + first.top() * zoom;
+            let y1 = origin.y + last.bottom() * zoom;
+            painter.line_segment(
+                [Pos2::new(x, y0), Pos2::new(x, y1)],
+                Stroke::new(1.0_f32, HAIRLINE_DARK),
+            );
+        }
+
+        for index in 0..nodes.len().saturating_sub(1) {
+            let from = origin + layout.rects[index].center_bottom().to_vec2() * zoom;
+            let to = origin + layout.rects[index + 1].center_top().to_vec2() * zoom;
+            let integration = nodes[index].integration || nodes[index + 1].integration;
+            let color = if integration {
+                REVGRAPH_INTEGRATION
+            } else {
+                Color32::from_rgb(0x70, 0x70, 0x70)
+            };
+            let width = (if integration { 2.0 } else { 1.2 }) * zoom.clamp(0.5, 1.5);
+            painter.line_segment([from, to], Stroke::new(width, color));
+            if nodes[index].rev > nodes[index + 1].rev.saturating_add(1) {
+                painter.circle_filled(
+                    Pos2::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5),
+                    (3.0 * zoom).max(1.5),
+                    TEXT_MUTED,
+                );
+            }
+        }
+
+        let mut hovered_any = false;
+        for (index, node) in nodes.iter().enumerate() {
+            let rect = to_screen(layout.rects[index]);
+            if !rect.intersects(canvas) {
+                continue;
+            }
+            let id = Id::new(("revgraph-node", node.rev));
+            let node_response = ui.interact(rect, id, Sense::click());
+            if node_response.hovered() {
+                hovered_any = true;
+            }
+            if node_response.clicked() {
+                self.revision_graph.selected_rev = Some(node.rev);
+            }
+            let selected = self.revision_graph.selected_rev == Some(node.rev);
+            let action_color = revgraph_action_color(&node.action);
+            painter.rect_filled(
+                rect,
+                4.0,
+                if selected {
+                    SELECTION_UNFOCUSED
+                } else {
+                    BG_RAISED
+                },
+            );
+            painter.rect_stroke(
+                rect,
+                4.0,
+                Stroke::new(
+                    if selected { 2.0_f32 } else { 1.0_f32 },
+                    if selected { ACCENT } else { action_color },
+                ),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(
+                    rect.min,
+                    Pos2::new(
+                        rect.left() + (4.0 * zoom).clamp(2.0, 5.0),
+                        rect.bottom(),
+                    ),
+                ),
+                0.0,
+                action_color,
+            );
+            if rect.width() >= 76.0 && rect.height() >= 20.0 {
+                let size = (12.0 * zoom).clamp(7.0, 14.0);
+                painter.text(
+                    Pos2::new(
+                        rect.left() + (10.0 * zoom).clamp(5.0, 12.0),
+                        rect.top() + rect.height() * 0.36,
+                    ),
+                    Align2::LEFT_CENTER,
+                    format!("#{}  {}", node.rev, node.action),
+                    FontId::proportional(size),
+                    TEXT,
+                );
+                let detail_size = (size * 0.82).max(6.5);
+                let detail = truncate_text(
+                    ui.ctx(),
+                    &format!("change {} · {} · {}", node.change, node.date, node.user),
+                    detail_size,
+                    (rect.width() - (20.0 * zoom).clamp(10.0, 24.0)).max(20.0),
+                );
+                painter.text(
+                    Pos2::new(
+                        rect.left() + (10.0 * zoom).clamp(5.0, 12.0),
+                        rect.top() + rect.height() * 0.72,
+                    ),
+                    Align2::LEFT_CENTER,
+                    detail,
+                    FontId::proportional(detail_size),
+                    TEXT_DIM,
+                );
+            }
+            if node.integration {
+                let center = Pos2::new(
+                    rect.right() - (8.0 * zoom).clamp(3.0, 10.0),
+                    rect.center().y,
+                );
+                let radius = (5.0 * zoom).clamp(2.0, 6.0);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(center.x, center.y - radius),
+                        Pos2::new(center.x + radius, center.y),
+                        Pos2::new(center.x, center.y + radius),
+                        Pos2::new(center.x - radius, center.y),
+                    ],
+                    REVGRAPH_INTEGRATION,
+                    Stroke::NONE,
+                ));
+            }
+            if node_response.hovered() {
+                node_response.on_hover_ui(|ui| {
+                    ui.label(RichText::new(format!("#{} — {}", node.rev, node.action)).strong());
+                    ui.label(format!("Change {} · {}", node.change, node.date));
+                    ui.label(format!("{}@{}", node.user, node.client));
+                    if !node.filetype.is_empty() {
+                        ui.label(format!("FileType: {}", node.filetype));
+                    }
+                    if !node.description.is_empty() {
+                        ui.label(RichText::new(&node.description).color(TEXT_DIM));
+                    }
+                    if node.integration {
+                        ui.label(
+                            RichText::new(
+                                "Integration source/target is not reported by this core's filelog reply.",
+                            )
+                            .size(10.0)
+                            .color(TEXT_DIM),
+                        );
+                    }
+                });
+            }
+        }
+        if response.clicked() && !hovered_any && self.revision_graph.selected_rev.is_some() {
+            self.revision_graph.selected_rev = None;
+        }
+
+        draw_revgraph_legend(&painter, canvas);
+        persisted_changed
+    }
+
+    fn draw_revision_graph_details(
+        &self,
+        ui: &mut egui::Ui,
+        nodes: &[RevisionNode],
+    ) {
+        ui.set_max_width(292.0);
+        ui.label(RichText::new("Revision details").strong().color(TEXT_SOFT));
+        ui.separator();
+        let selected = self
+            .revision_graph
+            .selected_rev
+            .and_then(|rev| nodes.iter().find(|node| node.rev == rev));
+        let Some(node) = selected else {
+            ui.label(
+                RichText::new("Select a revision node to see its details.")
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "The core reports a linear file history with no branch/integration source, so the graph uses one lane and marks integration actions.",
+                )
+                .size(10.0)
+                .color(TEXT_MUTED),
+            );
+            return;
+        };
+        graph_detail(ui, "Revision", &format!("#{}", node.rev));
+        graph_detail(ui, "Changelist", &node.change.to_string());
+        graph_detail(ui, "Date", &node.date);
+        graph_detail(ui, "User", &node.user);
+        graph_detail(ui, "Client / workspace", &node.client);
+        graph_detail(ui, "Action", &node.action);
+        graph_detail(
+            ui,
+            "FileType",
+            if node.filetype.is_empty() {
+                "not reported"
+            } else {
+                node.filetype.as_str()
+            },
+        );
+        graph_detail(ui, "Depot path", &node.depot);
+        graph_detail(ui, "Lane", revgraph_lane_label(node));
+        ui.separator();
+        graph_detail(ui, "Description", &node.description);
+        if node.integration {
+            ui.separator();
+            graph_detail(ui, "Integration source", "not reported by this core");
+            graph_detail(ui, "Integration target", "not reported by this core");
+            ui.label(
+                RichText::new(
+                    "The revision is a branch/integrate action; its source path and revision are not present in the filelog reply.",
+                )
+                .size(10.0)
+                .color(TEXT_DIM),
+            );
+        }
+    }
+
     fn draw_diff_summary(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter().clone();
         let left = rect.left() + 20.0;
@@ -23715,6 +25275,7 @@ impl App {
         let rename_context_reason = self.rename_context_reason(menu);
         let filetype_context_reason = self.filetype_context_reason(menu);
         let properties_context_reason = self.properties_context_reason(menu);
+        let revgraph_context_reason = self.revision_graph_context_reason(menu);
         let shelve_context_reason = if menu.kind == CtxKind::TreeFolder {
             self.shelve_reason()
         } else {
@@ -23841,6 +25402,12 @@ impl App {
                 separator(),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                 item_sc_reason(
+                    "Revision Graph",
+                    "Ctrl+Shift+R",
+                    Action::RevisionGraph,
+                    revgraph_context_reason.clone(),
+                ),
+                item_sc_reason(
                     "Resolve Files…",
                     "",
                     Action::ResolveDialog,
@@ -23908,6 +25475,12 @@ impl App {
                 ),
                 separator(),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                item_sc_reason(
+                    "Revision Graph",
+                    "Ctrl+Shift+R",
+                    Action::RevisionGraph,
+                    revgraph_context_reason.clone(),
+                ),
                 item_sc_reason(
                     "Resolve Files…",
                     "",
@@ -24339,7 +25912,12 @@ impl App {
                 submenu_disabled("Open With"),
                 item("Get This Revision", Action::Noop),
                 separator(),
-                item_sc("Revision Graph", "Ctrl+Shift+R", Action::Noop),
+                item_sc_reason(
+                    "Revision Graph",
+                    "Ctrl+Shift+R",
+                    Action::RevisionGraph,
+                    revgraph_context_reason.clone(),
+                ),
                 item_sc("Time-lapse View", "Ctrl+Shift+T", Action::Noop),
                 item_sc("Diff Against Previous Revision", "Ctrl+D", Action::DiffPrevious),
                 item("Diff Against Workspace File", Action::Diff),
@@ -24557,6 +26135,15 @@ impl App {
                     self.open_diff_for_path(&path, DiffSide::Previous, DiffSide::Head);
                 } else {
                     self.open_diff_for_path(&path, DiffSide::Head, DiffSide::Workspace);
+                }
+            }
+            Action::RevisionGraph => {
+                let target = self.file_target_from_menu(menu);
+                if target.depot.is_empty() {
+                    self.status =
+                        "The file's depot path could not be resolved in this workspace.".to_string();
+                } else {
+                    self.open_revision_graph_for_path(&target.depot);
                 }
             }
             _ => {
@@ -29714,6 +31301,16 @@ impl eframe::App for App {
         {
             self.handle_action(Action::RenameMove);
         }
+        if !self.modal_open()
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|input| {
+                input.modifiers.command
+                    && input.modifiers.shift
+                    && input.key_pressed(egui::Key::R)
+            })
+        {
+            self.handle_action(Action::RevisionGraph);
+        }
         self.menu_bar(ctx);
         if self.show_toolbar {
             self.toolbar(ctx);
@@ -29756,6 +31353,7 @@ impl eframe::App for App {
         self.log_filter_dialog(ctx);
         self.filters_dialog(ctx);
         self.draw_diff_window(ctx);
+        self.draw_revision_graph_window(ctx);
         self.draw_resolve_window(ctx);
         self.draw_error_window(ctx);
 

@@ -1,7 +1,7 @@
 # Client parity: official `p4` vs `fcc`
 
 This document records a black-box, client-side comparison of the official
-Helix Core `p4` client with the clean-room `fcc` client. Both clients are
+reference server `p4` client with the clean-room `fcc` client. Both clients are
 driven against **one fresh ForceCraft server**, with the same user, client, and
 workspace. The harness is
 [`scripts/parity-client.sh`](../scripts/parity-client.sh).
@@ -17,7 +17,7 @@ Final confirmation run on **2026-11-23 18:04 UTC** on Linux x86_64:
 
 | Item | Value |
 |---|---|
-| Reference client | official `p4` `P4/LINUX26X86_64/2025.2/2882317` (2026/01/27) |
+| Reference client | `p4` build 2025.2/2882317 (2026/01/27) |
 | Subject client | `fcc 0.1.0` |
 | Server | ForceCraft `ForceCraft/LINUX26X86_64/0.1.0` (2026/11/22) |
 | Compared cases | **69** |
@@ -44,7 +44,7 @@ The exact summary was:
 parity-client: 69 passed, 0 failed, 69 total
 ```
 
-This run selected the `p4` found on `PATH` (`P4/LINUX26X86_64/2025.2/2882317`).
+This run selected the `p4` found on `PATH` (build 2025.2/2882317).
 
 The confirmation run covers the same 69 cases and the same binary-print output
 hash as the pre-fix run; the previously failing `dbstat` case now passes.
@@ -87,7 +87,7 @@ or the full command inventory. Those belong to
 [`scripts/parity-authz.sh`](../scripts/parity-authz.sh),
 [`scripts/parity.sh`](../scripts/parity.sh), the daemon/topology smokes, and the
 server-side parity work respectively. It also does not compare against a real
-Perforce server; the server is always ForceCraft.
+reference server; the server is always ForceCraft.
 
 ## How to run
 
@@ -97,7 +97,7 @@ scripts/parity-client.sh --keep
 scripts/parity-client.sh --timeout 30
 
 PARITY_TMPDIR=/tmp \
-P4BIN=/opt/perforce/bin/p4 \
+P4BIN=/opt/reference/bin/p4 \
 FCC=/path/to/fcc \
 SERVER_BIN=/path/to/forcecraft \
     scripts/parity-client.sh

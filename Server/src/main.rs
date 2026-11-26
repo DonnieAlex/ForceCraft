@@ -5114,6 +5114,7 @@ fn handle_client<S: ClientIo + Send>(
                 } else {
                     let stored = { state.lock().unwrap().typemap.clone() };
                     let mut data = String::from(
+                        // Compatibility-only: verbatim reference output for `p4 typemap -o`.
                         "# Perforce File Type Mapping Specifications.\n#\n#  TypeMap:\ta list of filetype mappings; one per line.\n#\t\tEach line has two elements:\n#\n#  \t\tFiletype: The filetype to use on 'p4 add'.\n#\n#  \t\tPath:     File pattern which will use this filetype.\n#\n# See 'p4 help typemap' for more information.\n\nTypeMap:\n",
                     );
                     for line in stored.lines().filter(|l| !l.trim().is_empty()) {

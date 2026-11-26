@@ -35,7 +35,7 @@ Mechanics:
   current page, optional visibility), not on a bare index — that is why the
   directory pane remembers which tree was selected and in what order.
 
-## 2. Preferences dialog (`P4VPreferencesDialog`)
+## 2. Preferences dialog (`reference clientPreferencesDialog`)
 
 `addTabWidgets()` creates the pages in this order (class names observed):
 
@@ -80,12 +80,12 @@ shared behaviors. `setPage(QString)` allows opening a specific page (used by
 | `ApplicationShortcuts.xml` | per-command and per-custom-tool shortcut overrides (`ApplicationShortcuts.xml:<id>`) |
 | `DoubleClickBehavior.xml` | per-object-type double-click action (17 types) |
 | `filters.xml` (per connection, `%/filters.xml`) | filter manager state |
-| `p4vfilters.xml` | named / last-used / checked filters (local engine) |
-| `p4vfilters_p4search.xml` | the same for P4 Search |
+| `reference clientfilters.xml` | named / last-used / checked filters (local engine) |
+| `reference clientfilters_p4search.xml` | the same for reference search |
 | `printformatting.xml` (`PrintFormattingSettings`) | print field exclusions / skip-empty |
-| `p4vcookies.xml` | web/HTML cookie jar |
+| `reference clientcookies.xml` | web/HTML cookie jar |
 | `MergeSettings`, `MergeWindowSettings` | merge dialog preferences and window state |
-| `P4VResources/skins/{Default,DarkTheme}.qss` | shipped skins (names only; not read or copied; roadmap inventory, not re-verified in this pass) |
+| `reference clientResources/skins/{Default,DarkTheme}.qss` | shipped skins (names only; not read or copied; roadmap inventory, not re-verified in this pass) |
 | `translations/*.qm` | translations (not assessed) |
 
 ## 4. Key families (application-wide)

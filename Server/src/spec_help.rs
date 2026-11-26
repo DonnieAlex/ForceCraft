@@ -1,4 +1,8 @@
-//! Reference text for the standard specification forms.
+//! Compatibility-only reference text for the standard specification forms.
+//!
+//! These blocks are verbatim command output required for `p4 <type> -o`
+//! interoperability. They are not ForceCraft branding and must not be surfaced
+//! in the UI or docs.
 //!
 //! The server emits a comment/help block ahead of every `*-o` form. These
 //! blocks are the shipped reference wording (markup already stripped). Only the

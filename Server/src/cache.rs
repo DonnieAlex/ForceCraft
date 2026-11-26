@@ -1,4 +1,4 @@
-//! Content-addressed file cache for the P4 proxy.
+//! Content-addressed file cache for the reference-protocol proxy.
 //!
 //! The p4 server tells a downloading client the digest of each file in a
 //! `client-OpenFile` message. The proxy uses that digest as the cache key and

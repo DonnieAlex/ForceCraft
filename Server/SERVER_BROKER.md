@@ -1,6 +1,6 @@
-# ForceCraft P4 Broker — `forcecraft-broker`
+# ForceCraft reference broker — `forcecraft-broker`
 
-`forcecraft-broker` is the ForceCraft clean-room implementation of the Perforce
+`forcecraft-broker` is the ForceCraft clean-room implementation of the reference software
 Broker (`p4broker`). It accepts `p4` client connections and applies a per-command
 policy before forwarding each command to a target server or an alternate server.
 
@@ -23,7 +23,7 @@ target      = localhost:1666;
 listen      = 1667;
 directory   = /var/lib/forcecraft-broker;
 logfile     = broker.log;
-admin-name  = "P4 Admins";
+admin-name  = "Admins";
 admin-phone = 999/911;
 admin-email = p4-admins@example.com;
 redirection = selective;
@@ -368,7 +368,7 @@ include tickets, passwords, or file contents.
 
 ```ini
 [Unit]
-Description=ForceCraft P4 Broker
+Description=ForceCraft reference broker
 After=network-online.target
 
 [Service]
@@ -417,14 +417,11 @@ WantedBy=multi-user.target
 
 ## Reference confirmation (clean-room)
 
-Behavior was checked against the official P4 Broker documentation:
+Behavior was checked against the official reference broker documentation:
 
 - Command handler specifications and filter-program formats:
-  `help.perforce.com/helix-core/server-apps/p4sag/current/Content/P4SAG/broker-command-handler-specs.html`
 - Global settings (`service-user`, `ticket-file`, `redirection`):
-  `help.perforce.com/helix-core/server-apps/p4sag/current/Content/P4SAG/broker.config.global.html`
 - Legacy broker guide (filter programs and action list):
-  `ftp.perforce.com/perforce/r16.2/doc/manuals/p4dist/chapter.broker.html`
 
 Behavior was then confirmed by decompiling the shipped `p4broker` 2025.2
 binary (`SHA-256

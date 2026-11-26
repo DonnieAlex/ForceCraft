@@ -308,7 +308,7 @@ state.
 
 ### 7.4 Environment switches (test hooks)
 
-Beyond the four P4 variables and `HOME`/`USERPROFILE`, the GUI honours:
+Beyond the four p4-compatible variables and `HOME`/`USERPROFILE`, the GUI honours:
 `FORCECRAFT_GUI_SETTINGS`, `_TAB`, `_LEFT`, `_DETAILS`, `_PREF_PAGE`,
 `_ACTIVITY`, `_MENU`, `_CONTEXT`, `_DIALOG`. These force tabs, menus, context
 menus and dialogs at startup for capture/testing; they are not user settings.
@@ -401,9 +401,9 @@ source anchor at all.
 | P2-3 Image/folder diff | **none** | NONE | No source anchor at all |
 | P2-4 Thumbnails | `file_view_list` | PARTIAL | Cosmetic bool only |
 | P2-5 DVCS | **none** | NONE | No source anchor at all |
-| P2-6 Administration | Noop item | NONE | No `p4admin` launch |
+| P2-6 Administration | Noop item | NONE | No `reference admin tool` launch |
 | P2-7 Theming | `pref_display_page` | PARTIAL | Controls are cosmetic |
-| P2-8 P4 Search/Swarm | Find in Streams Noop | NONE | No chooser, review or status links |
+| P2-8 reference search/code review service | Find in Streams Noop | NONE | No chooser, review or status links |
 | P2-9 Localization/encoding/time | `pref_display_page`, charset disabled | PARTIAL | Controls are cosmetic |
 | P2-10 Update check/analytics | Noop items | NONE | No implementation |
 

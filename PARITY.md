@@ -1,6 +1,6 @@
 # ForceCraft parity status
 
-ForceCraft is tested against official Helix Core in two independent directions:
+ForceCraft is tested against official reference server in two independent directions:
 
 | Axis | Reference | Subject | Harness |
 |---|---|---|---|
@@ -87,7 +87,7 @@ All of the above pass as of the date above; the server suite is 73/73.
 
 ## Running the parity suites
 
-Requirements: a release build of ForceCraft and the official Helix Core
+Requirements: a release build of ForceCraft and the official reference server
 `p4`/`p4d` binaries. The scripts resolve `p4`/`p4d` from `PATH` and accept
 `P4BIN`/`P4D_BIN` overrides.
 

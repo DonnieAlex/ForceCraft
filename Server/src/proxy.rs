@@ -1,4 +1,4 @@
-//! `forcecraft-p4p` — a clean-room Perforce file proxy.
+//! `forcecraft-p4p` — a clean-room reference software file proxy.
 //!
 //! The proxy accepts ordinary p4 client connections, relays the wire protocol
 //! to an upstream server, and caches file bodies by their p4 digest. It is
@@ -85,7 +85,7 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             listen: relay::env_p4("P4PORT").unwrap_or_else(|| "1666".to_string()),
-            target: relay::env_p4("P4TARGET").unwrap_or_else(|| "perforce:1666".to_string()),
+            target: relay::env_p4("P4TARGET").unwrap_or_else(|| "reference:1666".to_string()),
             cache: relay::env_p4("P4PCACHE"),
             root: relay::env_p4("P4PROOT"),
             // Official p4p: `-e` defaults to P4PFSIZE, or zero (cache
@@ -989,7 +989,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         let days = purge.unwrap_or(config.clear_cache_thresh);
         if days == 0 {
             // Same guidance as the reference proxy.
-            println!("Perforce proxy info:");
+            println!("reference software proxy info:");
             println!(
                 "\tProxy cache-purge needs configurable 'proxy.clearcachethresh'. Please set it and try again."
             );
@@ -1963,7 +1963,7 @@ fn generate_certificate(config: &ProxyConfig, root: &Path) -> Result<(), String>
             "-days",
             "3650",
             "-subj",
-            "/CN=ForceCraft P4 Proxy",
+            "/CN=ForceCraft Proxy",
             "-addext",
             "subjectAltName=DNS:localhost,IP:127.0.0.1",
             "-keyout",
@@ -2052,11 +2052,11 @@ Usage: forcecraft-p4p [options]\n\n\
 \t-V              print version\n\
 \t-r cache        cache directory (default $P4PCACHE)\n\
 \t-p port         port the proxy serves (default $P4PORT, 1666)\n\
-\t-t target       upstream server (default $P4TARGET, perforce:1666)\n\
+\t-t target       upstream server (default $P4TARGET, reference:1666)\n\
 \t-e size         only cache files at least this large (default $P4PFSIZE)\n\
 \t-v level        debug/tunable setting (repeatable)\n\
 \t-L log          error log (default $P4LOG)\n\
-\t-u service      Perforce user used to authorize the proxy\n\n\
+\t-u service      reference software user used to authorize the proxy\n\n\
     Proxy monitoring options:\n\
 \t-l [-s]         list pending archive transfers (-s: summary) and quit\n\
 \t-mN             show active connections at detail level 1-3 and quit\n\

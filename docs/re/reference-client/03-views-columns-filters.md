@@ -167,10 +167,10 @@ Per-view persistence:
 | `%:SpecLists/<page>/Splitter` | list/details/filter splitter state |
 | `%:SpecLists/<page>/FilterEditorValues/<field>` | last editor values per field |
 | `%/filters.xml` | per-connection filter file (used by the filter manager) |
-| `p4vfilters.xml` | named/last-used/checkbox filters |
-| `p4vfilters_p4search.xml` | the same for the P4 Search engine |
+| `reference clientfilters.xml` | named/last-used/checkbox filters |
+| `reference clientfilters_p4search.xml` | the same for the reference search engine |
 
-`P4VFilters` API shape (observed):
+`reference clientFilters` API shape (observed):
 
 * `getFilterList(objectType, kind)` / `setFilterList(...)`
 * `getLastFilter(objectType, kind)` / `setLastFilter(...)`
@@ -178,7 +178,7 @@ Per-view persistence:
 * `xmlKindTag(kind)`, `listTagFromType(objectType)`
 
 So saved filters are keyed by **object type × filter kind** (named, last-used,
-checkbox), with separate files for local query vs P4 Search.
+checkbox), with separate files for local query vs reference search.
 
 `NamedFiltersMenu::CreateNamedFiltersMenu(parent, workspace, objectType)` and
 `CreateFileSearchesMenu(parent, workspace)` build menus from `QueryDef` /
@@ -198,7 +198,7 @@ definition into menu entries. `querydefClicked` applies the saved query.
   `LabelQueryEditorDelegate`, `BranchQueryEditorDelegate`,
   `GroupQueryEditorDelegate`, `FormDescQueryEditorDelegate`,
   `FindFileQueryEditorDelegate`, `PendingChangeQueryEditorDelegate`,
-  `P4QueryEditorDelegate`, `P4SearchQueryEditorDelegate`.
+  `P4QueryEditorDelegate`, `reference searchQueryEditorDelegate`.
   Each implements `allowedSentenceKeys`, `displayableValue`, and
   `queryForSentenceKeysAndDisplayValues`.
 * This is why filter fields/operators differ per view while the editor UI is
@@ -210,7 +210,7 @@ definition into menu entries. `querydefClicked` applies the saved query.
 `is empty`, `is not empty`, `match any of`, `is any of`, `is between`,
 `the exact word`, `word starting with`, `word ending with`, `Checked`,
 `Unchecked`, `Partial`, `Any Field`. Plus whole-word/case handling, the
-search-engine chooser (local vs P4 Search), and the named-filter commands.
+search-engine chooser (local vs reference search), and the named-filter commands.
 
 Per-view special controls observed in code or strings: pending "shelved only"
 checkbox and preview changelists; workspace "available on this computer" /
