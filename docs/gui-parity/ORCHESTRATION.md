@@ -11,6 +11,8 @@ Baseline: commit `fe8c38a`, `Gui/src/main.rs` 10,340 lines, SHA-256
 
 ---
 
+0. **Server-authoritative rule.** Each workstream must keep the server as the sole source of truth. No feature may add a local metadata store for depots/changelists/opens/protections/etc.; all mutations go through client-core commands and are followed by refetch/reconcile. Client-side caches are presentation-only and invalidated after mutations. Known workarounds (resolve local writes, move local copy) remain blockers to remove, not patterns to copy.
+
 ## 1. Non-negotiables
 
 1. **Exactly three feature workstreams** — A (Shell & state), B (Views & data),

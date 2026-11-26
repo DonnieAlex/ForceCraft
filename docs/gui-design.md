@@ -60,3 +60,7 @@ Typography: host system UI font at ~13 px; monospace log at 12 px.
   Edit button. The details strip collapses to its tab bar.
 - The status bar shows the selected path; the activity control opens a list of
   recent commands.
+
+## Authority model
+
+ForceCraft is server-authoritative (centralized VCS). The server owns repositories, revisions, changelists, workspace mapping, users, protections, and all metadata. The GUI is a projection: it issues commands and renders responses. Local files are workspace materializations, and client-side state (filters, columns, previews, saved filters, dialog geometry) is presentation only. Never persist authoritative metadata client-side; never treat cached/demo rows as truth.

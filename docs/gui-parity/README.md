@@ -22,6 +22,22 @@ scheduled and marked complete without rewriting the comparison.
 
 ---
 
+## 0. Architecture invariant — server-authoritative
+
+The reference VCS and ForceCraft are **server-authoritative, centralized** systems. This is a hard invariant for every task on this board:
+
+- The server owns depots, file revisions/content, changelists, opened/have state, workspaces, users, groups, protections, tickets, labels, jobs, streams, specs and configuration. The GUI never invents, edits or persists authoritative metadata locally.
+- Every mutation is a command to the server (`user-change -i`, `user-submit`, `user-shelve`, `user-move`, `stream -i`, …). UI state updates only from command results and refetches; optimistic UI must reconcile with the server response.
+- Local files are **workspace materializations**, not authority. Local edits are pending workspace content until submit; client-side file operations must mirror server records, never replace them.
+- Client-side state — filters, saved filters, column widths/order, preview cache, dialog geometry, selection, sort — is presentation only and never authoritative.
+- Demo/sample data is display-only, must be visibly non-authoritative, and must never be submitted or treated as server state. (`demo_mode()` is currently hard-false.)
+- Caches (have list, file rows, shelves, pending changes) are invalidated/refreshed after mutations and on reconnect.
+
+Known temporary deviations, tracked as blockers, not precedent:
+
+- **P0-6 resolve UI** writes chosen source/merged content locally and keeps resolved state in-session because the core `user-resolve` is a stub. Replace with server-side resolve records when the core supports them.
+- **P0-8 rename/move** copies/removes local workspace files because core `move` does not. The server's move record remains authoritative; submit requires the source file to exist.
+
 ## 1. Purpose and rules of engagement
 
 1. **One row, one outcome.** Every row names a verifiable acceptance check. A
