@@ -226,6 +226,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-6 implemented at the UI level: unified resolve entry points, auto page (resolve -n preview, strategies, save-default), interactive page with embedded diff and accept source/target/merged, warnings, persisted state. Blocker: the client/server core's user-resolve is a stub (no preview records/state), so server-backed conflict resolution cannot be verified yet.
 
+- 2026-11-26: P0-10 implemented: timed auto-refresh with coalescing/queueing, real activity list with durations/items/empty/clear, unread-error badge and error window (next/prev/clear/copy), persisted interval/geometry. Cancellation is disabled with a reason because the core exposes no cancel hook; severity is inferred from text. Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:

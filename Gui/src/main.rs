@@ -17,8 +17,9 @@ use file_status::{combine, overlay_icon, FileStatus};
 use forcecraft_client::net;
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Palette (docs/ui-spec/08-visual-tokens.md)
@@ -85,6 +86,19 @@ const RESOLVE_DEFAULT_SIZE: (f32, f32) = (1180.0, 760.0);
 const RESOLVE_DEFAULT_POS: (f32, f32) = (190.0, 100.0);
 const RESOLVE_AUTO_LIMIT: usize = 100;
 const RESOLVE_MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
+
+// Background refresh, command activity and the error window (P0-10).
+// The reference client stores its refresh interval in minutes; this store keeps
+// seconds so the timer can be configured more finely. The built-in default is
+// one minute because the pre-P0-10 client had no automated refresh at all.
+const DEFAULT_REFRESH_SECS: u64 = 60;
+const MAX_REFRESH_SECS: u64 = 86_400;
+const ACTIVITY_LIMIT: usize = 100;
+const ACTIVITY_POPUP_ROWS: usize = 10;
+const COMMAND_QUEUE_LIMIT: usize = 64;
+const ERROR_LIMIT: usize = 100;
+const ERROR_DEFAULT_SIZE: (f32, f32) = (760.0, 420.0);
+const ERROR_DEFAULT_POS: (f32, f32) = (250.0, 150.0);
 
 // Demo/sample content used until a server reply populates the tables. The
 // strings mirror the observations recorded in docs/ui-spec so the shell can be
@@ -521,6 +535,7 @@ enum Action {
     WorkspaceChoice(usize),
     DepotType(usize),
     ShowDashboard,
+    ErrorWindow,
     NewWorkspace,
     ShowUnloadedStreams,
     NewChange,
@@ -583,6 +598,146 @@ impl Ui for ChannelUi {
 struct LogLine {
     text: String,
     error: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Command activity + error list (P0-10)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivityState {
+    Running,
+    Ok,
+    Error,
+}
+
+#[derive(Clone)]
+struct ActivityEntry {
+    id: u64,
+    command: String,
+    started: Instant,
+    finished: Option<Instant>,
+    state: ActivityState,
+    /// Parsed result rows for listing commands, or observed output lines for
+    /// commands whose reply has no row schema (sync, submit, resolve, ...).
+    items: usize,
+    warnings: usize,
+    errors: usize,
+    last_output: String,
+}
+
+impl ActivityEntry {
+    fn duration(&self) -> Duration {
+        self.finished
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.started)
+    }
+
+    fn detail(&self) -> String {
+        let mut parts = vec![format_span(self.duration())];
+        if self.items > 0 {
+            parts.push(format!("{} item(s)", self.items));
+        }
+        if self.warnings > 0 {
+            parts.push(format!("{} warning(s)", self.warnings));
+        }
+        if self.errors > 0 {
+            parts.push(format!("{} error(s)", self.errors));
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+/// The `Ui` trait only exposes the command's error flag. The core maps both
+/// server warnings (5xxx) and errors (8xxx) to `error=true`, so a message that
+/// identifies itself as a warning is treated as one; everything else keeps the
+/// core's error classification.
+fn classify_line_severity(text: &str, error: bool) -> LogSeverity {
+    if !error {
+        return LogSeverity::Info;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("warning") || lower.starts_with("warn:") {
+        LogSeverity::Warning
+    } else {
+        LogSeverity::Error
+    }
+}
+
+#[derive(Clone)]
+struct ErrorEntry {
+    message: String,
+    command: String,
+    at: Instant,
+    warning: bool,
+    count: usize,
+}
+
+#[derive(Default)]
+struct ErrorState {
+    open: bool,
+    entries: Vec<ErrorEntry>,
+    selected: usize,
+    unread: usize,
+    geometry: Option<Rect>,
+}
+
+#[derive(Clone)]
+struct QueuedCommand {
+    job: Job,
+    func: String,
+    args: Vec<String>,
+    input_spec: Option<String>,
+    batch: Option<Vec<Vec<String>>>,
+}
+
+fn command_text(func: &str, args: &[String]) -> String {
+    let mut text = String::from("fcc");
+    if !func.is_empty() {
+        text.push(' ');
+        text.push_str(func);
+    }
+    for arg in args {
+        text.push(' ');
+        text.push_str(arg);
+    }
+    text
+}
+
+fn is_refresh_job(job: Job) -> bool {
+    matches!(
+        job,
+        Job::Files | Job::Opened | Job::Changes | Job::Clients | Job::Streams
+    )
+}
+
+fn format_span(span: Duration) -> String {
+    let secs = span.as_secs_f32();
+    if secs < 1.0 {
+        format!("{:.0} ms", span.as_millis())
+    } else if secs < 60.0 {
+        format!("{:.1}s", secs)
+    } else if secs < 3600.0 {
+        format!("{}m {:02}s", span.as_secs() / 60, span.as_secs() % 60)
+    } else {
+        format!("{}h {:02}m", span.as_secs() / 3600, (span.as_secs() % 3600) / 60)
+    }
+}
+
+fn format_age(at: Instant) -> String {
+    let span = at.elapsed();
+    if span.as_secs() < 2 {
+        "just now".to_string()
+    } else {
+        format!("{} ago", format_span(span))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1426,6 +1581,8 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.resolve.whitespace=show_all       embedded diff whitespace mode
 //   ui.resolve.pref=safe|yours|theirs|merge  saved auto-resolve default
 //   ui.resolve.save_default=1            remember the auto-resolve strategy
+//   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
+//   ui.error.x/y/w/h                     error-window geometry
 //
 // Column entries are stored in display order, so the sequence supplies the
 // order and an explicit `:<order>` field is unnecessary. Names are the stable
@@ -3442,6 +3599,15 @@ struct App {
     busy: Option<Job>,
     rx: Option<Receiver<UiEvent>>,
     status: String,
+    activity: VecDeque<ActivityEntry>,
+    activity_seq: u64,
+    active_activity: Option<u64>,
+    queued: VecDeque<QueuedCommand>,
+    in_finish: bool,
+    errors: ErrorState,
+    refresh_interval_secs: u64,
+    next_refresh: Instant,
+    last_refresh: Option<Instant>,
     ctx: egui::Context,
 }
 
@@ -3499,6 +3665,11 @@ impl App {
         let configured = settings.keys().any(|key| !key.starts_with("ui."));
         let setting = |key: &str, default: String| settings.get(key).cloned().unwrap_or(default);
         let (saved_window_w, saved_window_h) = saved_window_size(&settings);
+        let refresh_interval_secs = settings
+            .get("ui.refresh.interval")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value <= MAX_REFRESH_SECS)
+            .unwrap_or(DEFAULT_REFRESH_SECS);
         let filters: [FilterState; 10] = std::array::from_fn(|index| {
             FilterState::new(MainTab::ALL_TABS[index])
         });
@@ -3719,6 +3890,15 @@ impl App {
             busy: None,
             rx: None,
             status: "Ready".to_string(),
+            activity: VecDeque::new(),
+            activity_seq: 0,
+            active_activity: None,
+            queued: VecDeque::new(),
+            in_finish: false,
+            errors: ErrorState::default(),
+            refresh_interval_secs,
+            next_refresh: Instant::now() + Duration::from_secs(refresh_interval_secs),
+            last_refresh: None,
             ctx,
         };
         // Load saved layout/tabs/per-view state before the first frame. Missing
@@ -3832,6 +4012,22 @@ impl App {
         {
             self.bottom_height = height.clamp(120.0, 620.0);
         }
+
+        // Error-window geometry. The interval itself is loaded before `Self`
+        // exists (it also seeds the first timer), so only the window rectangle
+        // is restored here. Each field falls back independently.
+        let error_x = parse_setting_f32(settings, "ui.error.x", -10000.0, 10000.0)
+            .unwrap_or(ERROR_DEFAULT_POS.0);
+        let error_y = parse_setting_f32(settings, "ui.error.y", -10000.0, 10000.0)
+            .unwrap_or(ERROR_DEFAULT_POS.1);
+        let error_w = parse_setting_f32(settings, "ui.error.w", 480.0, 5000.0)
+            .unwrap_or(ERROR_DEFAULT_SIZE.0);
+        let error_h = parse_setting_f32(settings, "ui.error.h", 280.0, 4000.0)
+            .unwrap_or(ERROR_DEFAULT_SIZE.1);
+        self.errors.geometry = Some(Rect::from_min_size(
+            Pos2::new(error_x, error_y),
+            Vec2::new(error_w, error_h),
+        ));
 
         // Diff window geometry, splitter and mode. Each key falls back
         // independently so one malformed value cannot discard the rest.
@@ -4059,6 +4255,26 @@ impl App {
             "ui.bottom_height".to_string(),
             format!("{:.1}", self.bottom_height),
         );
+        values.insert(
+            "ui.refresh.interval".to_string(),
+            self.refresh_interval_secs.min(MAX_REFRESH_SECS).to_string(),
+        );
+        let error_rect = self.errors.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(ERROR_DEFAULT_POS.0, ERROR_DEFAULT_POS.1),
+                Vec2::new(ERROR_DEFAULT_SIZE.0, ERROR_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.error.x".to_string(), format!("{:.1}", error_rect.min.x));
+        values.insert("ui.error.y".to_string(), format!("{:.1}", error_rect.min.y));
+        values.insert(
+            "ui.error.w".to_string(),
+            format!("{:.1}", error_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.error.h".to_string(),
+            format!("{:.1}", error_rect.height().max(1.0)),
+        );
         let diff_rect = self.diff.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(DIFF_DEFAULT_POS.0, DIFF_DEFAULT_POS.1),
@@ -4231,6 +4447,54 @@ impl App {
         self.start_with(job, func, args, None);
     }
 
+    /// Queue a user command behind the current single worker. Commands issued
+    /// by `poll`'s finish chain are not queued (that would duplicate refresh
+    /// chains); they keep the original drop-if-busy behaviour.
+    fn enqueue_command(&mut self, command: QueuedCommand) {
+        if command.batch.is_none() && is_refresh_job(command.job) {
+            // A refresh supersedes an earlier queued refresh: only the newest
+            // target/path matters.
+            self.queued
+                .retain(|queued| !(queued.batch.is_none() && is_refresh_job(queued.job)));
+        }
+        let duplicate = self.queued.iter().any(|queued| {
+            queued.job == command.job
+                && queued.func == command.func
+                && queued.args == command.args
+                && queued.input_spec == command.input_spec
+                && queued.batch == command.batch
+        });
+        if duplicate {
+            return;
+        }
+        if self.queued.len() >= COMMAND_QUEUE_LIMIT {
+            self.queued.pop_front();
+            self.push(
+                "fcc: command queue is full; dropped the oldest queued command".to_string(),
+                true,
+            );
+        }
+        self.queued.push_back(command);
+    }
+
+    /// Starts queued user commands in order while the single worker is idle.
+    fn pump_queue(&mut self) {
+        while self.busy.is_none() {
+            let Some(command) = self.queued.pop_front() else {
+                break;
+            };
+            match command.batch {
+                Some(arg_sets) => self.start_batch(command.job, &command.func, arg_sets),
+                None => self.start_with(
+                    command.job,
+                    &command.func,
+                    command.args,
+                    command.input_spec,
+                ),
+            }
+        }
+    }
+
     fn start_with(
         &mut self,
         job: Job,
@@ -4239,12 +4503,27 @@ impl App {
         input_spec: Option<String>,
     ) {
         if self.busy.is_some() {
+            if !self.in_finish {
+                self.enqueue_command(QueuedCommand {
+                    job,
+                    func: func.to_string(),
+                    args,
+                    input_spec,
+                    batch: None,
+                });
+            }
             return;
         }
+        let command = if func.is_empty() {
+            format!("fcc {job:?}")
+        } else {
+            command_text(func, &args)
+        };
         let cfg = match self.config(input_spec) {
             Ok(cfg) => cfg,
             Err(error) => {
                 self.push(format!("fcc: {error}"), true);
+                self.record_error(&format!("fcc: {error}"), &command, false);
                 return;
             }
         };
@@ -4252,6 +4531,7 @@ impl App {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.busy = Some(job);
+        self.begin_activity(command);
         if job == Job::Trust {
             let ctx = self.ctx.clone();
             std::thread::spawn(move || {
@@ -4390,12 +4670,31 @@ impl App {
             return;
         }
         if self.busy.is_some() {
+            if !self.in_finish {
+                self.enqueue_command(QueuedCommand {
+                    job,
+                    func: func.to_string(),
+                    args: Vec::new(),
+                    input_spec: None,
+                    batch: Some(arg_sets),
+                });
+            }
             return;
         }
+        let command = match arg_sets.first() {
+            Some(args) if arg_sets.len() == 1 => command_text(func, args),
+            Some(args) => format!(
+                "{}  (+{} command(s))",
+                command_text(func, args),
+                arg_sets.len().saturating_sub(1)
+            ),
+            None => command_text(func, &[]),
+        };
         let cfg = match self.config(None) {
             Ok(cfg) => cfg,
             Err(error) => {
                 self.push(format!("fcc: {error}"), true);
+                self.record_error(&format!("fcc: {error}"), &command, false);
                 return;
             }
         };
@@ -4403,6 +4702,7 @@ impl App {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.busy = Some(job);
+        self.begin_activity(command);
         self.status = match job {
             Job::Reopen => "Moving files between changelists…",
             Job::Fix => "Updating changelist jobs…",
@@ -4445,6 +4745,182 @@ impl App {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Activity + error bookkeeping (P0-10)
+    // -----------------------------------------------------------------------
+
+    fn begin_activity(&mut self, command: String) {
+        let id = self.activity_seq;
+        self.activity_seq = self.activity_seq.wrapping_add(1);
+        if self.activity.len() >= ACTIVITY_LIMIT {
+            self.activity.pop_front();
+        }
+        self.activity.push_back(ActivityEntry {
+            id,
+            command,
+            started: Instant::now(),
+            finished: None,
+            state: ActivityState::Running,
+            items: 0,
+            warnings: 0,
+            errors: 0,
+            last_output: String::new(),
+        });
+        self.active_activity = Some(id);
+    }
+
+    fn note_activity_line(&mut self, text: &str, severity: LogSeverity) {
+        let Some(id) = self.active_activity else {
+            return;
+        };
+        let Some(entry) = self.activity.iter_mut().find(|entry| entry.id == id) else {
+            return;
+        };
+        if !text.trim().is_empty() {
+            entry.items = entry.items.saturating_add(1);
+            entry.last_output = text.chars().take(240).collect();
+        }
+        match severity {
+            LogSeverity::Info => {}
+            LogSeverity::Warning => entry.warnings = entry.warnings.saturating_add(1),
+            LogSeverity::Error => entry.errors = entry.errors.saturating_add(1),
+        }
+    }
+
+    fn active_activity_command(&self, job: Job) -> String {
+        self.active_activity
+            .and_then(|id| self.activity.iter().find(|entry| entry.id == id))
+            .map(|entry| entry.command.clone())
+            .unwrap_or_else(|| format!("{job:?}"))
+    }
+
+    fn active_activity_errors(&self) -> usize {
+        self.active_activity
+            .and_then(|id| self.activity.iter().find(|entry| entry.id == id))
+            .map(|entry| entry.errors)
+            .unwrap_or(0)
+    }
+
+    fn activity_item_count(&self, job: Job) -> Option<usize> {
+        match job {
+            Job::Files => Some(self.files.len()),
+            Job::Opened => Some(self.pending.len()),
+            Job::Have => Some(self.have.len()),
+            Job::Changes => Some(self.changes.len()),
+            Job::PendingChanges => Some(self.pending_changes.len()),
+            Job::Clients => Some(self.workspaces.len()),
+            Job::Streams => Some(self.streams.len()),
+            Job::Shelves => Some(self.shelf_scan.len()),
+            Job::Fixes => self
+                .pending_editor
+                .as_ref()
+                .map(|editor| editor.jobs.len()),
+            Job::SubmitJobs => self.submit.as_ref().map(|submit| submit.jobs.len()),
+            _ => None,
+        }
+    }
+
+    fn finish_activity(&mut self, job: Job, error: bool) {
+        let items = self.activity_item_count(job);
+        let Some(id) = self.active_activity.take() else {
+            return;
+        };
+        if let Some(entry) = self.activity.iter_mut().find(|entry| entry.id == id) {
+            entry.finished = Some(Instant::now());
+            entry.state = if error {
+                ActivityState::Error
+            } else {
+                ActivityState::Ok
+            };
+            if let Some(items) = items {
+                entry.items = items;
+            }
+        }
+    }
+
+    fn record_error(&mut self, message: &str, command: &str, warning: bool) {
+        if message.trim().is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let at_end = self.errors.entries.is_empty()
+            || self.errors.selected + 1 >= self.errors.entries.len();
+        if let Some(entry) = self.errors.entries.iter_mut().find(|entry| {
+            entry.message == message && entry.command == command && entry.warning == warning
+        }) {
+            entry.count = entry.count.saturating_add(1);
+            entry.at = now;
+            if !self.errors.open {
+                self.errors.unread = self.errors.unread.saturating_add(1);
+            }
+            return;
+        }
+
+        self.errors.entries.push(ErrorEntry {
+            message: message.to_string(),
+            command: command.to_string(),
+            at: now,
+            warning,
+            count: 1,
+        });
+        if self.errors.entries.len() > ERROR_LIMIT {
+            let excess = self.errors.entries.len() - ERROR_LIMIT;
+            self.errors.entries.drain(..excess);
+            self.errors.selected = self.errors.selected.saturating_sub(excess);
+        }
+        if self.errors.open {
+            if at_end {
+                self.errors.selected = self.errors.entries.len().saturating_sub(1);
+            }
+        } else {
+            self.errors.unread = self.errors.unread.saturating_add(1).min(ERROR_LIMIT);
+        }
+    }
+
+    fn open_error_window(&mut self) {
+        self.errors.open = true;
+        self.errors.unread = 0;
+        if !self.errors.entries.is_empty() {
+            self.errors.selected = self.errors.entries.len() - 1;
+        }
+    }
+
+    fn reset_refresh_timer(&mut self) {
+        let secs = self.refresh_interval_secs.min(MAX_REFRESH_SECS);
+        self.next_refresh = Instant::now() + Duration::from_secs(secs);
+    }
+
+    fn manual_refresh(&mut self) {
+        self.reset_refresh_timer();
+        self.refresh_active();
+    }
+
+    fn auto_refresh_paused(&self) -> bool {
+        self.modal_open() || self.diff.open
+    }
+
+    /// Runs one coalesced active-view refresh when the timer expires. A busy
+    /// worker, an open dialog or a disconnected client simply defers the next
+    /// attempt by a full interval instead of building a refresh backlog.
+    fn maybe_auto_refresh(&mut self) {
+        if self.refresh_interval_secs == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if now < self.next_refresh {
+            return;
+        }
+        self.next_refresh = now + Duration::from_secs(self.refresh_interval_secs.min(MAX_REFRESH_SECS));
+        if !self.connected
+            || self.busy.is_some()
+            || self.rx.is_some()
+            || self.auto_refresh_paused()
+        {
+            return;
+        }
+        self.refresh_active();
+    }
+
     fn poll(&mut self) {
         let mut finished = None;
         let mut events = Vec::new();
@@ -4456,6 +4932,19 @@ impl App {
         for event in events {
             match event {
                 UiEvent::Line { text, error } => {
+                    let severity = classify_line_severity(&text, error);
+                    if severity != LogSeverity::Info {
+                        let command = match self.busy {
+                            Some(job) => self.active_activity_command(job),
+                            None => "fcc".to_string(),
+                        };
+                        self.record_error(
+                            &text,
+                            &command,
+                            severity == LogSeverity::Warning,
+                        );
+                    }
+                    self.note_activity_line(&text, severity);
                     if error && self.submit_stage != SubmitStage::Idle && self.submit.is_some() {
                         self.submit_errors.push(text.clone());
                     }
@@ -4668,8 +5157,14 @@ impl App {
             }
         }
         if let Some((job, error)) = finished {
+            if error && self.active_activity_errors() == 0 {
+                let command = self.active_activity_command(job);
+                self.record_error(&format!("{job:?} failed"), &command, false);
+            }
+            self.finish_activity(job, error);
             self.busy = None;
             self.rx = None;
+            self.in_finish = true;
             let mut submit_handled = false;
             let mut shelf_handled = false;
             if error {
@@ -4677,6 +5172,10 @@ impl App {
             } else {
                 self.status = format!("{job:?} complete");
                 self.connected = true;
+                if is_refresh_job(job) {
+                    self.last_refresh = Some(Instant::now());
+                    self.reset_refresh_timer();
+                }
                 if matches!(
                     job,
                     Job::Files
@@ -4893,6 +5392,8 @@ impl App {
                 };
                 self.start(Job::Files, "user-files", vec![address]);
             }
+            self.in_finish = false;
+            self.pump_queue();
         }
     }
 
@@ -8261,6 +8762,7 @@ impl App {
             || self.log_filter_open
             || self.new_workspace_open
             || self.unloaded_open
+            || self.errors.open
     }
 
     fn handle_action(&mut self, action: Action) {
@@ -8277,8 +8779,8 @@ impl App {
             Action::Search | Action::FindFile => self.search_open = true,
             Action::About => self.about_open = true,
             Action::Info => self.start(Job::Info, "user-info", vec![]),
-            Action::Refresh => self.refresh_active(),
-            Action::RefreshAll => self.refresh_active(),
+            Action::Refresh => self.manual_refresh(),
+            Action::RefreshAll => self.manual_refresh(),
             Action::SelectTab(tab) => self.select_tab(tab),
             Action::SelectLeft(tab) => {
                 self.left_tab = tab;
@@ -8372,6 +8874,7 @@ impl App {
                 self.dashboard_open = true;
                 self.bottom_tab = BottomTab::Dashboard;
             }
+            Action::ErrorWindow => self.open_error_window(),
             Action::GetLatest => {
                 self.start_selected_paths(Job::Sync, "user-sync", &["-f"]);
             }
@@ -8957,6 +9460,7 @@ impl App {
             submenu_disabled("Dock Window"),
             item_disabled("Undock Tab", ""),
             item("Close Tab", Action::CloseTab(self.active_tab)),
+            item("Errors...", Action::ErrorWindow),
             separator(),
             item_check("Tear Off", self.tear_off, Action::ToggleTearOff),
             separator(),
@@ -9274,7 +9778,7 @@ impl App {
                         "Cancel",
                         "cancel",
                         55.0,
-                        "Cancel operation",
+                        "Cancellation is not supported by the client core; wait for the command to finish",
                         false,
                         Action::Noop,
                     ),
@@ -9449,15 +9953,87 @@ impl App {
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                let painter = ui.painter();
+                let painter = ui.painter().clone();
                 let path = self.selection_path();
                 painter.text(
                     Pos2::new(rect.left() + 10.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    truncate_text(ctx, &path, 12.0, rect.width() - 150.0),
+                    truncate_text(ctx, &path, 12.0, (rect.width() - 370.0).max(80.0)),
                     FontId::proportional(12.0),
                     TEXT_DIM,
                 );
+
+                // Last successful refresh, kept next to the activity/error
+                // indicators so it is visible without opening a dialog.
+                let refresh_text = match self.last_refresh {
+                    Some(at) => format!("Refreshed {}", format_age(at)),
+                    None => "Not refreshed yet".to_string(),
+                };
+                let refresh_text = if self.refresh_interval_secs == 0 {
+                    format!("Auto-refresh off · {refresh_text}")
+                } else {
+                    refresh_text
+                };
+                painter.text(
+                    Pos2::new(rect.right() - 112.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    truncate_text(ctx, &refresh_text, 11.0, 190.0),
+                    FontId::proportional(11.0),
+                    TEXT_MUTED,
+                );
+
+                let error_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - 105.0, rect.top() + 2.5),
+                    Vec2::new(30.0, 19.0),
+                );
+                let error_count = self.errors.entries.len();
+                let unread = self.errors.unread;
+                if error_count > 0 || unread > 0 {
+                    let error = ui.interact(
+                        error_rect,
+                        Id::new("status-errors"),
+                        Sense::click(),
+                    );
+                    if error.hovered() {
+                        painter.rect_filled(error_rect, 1.0, HOVER);
+                    }
+                    let badge = Rect::from_center_size(
+                        error_rect.center(),
+                        Vec2::splat(15.0),
+                    );
+                    let fill = if unread > 0 { RED } else { BG_RAISED };
+                    painter.circle_filled(badge.center(), 7.5, fill);
+                    painter.circle_stroke(
+                        badge.center(),
+                        7.5,
+                        Stroke::new(1.0_f32, HAIRLINE_DARK),
+                    );
+                    painter.text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        if unread > 0 {
+                            unread.min(99).to_string()
+                        } else {
+                            "!".to_string()
+                        },
+                        FontId::proportional(10.0),
+                        if unread > 0 { Color32::WHITE } else { TEXT_DIM },
+                    );
+                    let warnings = self
+                        .errors
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.warning)
+                        .count();
+                    let error = error.on_hover_text(format!(
+                        "Show errors ({} total, {} unread, {} warning(s))",
+                        error_count, unread, warnings
+                    ));
+                    if error.clicked() {
+                        self.open_error_window();
+                    }
+                }
+
                 let activity_rect = Rect::from_min_size(
                     Pos2::new(rect.right() - 69.0, rect.top() + 2.5),
                     Vec2::new(34.0, 19.0),
@@ -9478,7 +10054,30 @@ impl App {
                     ui,
                     Rect::from_center_size(activity_rect.center(), Vec2::splat(16.0)),
                 );
-                let activity = activity.on_hover_text("Toggles the activity display");
+                if self.busy.is_some() || !self.queued.is_empty() {
+                    let badge = Pos2::new(
+                        activity_rect.right() - 3.0,
+                        activity_rect.top() + 3.0,
+                    );
+                    painter.circle_filled(badge, 5.0, ACCENT);
+                    let label = if self.busy.is_some() {
+                        "·".to_string()
+                    } else {
+                        self.queued.len().min(9).to_string()
+                    };
+                    painter.text(
+                        badge,
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(8.0),
+                        Color32::WHITE,
+                    );
+                }
+                let activity = activity.on_hover_text(format!(
+                    "Toggles the activity display ({} running, {} queued)",
+                    if self.busy.is_some() { 1 } else { 0 },
+                    self.queued.len()
+                ));
                 if activity.clicked() {
                     self.activity_open = !self.activity_open;
                 }
@@ -14890,30 +15489,31 @@ impl App {
         if !self.activity_open {
             return;
         }
-        let entries: Vec<String> = if self.log.is_empty() {
-            vec![
-                "fcc client -o {1 item(s)}".to_string(),
-                "fcc changes -s {8 item(s)}".to_string(),
-                "fcc changes -s {5 item(s)}".to_string(),
-                "fcc depots {0 item(s)}".to_string(),
-                "fcc stream -o -v {1 item(s)}".to_string(),
-                "fcc fstat -T {3 item(s)}".to_string(),
-                "fcc change -o {0 item(s)}".to_string(),
-            ]
-        } else {
-            self.log
-                .iter()
-                .rev()
-                .take(10)
-                .map(|line| line.text.clone())
-                .collect()
-        };
-        let height = entries.len() as f32 * 31.0 + 8.0;
+        let entries: Vec<ActivityEntry> = self
+            .activity
+            .iter()
+            .rev()
+            .take(ACTIVITY_POPUP_ROWS)
+            .cloned()
+            .collect();
+        let total = self.activity.len();
+        let queued = self.queued.len();
+        let busy = self.busy.is_some();
+        let last_refresh = self.last_refresh;
+        let height = 30.0
+            + if entries.is_empty() {
+                52.0
+            } else {
+                entries.len() as f32 * 36.0
+            }
+            + 34.0
+            + 8.0;
         let pos = Pos2::new(
             ctx.screen_rect().right() - 398.0 - 36.0,
             ctx.screen_rect().bottom() - 24.0 - height - 8.0,
         );
         let mut rect = Rect::ZERO;
+        let mut clear_requested = false;
         egui::Area::new(Id::new("activity-popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -14921,36 +15521,165 @@ impl App {
             .show(ctx, |ui| {
                 let (area, _) = ui.allocate_exact_size(Vec2::new(398.0, height), Sense::hover());
                 rect = area;
-                let painter = ui.painter();
+                let painter = ui.painter().clone();
                 painter.rect_filled(area, 0.0, ACTIVITY_BG);
                 painter.rect_stroke(area, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
-                let mut y = area.top() + 4.0;
-                for entry in &entries {
-                    let row = Rect::from_min_size(
-                        Pos2::new(area.left() + 4.0, y),
-                        Vec2::new(area.width() - 22.0, 31.0),
-                    );
-                    painter.circle_filled(
-                        Pos2::new(row.left() + 10.0, row.center().y),
-                        7.0,
-                        Color32::from_rgb(0x2E, 0x6B, 0x1A),
-                    );
-                    painter.text(
-                        Pos2::new(row.left() + 10.0, row.center().y),
-                        Align2::CENTER_CENTER,
-                        "✓",
-                        FontId::proportional(10.0),
-                        Color32::from_rgb(0x7F, 0xCF, 0x8A),
-                    );
-                    painter.text(
-                        Pos2::new(row.left() + 24.0, row.center().y),
-                        Align2::LEFT_CENTER,
-                        truncate_text(ctx, entry, 13.0, row.width() - 28.0),
-                        FontId::proportional(13.0),
-                        TEXT,
-                    );
-                    y += 31.0;
+
+                painter.text(
+                    Pos2::new(area.left() + 10.0, area.top() + 15.0),
+                    Align2::LEFT_CENTER,
+                    "Activity",
+                    FontId::new(12.0, bold_family()),
+                    TEXT,
+                );
+                painter.text(
+                    Pos2::new(area.right() - 60.0, area.top() + 15.0),
+                    Align2::RIGHT_CENTER,
+                    format!("{total} command(s)"),
+                    FontId::proportional(10.5),
+                    TEXT_MUTED,
+                );
+                let clear_rect = Rect::from_min_size(
+                    Pos2::new(area.right() - 52.0, area.top() + 5.0),
+                    Vec2::new(42.0, 20.0),
+                );
+                let clear = ui.interact(
+                    clear_rect,
+                    Id::new("activity-clear"),
+                    Sense::click(),
+                );
+                if clear.hovered() && !busy {
+                    painter.rect_filled(clear_rect, 1.0, HOVER);
                 }
+                painter.text(
+                    clear_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Clear",
+                    FontId::proportional(10.5),
+                    if busy { TEXT_DISABLED } else { TEXT_DIM },
+                );
+                let clear = clear.on_hover_text(if busy {
+                    "Clear the activity history after the running command finishes."
+                } else {
+                    "Clear the activity history"
+                });
+                if clear.clicked() && !busy {
+                    clear_requested = true;
+                }
+
+                let mut y = area.top() + 30.0;
+                if entries.is_empty() {
+                    painter.text(
+                        Pos2::new(area.left() + 12.0, y + 10.0),
+                        Align2::LEFT_CENTER,
+                        "No command activity yet.",
+                        FontId::proportional(13.0),
+                        TEXT_DIM,
+                    );
+                    painter.text(
+                        Pos2::new(area.left() + 12.0, y + 29.0),
+                        Align2::LEFT_CENTER,
+                        "Commands appear here with status, duration and item counts.",
+                        FontId::proportional(10.5),
+                        TEXT_MUTED,
+                    );
+                } else {
+                    let spinner = ["|", "/", "-", "\\"];
+                    let frame = ((ctx.input(|input| input.time) * 8.0) as usize) % spinner.len();
+                    for entry in &entries {
+                        let row = Rect::from_min_size(
+                            Pos2::new(area.left() + 4.0, y),
+                            Vec2::new(area.width() - 22.0, 36.0),
+                        );
+                        let response = ui.interact(
+                            row,
+                            Id::new(("activity-row", entry.id)),
+                            Sense::click(),
+                        );
+                        if response.hovered() {
+                            painter.rect_filled(row, 1.0, HOVER);
+                        }
+                        let icon = Pos2::new(row.left() + 12.0, row.center().y);
+                        match entry.state {
+                            ActivityState::Running => {
+                                painter.circle_filled(icon, 7.0, Color32::from_rgb(0x2A, 0x4F, 0x66));
+                                painter.text(
+                                    icon,
+                                    Align2::CENTER_CENTER,
+                                    spinner[frame],
+                                    FontId::proportional(11.0),
+                                    ACCENT,
+                                );
+                            }
+                            ActivityState::Ok if entry.warnings > 0 => {
+                                painter.circle_filled(icon, 7.0, Color32::from_rgb(0x6B, 0x5A, 0x1A));
+                                painter.text(
+                                    icon,
+                                    Align2::CENTER_CENTER,
+                                    "!",
+                                    FontId::proportional(10.0),
+                                    Color32::from_rgb(0xE8, 0xC9, 0x5A),
+                                );
+                            }
+                            ActivityState::Ok => {
+                                painter.circle_filled(icon, 7.0, Color32::from_rgb(0x2E, 0x6B, 0x1A));
+                                painter.text(
+                                    icon,
+                                    Align2::CENTER_CENTER,
+                                    "✓",
+                                    FontId::proportional(10.0),
+                                    Color32::from_rgb(0x7F, 0xCF, 0x8A),
+                                );
+                            }
+                            ActivityState::Error => {
+                                painter.circle_filled(icon, 7.0, Color32::from_rgb(0x6B, 0x1A, 0x1A));
+                                painter.text(
+                                    icon,
+                                    Align2::CENTER_CENTER,
+                                    "!",
+                                    FontId::proportional(10.0),
+                                    RED,
+                                );
+                            }
+                        }
+                        painter.text(
+                            Pos2::new(row.left() + 26.0, row.center().y - 7.0),
+                            Align2::LEFT_CENTER,
+                            truncate_text(ctx, &entry.command, 12.5, row.width() - 34.0),
+                            FontId::proportional(12.5),
+                            TEXT,
+                        );
+                        let state = match entry.state {
+                            ActivityState::Running => "running",
+                            ActivityState::Ok if entry.warnings > 0 => "finished with warnings",
+                            ActivityState::Ok => "completed",
+                            ActivityState::Error => "failed",
+                        };
+                        let detail = format!("{state} · {}", entry.detail());
+                        painter.text(
+                            Pos2::new(row.left() + 26.0, row.center().y + 9.0),
+                            Align2::LEFT_CENTER,
+                            truncate_text(ctx, &detail, 10.0, row.width() - 34.0),
+                            FontId::proportional(10.0),
+                            match entry.state {
+                                ActivityState::Running => ACCENT,
+                                ActivityState::Ok if entry.warnings > 0 => {
+                                    Color32::from_rgb(0xE8, 0xC9, 0x5A)
+                                }
+                                ActivityState::Ok => TEXT_MUTED,
+                                ActivityState::Error => RED,
+                            },
+                        );
+                        let tooltip = if entry.last_output.is_empty() {
+                            entry.command.clone()
+                        } else {
+                            format!("{}\n{}", entry.command, entry.last_output)
+                        };
+                        let _ = response.on_hover_text(tooltip);
+                        y += 36.0;
+                    }
+                }
+
                 // A slim scrollbar slot is reserved at the right edge.
                 painter.rect_filled(
                     Rect::from_min_size(
@@ -14960,7 +15689,66 @@ impl App {
                     0.0,
                     Color32::from_rgb(0x3A, 0x3A, 0x3B),
                 );
+
+                let footer_y = area.bottom() - 32.0;
+                painter.line_segment(
+                    [
+                        Pos2::new(area.left(), footer_y),
+                        Pos2::new(area.right(), footer_y),
+                    ],
+                    Stroke::new(1.0_f32, HAIRLINE_DARK),
+                );
+                let refresh_text = match last_refresh {
+                    Some(at) => format!("Last refresh: {}", format_age(at)),
+                    None => "Last refresh: never".to_string(),
+                };
+                painter.text(
+                    Pos2::new(area.left() + 10.0, footer_y + 16.0),
+                    Align2::LEFT_CENTER,
+                    truncate_text(ctx, &refresh_text, 10.5, 175.0),
+                    FontId::proportional(10.5),
+                    TEXT_MUTED,
+                );
+                if queued > 0 {
+                    painter.text(
+                        Pos2::new(area.right() - 82.0, footer_y + 16.0),
+                        Align2::RIGHT_CENTER,
+                        format!("{queued} queued"),
+                        FontId::proportional(10.5),
+                        ACCENT,
+                    );
+                }
+                let cancel_rect = Rect::from_min_size(
+                    Pos2::new(area.right() - 70.0, footer_y + 5.0),
+                    Vec2::new(62.0, 21.0),
+                );
+                painter.rect_stroke(
+                    cancel_rect,
+                    1.0,
+                    Stroke::new(1.0_f32, HAIRLINE_DARK),
+                );
+                painter.text(
+                    cancel_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Cancel",
+                    FontId::proportional(10.5),
+                    TEXT_DISABLED,
+                );
+                let cancel = ui.interact(
+                    cancel_rect,
+                    Id::new("activity-cancel"),
+                    Sense::hover(),
+                );
+                let _ = cancel.on_hover_text(if busy {
+                    "Cancellation is not supported by the client core; wait for the command to finish."
+                } else {
+                    "No command is running."
+                });
             });
+        if clear_requested {
+            self.activity.clear();
+            self.active_activity = None;
+        }
         if ctx.input(|input| input.pointer.any_pressed()) {
             if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
                 if !rect.contains(position) {
@@ -14968,6 +15756,201 @@ impl App {
                 }
             }
         }
+    }
+
+    fn draw_error_window(&mut self, ctx: &egui::Context) {
+        if !self.errors.open {
+            return;
+        }
+        let mut open = true;
+        let total = self.errors.entries.len();
+        let selected = if total == 0 {
+            0
+        } else {
+            self.errors.selected.min(total - 1)
+        };
+        let entry = self.errors.entries.get(selected).cloned();
+        let warnings = self
+            .errors
+            .entries
+            .iter()
+            .filter(|entry| entry.warning)
+            .count();
+        let mut previous = false;
+        let mut next = false;
+        let mut clear = false;
+        let geometry = self.errors.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(ERROR_DEFAULT_POS.0, ERROR_DEFAULT_POS.1),
+                Vec2::new(ERROR_DEFAULT_SIZE.0, ERROR_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new("Errors")
+            .id(Id::new("error-window"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([560.0, 300.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_min_width(520.0);
+                ui.horizontal(|ui| {
+                    let position = if total == 0 {
+                        "No errors recorded".to_string()
+                    } else {
+                        format!("{} of {}", selected + 1, total)
+                    };
+                    ui.label(RichText::new(position).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(format!(
+                            "{} error(s), {} warning(s)",
+                            total.saturating_sub(warnings),
+                            warnings
+                        ))
+                        .color(TEXT_DIM),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(total > 0, egui::Button::new("Clear"))
+                            .on_hover_text("Remove every recorded error and warning")
+                            .clicked()
+                        {
+                            clear = true;
+                        }
+                        let copy = ui.add_enabled(
+                            entry.is_some(),
+                            egui::Button::new("Copy"),
+                        );
+                        if copy
+                            .on_hover_text("Copy the selected error to the clipboard")
+                            .clicked()
+                        {
+                            if let Some(entry) = &entry {
+                                ui.ctx().copy_text(format!(
+                                    "{}\nCommand: {}\nOccurred: {}\nSeen: {} time(s)",
+                                    entry.message,
+                                    entry.command,
+                                    format_age(entry.at),
+                                    entry.count
+                                ));
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                total > 1 && selected + 1 < total,
+                                egui::Button::new("Next"),
+                            )
+                            .on_hover_text("Show the next newer error")
+                            .clicked()
+                        {
+                            next = true;
+                        }
+                        if ui
+                            .add_enabled(total > 1, egui::Button::new("Previous"))
+                            .on_hover_text("Show the previous older error")
+                            .clicked()
+                        {
+                            previous = true;
+                        }
+                    });
+                });
+                ui.separator();
+                if let Some(entry) = &entry {
+                    ui.horizontal(|ui| {
+                        let (label, color) = if entry.warning {
+                            ("Warning", Color32::from_rgb(0xE8, 0xC9, 0x5A))
+                        } else {
+                            ("Error", RED)
+                        };
+                        ui.label(RichText::new(label).strong().color(color));
+                        ui.label(
+                            RichText::new(format!(
+                                "seen {} time(s) · {}",
+                                entry.count,
+                                format_age(entry.at)
+                            ))
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Command")
+                            .strong()
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.label(
+                        RichText::new(&entry.command)
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_SOFT),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Message")
+                            .strong()
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&entry.message)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(TEXT),
+                                )
+                                .wrap(),
+                            );
+                        });
+                } else {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(
+                            "No command errors have been recorded. Failed commands and server \
+                             warnings appear here and remain available after the window is \
+                             closed.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                }
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .errors
+                .geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.errors.geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if previous && total > 0 {
+            self.errors.selected = if selected == 0 {
+                total - 1
+            } else {
+                selected - 1
+            };
+        }
+        if next && total > 0 {
+            self.errors.selected = (selected + 1) % total;
+        }
+        if clear {
+            self.errors.entries.clear();
+            self.errors.selected = 0;
+            self.errors.unread = 0;
+        }
+        self.errors.open = self.errors.open && open;
     }
 
     // -----------------------------------------------------------------------
@@ -16253,6 +17236,7 @@ impl App {
                         |ui| {
                         match self.preferences_page {
                             0 => self.pref_connections_page(ui),
+                            2 => self.pref_performance_page(ui),
                             12 => self.pref_display_page(ui),
                             14 => self.pref_fonts_page(ui),
                             page => {
@@ -16356,6 +17340,52 @@ impl App {
             );
             ui.label("seconds");
         });
+    }
+
+    fn pref_performance_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.label(RichText::new("Refresh").strong());
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Automatically refresh the active view every:");
+            let mut secs = self.refresh_interval_secs.min(MAX_REFRESH_SECS);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut secs)
+                        .range(0..=MAX_REFRESH_SECS)
+                        .suffix(" s"),
+                )
+                .on_hover_text("0 disables timed refresh")
+                .changed()
+            {
+                self.refresh_interval_secs = secs;
+                self.reset_refresh_timer();
+                self.mark_ui_dirty();
+            }
+            ui.label("seconds (0 disables)");
+        });
+        ui.label(
+            RichText::new(
+                "Default: 60 seconds. Manual Refresh and F5 restart the timer. Timed refresh \
+                 pauses while a command is running, a dialog is open, or the connection is not \
+                 established.",
+            )
+            .color(TEXT_DIM),
+        );
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("Command activity").strong());
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "The activity popup lists the most recent commands with their state, duration \
+                 and item count. Commands are queued behind the single worker instead of being \
+                 dropped. The bundled client core exposes no cancellation hook, so Cancel stays \
+                 disabled and a running command must finish.",
+            )
+            .color(TEXT_DIM),
+        );
     }
 
     fn pref_display_page(&mut self, ui: &mut egui::Ui) {
@@ -18511,6 +19541,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.maybe_auto_refresh();
         // Track the real inner size for a best-effort geometry restore. This
         // is a no-op unless the OS actually resized the window.
         let (close_requested, inner_size) = ctx.input(|input| {
@@ -18642,6 +19673,7 @@ impl eframe::App for App {
         self.log_filter_dialog(ctx);
         self.draw_diff_window(ctx);
         self.draw_resolve_window(ctx);
+        self.draw_error_window(ctx);
 
         // Popups are drawn last so they sit above every panel.
         self.draw_main_menu(ctx);
@@ -18653,6 +19685,15 @@ impl eframe::App for App {
 
         if self.busy.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        } else if self.refresh_interval_secs > 0 && self.connected {
+            // Wake for the next timed refresh and once a second so the
+            // "refreshed N ago" label stays current. This is a low-frequency
+            // timer, not a permanent frame spin.
+            let until = self
+                .next_refresh
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1));
+            ctx.request_repaint_after(until.max(Duration::from_millis(100)));
         }
         // Closing the window from the title bar is also a clean shutdown.
         if close_requested {
