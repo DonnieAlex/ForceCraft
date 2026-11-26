@@ -166,6 +166,24 @@ const ERROR_LIMIT: usize = 100;
 const ERROR_DEFAULT_SIZE: (f32, f32) = (760.0, 420.0);
 const ERROR_DEFAULT_POS: (f32, f32) = (250.0, 150.0);
 
+// Live dashboard (P1-12). The dashboard runs one bounded probe chain per
+// refresh instead of issuing a command per widget per frame, and keeps its own
+// counts so it cannot disturb the main tables' selection or filters.
+const DASH_WIDGET_COUNT: usize = 9;
+const DASH_STEP_COUNT: usize = 7;
+const DASH_RECENT_DEFAULT: usize = 20;
+const DASH_RECENT_MAX: usize = 100;
+const DASH_COLUMNS_DEFAULT: usize = 5;
+const DASH_COLUMNS_MIN: usize = 2;
+const DASH_COLUMNS_MAX: usize = 5;
+const DASH_TILE_HEIGHT: f32 = 52.0;
+const DASH_TILE_GAP: f32 = 6.0;
+const DASH_RESOLVE_NOTE: &str =
+    "Not supported: the client core's user-resolve command is a stub and reports no unresolved files.";
+const DASH_MOTD_NOTE: &str = "Unavailable: this core exposes no Message of the Day command.";
+const DASH_WHATS_NEW_NOTE: &str =
+    "Unavailable: the core exposes no release-notes or What's New feed.";
+
 // Demo/sample content used until a server reply populates the tables. The
 // strings mirror the observations recorded in docs/ui-spec so the shell can be
 // compared with the reference captures.
@@ -652,6 +670,15 @@ enum Job {
     Opened,
     Have,
     Changes,
+    /// Coalesced dashboard probes. These are separate from the view jobs so a
+    /// bottom-pane refresh cannot clear or reselect the main tables.
+    DashOpened,
+    DashPendingChanges,
+    DashShelves,
+    DashHave,
+    DashSubmitted,
+    DashJobs,
+    DashFixes,
     Sync,
     Login,
     Logout,
@@ -1416,6 +1443,212 @@ struct ChangeEntry {
     user: String,
     client: String,
     description: String,
+}
+
+// ---------------------------------------------------------------------------
+// Live dashboard model (P1-12)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+enum DashWidget {
+    PendingChanges = 0,
+    OpenFiles = 1,
+    Shelved = 2,
+    Submitted = 3,
+    Jobs = 4,
+    Fixes = 5,
+    Have = 6,
+    OutOfSync = 7,
+    Resolve = 8,
+}
+
+impl DashWidget {
+    const ALL: [DashWidget; DASH_WIDGET_COUNT] = [
+        DashWidget::PendingChanges,
+        DashWidget::OpenFiles,
+        DashWidget::Shelved,
+        DashWidget::Submitted,
+        DashWidget::Jobs,
+        DashWidget::Fixes,
+        DashWidget::Have,
+        DashWidget::OutOfSync,
+        DashWidget::Resolve,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            DashWidget::PendingChanges => "pending_changes",
+            DashWidget::OpenFiles => "open_files",
+            DashWidget::Shelved => "shelved",
+            DashWidget::Submitted => "submitted",
+            DashWidget::Jobs => "jobs",
+            DashWidget::Fixes => "fixes",
+            DashWidget::Have => "have",
+            DashWidget::OutOfSync => "out_of_sync",
+            DashWidget::Resolve => "resolve",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "pending_changes" => Some(DashWidget::PendingChanges),
+            "open_files" => Some(DashWidget::OpenFiles),
+            "shelved" => Some(DashWidget::Shelved),
+            "submitted" => Some(DashWidget::Submitted),
+            "jobs" => Some(DashWidget::Jobs),
+            "fixes" => Some(DashWidget::Fixes),
+            "have" => Some(DashWidget::Have),
+            "out_of_sync" => Some(DashWidget::OutOfSync),
+            "resolve" => Some(DashWidget::Resolve),
+            _ => None,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            DashWidget::PendingChanges => "Pending changelists",
+            DashWidget::OpenFiles => "Open files",
+            DashWidget::Shelved => "Shelved changes",
+            DashWidget::Submitted => "Submitted (recent)",
+            DashWidget::Jobs => "Jobs",
+            DashWidget::Fixes => "Fixes",
+            DashWidget::Have => "Have revisions",
+            DashWidget::OutOfSync => "Out of sync",
+            DashWidget::Resolve => "Resolve needed",
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            DashWidget::PendingChanges => "user-changes -s pending",
+            DashWidget::OpenFiles => "user-opened",
+            DashWidget::Shelved => "user-changes -s shelved (changelists; no separate file count)",
+            DashWidget::Submitted => "user-changes -m <limit>",
+            DashWidget::Jobs => "user-jobs",
+            DashWidget::Fixes => "user-fixes",
+            DashWidget::Have => "user-have",
+            DashWidget::OutOfSync => "user-have + user-files",
+            DashWidget::Resolve => "user-resolve (stub)",
+        }
+    }
+
+    fn target_tab(self) -> Option<MainTab> {
+        match self {
+            DashWidget::PendingChanges | DashWidget::Shelved => Some(MainTab::Pending),
+            DashWidget::OpenFiles | DashWidget::OutOfSync | DashWidget::Have => {
+                Some(MainTab::Files)
+            }
+            DashWidget::Submitted => Some(MainTab::Submitted),
+            DashWidget::Jobs | DashWidget::Fixes => Some(MainTab::Jobs),
+            DashWidget::Resolve => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum DashState {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Error,
+    Unsupported,
+}
+
+#[derive(Clone, Default)]
+struct DashMetric {
+    state: DashState,
+    value: usize,
+    note: String,
+}
+
+#[derive(Clone)]
+struct Dashboard {
+    /// A probe chain is running, or queued behind the single worker.
+    loading: bool,
+    /// Update now / timer fired while `loading`; run once more when the chain
+    /// drains instead of starting a second overlapping chain.
+    refresh_again: bool,
+    /// Index of the next probe in the chain built by `start_dashboard_step`.
+    step: usize,
+    /// Last fully successful refresh; the widget header shows its age.
+    updated: Option<Instant>,
+    /// Chain-level error (offline, start failure, aborted probe).
+    error: Option<String>,
+    metrics: [DashMetric; DASH_WIDGET_COUNT],
+    recent: Vec<ChangeEntry>,
+    recent_state: DashState,
+    recent_note: String,
+    /// Have revisions from the dashboard's own probe, used to compare against
+    /// the head revisions already loaded for the Files view.
+    have: BTreeMap<String, u32>,
+    /// The local update check is a placeholder; it never claims server data.
+    update_note: Option<String>,
+}
+
+impl Default for Dashboard {
+    fn default() -> Self {
+        Self {
+            loading: false,
+            refresh_again: false,
+            step: 0,
+            updated: None,
+            error: None,
+            metrics: std::array::from_fn(|_| DashMetric::default()),
+            recent: Vec::new(),
+            recent_state: DashState::Idle,
+            recent_note: String::new(),
+            have: BTreeMap::new(),
+            update_note: None,
+        }
+    }
+}
+
+fn dashboard_job_widget(job: Job) -> Option<DashWidget> {
+    match job {
+        Job::DashOpened => Some(DashWidget::OpenFiles),
+        Job::DashPendingChanges => Some(DashWidget::PendingChanges),
+        Job::DashShelves => Some(DashWidget::Shelved),
+        Job::DashHave => Some(DashWidget::Have),
+        Job::DashSubmitted => Some(DashWidget::Submitted),
+        Job::DashJobs => Some(DashWidget::Jobs),
+        Job::DashFixes => Some(DashWidget::Fixes),
+        _ => None,
+    }
+}
+
+fn parse_dashboard_widgets(raw: &str) -> Option<[bool; DASH_WIDGET_COUNT]> {
+    let mut visible = [false; DASH_WIDGET_COUNT];
+    let mut known = false;
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(widget) = DashWidget::from_key(part) {
+            visible[widget.index()] = true;
+            known = true;
+        }
+    }
+    if known && visible.iter().any(|value| *value) {
+        Some(visible)
+    } else {
+        None
+    }
+}
+
+fn format_dashboard_widgets(visible: &[bool; DASH_WIDGET_COUNT]) -> String {
+    DashWidget::ALL
+        .iter()
+        .filter(|widget| visible[widget.index()])
+        .map(|widget| widget.key())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Editable view of a change specification loaded with `change -o`. The raw
@@ -8032,6 +8265,10 @@ struct App {
     refresh_interval_secs: u64,
     next_refresh: Instant,
     last_refresh: Option<Instant>,
+    dashboard: Dashboard,
+    dashboard_visible: [bool; DASH_WIDGET_COUNT],
+    dashboard_columns: usize,
+    dashboard_recent_limit: usize,
     ctx: egui::Context,
 }
 
@@ -8405,6 +8642,10 @@ impl App {
             refresh_interval_secs,
             next_refresh: Instant::now() + Duration::from_secs(refresh_interval_secs),
             last_refresh: None,
+            dashboard: Dashboard::default(),
+            dashboard_visible: [true; DASH_WIDGET_COUNT],
+            dashboard_columns: DASH_COLUMNS_DEFAULT,
+            dashboard_recent_limit: DASH_RECENT_DEFAULT,
             ctx,
         };
         // Load saved layout/tabs/per-view state before the first frame. Missing
@@ -8550,6 +8791,26 @@ impl App {
             .filter(|value| value.is_finite())
         {
             self.bottom_height = height.clamp(120.0, 620.0);
+        }
+
+        // Dashboard widget selection and layout. Unknown keys are dropped; a
+        // malformed or empty list falls back to the default set of widgets.
+        if let Some(raw) = settings.get("ui.dashboard.widgets") {
+            if let Some(visible) = parse_dashboard_widgets(raw) {
+                self.dashboard_visible = visible;
+            }
+        }
+        if let Some(columns) = settings
+            .get("ui.dashboard.columns")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        {
+            self.dashboard_columns = columns.clamp(DASH_COLUMNS_MIN, DASH_COLUMNS_MAX);
+        }
+        if let Some(limit) = settings
+            .get("ui.dashboard.recent_limit")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        {
+            self.dashboard_recent_limit = limit.clamp(1, DASH_RECENT_MAX);
         }
 
         // Error-window geometry. The interval itself is loaded before `Self`
@@ -9149,6 +9410,22 @@ impl App {
         values.insert(
             "ui.bottom_height".to_string(),
             format!("{:.1}", self.bottom_height),
+        );
+        values.insert(
+            "ui.dashboard.widgets".to_string(),
+            format_dashboard_widgets(&self.dashboard_visible),
+        );
+        values.insert(
+            "ui.dashboard.columns".to_string(),
+            self.dashboard_columns
+                .clamp(DASH_COLUMNS_MIN, DASH_COLUMNS_MAX)
+                .to_string(),
+        );
+        values.insert(
+            "ui.dashboard.recent_limit".to_string(),
+            self.dashboard_recent_limit
+                .clamp(1, DASH_RECENT_MAX)
+                .to_string(),
         );
         values.insert(
             "ui.refresh.interval".to_string(),
@@ -9837,6 +10114,7 @@ impl App {
         self.reconnect_pending = false;
         self.pending_connection_record = true;
         self.connection_open = false;
+        self.dashboard = Dashboard::default();
         self.begin_initial_load();
         true
     }
@@ -10246,6 +10524,7 @@ impl App {
         } else {
             "Connection lost; use Connection > Reconnect".to_string()
         };
+        self.refresh_dashboard();
     }
 
     fn maybe_auto_reconnect(&mut self) {
@@ -10303,6 +10582,7 @@ impl App {
             self.log_off();
         } else {
             self.status = "Connection closed; settings kept".to_string();
+            self.refresh_dashboard();
         }
     }
 
@@ -10564,6 +10844,13 @@ impl App {
             Job::Opened => "Listing pending changelists…",
             Job::Have => "Reading have list…",
             Job::Changes => "Listing changelists…",
+            Job::DashOpened => "Reading dashboard open files…",
+            Job::DashPendingChanges => "Reading dashboard pending changelists…",
+            Job::DashShelves => "Reading dashboard shelves…",
+            Job::DashHave => "Reading dashboard have revisions…",
+            Job::DashSubmitted => "Reading dashboard submitted changes…",
+            Job::DashJobs => "Reading dashboard jobs…",
+            Job::DashFixes => "Reading dashboard fixes…",
             Job::Sync => "Synchronizing…",
             Job::Login => "Logging in…",
             Job::Logout => "Logging out…",
@@ -10641,6 +10928,28 @@ impl App {
             Job::Changes => {
                 self.changes.clear();
                 self.selected_change_row = None;
+            }
+            Job::DashOpened => {
+                self.dashboard.metrics[DashWidget::OpenFiles.index()].value = 0;
+            }
+            Job::DashPendingChanges => {
+                self.dashboard.metrics[DashWidget::PendingChanges.index()].value = 0;
+            }
+            Job::DashShelves => {
+                self.dashboard.metrics[DashWidget::Shelved.index()].value = 0;
+            }
+            Job::DashHave => {
+                self.dashboard.have.clear();
+                self.dashboard.metrics[DashWidget::Have.index()].value = 0;
+            }
+            Job::DashSubmitted => {
+                self.dashboard.recent.clear();
+            }
+            Job::DashJobs => {
+                self.dashboard.metrics[DashWidget::Jobs.index()].value = 0;
+            }
+            Job::DashFixes => {
+                self.dashboard.metrics[DashWidget::Fixes.index()].value = 0;
             }
             Job::PendingChanges => {
                 self.pending_changes.clear();
@@ -10901,6 +11210,15 @@ impl App {
                 .as_ref()
                 .map(|editor| editor.jobs.len()),
             Job::SubmitJobs => self.submit.as_ref().map(|submit| submit.jobs.len()),
+            Job::DashOpened => Some(self.dashboard.metrics[DashWidget::OpenFiles.index()].value),
+            Job::DashPendingChanges => {
+                Some(self.dashboard.metrics[DashWidget::PendingChanges.index()].value)
+            }
+            Job::DashShelves => Some(self.dashboard.metrics[DashWidget::Shelved.index()].value),
+            Job::DashHave => Some(self.dashboard.metrics[DashWidget::Have.index()].value),
+            Job::DashSubmitted => Some(self.dashboard.recent.len()),
+            Job::DashJobs => Some(self.dashboard.metrics[DashWidget::Jobs.index()].value),
+            Job::DashFixes => Some(self.dashboard.metrics[DashWidget::Fixes.index()].value),
             _ => None,
         }
     }
@@ -10978,6 +11296,229 @@ impl App {
     fn manual_refresh(&mut self) {
         self.reset_refresh_timer();
         self.refresh_active();
+        if self.dashboard_open && self.bottom_tab == BottomTab::Dashboard {
+            self.refresh_dashboard();
+        }
+    }
+
+    fn manual_refresh_dashboard(&mut self) {
+        self.reset_refresh_timer();
+        self.refresh_dashboard();
+    }
+
+    /// Manual Update now and the timed refresh both land here. A request while
+    /// a probe chain is already running only marks one follow-up refresh
+    /// instead of creating a second chain.
+    fn refresh_dashboard(&mut self) {
+        if !self.connected {
+            self.dashboard.loading = false;
+            self.dashboard.refresh_again = false;
+            self.dashboard.error = Some(if self.dashboard.updated.is_some() {
+                "Not connected to a server; showing the last successful counts.".to_string()
+            } else {
+                "Not connected to a server; the dashboard stays unloaded.".to_string()
+            });
+            for widget in DashWidget::ALL {
+                let metric = &mut self.dashboard.metrics[widget.index()];
+                if metric.state == DashState::Loading {
+                    metric.state = DashState::Idle;
+                    metric.value = 0;
+                    metric.note = "Not connected; no refresh was attempted.".to_string();
+                }
+            }
+            if self.dashboard.recent_state == DashState::Loading {
+                self.dashboard.recent_state = DashState::Idle;
+                self.dashboard.recent_note = "Not connected; no refresh was attempted.".to_string();
+            }
+            return;
+        }
+        if self.dashboard.loading {
+            self.dashboard.refresh_again = true;
+            return;
+        }
+        self.start_dashboard_chain();
+    }
+
+    fn start_dashboard_chain(&mut self) {
+        self.dashboard.loading = true;
+        self.dashboard.refresh_again = false;
+        self.dashboard.step = 0;
+        self.dashboard.error = None;
+        self.dashboard.recent.clear();
+        self.dashboard.recent_state = DashState::Loading;
+        self.dashboard.recent_note = "Refreshing…".to_string();
+        self.dashboard.have.clear();
+        for widget in DashWidget::ALL {
+            let metric = &mut self.dashboard.metrics[widget.index()];
+            if widget == DashWidget::Resolve {
+                metric.state = DashState::Unsupported;
+                metric.value = 0;
+                metric.note = DASH_RESOLVE_NOTE.to_string();
+            } else {
+                metric.state = DashState::Loading;
+                metric.value = 0;
+                metric.note = "Refreshing…".to_string();
+            }
+        }
+        self.start_dashboard_step(0);
+        if self.busy.is_none() {
+            self.dashboard.loading = false;
+            self.dashboard.error =
+                Some("Dashboard refresh could not start; check the connection.".to_string());
+            for widget in DashWidget::ALL {
+                let metric = &mut self.dashboard.metrics[widget.index()];
+                if metric.state == DashState::Loading {
+                    metric.state = DashState::Error;
+                    metric.note = "Refresh did not start.".to_string();
+                }
+            }
+            self.dashboard.recent_state = DashState::Error;
+            self.dashboard.recent_note = "Refresh did not start.".to_string();
+        }
+    }
+
+    fn start_dashboard_step(&mut self, step: usize) {
+        match step {
+            0 => self.start(Job::DashOpened, "user-opened", vec![]),
+            1 => {
+                let args = self.pending_change_args();
+                self.start(Job::DashPendingChanges, "user-changes", args);
+            }
+            2 => {
+                let args = self.shelf_change_args();
+                self.start(Job::DashShelves, "user-changes", args);
+            }
+            3 => self.start(Job::DashHave, "user-have", vec![]),
+            4 => self.start(
+                Job::DashSubmitted,
+                "user-changes",
+                vec!["-m".to_string(), self.dashboard_recent_limit.to_string()],
+            ),
+            5 => self.start(Job::DashJobs, "user-jobs", vec![]),
+            6 => self.start(Job::DashFixes, "user-fixes", vec![]),
+            _ => {}
+        }
+    }
+
+    /// Advances the coalesced probe chain. Called after the worker is free and
+    /// the generic finish handlers have run, so a probe never starts while
+    /// another command owns the single worker.
+    fn finish_dashboard_step(&mut self, job: Job, error: bool) {
+        let Some(widget) = dashboard_job_widget(job) else {
+            return;
+        };
+        if !self.dashboard.loading {
+            return;
+        }
+        if error {
+            let note = format!("{} failed; see the Log.", widget.source());
+            let metric = &mut self.dashboard.metrics[widget.index()];
+            metric.state = DashState::Error;
+            metric.note = note;
+            for other in DashWidget::ALL {
+                let metric = &mut self.dashboard.metrics[other.index()];
+                if metric.state == DashState::Loading {
+                    metric.state = DashState::Error;
+                    metric.note = "Not refreshed because an earlier probe failed.".to_string();
+                }
+            }
+            if self.dashboard.recent_state == DashState::Loading {
+                self.dashboard.recent_state = DashState::Error;
+                self.dashboard.recent_note = "Not refreshed because a probe failed.".to_string();
+            }
+            self.dashboard.error =
+                Some(format!("Dashboard refresh stopped: {} failed.", widget.source()));
+            self.dashboard.loading = false;
+            self.dashboard.refresh_again = false;
+            return;
+        }
+        let note = if widget == DashWidget::Submitted {
+            format!(
+                "user-changes -m {} (most recent submitted changes)",
+                self.dashboard_recent_limit
+            )
+        } else {
+            widget.source().to_string()
+        };
+        let submitted_count = self.dashboard.recent.len();
+        {
+            let metric = &mut self.dashboard.metrics[widget.index()];
+            metric.state = DashState::Ready;
+            metric.note = note;
+            if widget == DashWidget::Submitted {
+                metric.value = submitted_count;
+            }
+        }
+        if widget == DashWidget::Submitted {
+            self.dashboard.recent_state = DashState::Ready;
+            self.dashboard.recent_note = format!(
+                "Most recent {} submitted changelist(s).",
+                submitted_count
+            );
+        }
+        let next = self.dashboard.step.saturating_add(1);
+        if next >= DASH_STEP_COUNT {
+            self.dashboard.step = next;
+            self.dashboard.loading = false;
+            self.dashboard.updated = Some(Instant::now());
+            if self.dashboard.refresh_again {
+                self.dashboard.refresh_again = false;
+                self.start_dashboard_chain();
+            }
+        } else {
+            self.dashboard.step = next;
+            self.start_dashboard_step(next);
+            if self.busy.is_none() {
+                self.dashboard.loading = false;
+                self.dashboard.error =
+                    Some("Dashboard refresh stopped because a probe could not start.".to_string());
+            }
+        }
+    }
+
+    /// Out-of-sync is derived locally: the core has no single "out of date"
+    /// count. It needs the dashboard have probe plus the head revisions already
+    /// loaded for the Files view; otherwise it states what is missing.
+    fn dashboard_sync_metric(&self) -> DashMetric {
+        let have_state = self.dashboard.metrics[DashWidget::Have.index()].state;
+        if have_state == DashState::Loading {
+            return DashMetric {
+                state: DashState::Loading,
+                value: 0,
+                note: "Waiting for the have revisions…".to_string(),
+            };
+        }
+        if have_state == DashState::Error {
+            return DashMetric {
+                state: DashState::Error,
+                value: 0,
+                note: "The have list could not be read.".to_string(),
+            };
+        }
+        if have_state != DashState::Ready {
+            return DashMetric {
+                state: DashState::Idle,
+                value: 0,
+                note: "The have list has not been loaded.".to_string(),
+            };
+        }
+        if self.files.is_empty() {
+            return DashMetric {
+                state: DashState::Unsupported,
+                value: 0,
+                note: "Open the Files view so head revisions can be compared.".to_string(),
+            };
+        }
+        let out_of_sync = self
+            .files
+            .iter()
+            .filter(|file| self.dashboard.have.get(&file.depot) != Some(&file.rev))
+            .count();
+        DashMetric {
+            state: DashState::Ready,
+            value: out_of_sync,
+            note: "Revision comparison only (head vs have; local edits need fstat).".to_string(),
+        }
     }
 
     fn auto_refresh_paused(&self) -> bool {
@@ -11004,6 +11545,9 @@ impl App {
             return;
         }
         self.refresh_active();
+        if self.dashboard_open && self.bottom_tab == BottomTab::Dashboard {
+            self.refresh_dashboard();
+        }
     }
 
     fn poll(&mut self) {
@@ -11121,6 +11665,53 @@ impl App {
                         Some(Job::Changes) => {
                             if let Some(entry) = parse_change_entry(&text) {
                                 self.changes.push(entry);
+                            }
+                        }
+                        Some(Job::DashOpened) => {
+                            if parse_file_entry(&text).is_some() {
+                                self.dashboard.metrics[DashWidget::OpenFiles.index()].value += 1;
+                            }
+                        }
+                        Some(Job::DashPendingChanges) => {
+                            if let Some(entry) = parse_change_entry(&text) {
+                                if entry.number > 0 {
+                                    self.dashboard.metrics
+                                        [DashWidget::PendingChanges.index()]
+                                    .value += 1;
+                                }
+                            }
+                        }
+                        Some(Job::DashShelves) => {
+                            if let Some(entry) = parse_change_entry(&text) {
+                                if entry.number > 0 {
+                                    self.dashboard.metrics[DashWidget::Shelved.index()].value += 1;
+                                }
+                            }
+                        }
+                        Some(Job::DashHave) => {
+                            if let Some((depot, rev, _)) = parse_have_entry_full(&text) {
+                                self.dashboard.have.insert(depot, rev);
+                                self.dashboard.metrics[DashWidget::Have.index()].value =
+                                    self.dashboard.have.len();
+                            }
+                        }
+                        Some(Job::DashSubmitted) => {
+                            if let Some(entry) = parse_change_entry(&text) {
+                                if entry.number > 0
+                                    && self.dashboard.recent.len() < DASH_RECENT_MAX
+                                {
+                                    self.dashboard.recent.push(entry);
+                                }
+                            }
+                        }
+                        Some(Job::DashJobs) => {
+                            if parse_job_list_entry(&text).is_some() {
+                                self.dashboard.metrics[DashWidget::Jobs.index()].value += 1;
+                            }
+                        }
+                        Some(Job::DashFixes) => {
+                            if parse_fixed_job(&text).is_some() {
+                                self.dashboard.metrics[DashWidget::Fixes.index()].value += 1;
                             }
                         }
                         Some(Job::PendingChanges) => {
@@ -11495,6 +12086,7 @@ impl App {
                     self.next_reconnect = None;
                     self.reconnect_attempts = 0;
                     self.status = "Logged off".to_string();
+                    self.refresh_dashboard();
                 } else if job != Job::Trust {
                     self.connected = true;
                     self.connection_lost = false;
@@ -12057,6 +12649,18 @@ impl App {
                 self.start(Job::Files, "user-files", vec![address]);
             }
             self.in_finish = false;
+            if matches!(job, Job::Clients | Job::Files)
+                && !error
+                && self.connected
+                && self.dashboard_open
+                && !self.dashboard.loading
+                && self.dashboard.updated.is_none()
+            {
+                // The first successful workspace load is a good moment to fill
+                // an already-open dashboard without waiting for the timer.
+                self.refresh_dashboard();
+            }
+            self.finish_dashboard_step(job, error);
             self.pump_queue();
         }
     }
@@ -17377,6 +17981,9 @@ impl App {
             Action::ShowDashboard => {
                 self.dashboard_open = true;
                 self.bottom_tab = BottomTab::Dashboard;
+                if self.connected && !self.dashboard.loading {
+                    self.refresh_dashboard();
+                }
             }
             Action::ErrorWindow => self.open_error_window(),
             Action::GetLatest => {
@@ -18944,7 +19551,25 @@ impl App {
                     ui,
                     Rect::from_center_size(update_rect.center(), Vec2::splat(16.0)),
                 );
-                update.on_hover_text("There is a new version available for ForceCraft");
+                let update = update.on_hover_text(
+                    "Update check: local placeholder (not authoritative). \
+                     No update service is configured.",
+                );
+                if update.clicked() {
+                    self.dashboard_open = true;
+                    self.bottom_tab = BottomTab::Dashboard;
+                    self.dashboard.update_note = Some(
+                        "Update check: local placeholder — no update service is configured, no \
+                         server was contacted and no version information was retrieved."
+                            .to_string(),
+                    );
+                    if self.connected
+                        && !self.dashboard.loading
+                        && self.dashboard.updated.is_none()
+                    {
+                        self.refresh_dashboard();
+                    }
+                }
             });
     }
 
@@ -27663,6 +28288,12 @@ impl App {
                     }
                     if tab_response.clicked() {
                         self.bottom_tab = BottomTab::Dashboard;
+                        if self.connected
+                            && !self.dashboard.loading
+                            && self.dashboard.updated.is_none()
+                        {
+                            self.refresh_dashboard();
+                        }
                     }
                 }
                 painter.line_segment(
@@ -27778,82 +28409,456 @@ impl App {
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui, body: Rect) {
-        let painter = ui.painter();
-        painter.rect_filled(body, 0.0, BG);
-        let x = body.left() + 10.0;
-        painter.text(
-            Pos2::new(x, body.top() + 9.0),
-            Align2::LEFT_CENTER,
-            format!("Workspace folder: {}", if self.demo_mode() { DEMO_ROOT } else { &self.cwd }),
-            FontId::proportional(13.0),
-            TEXT_SOFT,
+        ui.painter().rect_filled(body, 0.0, BG);
+        let mut update_now = false;
+        let mut local_update_check = false;
+        let mut open_tab: Option<MainTab> = None;
+        let inner = body.shrink2(Vec2::new(10.0, 6.0));
+        let width = inner.width().max(200.0);
+
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_width(width);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Workspace folder: {}",
+                                    if self.demo_mode() { DEMO_ROOT } else { &self.cwd }
+                                ))
+                                .color(TEXT_SOFT)
+                                .size(12.5),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · user {} · workspace {}",
+                                    self.server, self.user, self.client
+                                ))
+                                .color(TEXT_DIM)
+                                .size(11.0),
+                            );
+                        });
+
+                        ui.horizontal_wrapped(|ui| {
+                            let last = match self.dashboard.updated {
+                                Some(at) => format!("Last updated: {}", format_age(at)),
+                                None => "Last updated: never".to_string(),
+                            };
+                            let last = if self.dashboard.loading {
+                                format!("{last} · refreshing…")
+                            } else {
+                                last
+                            };
+                            ui.label(RichText::new(last).color(TEXT_DIM).size(11.0));
+                            if ui
+                                .add_enabled(
+                                    self.connected,
+                                    egui::Button::new(RichText::new("Update now").size(11.0)),
+                                )
+                                .on_hover_text(if self.connected {
+                                    "Refresh every dashboard widget with one coalesced probe chain"
+                                } else {
+                                    "Connect to a server to refresh the dashboard"
+                                })
+                                .clicked()
+                            {
+                                update_now = true;
+                            }
+                            ui.label(RichText::new("Columns:").color(TEXT_DIM).size(10.5));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.dashboard_columns)
+                                        .range(DASH_COLUMNS_MIN..=DASH_COLUMNS_MAX),
+                                )
+                                .on_hover_text("Dashboard tile columns")
+                                .changed()
+                            {
+                                self.mark_ui_dirty();
+                            }
+                            let mut visible = self.dashboard_visible;
+                            let mut recent_limit = self.dashboard_recent_limit;
+                            ui.menu_button("Widgets", |ui| {
+                                for widget in DashWidget::ALL {
+                                    ui.checkbox(&mut visible[widget.index()], widget.title());
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Recent changes:").size(10.5));
+                                    ui.add(
+                                        egui::DragValue::new(&mut recent_limit)
+                                            .range(1..=DASH_RECENT_MAX),
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(
+                                        "At least one widget must stay selected; changes apply immediately.",
+                                    )
+                                    .color(TEXT_MUTED)
+                                    .size(10.0),
+                                );
+                            });
+                            if visible != self.dashboard_visible
+                                && visible.iter().any(|value| *value)
+                            {
+                                self.dashboard_visible = visible;
+                                self.mark_ui_dirty();
+                            }
+                            if recent_limit != self.dashboard_recent_limit {
+                                self.dashboard_recent_limit =
+                                    recent_limit.clamp(1, DASH_RECENT_MAX);
+                                self.mark_ui_dirty();
+                            }
+                            ui.menu_button("Notices", |ui| {
+                                ui.label(RichText::new("Server notifications").strong());
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new("Message of the Day"),
+                                )
+                                .on_hover_text(DASH_MOTD_NOTE);
+                                ui.label(
+                                    RichText::new(DASH_MOTD_NOTE)
+                                        .color(TEXT_MUTED)
+                                        .size(10.0),
+                                );
+                                ui.add_space(4.0);
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new("What's New"),
+                                )
+                                .on_hover_text(DASH_WHATS_NEW_NOTE);
+                                ui.label(
+                                    RichText::new(DASH_WHATS_NEW_NOTE)
+                                        .color(TEXT_MUTED)
+                                        .size(10.0),
+                                );
+                                ui.separator();
+                                if ui
+                                    .button("Check for updates (local placeholder)")
+                                    .clicked()
+                                {
+                                    local_update_check = true;
+                                }
+                                ui.label(
+                                    RichText::new(
+                                        "Local placeholder only: no update service is configured, \
+                                         so no server is contacted and no version is claimed.",
+                                    )
+                                    .color(TEXT_MUTED)
+                                    .size(10.0),
+                                );
+                            });
+                        });
+
+                        if let Some(error) = &self.dashboard.error {
+                            ui.label(RichText::new(error.as_str()).color(RED).size(10.5));
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Notices: Message of the Day unavailable (the core has no MOTD \
+                                 command) · What's New unavailable (no release feed) · Update \
+                                 check is a local placeholder, not an authoritative server notice.",
+                            )
+                            .color(TEXT_MUTED)
+                            .size(9.5),
+                        );
+                        if let Some(note) = &self.dashboard.update_note {
+                            ui.label(RichText::new(note.as_str()).color(TEXT_MUTED).size(10.0));
+                        }
+
+                        let visible: Vec<DashWidget> = DashWidget::ALL
+                            .iter()
+                            .copied()
+                            .filter(|widget| self.dashboard_visible[widget.index()])
+                            .collect();
+                        let columns =
+                            self.dashboard_columns.clamp(DASH_COLUMNS_MIN, DASH_COLUMNS_MAX);
+                        if !visible.is_empty() {
+                            let rows = (visible.len() + columns - 1) / columns;
+                            let grid_height = rows as f32 * DASH_TILE_HEIGHT
+                                + rows.saturating_sub(1) as f32 * DASH_TILE_GAP;
+                            let (grid_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(width, grid_height),
+                                Sense::hover(),
+                            );
+                            let tile_w = (grid_rect.width()
+                                - DASH_TILE_GAP * columns.saturating_sub(1) as f32)
+                                / columns as f32;
+                            for (index, widget) in visible.iter().enumerate() {
+                                let column = index % columns;
+                                let row = index / columns;
+                                let rect = Rect::from_min_size(
+                                    Pos2::new(
+                                        grid_rect.left()
+                                            + column as f32 * (tile_w + DASH_TILE_GAP),
+                                        grid_rect.top()
+                                            + row as f32 * (DASH_TILE_HEIGHT + DASH_TILE_GAP),
+                                    ),
+                                    Vec2::new(tile_w, DASH_TILE_HEIGHT),
+                                );
+                                let metric = if *widget == DashWidget::OutOfSync {
+                                    self.dashboard_sync_metric()
+                                } else {
+                                    self.dashboard.metrics[widget.index()].clone()
+                                };
+                                if paint_dashboard_tile(
+                                    ui,
+                                    rect,
+                                    *widget,
+                                    &metric,
+                                    widget.target_tab().is_some(),
+                                ) {
+                                    open_tab = widget.target_tab();
+                                }
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        let metric_text = |widget: DashWidget| -> String {
+                            let metric = if widget == DashWidget::OutOfSync {
+                                self.dashboard_sync_metric()
+                            } else {
+                                self.dashboard.metrics[widget.index()].clone()
+                            };
+                            dashboard_metric_value_text(&metric)
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Summary: {} pending changelist(s) · {} open file(s) · \
+                                     {} shelved · {} recent submitted · {} job(s) · {} fix(es) · \
+                                     {} have · {} out of sync",
+                                    metric_text(DashWidget::PendingChanges),
+                                    metric_text(DashWidget::OpenFiles),
+                                    metric_text(DashWidget::Shelved),
+                                    metric_text(DashWidget::Submitted),
+                                    metric_text(DashWidget::Jobs),
+                                    metric_text(DashWidget::Fixes),
+                                    metric_text(DashWidget::Have),
+                                    metric_text(DashWidget::OutOfSync),
+                                ))
+                                .color(TEXT_DIM)
+                                .size(10.5),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.link("Open Pending").clicked() {
+                                open_tab = Some(MainTab::Pending);
+                            }
+                            if ui.link("Open Shelves").clicked() {
+                                open_tab = Some(MainTab::Pending);
+                            }
+                            if ui.link("Open Submitted").clicked() {
+                                open_tab = Some(MainTab::Submitted);
+                            }
+                            if ui.link("Open Jobs").clicked() {
+                                open_tab = Some(MainTab::Jobs);
+                            }
+                            if ui.link("Open Files").clicked() {
+                                open_tab = Some(MainTab::Files);
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        let row_height = 18.0;
+                        let recent_state = self.dashboard.recent_state;
+                        let row_count = if recent_state == DashState::Ready {
+                            self.dashboard.recent.len().max(1)
+                        } else {
+                            1
+                        };
+                        let table_height = 22.0 + row_count as f32 * row_height + 4.0;
+                        let (table_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(width, table_height),
+                            Sense::hover(),
+                        );
+                        let painter = ui.painter();
+                        let header = Rect::from_min_size(
+                            table_rect.min,
+                            Vec2::new(table_rect.width(), 22.0),
+                        );
+                        paint_table_header(painter, header);
+                        let change_w = 78.0;
+                        let conflicts_w = 132.0;
+                        let date_w = 128.0;
+                        let user_w = 142.0;
+                        let description_w =
+                            (header.width() - change_w - conflicts_w - date_w - user_w)
+                                .max(80.0);
+                        let columns = [
+                            ("Change", change_w),
+                            ("Potential Conflicts", conflicts_w),
+                            ("Date Submitted", date_w),
+                            ("Submitted By", user_w),
+                            ("Description", description_w),
+                        ];
+                        let mut cx = header.left();
+                        for (title, width) in columns {
+                            painter.with_clip_rect(header).text(
+                                Pos2::new(cx + 8.0, header.center().y),
+                                Align2::LEFT_CENTER,
+                                truncate_text(ui.ctx(), title, 11.0, width - 14.0),
+                                FontId::new(11.0, bold_family()),
+                                HEADER_TEXT,
+                            );
+                            cx += width;
+                        }
+
+                        let mut paint_recent_row = |index: usize,
+                                                     number: &str,
+                                                     conflicts: &str,
+                                                     date: &str,
+                                                     who: &str,
+                                                     description: &str,
+                                                     clickable: bool| {
+                            let row = Rect::from_min_size(
+                                Pos2::new(
+                                    table_rect.left(),
+                                    header.bottom() + index as f32 * row_height,
+                                ),
+                                Vec2::new(table_rect.width(), row_height),
+                            );
+                            let response = ui.interact(
+                                row,
+                                Id::new(("dashboard-recent", index)),
+                                if clickable {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                },
+                            );
+                            if clickable && response.hovered() {
+                                painter.rect_filled(row, 0.0, HOVER);
+                            } else if index % 2 == 1 {
+                                painter.rect_filled(row, 0.0, BG_ALT);
+                            }
+                            let cells = [number, conflicts, date, who, description];
+                            let widths = [change_w, conflicts_w, date_w, user_w, description_w];
+                            let mut cx = row.left();
+                            for (cell, cell_width) in cells.iter().zip(widths) {
+                                painter.with_clip_rect(row).text(
+                                    Pos2::new(cx + 8.0, row.center().y),
+                                    Align2::LEFT_CENTER,
+                                    truncate_text(ui.ctx(), cell, 10.5, cell_width - 14.0),
+                                    FontId::proportional(10.5),
+                                    TEXT_SOFT,
+                                );
+                                cx += cell_width;
+                            }
+                            if clickable && response.clicked() {
+                                open_tab = Some(MainTab::Submitted);
+                            }
+                        };
+
+                        match recent_state {
+                            DashState::Ready if self.dashboard.recent.is_empty() => {
+                                paint_recent_row(
+                                    0,
+                                    "No submitted changes were reported.",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    false,
+                                );
+                            }
+                            DashState::Ready => {
+                                for (index, entry) in
+                                    self.dashboard.recent.iter().enumerate()
+                                {
+                                    paint_recent_row(
+                                        index,
+                                        &format!("#{}", entry.number),
+                                        "—",
+                                        &entry.date,
+                                        &entry.user,
+                                        &entry.description,
+                                        true,
+                                    );
+                                }
+                            }
+                            DashState::Loading => {
+                                paint_recent_row(
+                                    0,
+                                    "Loading recent submitted changes…",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    false,
+                                );
+                            }
+                            DashState::Error => {
+                                paint_recent_row(
+                                    0,
+                                    "Recent changes are unavailable; see the Log.",
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    false,
+                                );
+                            }
+                            DashState::Idle | DashState::Unsupported => {
+                                paint_recent_row(
+                                    0,
+                                    if self.connected {
+                                        "No recent-change probe has completed yet."
+                                    } else {
+                                        "Not connected: no recent changes are loaded."
+                                    },
+                                    "",
+                                    "",
+                                    "",
+                                    "",
+                                    false,
+                                );
+                            }
+                        }
+                        if recent_state == DashState::Ready
+                            && !self.dashboard.recent_note.is_empty()
+                        {
+                            ui.label(
+                                RichText::new(self.dashboard.recent_note.as_str())
+                                    .color(TEXT_MUTED)
+                                    .size(9.5),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Potential conflicts are not reported by this core; the column \
+                                 remains empty instead of showing a fabricated count.",
+                            )
+                            .color(TEXT_MUTED)
+                            .size(9.5),
+                        );
+                    });
+            },
         );
-        painter.text(
-            Pos2::new(x, body.top() + 35.0),
-            Align2::LEFT_CENTER,
-            "Dashboard last updated: 2026-11-23T22:18:05",
-            FontId::proportional(13.0),
-            TEXT_SOFT,
-        );
-        let link_x = x + text_width(ui.ctx(), "Dashboard last updated: 2026-11-23T22:18:05 ", 13.0);
-        let link_rect = Rect::from_min_size(Pos2::new(link_x, body.top() + 25.0), Vec2::new(80.0, 20.0));
-        let link = ui.interact(link_rect, Id::new("dashboard-update"), Sense::click());
-        painter.text(
-            Pos2::new(link_x, body.top() + 35.0),
-            Align2::LEFT_CENTER,
-            "Update now",
-            FontId::proportional(13.0),
-            ACCENT,
-        );
-        link.on_hover_text("Update the dashboard");
-        painter.text(
-            Pos2::new(x, body.top() + 54.0),
-            Align2::LEFT_CENTER,
-            "Tasks: No tasks available",
-            FontId::proportional(13.0),
-            TEXT_SOFT,
-        );
-        painter.text(
-            Pos2::new(x + 296.0, body.top() + 54.0),
-            Align2::LEFT_CENTER,
-            "Folder status: All files are at the latest revision.",
-            FontId::proportional(13.0),
-            TEXT_SOFT,
-        );
-        let header = Rect::from_min_size(
-            Pos2::new(body.left(), body.top() + 67.0),
-            Vec2::new(body.width(), 23.0),
-        );
-        paint_table_header(&painter, header);
-        let columns = [
-            ("Change", 100.0),
-            ("Potential Conflicts", 200.0),
-            ("Date Submitted", 150.0),
-            ("Submitted By", 150.0),
-            ("Description", (body.width() - 600.0).max(100.0)),
-        ];
-        let mut cx = header.left();
-        for (title, width) in columns {
-            painter.with_clip_rect(header).text(
-                Pos2::new(cx + 8.0, header.center().y),
-                Align2::LEFT_CENTER,
-                truncate_text(ui.ctx(), title, 12.0, width - 14.0),
-                FontId::new(12.0, bold_family()),
-                HEADER_TEXT,
+
+        if local_update_check {
+            self.dashboard.update_note = Some(
+                "Update check: local placeholder — no update service is configured, no server \
+                 was contacted and no version information was retrieved."
+                    .to_string(),
             );
-            cx += width;
+            self.push(
+                "fcc: update check is a local placeholder; no update service is configured."
+                    .to_string(),
+                false,
+            );
         }
-        let row = Rect::from_min_size(
-            Pos2::new(body.left(), header.bottom()),
-            Vec2::new(body.width(), 21.0),
-        );
-        painter.with_clip_rect(row).text(
-            Pos2::new(row.left() + 8.0, row.center().y),
-            Align2::LEFT_CENTER,
-            truncate_text(ui.ctx(), "No Items Available", 13.0, 92.0),
-            FontId::proportional(13.0),
-            TEXT_DIM,
-        );
+        if update_now {
+            self.manual_refresh_dashboard();
+        }
+        if let Some(tab) = open_tab {
+            self.select_tab(tab);
+        }
     }
 
     fn draw_activity_popup(&mut self, ctx: &egui::Context) {
@@ -36411,6 +37416,13 @@ impl eframe::App for App {
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_secs(1));
             ctx.request_repaint_after(until.max(Duration::from_millis(100)));
+        } else if self.dashboard_open
+            && self.bottom_tab == BottomTab::Dashboard
+            && self.dashboard.updated.is_some()
+        {
+            // Keep the dashboard's "last updated" label current even when the
+            // timed active-view refresh is disabled.
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
         // Closing the window from the title bar is also a clean shutdown.
         if close_requested {
@@ -36609,8 +37621,83 @@ fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
         .rounding(egui::Rounding::ZERO)
 }
 
-fn paint_table_header(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(
+fn dashboard_metric_color(state: DashState) -> Color32 {
+    match state {
+        DashState::Idle => TEXT_DIM,
+        DashState::Loading => ACCENT,
+        DashState::Ready => TEXT,
+        DashState::Error => RED,
+        DashState::Unsupported => TEXT_MUTED,
+    }
+}
+
+fn dashboard_metric_value_text(metric: &DashMetric) -> String {
+    match metric.state {
+        DashState::Ready => metric.value.to_string(),
+        DashState::Loading => "…".to_string(),
+        DashState::Error => "!".to_string(),
+        DashState::Idle | DashState::Unsupported => "—".to_string(),
+    }
+}
+
+fn paint_dashboard_tile(
+    ui: &egui::Ui,
+    rect: Rect,
+    widget: DashWidget,
+    metric: &DashMetric,
+    clickable: bool,
+) -> bool {
+    let response = ui.interact(
+        rect,
+        Id::new(("dashboard-tile", widget.key())),
+        if clickable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let painter = ui.painter();
+    let fill = if clickable && response.hovered() {
+        HOVER
+    } else {
+        BG_ALT
+    };
+    painter.rect_filled(rect, 2.0, fill);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+    painter.text(
+        Pos2::new(rect.left() + 8.0, rect.top() + 10.0),
+        Align2::LEFT_CENTER,
+        truncate_text(ui.ctx(), widget.title(), 10.5, rect.width() - 16.0),
+        FontId::new(10.5, bold_family()),
+        TEXT_DIM,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 9.0, rect.top() + 29.0),
+        Align2::LEFT_CENTER,
+        dashboard_metric_value_text(metric),
+        FontId::new(19.0, bold_family()),
+        dashboard_metric_color(metric.state),
+    );
+    let note = match (metric.state, metric.note.trim()) {
+        (_, "") => "Not loaded.",
+        (_, note) => note,
+    };
+    painter.text(
+        Pos2::new(rect.left() + 9.0, rect.bottom() - 8.0),
+        Align2::LEFT_CENTER,
+        truncate_text(ui.ctx(), note, 9.0, rect.width() - 16.0),
+        FontId::proportional(9.0),
+        dashboard_metric_color(metric.state),
+    );
+    let tooltip = if metric.note.trim().is_empty() {
+        format!("{} · {}", widget.title(), widget.source())
+    } else {
+        format!("{} · {}\n{}", widget.title(), widget.source(), metric.note)
+    };
+    response.on_hover_text(tooltip).clicked()
+}
+
+fn paint_table_header(painter: &egui::Painter, rect: Rect) {    painter.rect_filled(
         Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.0)),
         0.0,
         HEADER_LINE_TOP,

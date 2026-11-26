@@ -276,6 +276,8 @@ None recorded at baseline.
 - 2026-11-26: P1-7 implemented: recent/favourite connection profiles with persistence and menus, richer connection/environment dialogs, password change, real reconnect/close/log-off with auto-reconnect status, disabled charset/MFA/SSL with reasons. Build clean; live check pending.
 - 2026-11-26: P1-9 implemented: persistent bookmarks (locations/specs), Manage dialog, address-bar/menu/context wiring, and Go To for user/workspace/depot/stream/label/branch/job/change/file with navigation/spec resolution and disabled reasons. Build clean; live check pending.
 
+- 2026-11-26: P1-12 implemented: live dashboard counters from opened/changes/shelved/have/jobs/fixes with per-widget states, coalesced probe chain, Update now/timer/refresh triggers, recent-changes table, notices/MOTD/What's New explicitly disabled, persisted layout. Build clean; live check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/reference-client/06-mechanics-index.md`](../re/reference-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
