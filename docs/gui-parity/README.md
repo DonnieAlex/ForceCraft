@@ -216,6 +216,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-14 implemented: stable column ids, per-view ColumnState (width/visible/order), real header column chooser (toggle/order/reset), name-based persistence with positional-width migration and schema reconciliation, name-based sort, added available row metadata. Build clean; live acceptance pending.
 
+- 2026-11-26: P0-3 implemented: editable changelist dialog (change -o/-i), numbered creation/deletion, multi-file move via reopen -c, job add/remove via fix, default-changelist handling; all Pending Edit entry points share it; Submit remains the only submit path. Build clean; live workflow check pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:

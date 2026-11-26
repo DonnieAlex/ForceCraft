@@ -106,6 +106,13 @@ enum Job {
     Unlock,
     ReconcilePreview,
     Reconcile,
+    PendingChanges,
+    DescribeChange,
+    SaveChange,
+    DeleteChange,
+    Reopen,
+    Fix,
+    Fixes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -484,6 +491,9 @@ enum Action {
     CtxDeleteLocal,
     DeleteStreamSpec,
     EditPendingChange,
+    PendingMoveFiles,
+    PendingRemoveFiles,
+    PendingDeleteChange,
     CtxRevertSelected,
     CtxRevertUnchangedSelected,
     ShowIn(LeftTab),
@@ -545,6 +555,42 @@ struct ChangeEntry {
     user: String,
     client: String,
     description: String,
+}
+
+/// Editable view of a change specification loaded with `change -o`. The raw
+/// form is retained so fields the editor does not expose survive a save.
+#[derive(Clone, Default)]
+struct ChangeSpec {
+    raw: String,
+    number: Option<u32>,
+    date: String,
+    client: String,
+    user: String,
+    status: String,
+    description: String,
+}
+
+#[derive(Clone, Default)]
+struct PendingEditor {
+    /// Changelist being edited. `0` is the default changelist.
+    target: u32,
+    /// True for a brand-new numbered changelist (`Change: new` with no target).
+    create: bool,
+    spec: Option<ChangeSpec>,
+    loading: bool,
+    description: String,
+    jobs: Vec<String>,
+    job_input: String,
+    selected_job: Option<String>,
+    selected_files: BTreeSet<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct PendingMove {
+    paths: Vec<String>,
+    source: u32,
+    target: String,
 }
 
 #[derive(Clone, Default)]
@@ -1055,6 +1101,7 @@ fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
         .map(|(who, desc)| (who, desc.trim_end_matches('\'')))
         .unwrap_or((rest.as_str(), ""));
     let (user, client) = who.split_once('@').unwrap_or((who, ""));
+    let client = client.strip_suffix(" *pending*").unwrap_or(client);
     Some(ChangeEntry {
         number,
         date,
@@ -1062,6 +1109,69 @@ fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
         client: client.to_string(),
         description: description.to_string(),
     })
+}
+
+/// Read a field from a change specification, including indented multi-line
+/// values such as `Description:`.
+fn spec_value(spec: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    let mut lines = spec.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.strip_prefix(&prefix) else {
+            continue;
+        };
+        let first = rest.trim();
+        if !first.is_empty() {
+            return Some(first.to_string());
+        }
+        let mut parts = Vec::new();
+        for next in lines.by_ref() {
+            if next.starts_with('\t') || next.starts_with("    ") {
+                parts.push(next.trim().to_string());
+            } else if next.trim().is_empty() {
+                continue;
+            } else {
+                break;
+            }
+        }
+        return Some(parts.join("\n"));
+    }
+    None
+}
+
+fn parse_change_spec(raw: &str) -> ChangeSpec {
+    let change = spec_value(raw, "Change").unwrap_or_default();
+    let number = change.parse::<u32>().ok();
+    let description = spec_value(raw, "Description").unwrap_or_default();
+    ChangeSpec {
+        raw: raw.to_string(),
+        number,
+        date: spec_value(raw, "Date").unwrap_or_default(),
+        client: spec_value(raw, "Client").unwrap_or_default(),
+        user: spec_value(raw, "User").unwrap_or_default(),
+        status: spec_value(raw, "Status").unwrap_or_default(),
+        description,
+    }
+}
+
+/// Parse the server's "Change N created..." response so the editor can switch
+/// from `Change: new` to the concrete number.
+fn parse_created_change(line: &str) -> Option<u32> {
+    let rest = line.trim().strip_prefix("Change ")?;
+    let (number, rest) = rest.split_once(' ')?;
+    if !rest.starts_with("created") {
+        return None;
+    }
+    number.parse::<u32>().ok()
+}
+
+/// Parse a `fixes -c` line: `JOB fixed by change N on ...`.
+fn parse_fixed_job(line: &str) -> Option<String> {
+    let (job, rest) = line.trim().split_once(" fixed by change ")?;
+    if job.is_empty() || rest.is_empty() {
+        return None;
+    }
+    Some(job.to_string())
 }
 
 fn parse_workspace_entry(line: &str) -> Option<WorkspaceEntry> {
@@ -1906,6 +2016,7 @@ struct App {
 
     files: Vec<FileEntry>,
     pending: Vec<FileEntry>,
+    pending_changes: Vec<ChangeEntry>,
     have: BTreeMap<String, u32>,
     changes: Vec<ChangeEntry>,
     workspaces: Vec<WorkspaceEntry>,
@@ -1916,6 +2027,7 @@ struct App {
     selection_anchor: [Option<usize>; 10],
     selected_change: Option<u32>,
     selected_change_row: Option<usize>,
+    pending_reselect: Option<u32>,
     selected_tree: Option<TreeSelection>,
 
     active_tab: MainTab,
@@ -1953,7 +2065,13 @@ struct App {
 
     submit_open: bool,
     submit_paths: Vec<String>,
-    pending_edit_open: Option<String>,
+    pending_editor: Option<PendingEditor>,
+    pending_move: Option<PendingMove>,
+    confirm_delete_change: Option<u32>,
+    deferred_editor_spec: Option<u32>,
+    editor_reload_jobs: Option<u32>,
+    created_change: Option<u32>,
+    deleting_change: Option<u32>,
     confirm_delete: Option<String>,
     add_open: bool,
     add_path: String,
@@ -1990,12 +2108,6 @@ struct App {
     nw_name: String,
     nw_root: String,
     nw_switch: bool,
-    new_change_open: bool,
-    new_change_description: String,
-    new_change_job: String,
-    nc_description_open: bool,
-    nc_files_open: bool,
-    nc_jobs_open: bool,
     unloaded_open: bool,
 
     show_toolbar: bool,
@@ -2051,6 +2163,7 @@ struct CtxMenu {
     depot_path: String,
     tracked: bool,
     paths: Vec<String>,
+    change: Option<u32>,
     submenu: Vec<usize>,
 }
 
@@ -2158,6 +2271,7 @@ impl App {
                 .unwrap_or(false),
             files: Vec::new(),
             pending: Vec::new(),
+            pending_changes: Vec::new(),
             have: BTreeMap::new(),
             changes: Vec::new(),
             workspaces: Vec::new(),
@@ -2167,6 +2281,7 @@ impl App {
             selection_anchor: [None; 10],
             selected_change: None,
             selected_change_row: None,
+            pending_reselect: None,
             selected_tree: None,
             active_tab: initial,
             open_tabs,
@@ -2212,7 +2327,13 @@ impl App {
             spec_text: String::new(),
             submit_open: false,
             submit_paths: Vec::new(),
-            pending_edit_open: None,
+            pending_editor: None,
+            pending_move: None,
+            confirm_delete_change: None,
+            deferred_editor_spec: None,
+            editor_reload_jobs: None,
+            created_change: None,
+            deleting_change: None,
             confirm_delete: None,
             add_open: false,
             add_path: String::new(),
@@ -2249,12 +2370,6 @@ impl App {
             nw_name: String::new(),
             nw_root: String::new(),
             nw_switch: true,
-            new_change_open: false,
-            new_change_description: String::new(),
-            new_change_job: String::new(),
-            nc_description_open: true,
-            nc_files_open: true,
-            nc_jobs_open: true,
             unloaded_open: false,
             show_toolbar: true,
             show_address: true,
@@ -2627,6 +2742,13 @@ impl App {
             Job::Unlock => "Unlocking file…",
             Job::ReconcilePreview => "Previewing reconcile…",
             Job::Reconcile => "Reconciling…",
+            Job::PendingChanges => "Listing pending changelists…",
+            Job::DescribeChange => "Loading changelist…",
+            Job::SaveChange => "Saving changelist…",
+            Job::DeleteChange => "Deleting changelist…",
+            Job::Reopen => "Moving files between changelists…",
+            Job::Fix => "Updating changelist jobs…",
+            Job::Fixes => "Listing changelist jobs…",
         }
         .to_string();
         match job {
@@ -2634,6 +2756,9 @@ impl App {
                 self.files.clear();
             }
             Job::Opened => {
+                if self.pending_reselect.is_none() {
+                    self.pending_reselect = self.selected_change;
+                }
                 self.pending.clear();
                 self.selected_change = None;
             }
@@ -2641,6 +2766,18 @@ impl App {
             Job::Changes => {
                 self.changes.clear();
                 self.selected_change_row = None;
+            }
+            Job::PendingChanges => {
+                self.pending_changes.clear();
+            }
+            Job::SaveChange => {
+                self.created_change = None;
+            }
+            Job::Fixes => {
+                if let Some(editor) = self.pending_editor.as_mut() {
+                    editor.jobs.clear();
+                    editor.selected_job = None;
+                }
             }
             Job::Clients => {
                 self.workspaces.clear();
@@ -2674,6 +2811,63 @@ impl App {
         });
     }
 
+    /// Run one command per argument set in order. Commands such as `reopen`
+    /// and `fix` accept a single target, so moving several files needs a
+    /// sequence; running it in one worker keeps the busy flag meaningful and
+    /// lets the caller refresh once at the end.
+    fn start_batch(&mut self, job: Job, func: &str, arg_sets: Vec<Vec<String>>) {
+        if arg_sets.is_empty() {
+            self.status = "No files selected".to_string();
+            return;
+        }
+        if self.busy.is_some() {
+            return;
+        }
+        let cfg = match self.config(None) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                self.push(format!("fcc: {error}"), true);
+                return;
+            }
+        };
+        let func = func.to_string();
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        self.busy = Some(job);
+        self.status = match job {
+            Job::Reopen => "Moving files between changelists…",
+            Job::Fix => "Updating changelist jobs…",
+            _ => "Running command…",
+        }
+        .to_string();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let mut error = false;
+            for args in arg_sets {
+                let tx_events = tx.clone();
+                let mut ui = ChannelUi { tx: tx_events };
+                let outcome = Session::open(&cfg, &mut ui)
+                    .and_then(|session| session.run(func.as_str(), &args));
+                match outcome {
+                    Ok(outcome) => {
+                        if let Some(spec) = outcome.spec {
+                            ui.text(spec.as_bytes());
+                        }
+                        if outcome.error {
+                            error = true;
+                        }
+                    }
+                    Err(message) => {
+                        ui.line(&format!("fcc: {message}"), true);
+                        error = true;
+                    }
+                }
+            }
+            let _ = tx.send(UiEvent::Finished { job, error });
+            ctx.request_repaint();
+        });
+    }
+
     fn push(&mut self, text: String, error: bool) {
         self.log.push(LogLine { text, error });
         if self.log.len() > 5000 {
@@ -2700,7 +2894,10 @@ impl App {
                         }
                         Some(Job::Opened) => {
                             if let Some(entry) = parse_file_entry(&text) {
-                                if self.selected_change.is_none() && entry.change > 0 {
+                                if self.pending_reselect.is_none()
+                                    && self.selected_change.is_none()
+                                    && entry.change > 0
+                                {
                                     self.selected_change = Some(entry.change);
                                 }
                                 self.pending.push(entry);
@@ -2714,6 +2911,27 @@ impl App {
                         Some(Job::Changes) => {
                             if let Some(entry) = parse_change_entry(&text) {
                                 self.changes.push(entry);
+                            }
+                        }
+                        Some(Job::PendingChanges) => {
+                            if let Some(entry) = parse_change_entry(&text) {
+                                if entry.number > 0 {
+                                    self.pending_changes.push(entry);
+                                }
+                            }
+                        }
+                        Some(Job::Fixes) => {
+                            if let Some(job) = parse_fixed_job(&text) {
+                                if let Some(editor) = self.pending_editor.as_mut() {
+                                    if !editor.jobs.contains(&job) {
+                                        editor.jobs.push(job);
+                                    }
+                                }
+                            }
+                        }
+                        Some(Job::SaveChange) => {
+                            if let Some(number) = parse_created_change(&text) {
+                                self.created_change = Some(number);
                             }
                         }
                         Some(Job::Clients) => {
@@ -2739,6 +2957,16 @@ impl App {
                 UiEvent::Text(data) => {
                     if self.busy == Some(Job::GetClientSpec) {
                         self.spec_text = String::from_utf8_lossy(&data).into_owned();
+                    } else if self.busy == Some(Job::DescribeChange) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(editor) = self.pending_editor.as_mut() {
+                            if editor.spec.is_none() {
+                                editor.spec = Some(ChangeSpec::default());
+                            }
+                            if let Some(spec) = editor.spec.as_mut() {
+                                spec.raw.push_str(&text);
+                            }
+                        }
                     } else {
                         self.push(String::from_utf8_lossy(&data).into_owned(), false);
                     }
@@ -2761,6 +2989,7 @@ impl App {
                         | Job::Changes
                         | Job::Clients
                         | Job::Streams
+                        | Job::PendingChanges
                 ) {
                     self.live_data = true;
                 }
@@ -2786,11 +3015,75 @@ impl App {
                     self.start(Job::Opened, "user-opened", vec![]);
                 }
             }
-            if matches!(job, Job::Files | Job::Opened | Job::Changes)
-                && self.have.is_empty()
+            if job == Job::Opened && !error && self.busy.is_none() {
+                let args = self.pending_change_args();
+                self.start(Job::PendingChanges, "user-changes", args);
+            }
+            if job == Job::PendingChanges && !error {
+                if let Some(change) = self.pending_reselect.take() {
+                    if self.pending_changes.iter().any(|entry| entry.number == change)
+                        || self.pending.iter().any(|file| file.change == change)
+                    {
+                        self.selected_change = Some(change);
+                    }
+                }
+                if let Some(number) = self.editor_reload_jobs.take() {
+                    if self.pending_editor.as_ref().map(|editor| editor.target) == Some(number) {
+                        self.start(Job::Fixes, "user-fixes", vec!["-c".into(), number.to_string()]);
+                    }
+                }
+            }
+            if matches!(
+                job,
+                Job::Files | Job::Opened | Job::Changes | Job::PendingChanges
+            ) && self.have.is_empty()
                 && self.busy.is_none()
             {
                 self.start(Job::Have, "user-have", vec![]);
+            }
+            if job == Job::DescribeChange {
+                self.finish_describe_change(error);
+            }
+            if job == Job::SaveChange && !error {
+                let created = self.created_change.take();
+                if let Some(editor) = self.pending_editor.as_mut() {
+                    if let Some(number) = created {
+                        editor.target = number;
+                        editor.create = false;
+                        if let Some(spec) = editor.spec.as_mut() {
+                            spec.number = Some(number);
+                            spec.status = "pending".to_string();
+                        }
+                    }
+                }
+                let select = created.or_else(|| self.pending_editor.as_ref().map(|e| e.target));
+                self.refresh_pending(select);
+            }
+            if job == Job::DeleteChange {
+                let deleted = self.deleting_change.take();
+                if !error {
+                    let close_editor = deleted.is_some()
+                        && self.pending_editor.as_ref().map(|editor| editor.target) == deleted;
+                    if close_editor {
+                        self.pending_editor = None;
+                    }
+                    self.refresh_pending(None);
+                }
+            }
+            if job == Job::Reopen && !error {
+                let select = self.pending_editor.as_ref().map(|editor| editor.target);
+                self.refresh_pending(select);
+            }
+            if job == Job::Fix && !error {
+                let number = self
+                    .pending_editor
+                    .as_ref()
+                    .map(|editor| editor.target)
+                    .filter(|number| *number > 0);
+                if let Some(number) = number {
+                    self.editor_reload_jobs = Some(number);
+                }
+                self.refresh_pending(number.or(self.selected_change));
             }
             if job == Job::SaveClientSpec && !error {
                 self.persist_settings();
@@ -2802,6 +3095,11 @@ impl App {
             {
                 self.active_tab = MainTab::Pending;
                 self.refresh_active();
+            }
+            if self.busy.is_none() {
+                if let Some(number) = self.deferred_editor_spec.take() {
+                    self.start_describe_change(number);
+                }
             }
         }
     }
@@ -2835,6 +3133,260 @@ impl App {
         self.workspace_check = true;
         self.active_tab = MainTab::Files;
         self.start(Job::Clients, "user-clients", vec![]);
+    }
+
+    fn pending_change_args(&self) -> Vec<String> {
+        vec![
+            "-s".to_string(),
+            "pending".to_string(),
+            "-u".to_string(),
+            self.user.clone(),
+            "-c".to_string(),
+            self.client.clone(),
+        ]
+    }
+
+    /// Refresh the Pending view and restore the given changelist selection once
+    /// the refreshed model (including empty numbered changelists) has loaded.
+    fn refresh_pending(&mut self, select: Option<u32>) {
+        self.pending_reselect = select;
+        if self.busy.is_none() {
+            self.start(Job::Opened, "user-opened", vec![]);
+        }
+    }
+
+    fn open_pending_editor(&mut self, target: Option<u32>) {
+        match target {
+            Some(number) => {
+                self.pending_editor = Some(PendingEditor {
+                    target: number,
+                    create: false,
+                    loading: true,
+                    error: None,
+                    ..PendingEditor::default()
+                });
+                self.start_describe_change(number);
+            }
+            None => {
+                let client = self.client.clone();
+                let user = self.user.clone();
+                self.pending_editor = Some(PendingEditor {
+                    target: 0,
+                    create: true,
+                    loading: false,
+                    spec: Some(ChangeSpec {
+                        raw: String::new(),
+                        number: None,
+                        date: String::new(),
+                        client,
+                        user,
+                        status: "new".to_string(),
+                        description: String::new(),
+                    }),
+                    ..PendingEditor::default()
+                });
+            }
+        }
+    }
+
+    fn start_describe_change(&mut self, number: u32) {
+        if self.busy.is_some() {
+            self.deferred_editor_spec = Some(number);
+            return;
+        }
+        if let Some(editor) = self.pending_editor.as_mut() {
+            editor.loading = true;
+            editor.error = None;
+            editor.spec = Some(ChangeSpec::default());
+        }
+        let args = if number == 0 {
+            vec!["-o".to_string()]
+        } else {
+            vec!["-o".to_string(), number.to_string()]
+        };
+        self.start(Job::DescribeChange, "user-change", args);
+    }
+
+    fn finish_describe_change(&mut self, error: bool) {
+        let client = self.client.clone();
+        let user = self.user.clone();
+        let (target, need_jobs) = {
+            let Some(editor) = self.pending_editor.as_mut() else {
+                return;
+            };
+            editor.loading = false;
+            if error {
+                editor.error =
+                    Some("The server did not return a change specification.".to_string());
+                return;
+            }
+            let raw = editor
+                .spec
+                .as_ref()
+                .map(|spec| spec.raw.clone())
+                .unwrap_or_default();
+            let mut spec = parse_change_spec(&raw);
+            if spec.client.is_empty() {
+                spec.client = client;
+            }
+            if spec.user.is_empty() {
+                spec.user = user;
+            }
+            let description = if spec.description.trim() == "<enter description here>" {
+                String::new()
+            } else {
+                spec.description.clone()
+            };
+            editor.description = description;
+            editor.spec = Some(spec);
+            (editor.target, editor.jobs.is_empty())
+        };
+        if target > 0 && need_jobs {
+            self.start(Job::Fixes, "user-fixes", vec!["-c".into(), target.to_string()]);
+        }
+    }
+
+    fn pending_change_numbers(&self) -> Vec<u32> {
+        let mut numbers = BTreeSet::new();
+        for entry in &self.pending_changes {
+            if entry.number > 0 {
+                numbers.insert(entry.number);
+            }
+        }
+        for file in &self.pending {
+            if file.change > 0 {
+                numbers.insert(file.change);
+            }
+        }
+        numbers.into_iter().collect()
+    }
+
+    fn pending_change_file_count(&self, number: u32) -> usize {
+        self.pending.iter().filter(|file| file.change == number).count()
+    }
+
+    fn pending_change_owned(&self, number: u32) -> bool {
+        self.pending_changes
+            .iter()
+            .find(|entry| entry.number == number)
+            .map(|entry| entry.user == self.user)
+            .unwrap_or(false)
+    }
+
+    fn can_delete_pending_change(&self, number: u32) -> bool {
+        number > 0
+            && self.busy.is_none()
+            && self.pending_change_file_count(number) == 0
+            && self.pending_change_owned(number)
+    }
+
+    fn open_move_dialog(&mut self, paths: Vec<String>, source: u32, target: Option<u32>) {
+        if paths.is_empty() {
+            self.status = "Select at least one open file".to_string();
+            return;
+        }
+        let target = target
+            .map(|number| number.to_string())
+            .or_else(|| {
+                self.pending_change_numbers()
+                    .into_iter()
+                    .find(|number| *number != source)
+                    .map(|number| number.to_string())
+            })
+            .unwrap_or_else(|| "0".to_string());
+        self.pending_move = Some(PendingMove {
+            paths,
+            source,
+            target,
+        });
+    }
+
+    fn apply_pending_move(&mut self, paths: Vec<String>, target: u32) {
+        if paths.is_empty() {
+            self.status = "Select at least one open file".to_string();
+            return;
+        }
+        let arg_sets: Vec<Vec<String>> = paths
+            .into_iter()
+            .map(|path| vec!["-c".to_string(), target.to_string(), path])
+            .collect();
+        // The server parses `-c` as a number; default is changelist 0.
+        self.start_batch(Job::Reopen, "user-reopen", arg_sets);
+    }
+
+    fn open_delete_change_dialog(&mut self, number: u32) {
+        if number == 0 {
+            self.status = "The default changelist cannot be deleted".to_string();
+        } else if self.pending_change_file_count(number) > 0 {
+            self.status = format!(
+                "Change {number} still has {} open file(s); move them before deleting it",
+                self.pending_change_file_count(number)
+            );
+        } else if !self.pending_change_owned(number) {
+            self.status = format!("Change {number} is not owned by this user/workspace");
+        } else {
+            self.confirm_delete_change = Some(number);
+        }
+    }
+
+    fn save_pending_editor(&mut self) {
+        let client = self.client.clone();
+        let user = self.user.clone();
+        let text = {
+            let Some(editor) = self.pending_editor.as_ref() else {
+                return;
+            };
+            let change = if editor.target == 0 {
+                "new".to_string()
+            } else {
+                editor.target.to_string()
+            };
+            let spec = editor.spec.clone().unwrap_or_default();
+            let description = editor.description.clone();
+            let mut text = format!(
+                "Change:\t{change}\n\nDate:\t{}\n\nClient:\t{}\n\nUser:\t{}\n\nStatus:\t{}\n\nDescription:\n",
+                spec.date,
+                if spec.client.is_empty() {
+                    &client
+                } else {
+                    &spec.client
+                },
+                if spec.user.is_empty() {
+                    &user
+                } else {
+                    &spec.user
+                },
+                if spec.status.is_empty() {
+                    if editor.target == 0 { "new" } else { "pending" }
+                } else {
+                    spec.status.as_str()
+                }
+            );
+            for line in description.lines() {
+                text.push('\t');
+                text.push_str(line);
+                text.push('\n');
+            }
+            if description.is_empty() {
+                text.push_str("\t\n");
+            }
+            text
+        };
+        self.start_with(
+            Job::SaveChange,
+            "user-change",
+            vec!["-i".to_string()],
+            Some(text),
+        );
+    }
+
+    fn delete_pending_change(&mut self, number: u32) {
+        if !self.can_delete_pending_change(number) {
+            self.open_delete_change_dialog(number);
+            return;
+        }
+        self.deleting_change = Some(number);
+        self.start(Job::DeleteChange, "user-change", vec!["-d".into(), number.to_string()]);
     }
 
     fn depot_target(&self) -> String {
@@ -3261,7 +3813,9 @@ impl App {
             || self.preferences_open
             || self.search_open
             || self.submit_open
-            || self.pending_edit_open.is_some()
+            || self.pending_editor.is_some()
+            || self.pending_move.is_some()
+            || self.confirm_delete_change.is_some()
             || self.confirm_delete.is_some()
             || self.add_open
             || self.reconcile_open
@@ -3269,7 +3823,6 @@ impl App {
             || self.about_open
             || self.log_filter_open
             || self.new_workspace_open
-            || self.new_change_open
             || self.unloaded_open
     }
 
@@ -3389,14 +3942,17 @@ impl App {
                 self.submit_paths = self.selection_paths(self.active_tab);
                 self.submit_open = true;
             }
-            Action::NewChange => self.new_change_open = true,
+            Action::NewChange => self.open_pending_editor(None),
             Action::CtxOpen
             | Action::CtxMarkAdd
             | Action::CtxMarkDelete
             | Action::CtxCheckout
             | Action::CtxDeleteLocal
             | Action::CtxRevertSelected
-            | Action::CtxRevertUnchangedSelected => {}
+            | Action::CtxRevertUnchangedSelected
+            | Action::PendingMoveFiles
+            | Action::PendingRemoveFiles
+            | Action::PendingDeleteChange => {}
             Action::ShowIn(tab) => {
                 if let Some(selection) = self.selected_tree.clone() {
                     let target = if tab == LeftTab::Depot {
@@ -3446,12 +4002,16 @@ impl App {
                 }
             }
             Action::EditPendingChange => {
-                let name = self
-                    .selected_row[self.active_tab.index()]
-                    .and_then(|index| self.table_rows(self.active_tab).into_iter().nth(index))
-                    .and_then(|row| row.cells.first().map(|cell| cell.text.clone()))
-                    .unwrap_or_else(|| "default".to_string());
-                self.pending_edit_open = Some(name);
+                let change = self.selected_change.or_else(|| {
+                    self.selected_row[MainTab::Pending.index()]
+                        .and_then(|index| self.table_rows(MainTab::Pending).into_iter().nth(index))
+                        .and_then(|row| row.change)
+                });
+                if let Some(change) = change {
+                    self.open_pending_editor(Some(change));
+                } else {
+                    self.status = "Select a pending changelist first".to_string();
+                }
             }
             Action::Revert => {
                 self.start_selected_paths(Job::Revert, "user-revert", &[]);
@@ -4813,6 +5373,7 @@ impl App {
                                 .starts_with(&format!("{}/", node.depot_path.trim_end_matches('/'))))
                 }),
                 paths: Vec::new(),
+                change: None,
                 submenu: Vec::new(),
             });
         }
@@ -5159,6 +5720,7 @@ impl App {
                 tracked: false,
 
                 paths: Vec::new(),
+                change: None,
                 submenu: Vec::new(),
             });
         }
@@ -6288,6 +6850,7 @@ impl App {
                     .unwrap_or_default(),
                 tracked: tab == MainTab::Files || tab == MainTab::Pending,
                 paths,
+                change: row.as_ref().and_then(|row| row.change),
                 submenu: Vec::new(),
             });
         }
@@ -6863,6 +7426,9 @@ impl App {
         for entry in &self.pending {
             changes.entry(entry.change).or_default().push(entry);
         }
+        for entry in &self.pending_changes {
+            changes.entry(entry.number).or_default();
+        }
         for (change, files) in changes {
             let expanded = self.expanded_changes.contains(&change);
             let label = if change == 0 {
@@ -6870,14 +7436,15 @@ impl App {
             } else {
                 change.to_string()
             };
+            let (user, description, _, _) = self.pending_change_meta(change);
             rows.push(
                 TableRow::new(
                     cells_for(
                         &columns,
                         &[
                             ("change", cell(label)),
-                            ("user", cell(self.demo_user())),
-                            ("description", cell("")),
+                            ("user", cell(user)),
+                            ("description", cell(description)),
                             ("files", cell(files.len().to_string())),
                         ],
                     ),
@@ -6931,8 +7498,28 @@ impl App {
     }
 
     fn pending_change_meta(&self, change: u32) -> (String, String, String, String) {
-        let _ = change;
-        (self.demo_user().to_string(), String::new(), String::new(), String::new())
+        if change == 0 {
+            return (
+                self.user.clone(),
+                String::new(),
+                String::new(),
+                self.client.clone(),
+            );
+        }
+        if let Some(entry) = self.pending_changes.iter().find(|entry| entry.number == change) {
+            return (
+                entry.user.clone(),
+                entry.description.clone(),
+                entry.date.clone(),
+                entry.client.clone(),
+            );
+        }
+        (
+            self.user.clone(),
+            String::new(),
+            String::new(),
+            self.client.clone(),
+        )
     }
 
     fn demo_files(&self) -> Vec<TableRow> {
@@ -7361,13 +7948,13 @@ impl App {
         } else {
             change.to_string()
         };
-        let (user, description, date, access) = self.pending_change_meta(change);
+        let (user, description, date, client) = self.pending_change_meta(change);
         let description_color = if change == 0 { ACCENT } else { TEXT_SOFT };
         let changelist = label.as_str();
         let user = user.as_str();
         let description = description.as_str();
         let date = date.as_str();
-        let access = access.as_str();
+        let client = client.as_str();
         let left_x = rect.left() + 20.0;
         let value_x = rect.left() + 120.0;
         let right_label_x = rect.left() + 880.0;
@@ -7398,7 +7985,7 @@ impl App {
         painter.text(
             Pos2::new(right_value_x, y + 8.0),
             Align2::LEFT_CENTER,
-            self.demo_workspace(),
+            client,
             FontId::proportional(13.0),
             TEXT,
         );
@@ -7435,14 +8022,14 @@ impl App {
         painter.text(
             Pos2::new(left_x, y + 8.0),
             Align2::LEFT_CENTER,
-            "Access type:",
+            "Status:",
             FontId::proportional(13.0),
             TEXT_DIM,
         );
         painter.text(
             Pos2::new(value_x, y + 8.0),
             Align2::LEFT_CENTER,
-            access,
+            if change == 0 { "default" } else { "pending" },
             FontId::proportional(13.0),
             TEXT,
         );
@@ -7497,13 +8084,10 @@ impl App {
             Vec2::new(75.0, 25.0),
         );
         let edit_response = ui.interact(edit_rect, Id::new("pending-edit"), Sense::click());
-        paint_button(ui, edit_rect, "Edit", true, edit_response.hovered());
-        if edit_response.clicked() {
-            let name = self.selected_row[MainTab::Pending.index()]
-                .and_then(|index| self.table_rows(MainTab::Pending).into_iter().nth(index))
-                .and_then(|row| row.cells.first().map(|cell| cell.text.clone()))
-                .unwrap_or_else(|| "default".to_string());
-            self.pending_edit_open = Some(name);
+        let can_edit = self.busy.is_none();
+        paint_button(ui, edit_rect, "Edit", can_edit, edit_response.hovered());
+        if edit_response.clicked() && can_edit {
+            self.open_pending_editor(Some(change));
         }
     }
 
@@ -8200,6 +8784,7 @@ impl App {
                             tracked: false,
 
                             paths: Vec::new(),
+                            change: None,
                             submenu: Vec::new(),
                         });
                     }
@@ -8333,6 +8918,7 @@ impl App {
                 tracked: false,
 
                 paths: Vec::new(),
+                change: None,
                 submenu: Vec::new(),
             });
         }
@@ -8820,51 +9406,90 @@ impl App {
                 ),
                 item("SetEnvironment", Action::Noop),
             ],
-            CtxKind::PendingRow => vec![
-                item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
-                item(format!("View Pending Changelist '{}'", menu.name), Action::Noop),
-                item("Copy Pending Changelist Number", Action::Noop),
-                separator(),
-                item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
-                item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
-                separator(),
-                item("Re-resolve Previously Resolved Files...", Action::Noop),
-                item("Move All Files to Another Changelist...", Action::Noop),
-                item_disabled("Shelve Files…", ""),
-                separator(),
-                item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
-                separator(),
-                item_sc("New Pending Changelist...", "Ctrl+N", Action::NewChange),
-                item(format!("Edit Pending Changelist '{}'", menu.name), Action::EditPendingChange),
-                item("Remove All Jobs", Action::Noop),
-                separator(),
-                item("Refresh All Pending Changelists", Action::Refresh),
-                item(
-                    format!("Refresh Pending Changelist '{}'", menu.name),
-                    Action::Refresh,
-                ),
-                separator(),
-                item("SetEnvironment", Action::Noop),
-            ],
-            CtxKind::PendingFile => vec![
-                item("Open", Action::CtxOpen),
-                separator(),
-                item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
-                item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
-                separator(),
-                item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
-                submenu_w(
-                    "Show In",
-                    180.0,
-                    vec![
-                        item("Depot", Action::ShowIn(LeftTab::Depot)),
-                        item("Workspace", Action::ShowIn(LeftTab::Workspace)),
-                        item("File Browser", Action::ShowInBrowser),
-                    ],
-                ),
-                separator(),
-                item("Refresh", Action::Refresh),
-            ],
+            CtxKind::PendingRow => {
+                let number = menu.change.unwrap_or(0);
+                let has_files = !menu.paths.is_empty();
+                let idle = self.busy.is_none();
+                vec![
+                    item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
+                    item(format!("View Pending Changelist '{}'", menu.name), Action::Noop),
+                    item("Copy Pending Changelist Number", Action::Noop),
+                    separator(),
+                    item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
+                    item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
+                    separator(),
+                    item("Re-resolve Previously Resolved Files...", Action::Noop),
+                    item_sc_state(
+                        "Move All Files to Another Changelist...",
+                        "",
+                        has_files && idle,
+                        Action::PendingMoveFiles,
+                    ),
+                    item_disabled("Shelve Files…", ""),
+                    separator(),
+                    item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
+                    separator(),
+                    item_sc("New Pending Changelist...", "Ctrl+N", Action::NewChange),
+                    item_sc_state(
+                        format!("Edit Pending Changelist '{}'", menu.name),
+                        "",
+                        idle,
+                        Action::EditPendingChange,
+                    ),
+                    item_sc_state(
+                        format!("Delete Pending Changelist '{}'", menu.name),
+                        "",
+                        self.can_delete_pending_change(number),
+                        Action::PendingDeleteChange,
+                    ),
+                    item("Remove All Jobs", Action::Noop),
+                    separator(),
+                    item("Refresh All Pending Changelists", Action::Refresh),
+                    item(
+                        format!("Refresh Pending Changelist '{}'", menu.name),
+                        Action::Refresh,
+                    ),
+                    separator(),
+                    item("SetEnvironment", Action::Noop),
+                ]
+            }
+            CtxKind::PendingFile => {
+                let number = menu.change.unwrap_or(0);
+                let has_paths = !menu.paths.is_empty();
+                let idle = self.busy.is_none();
+                vec![
+                    item("Open", Action::CtxOpen),
+                    separator(),
+                    item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
+                    item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
+                    separator(),
+                    item_sc_state(
+                        "Move to Changelist...",
+                        "",
+                        has_paths && idle,
+                        Action::PendingMoveFiles,
+                    ),
+                    item_sc_state(
+                        "Remove from Changelist (to Default)",
+                        "",
+                        has_paths && idle && number > 0,
+                        Action::PendingRemoveFiles,
+                    ),
+                    separator(),
+                    item_sc("Diff Files Against Have Revisions", "Ctrl+D", Action::Diff),
+                    submenu_w(
+                        "Show In",
+                        180.0,
+                        vec![
+                            item("Depot", Action::ShowIn(LeftTab::Depot)),
+                            item("Workspace", Action::ShowIn(LeftTab::Workspace)),
+                            item("File Browser", Action::ShowInBrowser),
+                        ],
+                    ),
+                    separator(),
+                    item("Refresh", Action::Refresh),
+                ]
+            }
             CtxKind::StreamRow => vec![
                 item(format!("View Stream '{}'", menu.name), Action::Noop),
                 item("Show in Stream Graph", Action::Noop),
@@ -9042,6 +9667,18 @@ impl App {
                 } else {
                     self.start(Job::Revert, "user-revert", args);
                 }
+            }
+            Action::PendingMoveFiles => {
+                let source = menu.change.or(self.selected_change).unwrap_or(0);
+                self.open_move_dialog(menu.paths.clone(), source, None);
+            }
+            Action::PendingRemoveFiles => {
+                let source = menu.change.or(self.selected_change).unwrap_or(0);
+                self.open_move_dialog(menu.paths.clone(), source, Some(0));
+            }
+            Action::PendingDeleteChange => {
+                let number = menu.change.unwrap_or(0);
+                self.open_delete_change_dialog(number);
             }
             Action::ShowIn(tab) => {
                 let target = if tab == LeftTab::Depot {
@@ -9887,32 +10524,485 @@ impl App {
     }
 
     fn pending_edit_dialog(&mut self, ctx: &egui::Context) {
-        let Some(name) = self.pending_edit_open.clone() else {
+        let Some(mut editor) = self.pending_editor.take() else {
+            return;
+        };
+        let files: Vec<FileEntry> = if editor.create {
+            Vec::new()
+        } else {
+            self.pending
+                .iter()
+                .filter(|file| file.change == editor.target)
+                .cloned()
+                .collect()
+        };
+        let present: BTreeSet<String> = files.iter().map(|file| file.depot.clone()).collect();
+        editor.selected_files.retain(|path| present.contains(path));
+        let idle = self.busy.is_none();
+        let can_delete = self.can_delete_pending_change(editor.target);
+        let owned = self.pending_change_owned(editor.target);
+        let editable = editor.target == 0 || owned;
+        let title = if editor.create {
+            "Pending Changelist: New".to_string()
+        } else if editor.target == 0 {
+            "Pending Changelist: default".to_string()
+        } else {
+            format!("Pending Changelist: {}", editor.target)
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut save = false;
+        let mut new_change = false;
+        let mut delete_change = false;
+        let mut move_files = false;
+        let mut remove_files = false;
+        let mut add_job = false;
+        let mut remove_job = false;
+
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_size([680.0, 720.0])
+            .min_size([540.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                if editor.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading changelist…");
+                    });
+                }
+                if let Some(error) = &editor.error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                egui::Grid::new("pending-editor-meta")
+                    .num_columns(2)
+                    .spacing([18.0, 4.0])
+                    .show(ui, |ui| {
+                        let number = if editor.create {
+                            "New".to_string()
+                        } else if editor.target == 0 {
+                            "default".to_string()
+                        } else {
+                            editor.target.to_string()
+                        };
+                        let spec = editor.spec.clone().unwrap_or_default();
+                        let client = if spec.client.is_empty() {
+                            self.client.clone()
+                        } else {
+                            spec.client.clone()
+                        };
+                        let user = if spec.user.is_empty() {
+                            self.user.clone()
+                        } else {
+                            spec.user.clone()
+                        };
+                        let date = if spec.date.is_empty() {
+                            "—".to_string()
+                        } else {
+                            spec.date.clone()
+                        };
+                        let status = if spec.status.is_empty() {
+                            if editor.target == 0 {
+                                "new".to_string()
+                            } else {
+                                "pending".to_string()
+                            }
+                        } else {
+                            spec.status.clone()
+                        };
+                        ui.label("Changelist:");
+                        ui.label(RichText::new(number).color(ACCENT));
+                        ui.end_row();
+                        ui.label("Workspace:");
+                        ui.label(client);
+                        ui.end_row();
+                        ui.label("User:");
+                        ui.label(user);
+                        ui.end_row();
+                        ui.label("Date:");
+                        ui.label(date);
+                        ui.end_row();
+                        ui.label("Status:");
+                        ui.label(status);
+                        ui.end_row();
+                    });
+                ui.add_space(4.0);
+                ui.label("Description:");
+                ui.add(
+                    egui::TextEdit::multiline(&mut editor.description)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(6.0);
+                ui.separator();
+                let selected = editor.selected_files.len();
+                ui.label(format!(
+                    "Files ({selected} of {} selected):{}",
+                    files.len(),
+                    if editor.create {
+                        "  (default changelist files will join this new changelist)"
+                    } else {
+                        ""
+                    }
+                ));
+                if !files.is_empty() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Select All").clicked() {
+                            editor.selected_files = present.clone();
+                        }
+                        if ui.small_button("Select None").clicked() {
+                            editor.selected_files.clear();
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("pending-editor-files")
+                        .max_height(170.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for file in &files {
+                                let mut checked = editor.selected_files.contains(&file.depot);
+                                let label = format!("{}  [{}]", file.depot, file.action);
+                                if ui.checkbox(&mut checked, label).changed() {
+                                    if checked {
+                                        editor.selected_files.insert(file.depot.clone());
+                                    } else {
+                                        editor.selected_files.remove(&file.depot);
+                                    }
+                                }
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                idle && editable && !editor.selected_files.is_empty(),
+                                egui::Button::new("Move to Changelist…"),
+                            )
+                            .clicked()
+                        {
+                            move_files = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                idle
+                                    && editable
+                                    && editor.target > 0
+                                    && !editor.selected_files.is_empty(),
+                                egui::Button::new("Remove from Changelist (to default)"),
+                            )
+                            .clicked()
+                        {
+                            remove_files = true;
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(format!("Jobs ({}):", editor.jobs.len()));
+                if editor.jobs.is_empty() {
+                    ui.label(RichText::new("No jobs fixed by this changelist.").color(TEXT_DIM));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("pending-editor-jobs")
+                        .max_height(90.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for job in &editor.jobs {
+                                let selected = editor.selected_job.as_deref() == Some(job.as_str());
+                                if ui.selectable_label(selected, job.as_str()).clicked() {
+                                    editor.selected_job = if selected {
+                                        None
+                                    } else {
+                                        Some(job.clone())
+                                    };
+                                }
+                            }
+                        });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Job:");
+                    ui.add_sized(
+                        [180.0, 22.0],
+                        egui::TextEdit::singleline(&mut editor.job_input),
+                    );
+                    if ui
+                        .add_enabled(
+                            idle
+                                && editable
+                                && editor.target > 0
+                                && !editor.job_input.trim().is_empty(),
+                            egui::Button::new("Add"),
+                        )
+                        .clicked()
+                    {
+                        add_job = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            idle && editable && editor.target > 0 && editor.selected_job.is_some(),
+                            egui::Button::new("Remove"),
+                        )
+                        .clicked()
+                    {
+                        remove_job = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            idle && editable && !editor.loading && editor.error.is_none(),
+                            egui::Button::new("Save"),
+                        )
+                        .on_hover_text("Write the description with change -i")
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("New Numbered Changelist…"))
+                        .clicked()
+                    {
+                        new_change = true;
+                    }
+                    if ui
+                        .add_enabled(can_delete, egui::Button::new("Delete Changelist…"))
+                        .clicked()
+                    {
+                        delete_change = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+                if editor.target > 0 && !owned {
+                    ui.label(
+                        RichText::new("Only the changelist owner can modify or delete this changelist.")
+                            .color(TEXT_DIM),
+                    );
+                }
+            });
+
+        if close {
+            self.pending_editor = None;
+            return;
+        }
+        self.pending_editor = Some(editor);
+        if new_change {
+            self.open_pending_editor(None);
+            return;
+        }
+        if save {
+            self.save_pending_editor();
+        }
+        if delete_change {
+            if let Some(target) = self.pending_editor.as_ref().map(|editor| editor.target) {
+                self.open_delete_change_dialog(target);
+            }
+        }
+        if move_files {
+            let request = self.pending_editor.as_ref().map(|editor| {
+                (
+                    editor.selected_files.iter().cloned().collect::<Vec<_>>(),
+                    editor.target,
+                )
+            });
+            if let Some((paths, source)) = request {
+                self.open_move_dialog(paths, source, None);
+            }
+        }
+        if remove_files {
+            let request = self.pending_editor.as_ref().map(|editor| {
+                (
+                    editor.selected_files.iter().cloned().collect::<Vec<_>>(),
+                    editor.target,
+                )
+            });
+            if let Some((paths, source)) = request {
+                self.open_move_dialog(paths, source, Some(0));
+            }
+        }
+        if add_job {
+            let request = self.pending_editor.as_ref().and_then(|editor| {
+                let target = editor.target;
+                let job = editor.job_input.trim().to_string();
+                if target > 0 && !job.is_empty() {
+                    Some((target, job))
+                } else {
+                    None
+                }
+            });
+            if let Some((target, job)) = request {
+                if self.busy.is_none() {
+                    if let Some(editor) = self.pending_editor.as_mut() {
+                        editor.job_input.clear();
+                    }
+                    self.start_batch(
+                        Job::Fix,
+                        "user-fix",
+                        vec![vec!["-c".to_string(), target.to_string(), job]],
+                    );
+                }
+            }
+        }
+        if remove_job {
+            let request = self.pending_editor.as_ref().and_then(|editor| {
+                let target = editor.target;
+                let job = editor.selected_job.clone();
+                if target > 0 {
+                    job.map(|job| (target, job))
+                } else {
+                    None
+                }
+            });
+            if let Some((target, job)) = request {
+                if self.busy.is_none() {
+                    if let Some(editor) = self.pending_editor.as_mut() {
+                        editor.selected_job = None;
+                    }
+                    self.start_batch(
+                        Job::Fix,
+                        "user-fix",
+                        vec![vec![
+                            "-d".to_string(),
+                            "-c".to_string(),
+                            target.to_string(),
+                            job,
+                        ]],
+                    );
+                }
+            }
+        }
+    }
+
+    fn pending_move_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut mv) = self.pending_move.take() else {
             return;
         };
         let mut open = true;
-        egui::Window::new("Pending Changelist")
+        let mut apply = false;
+        let mut cancel = false;
+        let numbers: Vec<u32> = self
+            .pending_change_numbers()
+            .into_iter()
+            .filter(|number| *number != mv.source)
+            .collect();
+        if mv
+            .target
+            .parse::<u32>()
+            .ok()
+            .map(|number| number == mv.source)
+            .unwrap_or(false)
+        {
+            mv.target = numbers
+                .first()
+                .map(u32::to_string)
+                .unwrap_or_else(|| "0".to_string());
+        }
+        egui::Window::new("Move Files to Changelist")
             .open(&mut open)
-            .fixed_size([460.0, 220.0])
+            .fixed_size([420.0, 190.0])
             .resizable(false)
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.label(format!("Changelist: {name}"));
-                ui.label("This is a read-only changelist view. Editing (description, files, jobs, shelving) lands in P0-3; Submit is only reachable through the explicit Submit command.");
+                ui.label(format!(
+                    "Move {} file(s) from {} to:",
+                    mv.paths.len(),
+                    if mv.source == 0 {
+                        "the default changelist".to_string()
+                    } else {
+                        format!("change {}", mv.source)
+                    }
+                ));
+                egui::ComboBox::from_id_salt("pending-move-target")
+                    .selected_text(if mv.target == "0" {
+                        "default".to_string()
+                    } else {
+                        mv.target.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut mv.target, "0".to_string(), "default");
+                        for number in &numbers {
+                            ui.selectable_value(
+                                &mut mv.target,
+                                number.to_string(),
+                                number.to_string(),
+                            );
+                        }
+                    });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(false, egui::Button::new("Save")).clicked() {
-                        // intentionally disabled until the changelist editor exists
+                    if ui
+                        .add_enabled(
+                            !mv.paths.is_empty()
+                                && self.busy.is_none()
+                                && mv.target.parse::<u32>().ok() != Some(mv.source),
+                            egui::Button::new("Move"),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
                     }
-                    if ui.button("Close").clicked() {
-                        self.pending_edit_open = None;
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
                     }
                 });
             });
-        if !open {
-            self.pending_edit_open = None;
+        if apply {
+            let target = mv.target.parse::<u32>().unwrap_or(0);
+            self.apply_pending_move(mv.paths, target);
+        } else if !cancel && open {
+            self.pending_move = Some(mv);
+        }
+    }
+
+    fn delete_change_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(number) = self.confirm_delete_change else {
+            return;
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancel = false;
+        let can_delete = self.can_delete_pending_change(number);
+        let idle = self.busy.is_none();
+        egui::Window::new("Delete Changelist")
+            .open(&mut open)
+            .fixed_size([460.0, 180.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Delete pending changelist {}? This cannot be undone.",
+                    number
+                ));
+                ui.label(
+                    RichText::new(
+                        "Only empty numbered changelists owned by you can be deleted; the default changelist is never deletable.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(idle && can_delete, egui::Button::new("Delete"))
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.confirm_delete_change = None;
+            self.delete_pending_change(number);
+        } else if cancel || !open {
+            self.confirm_delete_change = None;
         }
     }
 
@@ -10247,323 +11337,6 @@ impl App {
         self.new_workspace_open = open && self.new_workspace_open;
     }
 
-    fn new_change_dialog(&mut self, ctx: &egui::Context) {
-        if !self.new_change_open {
-            return;
-        }
-        let mut open = true;
-        let mut close = false;
-        egui::Window::new("Pending Changelist: New")
-            .open(&mut open)
-            .fixed_size([607.0, 960.0])
-            .resizable(false)
-            .collapsible(false)
-            .frame(dialog_frame(ctx))
-            .show(ctx, |ui| {
-                let (area, _) = ui.allocate_exact_size(Vec2::new(587.0, 900.0), Sense::hover());
-                let painter = ui.painter().with_clip_rect(area);
-                painter.rect_filled(area, 0.0, BG);
-                let left = area.left();
-                let top = area.top();
-                painter.text(
-                    Pos2::new(left + 10.0, top + 10.0),
-                    Align2::LEFT_CENTER,
-                    "Changelist:",
-                    FontId::proportional(13.0),
-                    TEXT_DIM,
-                );
-                painter.text(
-                    Pos2::new(left + 90.0, top + 10.0),
-                    Align2::LEFT_CENTER,
-                    "New",
-                    FontId::proportional(13.0),
-                    ACCENT,
-                );
-                painter.circle_filled(Pos2::new(left + 122.0, top + 10.0), 6.0, TEXT_MUTED);
-                painter.text(
-                    Pos2::new(left + 330.0, top + 10.0),
-                    Align2::LEFT_CENTER,
-                    "Workspace:",
-                    FontId::proportional(13.0),
-                    TEXT_DIM,
-                );
-                painter.text(
-                    Pos2::new(left + 420.0, top + 10.0),
-                    Align2::LEFT_CENTER,
-                    truncate_text(ui.ctx(), self.demo_workspace(), 13.0, area.width() - 430.0),
-                    FontId::proportional(13.0),
-                    TEXT,
-                );
-                painter.text(
-                    Pos2::new(left + 10.0, top + 34.0),
-                    Align2::LEFT_CENTER,
-                    "Date:",
-                    FontId::proportional(13.0),
-                    TEXT_DIM,
-                );
-                painter.text(
-                    Pos2::new(left + 330.0, top + 34.0),
-                    Align2::LEFT_CENTER,
-                    "User:",
-                    FontId::proportional(13.0),
-                    TEXT_DIM,
-                );
-                painter.text(
-                    Pos2::new(left + 420.0, top + 34.0),
-                    Align2::LEFT_CENTER,
-                    self.demo_user(),
-                    FontId::proportional(13.0),
-                    TEXT,
-                );
-                let restrict = Rect::from_min_size(Pos2::new(left + 10.0, top + 52.0), Vec2::new(220.0, 20.0));
-                if checkbox(ui, restrict, false, "Restrict access to changelist") {}
-                painter.text(
-                    Pos2::new(left + 225.0, top + 62.0),
-                    Align2::LEFT_CENTER,
-                    "(more info)",
-                    FontId::proportional(13.0),
-                    ACCENT,
-                );
-                let mut y = top + 80.0;
-                // Description section
-                let desc_header = Rect::from_min_size(
-                    Pos2::new(left + 8.0, y),
-                    Vec2::new(area.width() - 8.0, 22.0),
-                );
-                let desc_resp = ui.interact(desc_header, Id::new("nc-desc"), Sense::click());
-                if desc_resp.clicked() {
-                    self.nc_description_open = !self.nc_description_open;
-                }
-                draw_disclosure(
-                    ui,
-                    Pos2::new(left + 15.0, y + 11.0),
-                    self.nc_description_open,
-                    TEXT_SOFT,
-                );
-                painter.text(
-                    Pos2::new(left + 26.0, y + 10.0),
-                    Align2::LEFT_CENTER,
-                    "Description:",
-                    FontId::proportional(13.0),
-                    TEXT_SOFT,
-                );
-                y += 22.0;
-                if self.nc_description_open {
-                    let desc_box = Rect::from_min_size(
-                        Pos2::new(left + 10.0, y),
-                        Vec2::new(area.width(), 120.0),
-                    );
-                    painter.rect_filled(desc_box, 0.0, FIELD_BG);
-                    painter.rect_stroke(desc_box, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
-                    if self.new_change_description.is_empty() {
-                        painter.text(
-                            Pos2::new(desc_box.left() + 6.0, desc_box.top() + 6.0),
-                            Align2::LEFT_TOP,
-                            "",
-                            FontId::proportional(13.0),
-                            TEXT_MUTED,
-                        );
-                    }
-                    ui.put(
-                        desc_box.shrink2(Vec2::new(6.0, 4.0)),
-                        egui::TextEdit::multiline(&mut self.new_change_description)
-                            .frame(false)
-                            .font(FontId::proportional(13.0))
-                            .margin(egui::Margin::ZERO)
-                            .text_color(TEXT),
-                    );
-                    icon_image("markdown", 16.0).paint_at(
-                        ui,
-                        Rect::from_center_size(
-                            Pos2::new(desc_box.right() - 18.0, desc_box.bottom() - 18.0),
-                            Vec2::splat(16.0),
-                        ),
-                    );
-                    y = desc_box.bottom() + 10.0;
-                } else {
-                    y += 4.0;
-                }
-                // Files section
-                let files_toggle = Rect::from_min_size(
-                    Pos2::new(left + 8.0, y),
-                    Vec2::new(area.width() - 8.0, 22.0),
-                );
-                let files_resp = ui.interact(files_toggle, Id::new("nc-files"), Sense::click());
-                if files_resp.clicked() {
-                    self.nc_files_open = !self.nc_files_open;
-                }
-                draw_disclosure(
-                    ui,
-                    Pos2::new(left + 15.0, y + 11.0),
-                    self.nc_files_open,
-                    TEXT_SOFT,
-                );
-                painter.text(
-                    Pos2::new(left + 26.0, y + 10.0),
-                    Align2::LEFT_CENTER,
-                    "Files (0 of 0 selected):",
-                    FontId::proportional(13.0),
-                    TEXT_SOFT,
-                );
-                y += 22.0;
-                if self.nc_files_open {
-                    let files_header = Rect::from_min_size(
-                        Pos2::new(left, y),
-                        Vec2::new(area.width(), 23.0),
-                    );
-                    paint_table_header(&painter, files_header);
-                    let file_check = Rect::from_center_size(
-                        Pos2::new(files_header.left() + 10.0, files_header.center().y),
-                        Vec2::splat(12.0),
-                    );
-                    painter.rect_filled(file_check, 0.0, BG);
-                    painter.rect_stroke(file_check, 0.0, Stroke::new(1.0_f32, TEXT_DIM));
-                    painter.text(
-                        file_check.center(),
-                        Align2::CENTER_CENTER,
-                        "✓",
-                        FontId::proportional(10.0),
-                        TEXT,
-                    );
-                    let file_cols = [
-                        ("", 20.0),
-                        ("File", 100.0),
-                        ("In Folder", 100.0),
-                        ("Resolve Status", 110.0),
-                        ("Ext.", 80.0),
-                        ("Pending Action", 150.0),
-                    ];
-                    let mut cx = files_header.left();
-                    for (title, width) in file_cols {
-                        if !title.is_empty() {
-                            painter.text(
-                                Pos2::new(cx + 6.0, files_header.center().y),
-                                Align2::LEFT_CENTER,
-                                title,
-                                FontId::new(12.0, bold_family()),
-                                HEADER_TEXT,
-                            );
-                        }
-                        cx += width;
-                    }
-                    y = files_header.bottom();
-                    let files_rect = Rect::from_min_size(
-                        Pos2::new(left, y),
-                        Vec2::new(area.width(), 270.0),
-                    );
-                    painter.rect_filled(files_rect, 0.0, BG);
-                    y = files_rect.bottom() + 10.0;
-                }
-                // Jobs section
-                let jobs_toggle = Rect::from_min_size(
-                    Pos2::new(left + 8.0, y),
-                    Vec2::new(area.width() - 8.0, 22.0),
-                );
-                let jobs_resp = ui.interact(jobs_toggle, Id::new("nc-jobs"), Sense::click());
-                if jobs_resp.clicked() {
-                    self.nc_jobs_open = !self.nc_jobs_open;
-                }
-                draw_disclosure(
-                    ui,
-                    Pos2::new(left + 15.0, y + 11.0),
-                    self.nc_jobs_open,
-                    TEXT_SOFT,
-                );
-                painter.text(
-                    Pos2::new(left + 26.0, y + 10.0),
-                    Align2::LEFT_CENTER,
-                    "Jobs (0):",
-                    FontId::proportional(13.0),
-                    TEXT_SOFT,
-                );
-                y += 22.0;
-                if self.nc_jobs_open {
-                    let jobs_header = Rect::from_min_size(
-                        Pos2::new(left, y),
-                        Vec2::new(area.width(), 23.0),
-                    );
-                    paint_table_header(&painter, jobs_header);
-                    let job_check = Rect::from_center_size(
-                        Pos2::new(jobs_header.left() + 10.0, jobs_header.center().y),
-                        Vec2::splat(12.0),
-                    );
-                    painter.rect_filled(job_check, 0.0, BG);
-                    painter.rect_stroke(job_check, 0.0, Stroke::new(1.0_f32, TEXT_DIM));
-                    painter.text(
-                        job_check.center(),
-                        Align2::CENTER_CENTER,
-                        "✓",
-                        FontId::proportional(10.0),
-                        TEXT,
-                    );
-                    let job_cols = [("", 20.0), ("Job", 100.0), ("Status", 100.0), ("Description", 340.0)];
-                    let mut cx = jobs_header.left();
-                    for (title, width) in job_cols {
-                        if !title.is_empty() {
-                            painter.text(
-                                Pos2::new(cx + 6.0, jobs_header.center().y),
-                                Align2::LEFT_CENTER,
-                                title,
-                                FontId::new(12.0, bold_family()),
-                                HEADER_TEXT,
-                            );
-                        }
-                        cx += width;
-                    }
-                    y = jobs_header.bottom();
-                    let jobs_rect = Rect::from_min_size(
-                        Pos2::new(left, y),
-                        Vec2::new(area.width(), 150.0),
-                    );
-                    painter.rect_filled(jobs_rect, 0.0, BG);
-                    y = jobs_rect.bottom() + 12.0;
-                }
-                painter.text(
-                    Pos2::new(left + 10.0, y + 12.0),
-                    Align2::LEFT_CENTER,
-                    "Job:",
-                    FontId::proportional(13.0),
-                    TEXT_DIM,
-                );
-                let job_rect = Rect::from_min_size(
-                    Pos2::new(left + 50.0, y),
-                    Vec2::new(190.0, 25.0),
-                );
-                painter.rect_filled(job_rect, 0.0, FIELD_BG);
-                painter.rect_stroke(job_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
-                ui.put(
-                    job_rect.shrink2(Vec2::new(5.0, 3.0)),
-                    egui::TextEdit::singleline(&mut self.new_change_job)
-                        .frame(false)
-                        .font(FontId::proportional(13.0))
-                        .margin(egui::Margin::ZERO)
-                        .text_color(TEXT),
-                );
-                let add_rect = Rect::from_min_size(Pos2::new(left + 260.0, y), Vec2::new(70.0, 25.0));
-                let browse_rect = Rect::from_min_size(Pos2::new(left + 340.0, y), Vec2::new(80.0, 25.0));
-                paint_button(ui, add_rect, "Add", false, false);
-                paint_button(ui, browse_rect, "Browse...", true, false);
-                ui.allocate_space(Vec2::new(area.width(), 30.0));
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Cancel").clicked() {
-                                close = true;
-                            }
-                            let save = ui.add_sized(
-                                [190.0, 25.0],
-                                egui::Button::new("Save as Numbered Changelist"),
-                            );
-                            if save.clicked() {
-                                close = true;
-                            }
-                        });
-                    });
-                });
-            });
-        self.new_change_open = open && !close;
-    }
-
     fn unloaded_dialog(&mut self, ctx: &egui::Context) {
         if !self.unloaded_open {
             return;
@@ -10785,6 +11558,7 @@ impl eframe::App for App {
                     tracked: false,
 
                     paths: Vec::new(),
+                    change: None,
                     submenu: Vec::new(),
                 });
             }
@@ -10793,7 +11567,7 @@ impl eframe::App for App {
                     "preferences" => self.preferences_open = true,
                     "connection" => self.connection_open = true,
                     "workspace" => self.new_workspace_open = true,
-                    "pending" => self.new_change_open = true,
+                    "pending" => self.open_pending_editor(None),
                     "add" => self.add_open = true,
                     "about" => self.about_open = true,
                     "unloaded" => self.unloaded_open = true,
@@ -10833,13 +11607,14 @@ impl eframe::App for App {
         self.search_dialog(ctx);
         self.submit_dialog(ctx);
         self.pending_edit_dialog(ctx);
+        self.pending_move_dialog(ctx);
+        self.delete_change_confirm_dialog(ctx);
         self.delete_confirm_dialog(ctx);
         self.add_files_dialog(ctx);
         self.reconcile_dialog(ctx);
         self.client_spec_dialog(ctx);
         self.about_dialog(ctx);
         self.new_workspace_dialog(ctx);
-        self.new_change_dialog(ctx);
         self.unloaded_dialog(ctx);
         self.log_filter_dialog(ctx);
 
