@@ -4588,6 +4588,18 @@ impl App {
                 field_text,
                 Id::new(("filter-field", index, row_index)),
             );
+            let field_response = ui.interact(
+                field_rect,
+                Id::new(("filter-field-click", index, row_index)),
+                Sense::click(),
+            );
+            if field_response.clicked() {
+                let count = fields_for(tab).len().max(1);
+                self.filters[index].rows[row_index].field =
+                    (self.filters[index].rows[row_index].field + 1) % count;
+                return;
+            }
+            field_response.on_hover_text("Click to change field");
             self.draw_combo_box(
                 ui,
                 op_rect,
@@ -4597,6 +4609,18 @@ impl App {
                     .unwrap_or(""),
                 Id::new(("filter-op", index, row_index)),
             );
+            let op_response = ui.interact(
+                op_rect,
+                Id::new(("filter-op-click", index, row_index)),
+                Sense::click(),
+            );
+            if op_response.clicked() {
+                let count = operators_for(tab).len().max(1);
+                self.filters[index].rows[row_index].op =
+                    (self.filters[index].rows[row_index].op + 1) % count;
+                return;
+            }
+            op_response.on_hover_text("Click to change operator");
             let remove_rect = Rect::from_min_size(
                 Pos2::new(area.right() - remove_offset, row_y),
                 Vec2::new(24.0, 25.0),
@@ -5430,6 +5454,11 @@ impl App {
     }
 
     fn table_rows(&self, tab: MainTab) -> Vec<TableRow> {
+        let rows = self.table_rows_unfiltered(tab);
+        self.apply_filters(tab, rows)
+    }
+
+    fn table_rows_unfiltered(&self, tab: MainTab) -> Vec<TableRow> {
         if tab == MainTab::Pending {
             return self.pending_rows();
         }
@@ -9801,6 +9830,102 @@ fn display_date(value: &str) -> String {
         }
     }
     value.to_string()
+}
+
+impl App {
+    fn filter_column(tab: MainTab, field: usize) -> Option<usize> {
+        match tab {
+            MainTab::Pending => [Some(1), None, None].get(field).copied().flatten(),
+            MainTab::Submitted => [Some(2), None, None].get(field).copied().flatten(),
+            MainTab::Workspaces => [Some(2), Some(0), None].get(field).copied().flatten(),
+            MainTab::Branches | MainTab::Labels => {
+                [Some(2), Some(0)].get(field).copied().flatten()
+            }
+            MainTab::Streams => [Some(1), None, Some(0), Some(2), Some(3), Some(1)]
+                .get(field)
+                .copied()
+                .flatten(),
+            _ => None,
+        }
+    }
+
+    fn filter_value(&self, tab: MainTab, field: usize, raw: &str) -> String {
+        let value = raw.trim();
+        if matches!(tab, MainTab::Pending | MainTab::Submitted) && field == 0 {
+            if value.eq_ignore_ascii_case("Current User") {
+                return self.user.clone();
+            }
+        }
+        if tab == MainTab::Pending && field == 1 {
+            if value.eq_ignore_ascii_case("Current workspace") {
+                return self.client.clone();
+            }
+        }
+        if matches!(tab, MainTab::Workspaces | MainTab::Branches | MainTab::Labels)
+            && field == 0
+            && value.eq_ignore_ascii_case("Current User")
+        {
+            return self.user.clone();
+        }
+        value.to_string()
+    }
+
+    fn apply_filters(&self, tab: MainTab, rows: Vec<TableRow>) -> Vec<TableRow> {
+        let filter = &self.filters[tab.index()];
+        let active: Vec<&FilterRow> = filter
+            .rows
+            .iter()
+            .filter(|row| {
+                let op = operators_for(tab).get(row.op).copied().unwrap_or("is");
+                !row.value.trim().is_empty() || matches!(op, "is empty" | "is not empty")
+            })
+            .collect();
+        if active.is_empty() {
+            return rows;
+        }
+        rows.into_iter()
+            .filter(|row| {
+                active.iter().all(|condition| {
+                    let Some(column) = Self::filter_column(tab, condition.field) else {
+                        return true;
+                    };
+                    let cell = row
+                        .cells
+                        .get(column)
+                        .map(|cell| cell.text.as_str())
+                        .unwrap_or("");
+                    let value = self.filter_value(tab, condition.field, &condition.value);
+                    let (cell_cmp, value_cmp) = if filter.match_case {
+                        (cell.to_string(), value.clone())
+                    } else {
+                        (cell.to_lowercase(), value.to_lowercase())
+                    };
+                    match operators_for(tab)
+                        .get(condition.op)
+                        .copied()
+                        .unwrap_or("is")
+                    {
+                        "is" => cell_cmp == value_cmp,
+                        "is not" => cell_cmp != value_cmp,
+                        "contains" => cell_cmp.contains(&value_cmp),
+                        "does not contain" => !cell_cmp.contains(&value_cmp),
+                        "starts with" => cell_cmp.starts_with(&value_cmp),
+                        "does not start with" => !cell_cmp.starts_with(&value_cmp),
+                        "ends with" => cell_cmp.ends_with(&value_cmp),
+                        "does not end with" => !cell_cmp.ends_with(&value_cmp),
+                        "is empty" => cell.trim().is_empty(),
+                        "is not empty" => !cell.trim().is_empty(),
+                        "match any of" => value_cmp
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|part| !part.is_empty())
+                            .any(|part| cell_cmp == part),
+                        _ => cell_cmp.contains(&value_cmp),
+                    }
+                })
+            })
+            .collect()
+    }
 }
 
 fn fields_for(tab: MainTab) -> &'static [&'static str] {
