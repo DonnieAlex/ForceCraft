@@ -212,6 +212,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-9 implemented: per-view anchors, Shift-range, Ctrl-toggle, Ctrl+A, arrows/Home/End/PageUp/Down, Space/Enter/Escape, selection survives refresh; bulk actions carry all selected paths. Build clean; live acceptance check pending.
 
+- 2026-11-26: P0-12 implemented: reference tab labels, shared View/+/tab menus, always-available +, real close/add with neighbor selection, state-preserving reopen, immediate tab-set persistence. Build clean; live acceptance pending.
+
 ## 5.2 Ghidra corrections (2026-11-26)
 
 The deep Ghidra pass (see [`../re/p4v-client/06-mechanics-index.md`](../re/p4v-client/06-mechanics-index.md)) corrected or sharpened these points; apply them when implementing the task rows:
