@@ -15,15 +15,15 @@ roots, addresses, ports, dates, times, uptime, license lines, mutable IDs, and
 temporary paths. Wording, flags, counts, ordering, blank lines, stream routing,
 and exit codes are not relaxed.
 
-Results on **2026-11-23**, Linux x86_64:
+Results on **2026-11-25**, Linux x86_64 (client suite re-run the same day):
 
 | Suite | Reference version | Subject version | Cases | Match | Divergence |
 |---|---|---|---:|---:|---:|
-| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.1.0` | 73 | **62** | **11** |
+| Server | `p4d` `2025.2/2882317` | `forcecraft` `0.1.0` | 73 | **73** | **0** |
 | Client | `p4` `2025.2/2882317` | `fcc` `0.1.0` | 69 | **69** | **0** |
 
-The client suite exits `0`. The server suite exits `1` while the divergences
-below remain, by design: known differences are reported, never allowlisted.
+Both suites exit `0`. The previously documented server divergences were
+resolved on 2026-11-25 (see below) and are kept in this document as history.
 
 These numbers are a measured status, not a claim of complete parity. The
 server suite covers a 73-case read/write-command matrix after an identical
@@ -31,7 +31,22 @@ two-revision write flow; the client suite covers 69 client-focused cases. Other
 harnesses cover commands, authorization, daemons, and topology (see
 [Coverage](#coverage)).
 
-## Server divergences
+## Server divergences — resolved (2026-11-25)
+
+All 11 divergences reported in the 2026-11-23 run are fixed and the server suite
+is now **73/73**. Summary of the changes:
+
+| Case | Resolution |
+|---|---|
+| `counters` | Server now creates the internal `graphDepotRefcountState` (0) and `upgrade` (58) counter records; `change` is created only by the first submit, as in the reference. |
+| `protects` | A fresh protections table is left empty. `p4 protects` prints `Protections table is empty.` on stderr, suppresses stdout and exits 1. At security level 0 an empty table remains unrestricted; with security enabled it denies until a table is installed. |
+| `typemap -o` | Reference help block, one blank line, `TypeMap:`, tab-prefixed entries, no extra trailing blank. |
+| `configure show` | Reference ordering/annotations: `P4ROOT`, `P4PORT` (full bind address), `P4JOURNAL`, `P4LOG`, optional raw `P4DEBUG`, then `P4DEBUG` sub-variables (`server: 1 (P4DEBUG)` by default), then configured values annotated `(configure)`. |
+| `spec client`, `label`, `branch`, `job`, `depot`, `user`, `group` | Exact reference comment blocks, field spacing (one blank line between fields), empty-text/list layout, group `Timeout: 43200` and trailing-list separation, and the client form’s fresh-client field set (no `Update`/`Access` until saved). |
+
+The old detailed divergence descriptions below are retained as history only.
+
+### Historical 2026-11-23 divergence list
 
 The remaining 11 server cases are template, help-text, and server-default
 differences rather than protocol failures:
@@ -53,9 +68,8 @@ differences rather than protocol failures:
 `spec stream` is not in this list: the server now rejects a non-stream depot
 with the reference error and exit status.
 
-These differences are deliberate where they expose ForceCraft-specific spec
-wording or unsupported tunables; the server-side document records them
-individually with the exact observed text.
+These differences were deliberate where they exposed ForceCraft-specific spec
+wording or unsupported tunables; all of them are now fixed.
 
 ## Coverage
 
@@ -69,8 +83,7 @@ individually with the exact observed text.
 | [`scripts/topology.sh`](scripts/topology.sh) | — | Broker → proxy → server integrated smoke test. |
 | `cargo test --workspace` | 104 | 56 library + 26 server-bin + 22 client tests. |
 
-All of the above pass as of the date above, except the 11 documented server
-parity divergences.
+All of the above pass as of the date above; the server suite is 73/73.
 
 ## Running the parity suites
 
@@ -81,7 +94,7 @@ Requirements: a release build of ForceCraft and the official Helix Core
 ```sh
 cargo build --release
 
-scripts/parity-server.sh            # exits 1 while 11 documented diffs remain
+scripts/parity-server.sh            # expected to exit 0 (73/73)
 scripts/parity-client.sh            # expected to exit 0
 scripts/parity.sh                   # p4 vs fcc command parity
 scripts/parity-authz.sh             # authorization parity
@@ -129,11 +142,13 @@ The parity documents record the remaining gaps rather than hiding them:
 - per-connection frame memory can reach 256 MiB;
 - binary diff is text-converted;
 - the broker trigger timeout (10 s) is stricter than the reference;
-- the GUI is covered by its own build and manual checks, not these CLI suites.
+- the GUI is covered by its own build and manual checks, not these CLI suites;
+- state snapshots are crash-consistent (fsync + atomic rename + previous
+  generation), but depot archive files are not fsynced per write.
 
 ## Documents
 
-- [Server parity](Server/PARITY.md) — scope, 73-case table, and all 11
+- [Server parity](Server/PARITY.md) — scope, 73-case table, and the resolved
   differences with exact observed text.
 - [Client parity](Client/PARITY.md) — scope, 69-case table, normalization, and
   caveats.

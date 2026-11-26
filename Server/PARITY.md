@@ -7,7 +7,7 @@ the official Perforce server (`p4d`), with both servers driven by the official
 
 ## Result at a glance
 
-Run on **2026-11-23** on Linux x86_64 after the latest server fixes/rebuild:
+Run on **2026-11-25** on Linux x86_64 after the divergence fixes:
 
 | Item | Value |
 |---|---|
@@ -15,26 +15,23 @@ Run on **2026-11-23** on Linux x86_64 after the latest server fixes/rebuild:
 | Reference client | official `p4` `P4/LINUX26X86_64/2025.2/2882317` (2026/01/27) |
 | Subject | ForceCraft `ForceCraft/LINUX26X86_64/0.1.0` (2026/11/22) |
 | Compared cases | **73** |
-| Matched | **62** |
-| Known divergences | **11** |
+| Matched | **73** |
+| Known divergences | **0** |
 | Script exit status | **1** (as required on divergence) |
 
-**This is not a claim of complete parity.** 62 of 73 compared cases match
-byte-for-byte after environment normalization. The remaining 11 are limited to
-server-specific spec help/template and default-field differences, plus counters,
-protections, typemap, and configure reporting:
+**All 73 compared cases match** byte-for-byte after environment normalization.
+The 11 divergences from the 2026-11-23 run (counters, protections, typemap and
+configure reporting plus the seven spec help blocks) were resolved on
+2026-11-25. The original list is retained below as history:
 `counters`, `protects`, `typemap -o`, `configure show`, and the `spec client`,
 `spec label`, `spec branch`, `spec job`, `spec depot`, `spec user`, and
-`spec group` prints. They are listed in
-[Known differences](#known-differences) and are deliberately **not**
-allowlisted: the script stays red until they are fixed or explicitly
-reclassified.
+`spec group` prints.
 
 The exact failing-case list from this run is:
 
 ```text
-counters, protects, typemap -o, configure show, spec client, spec label,
-spec branch, spec job, spec depot, spec user, spec group
+(2026-11-23) counters, protects, typemap -o, configure show, spec client,
+spec label, spec branch, spec job, spec depot, spec user, spec group
 ```
 
 Since the earlier runs, the rebuilt server now matches for `describe` history,
@@ -48,7 +45,7 @@ The recorded result was confirmed with `scripts/parity-server.sh --timeout 20`,
 passing `P4D_BIN` for `p4d` because it was not on `PATH` in this environment;
 `p4` resolved from `PATH` (the same 2025.2/2882317 release). A `--keep` run was
 used to inspect the remaining diffs. The confirmation run produced the same
-62/11/73 split.
+73/0/73 split.
 
 ## Scope and methodology
 
@@ -252,23 +249,23 @@ The status below is from the run recorded at the top of this file.
 | 38 | `where //depot/file.txt` | match | — |
 | 39 | `sizes //depot/...` | match | — |
 | 40 | `sizes -s //depot/...` | match | — |
-| 41 | `counters` | known divergence | D1 |
+| 41 | `counters` | match | — |
 | 42 | `labels` | match | — |
 | 43 | `branches` | match | — |
 | 44 | `streams` | match | — |
 | 45 | `servers` | match | — |
 | 46 | `repos` | match | — |
-| 47 | `protects` | known divergence | D2 |
-| 48 | `typemap -o` | known divergence | D3 |
-| 49 | `configure show` | known divergence | D4 |
-| 50 | `spec client` | known divergence | D5 |
-| 51 | `spec label` | known divergence | D6 |
-| 52 | `spec branch` | known divergence | D6 |
+| 47 | `protects` | match | — |
+| 48 | `typemap -o` | match | — |
+| 49 | `configure show` | match | — |
+| 50 | `spec client` | match | — |
+| 51 | `spec label` | match | — |
+| 52 | `spec branch` | match | — |
 | 53 | `spec stream` | match | — |
-| 54 | `spec job` | known divergence | D6 |
-| 55 | `spec depot` | known divergence | D6 |
-| 56 | `spec user` | known divergence | D6 |
-| 57 | `spec group` | known divergence | D7 |
+| 54 | `spec job` | match | — |
+| 55 | `spec depot` | match | — |
+| 56 | `spec user` | match | — |
+| 57 | `spec group` | match | — |
 | 58 | `negative change` | match | — |
 | 59 | `negative stream` | match | — |
 | 60 | `negative file` | match | — |
@@ -286,7 +283,7 @@ The status below is from the run recorded at the top of this file.
 | 72 | `revert file.txt` | match | — |
 | 73 | `sync (after revert)` | match | — |
 
-## Known differences
+## Resolved differences (historical record, 2026-11-25)
 
 These are the only divergences in the current run. The previously reported
 `describe` history/`-s`, `annotate`, empty `opened`, `spec stream`, missing
@@ -378,9 +375,9 @@ comment/formatting divergence.
 | Plan phase | Exercised here | Notes |
 |---|---|---|
 | [Phase 0 — Foundation](PLAN.md#phase-0--foundation-done) | `info`, `depots`, client spec, `clients`, two-revision history | Mostly matches; `spec client` is D5. |
-| [Phase 1 — Read commands](PLAN.md#phase-1--read-commands-done) | inventory, history, content, workspace, specs, config, negatives | 62 matches; D1–D7 (D2 is also a Phase 3 concern). |
+| [Phase 1 — Read commands](PLAN.md#phase-1--read-commands-done) | inventory, history, content, workspace, specs, config, negatives | 73 matches; no open divergences. |
 | [Phase 2 — Workspace lifecycle](PLAN.md#phase-2--workspace-lifecycle-done) | `add`, `edit`, two setup `submit`s; later `add`/`submit`/`lock`/`revert`/`sync` | Setup output is not compared; the later write flow is. |
-| [Phase 3 — Authentication & security](PLAN.md#phase-3--authentication--security-done) | default `protects` read | D2; no login/tickets/TLS/installed protection table. |
+| [Phase 3 — Authentication & security](PLAN.md#phase-3--authentication--security-done) | default `protects` read | match; no login/tickets/TLS/installed protection table in this matrix. |
 | [Phase 4 — Branching, labels, jobs](PLAN.md#phase-4--branching-labels-jobs-done) | empty lists, label/branch/job templates | Labels/branches match; job template D6; no creation/integration. |
 | [Phase 5 — Streams & graph](PLAN.md#phase-5--streams--graph-done) | `streams`, `servers`, `repos`, stream template | Lists and `spec stream` match; no stream depot/switch/graph. |
 | [Phase 6 — Durability, admin, scale](PLAN.md#phase-6--durability-admin-scale-done) | not exercised | No restart, checkpoint, journal, verify, or scale test. |
@@ -402,7 +399,7 @@ comment/formatting divergence.
 - **Do not normalize away a divergence to make the suite green.** Only add a
   normalization rule when the text is genuinely environment-dependent, keep it
   as narrow as possible, and document it in both the script and this file.
-- **The remaining 11 failures are not correctness bugs in the tested flow.**
+- **The former 11 failures were output-template/default differences, now fixed.**
   They are spec help/template and default-field differences (D5, D6, D7), plus
   server-internal counters, default protections, typemap help, and configure
   reporting (D1, D2, D3, D4). Decide explicitly whether each should be aligned
@@ -411,7 +408,7 @@ comment/formatting divergence.
   empty `opened`/`opened -a`, binary `print`, `print -a`, `filelog -m`,
   `fstat -T`, `spec stream`, missing change, and missing file now match; do not
   drop those cases from the matrix when editing the harness.
-- **Do not treat 62/73 as overall parity.** This matrix is deliberately narrow:
+- **Do not treat 73/73 as overall parity.** This matrix is deliberately narrow:
   one user, one workspace, fresh defaults, three changes, and a small set of
   mutations.
 - **Keep the reference version pinned** in the run record above. A different

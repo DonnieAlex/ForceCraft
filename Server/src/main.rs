@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod spec_help;
+mod store;
+
 const SERVER_VERSION: &str = "ForceCraft/LINUX26X86_64/0.1.0";
 const SERVER_VERSION_DATE: &str = "2026/11/22";
 
@@ -1159,8 +1162,10 @@ fn run_server() -> std::io::Result<()> {
 /// The initial server state.
 fn default_state() -> State {
     let mut counters = HashMap::new();
-    counters.insert("change".to_string(), "0".to_string());
     counters.insert("maxCommitChange".to_string(), "0".to_string());
+    // Server-internal counters exposed by the reference server.
+    counters.insert("graphDepotRefcountState".to_string(), "0".to_string());
+    counters.insert("upgrade".to_string(), "58".to_string());
     State {
         clients: HashMap::new(),
         files: HashMap::new(),
@@ -1204,43 +1209,28 @@ fn default_state() -> State {
 
 /// Load persisted state, or a fresh one.
 fn load_state(root: &str) -> State {
-    let path = format!("{}/state.json", root);
-    if let Ok(json) = std::fs::read_to_string(&path) {
-        if let Ok(state) = serde_json::from_str::<State>(&json) {
-            return state;
-        }
+    if let Some(state) = store::load::<State>(std::path::Path::new(root)) {
+        return state;
     }
     default_state()
 }
 
-/// Persist state atomically to `root/state.json`.
+/// Persist state to `root/state.json` with fsync and a previous-generation copy.
 fn save_state(root: &str, state: &Arc<Mutex<State>>) {
-    let _ = save_state_to(root, "state.json", state);
+    if let Err(error) = save_state_to(root, "state.json", state) {
+        eprintln!("forcecraft: failed to persist state: {error}");
+    }
 }
 
-/// Persist state atomically to `root/<name>`.
+/// Persist state durably to `root/<name>` (atomic replace + fsync).
 fn save_state_to(root: &str, name: &str, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
     let state = state.lock().unwrap();
-    let json = serde_json::to_string_pretty(&*state)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    std::fs::create_dir_all(root)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+    let dir = std::path::Path::new(root);
+    if name == "state.json" {
+        store::save_primary(dir, &*state)
+    } else {
+        store::save_named(dir, name, &*state)
     }
-    let tmp = format!("{}/{}.tmp", root, name);
-    let dst = format!("{}/{}", root, name);
-    std::fs::write(&tmp, &json)?;
-    std::fs::rename(&tmp, &dst)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
-    }
-    let digest = md5_hex(json.as_bytes());
-    let _ = std::fs::write(format!("{}.md5", dst), format!("{} {}\n", digest, name));
-    Ok(())
 }
 
 /// A stream to a replication peer (plain or TLS).
@@ -1501,39 +1491,10 @@ fn handle_client<S: ClientIo + Send>(
                     .entry(user.clone())
                     .or_insert_with(|| format!("{}@{}", user, client));
             }
-            if !st.protects_seeded {
-                let env_super = std::env::var("FORCECRAFT_SUPERUSER")
-                    .ok()
-                    .filter(|value| !value.is_empty());
-                let security = configured_security(&st);
-                match env_super {
-                    Some(superuser) => {
-                        st.protects = format!(
-                            "super user {} * //...\nwrite user * * //...",
-                            superuser
-                        );
-                    }
-                    None if security == 0 => {
-                        st.protects = format!(
-                            "super user {} * //...\nwrite user * * //...",
-                            user
-                        );
-                    }
-                    None => {
-                        // A locked-down server must not make its first caller
-                        // the super user. Leave the table empty (deny) until an
-                        // administrator sets FORCECRAFT_SUPERUSER or edits state.
-                        static WARNED: std::sync::atomic::AtomicBool =
-                            std::sync::atomic::AtomicBool::new(false);
-                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            eprintln!(
-                                "forcecraft: warning: security is enabled but no                                  FORCECRAFT_SUPERUSER is configured; no user is granted                                  access until one is set"
-                            );
-                        }
-                    }
-                }
-                st.protects_seeded = true;
-            }
+            // A fresh server keeps an empty protections table (as the reference
+            // does). Access remains unrestricted at security level 0 and is
+            // locked down once a table is installed or security is enabled.
+            let _ = &st.protects_seeded;
             let workspace_func = matches!(
                 msg.func().unwrap_or(""),
                 "user-add"
@@ -2699,11 +2660,7 @@ fn handle_client<S: ClientIo + Send>(
                     send(&mut stream, &fl)?;
                 } else {
                     let stored = { state.lock().unwrap().protects.clone() };
-                    let table = if stored.trim().is_empty() {
-                        format!("write user * * //...\nsuper user {} * //...", user)
-                    } else {
-                        stored
-                    };
+                    let table = stored;
                     let body = table
                         .lines()
                         .map(|l| format!("\t{}", l.trim()))
@@ -2731,11 +2688,17 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-protects" => {
                 let stored = { state.lock().unwrap().protects.clone() };
-                let table = if stored.trim().is_empty() {
-                    format!("write user * * //...\nsuper user {} * //...", user)
-                } else {
-                    stored
-                };
+                if stored.trim().is_empty() {
+                    send_message_line(
+                        &mut stream,
+                        "807606728",
+                        "Protections table is empty.",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let table = stored;
                 for line in table.lines() {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() >= 5 {
@@ -5150,16 +5113,15 @@ fn handle_client<S: ClientIo + Send>(
                     send(&mut stream, &fl)?;
                 } else {
                     let stored = { state.lock().unwrap().typemap.clone() };
-                    let body = stored
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .map(|l| format!("\t{}", l.trim()))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    send_spec(&mut stream, &format!(
-                        "# A ForceCraft File Type Mapping Specification.\n#\n#  TypeMap:      a list of filetype mappings.\n#\n\nTypeMap:\n{}\n",
-                        body
-                    ))?;
+                    let mut data = String::from(
+                        "# Perforce File Type Mapping Specifications.\n#\n#  TypeMap:\ta list of filetype mappings; one per line.\n#\t\tEach line has two elements:\n#\n#  \t\tFiletype: The filetype to use on 'p4 add'.\n#\n#  \t\tPath:     File pattern which will use this filetype.\n#\n# See 'p4 help typemap' for more information.\n\nTypeMap:\n",
+                    );
+                    for line in stored.lines().filter(|l| !l.trim().is_empty()) {
+                        data.push('\t');
+                        data.push_str(line.trim());
+                        data.push('\n');
+                    }
+                    send_spec(&mut stream, &data)?;
                 }
             }
 
@@ -6617,14 +6579,42 @@ fn handle_client<S: ClientIo + Send>(
                             }
                             None => {
                                 lines.push(format!("P4ROOT={} (-r)", root));
-                                lines.push(format!("P4PORT={} (-p)", port));
-                                lines.push("threadingmode=true (-d)".to_string());
-                                lines.push("server: 1 (debug)".to_string());
+                                let bind_host = std::env::var("FORCECRAFT_BIND")
+                                    .unwrap_or_else(|_| "0.0.0.0".to_string());
+                                let bind = if bind_host.contains(':') {
+                                    bind_host
+                                } else {
+                                    format!("{}:{}", bind_host, port)
+                                };
+                                lines.push(format!("P4PORT={} (-p)", bind));
+                                let journal = std::env::var("P4JOURNAL")
+                                    .ok()
+                                    .filter(|value| !value.is_empty())
+                                    .unwrap_or_else(|| format!("{}/journal", root));
+                                lines.push(format!("P4JOURNAL={} (-J)", journal));
+                                let debug_value = std::env::var("P4DEBUG").unwrap_or_default();
+                                if !debug_value.is_empty() {
+                                    lines.push(format!("P4DEBUG={}", debug_value));
+                                }
+                                let log = std::env::var("P4LOG")
+                                    .ok()
+                                    .filter(|value| !value.is_empty())
+                                    .unwrap_or_else(|| format!("{}/log", root));
+                                lines.push(format!("P4LOG={} (-L)", log));
+                                if debug_value.trim().is_empty() {
+                                    lines.push("server: 1 (P4DEBUG)".to_string());
+                                } else {
+                                    for entry in debug_value.split(',').filter(|e| !e.trim().is_empty()) {
+                                        if let Some((name, level)) = entry.split_once('=') {
+                                            lines.push(format!("{}: {} (P4DEBUG)", name.trim(), level.trim()));
+                                        }
+                                    }
+                                }
                                 let cfg = { state.lock().unwrap().config.clone() };
                                 let mut keys: Vec<_> = cfg.keys().cloned().collect();
                                 keys.sort();
                                 for k in keys {
-                                    lines.push(format!("{}={}", k, cfg[&k]));
+                                    lines.push(format!("{}={} (configure)", k, cfg[&k]));
                                 }
                             }
                         }
@@ -8539,9 +8529,15 @@ fn send_client_spec(
     existing: Option<&str>,
 ) -> std::io::Result<()> {
     let data = match existing {
-        Some(spec) => spec.to_string(),
+        Some(spec) => format!(
+            "{}\n{}",
+            spec_help::CLIENT,
+            spec_help::normalize_fields(spec)
+        ),
         None => default_client_spec(host, user, client, cwd),
     };
+    let canonical = spec_help::canonicalize(&data);
+    let data = canonical.as_deref().unwrap_or(&data);
 
     let mut m = Message::new();
     m.put("data", data).put("func", "client-OutputData");
@@ -8564,10 +8560,6 @@ fn default_client_spec(host: &str, user: &str, client: &str, cwd: &str) -> Strin
          #\n\
          Client:\t{name}\n\
          \n\
-         Update:\t{now}\n\
-         \n\
-         Access:\t{now}\n\
-         \n\
          Owner:\t{owner}\n\
          \n\
          Host:\t{host}\n\
@@ -8589,7 +8581,6 @@ fn default_client_spec(host: &str, user: &str, client: &str, cwd: &str) -> Strin
         owner = owner,
         host = host,
         root = root,
-        now = fmt_date_time(unix_now()),
     )
 }
 
@@ -9661,6 +9652,8 @@ fn run_triggers(
 
 /// Send a spec form as `client-OutputData`, then the terminator.
 fn send_spec(stream: &mut impl Write, data: &str) -> std::io::Result<()> {
+    let canonical = spec_help::canonicalize(data);
+    let data = canonical.as_deref().unwrap_or(data);
     let mut m = Message::new();
     m.put("data", data).put("func", "client-OutputData");
     send(stream, &m)?;
@@ -10429,9 +10422,14 @@ fn permission_rank(mode: &str) -> Option<u8> {
 /// exclusions lower only the named right and leave lesser levels intact.
 fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> {
     if st.protects.trim().is_empty() {
-        // An empty table grants nothing; the first connection normally seeds
-        // a super/write default before any command is dispatched.
-        return Some("none");
+        // The reference server leaves a fresh protections table empty. At
+        // security level 0 that means unrestricted access; with security
+        // enabled, an empty table denies until an administrator installs one.
+        return Some(if configured_security(st) == 0 {
+            "super"
+        } else {
+            "none"
+        });
     }
     let mut level: u8 = 0;
     for line in st.protects.lines() {
@@ -11411,10 +11409,20 @@ mod security_tests {
     }
 
     #[test]
-    fn empty_protections_deny_by_default() {
+    fn empty_protections_follow_reference_semantics() {
+        // A fresh server has no protections table. At security level 0 the
+        // reference treats access as unrestricted; with security enabled an
+        // empty table denies until an administrator installs one.
         let st = default_state();
-        assert_eq!(protection_for(&st, "alice", "//depot/x"), Some("none"));
-        assert!(!has_read_access(&st, "alice", "//depot/x"));
+        assert_eq!(protection_for(&st, "alice", "//depot/x"), Some("super"));
+        assert!(has_read_access(&st, "alice", "//depot/x"));
+
+        let mut secured = default_state();
+        secured
+            .config
+            .insert("security".to_string(), "1".to_string());
+        assert_eq!(protection_for(&secured, "alice", "//depot/x"), Some("none"));
+        assert!(!has_read_access(&secured, "alice", "//depot/x"));
     }
 
     #[test]

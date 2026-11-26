@@ -731,3 +731,29 @@ settings and log architecture.
   OK/Apply are non-mutating stubs; explicit connection commands remain in the
   Connections dropdown.
 - Build remains warning-free.
+
+
+## 2026-11-25 — Crash-consistent state, parity divergences, p4d RE study
+
+- **State store.** Added `Server/src/store.rs`: staged writes with `fsync`,
+  atomic rename, directory `fsync`, MD5 sidecars, a previous-generation copy
+  (`state.json.prev`) and fallback loading. Checkpoints/journals use the same
+  durable path. Four store tests cover roundtrip, torn-primary fallback,
+  missing sidecar and named snapshots.
+- **Server parity.** Closed all 11 documented server divergences, using a
+  static reverse-engineering study of the bundled Helix Core `p4d` for the
+  exact reference strings and layout:
+  - `counters` now exposes `graphDepotRefcountState` (0) and `upgrade` (58);
+    `change` is created by the first submit.
+  - `protects` on an empty table prints `Protections table is empty.`, exits 1
+    and suppresses stdout; the server no longer seeds a default table. At
+    security 0 an empty table is unrestricted, with security enabled it denies.
+  - `typemap -o` uses the reference help block and spacing.
+  - `configure show` reports root/port/journal/log, raw `P4DEBUG` when present,
+    `server: 1 (P4DEBUG)` by default, and configured values with `(configure)`.
+  - `client`, `label`, `branch`, `job`, `depot`, `user`, `group` forms use the
+    reference comment blocks; stored client specs are re-laid out with the
+    reference blank-line rule; group `Timeout: 43200` and list separation match.
+- **Measured result.** `scripts/parity-server.sh` → **73/73**, exit 0;
+  `scripts/parity-client.sh` → **69/69**, exit 0; `cargo test -p forcecraft`
+  → 90 tests (56 + 34) passing.

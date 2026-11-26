@@ -564,6 +564,10 @@ fn icon_image(name: &str, size: f32) -> egui::Image<'static> {
         "job" => ("job.svg", &include_bytes!("../../assets/icons/job.svg")[..]),
         "label" => ("label.svg", &include_bytes!("../../assets/icons/label.svg")[..]),
         "log" => ("log.svg", &include_bytes!("../../assets/icons/log.svg")[..]),
+        "logo" => (
+            "forcecraft-mark.svg",
+            &include_bytes!("../../assets/logo/forcecraft-mark.svg")[..],
+        ),
         "login" => ("login.svg", &include_bytes!("../../assets/icons/login.svg")[..]),
         "logout" => ("logout.svg", &include_bytes!("../../assets/icons/logout.svg")[..]),
         "markdown" => ("markdown.svg", &include_bytes!("../../assets/icons/markdown.svg")[..]),
@@ -602,6 +606,15 @@ fn icon_image(name: &str, size: f32) -> egui::Image<'static> {
     };
     egui::Image::from_bytes(format!("bytes://{uri}"), bytes)
         .fit_to_exact_size(egui::vec2(size, size))
+}
+
+fn banner_image(width: f32) -> egui::Image<'static> {
+    let height = width * 480.0 / 1600.0;
+    egui::Image::from_bytes(
+        "bytes://forcecraft-banner.png",
+        &include_bytes!("../../assets/logo/forcecraft-banner.png")[..],
+    )
+    .fit_to_exact_size(egui::vec2(width, height))
 }
 
 fn paint_status_overlay(
@@ -3176,6 +3189,18 @@ impl App {
                 }
                 for action in clicks {
                     self.handle_action(action);
+                }
+                let banner_h = 60.0_f32;
+                let banner_w = banner_h * 1600.0 / 480.0;
+                if rect.width() > banner_w + 760.0 {
+                    let banner_rect = Rect::from_min_size(
+                        Pos2::new(
+                            rect.right() - banner_w - 18.0,
+                            rect.center().y - banner_h / 2.0,
+                        ),
+                        Vec2::new(banner_w, banner_h),
+                    );
+                    banner_image(banner_w).paint_at(ui, banner_rect);
                 }
             });
     }
@@ -7911,13 +7936,23 @@ impl App {
         let mut command: Option<u8> = None;
         egui::Window::new("Open Connection")
             .open(&mut open)
-            .fixed_size([880.0, 341.0])
+            .fixed_size([880.0, 376.0])
             .resizable(false)
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
                 ui.style_mut().visuals.window_fill = Color32::from_rgb(0x22, 0x22, 0x22);
                 ui.style_mut().visuals.window_stroke = Stroke::new(1.0_f32, HAIRLINE_DARK);
+                ui.horizontal(|ui| {
+                    ui.add(icon_image("logo", 26.0));
+                    ui.label(egui::RichText::new("ForceCraft").size(15.0).strong());
+                    ui.label(
+                        egui::RichText::new("version control, forged")
+                            .size(12.0)
+                            .color(TEXT_DIM),
+                    );
+                });
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("Type in connection settings or choose a recent or favorite connection:");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -8590,93 +8625,48 @@ impl App {
             .show(ctx, |ui| {
                 let (area, _) = ui.allocate_exact_size(Vec2::new(399.0, 162.0), Sense::hover());
                 let painter = ui.painter().with_clip_rect(area);
-                let logo = Rect::from_min_size(area.min + Vec2::new(12.0, 8.0), Vec2::splat(80.0));
-                let points = vec![
-                    Pos2::new(logo.center().x, logo.top()),
-                    Pos2::new(logo.right(), logo.top() + 20.0),
-                    Pos2::new(logo.right(), logo.bottom() - 20.0),
-                    Pos2::new(logo.center().x, logo.bottom()),
-                    Pos2::new(logo.left(), logo.bottom() - 20.0),
-                    Pos2::new(logo.left(), logo.top() + 20.0),
-                ];
-                painter.add(egui::Shape::convex_polygon(
-                    points,
-                    Color32::from_rgb(0x1E, 0xA8, 0xE0),
-                    Stroke::new(1.0_f32, Color32::from_rgb(0x3D, 0xC3, 0xF5)),
-                ));
-                painter.rect_stroke(
-                    Rect::from_center_size(logo.center(), Vec2::new(40.0, 34.0)),
-                    2.0,
-                    Stroke::new(4.0_f32, Color32::from_rgb(0xE8, 0xF6, 0xFF)),
+                let logo_rect = Rect::from_min_size(
+                    area.min + Vec2::new(12.0, 8.0),
+                    Vec2::splat(84.0),
                 );
-                painter.line_segment(
-                    [
-                        Pos2::new(logo.center().x, logo.center().y + 10.0),
-                        Pos2::new(logo.center().x, logo.center().y - 16.0),
-                    ],
-                    Stroke::new(5.0_f32, Color32::from_rgb(0xE8, 0xF6, 0xFF)),
-                );
-                painter.line_segment(
-                    [
-                        Pos2::new(logo.center().x - 9.0, logo.center().y - 6.0),
-                        Pos2::new(logo.center().x, logo.center().y - 16.0),
-                    ],
-                    Stroke::new(5.0_f32, Color32::from_rgb(0xE8, 0xF6, 0xFF)),
-                );
-                painter.line_segment(
-                    [
-                        Pos2::new(logo.center().x + 9.0, logo.center().y - 6.0),
-                        Pos2::new(logo.center().x, logo.center().y - 16.0),
-                    ],
-                    Stroke::new(5.0_f32, Color32::from_rgb(0xE8, 0xF6, 0xFF)),
-                );
+                icon_image("logo", 84.0).paint_at(ui, logo_rect);
                 painter.text(
                     Pos2::new(area.left() + 116.0, area.top() + 18.0),
                     Align2::LEFT_CENTER,
                     "ForceCraft",
-                    FontId::new(16.0, bold_family()),
+                    FontId::new(18.0, bold_family()),
                     TEXT,
                 );
-                let copyright = "Copyright © 2026 ForceCraft contributors.";
                 painter.text(
-                    Pos2::new(area.left() + 116.0, area.top() + 54.0),
+                    Pos2::new(area.left() + 116.0, area.top() + 46.0),
                     Align2::LEFT_CENTER,
-                    copyright,
+                    format!("Version {}", env!("CARGO_PKG_VERSION")),
                     FontId::proportional(13.0),
                     TEXT_SOFT,
                 );
-                let prefix = "Copyright © 2002-2026 ";
-                let x = area.left() + 116.0 + text_width(ui.ctx(), prefix, 13.0);
                 painter.text(
-                    Pos2::new(x, area.top() + 54.0),
+                    Pos2::new(area.left() + 116.0, area.top() + 66.0),
                     Align2::LEFT_CENTER,
-                    "ForceCraft Software",
-                    FontId::proportional(13.0),
-                    ACCENT,
-                );
-                painter.text(
-                    Pos2::new(area.left() + 116.0, area.top() + 74.0),
-                    Align2::LEFT_CENTER,
-                    "All rights reserved.",
+                    "Clean-room version control tooling",
                     FontId::proportional(13.0),
                     TEXT_SOFT,
                 );
                 painter.line_segment(
                     [
-                        Pos2::new(area.left() + 116.0, area.top() + 98.0),
-                        Pos2::new(area.right() - 14.0, area.top() + 98.0),
+                        Pos2::new(area.left() + 116.0, area.top() + 92.0),
+                        Pos2::new(area.right() - 14.0, area.top() + 92.0),
                     ],
                     Stroke::new(1.0_f32, HAIRLINE_DARK),
                 );
                 painter.text(
-                    Pos2::new(area.left() + 116.0, area.top() + 118.0),
+                    Pos2::new(area.left() + 116.0, area.top() + 112.0),
                     Align2::LEFT_CENTER,
-                    "2026 January 28",
+                    "© 2026 ForceCraft contributors",
                     FontId::proportional(13.0),
                     TEXT_SOFT,
                 );
                 painter.text(
-                    Pos2::new(area.left() + 116.0, area.top() + 152.0),
+                    Pos2::new(area.left() + 116.0, area.top() + 146.0),
                     Align2::LEFT_CENTER,
                     concat!("Rev. ForceCraft/", env!("CARGO_PKG_VERSION")),
                     FontId::proportional(13.0),
@@ -9356,10 +9346,16 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([2560.0, 1391.0])
+        .with_min_inner_size([1000.0, 700.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!(
+        "../../assets/logo/forcecraft-mark-256.png"
+    )) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([2560.0, 1391.0])
-            .with_min_inner_size([1000.0, 700.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

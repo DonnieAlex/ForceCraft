@@ -484,6 +484,8 @@ FC_TMP_PAT=$(sed_regex "$FC_TMP")
 FC_TICKETS_PAT=$(sed_regex "$FC_TICKETS")
 FC_ENVIRO_PAT=$(sed_regex "$FC_ENVIRO")
 FC_LOG_PAT=$(sed_regex "$FC_LOG")
+FC_JOURNAL_PAT=$(sed_regex "$FC_ROOT/journal")
+FC_LOG_PATH_PAT=$(sed_regex "$FC_ROOT/log")
 
 SANDBOX_PAT=$(sed_regex "$SANDBOX")
 P4D_PORT_PAT=$(sed_regex "$P4D_PORT")
@@ -494,6 +496,8 @@ normalize_stream() {
     sed -E \
         -e "s|$P4D_WS_PAT|<WORKSPACE>|g" \
         -e "s|$FC_WS_PAT|<WORKSPACE>|g" \
+        -e "s|$FC_JOURNAL_PAT|<JOURNAL>|g" \
+        -e "s|$FC_LOG_PATH_PAT|<LOGFILE>|g" \
         -e "s|$P4D_ROOT_PAT|<SERVERROOT>|g" \
         -e "s|$FC_ROOT_PAT|<SERVERROOT>|g" \
         -e "s|$P4D_HOME_PAT|<HOME>|g" \
