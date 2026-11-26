@@ -113,6 +113,8 @@ enum Job {
     Reopen,
     Fix,
     Fixes,
+    SubmitCheck,
+    SubmitJobs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -591,6 +593,105 @@ struct PendingMove {
     paths: Vec<String>,
     source: u32,
     target: String,
+}
+
+/// A working copy of the submit window. It is deliberately independent of the
+/// table indices so a refresh cannot silently change what will be submitted.
+#[derive(Clone)]
+struct SubmitFileState {
+    depot: String,
+    rev: u32,
+    action: String,
+    change: u32,
+    included: bool,
+    /// Populated by the non-mutating `fstat` validation pass.
+    checked: bool,
+    head_rev: Option<u32>,
+    have_rev: Option<u32>,
+    action_owner: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubmitUnchanged {
+    Submit,
+    SubmitReopen,
+    Revert,
+    RevertReopen,
+    Leave,
+    LeaveReopen,
+}
+
+impl SubmitUnchanged {
+    const ALL: [SubmitUnchanged; 6] = [
+        SubmitUnchanged::Submit,
+        SubmitUnchanged::SubmitReopen,
+        SubmitUnchanged::Revert,
+        SubmitUnchanged::RevertReopen,
+        SubmitUnchanged::Leave,
+        SubmitUnchanged::LeaveReopen,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SubmitUnchanged::Submit => "submitunchanged",
+            SubmitUnchanged::SubmitReopen => "submitunchanged+reopen",
+            SubmitUnchanged::Revert => "revertunchanged",
+            SubmitUnchanged::RevertReopen => "revertunchanged+reopen",
+            SubmitUnchanged::Leave => "leaveunchanged",
+            SubmitUnchanged::LeaveReopen => "leaveunchanged+reopen",
+        }
+    }
+
+    fn reopen(self) -> bool {
+        matches!(
+            self,
+            SubmitUnchanged::SubmitReopen
+                | SubmitUnchanged::RevertReopen
+                | SubmitUnchanged::LeaveReopen
+        )
+    }
+}
+
+#[derive(Clone)]
+struct SubmitState {
+    /// `0` is the default changelist; a saved submit switches this to the
+    /// concrete number returned by `change -i` / `submit`.
+    change: u32,
+    client: String,
+    user: String,
+    description: String,
+    files: Vec<SubmitFileState>,
+    jobs: Vec<String>,
+    original_jobs: BTreeSet<String>,
+    removed_jobs: BTreeSet<String>,
+    job_input: String,
+    unchanged: SubmitUnchanged,
+    keep_open: bool,
+    checking: bool,
+    loading_jobs: bool,
+    jobs_unavailable: bool,
+    error: Option<String>,
+    last_submitted: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubmitStage {
+    Idle,
+    Saving,
+    Fixing,
+    Submitting,
+}
+
+#[derive(Default)]
+struct SubmitValidation {
+    blockers: Vec<String>,
+    warnings: Vec<String>,
+    notes: Vec<String>,
+    included: usize,
+    total: usize,
+    sync_known: usize,
+    sync_stale: usize,
+    sync_unknown: usize,
 }
 
 #[derive(Clone, Default)]
@@ -1163,6 +1264,13 @@ fn parse_created_change(line: &str) -> Option<u32> {
         return None;
     }
     number.parse::<u32>().ok()
+}
+
+/// Parse one `fstat` field line (the client prints `... key value`).
+fn parse_fstat_field(line: &str) -> Option<(String, String)> {
+    let rest = line.trim().strip_prefix("... ")?;
+    let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
+    Some((key.trim().to_string(), value.trim().to_string()))
 }
 
 /// Parse a `fixes -c` line: `JOB fixed by change N on ...`.
@@ -2060,11 +2168,13 @@ struct App {
     history_file_sort_asc: bool,
     column_chooser: Option<ColumnChooser>,
 
-    description: String,
     spec_text: String,
 
-    submit_open: bool,
-    submit_paths: Vec<String>,
+    submit: Option<SubmitState>,
+    submit_stage: SubmitStage,
+    submit_after_save: bool,
+    submit_errors: Vec<String>,
+    submit_fstat_buf: BTreeMap<String, String>,
     pending_editor: Option<PendingEditor>,
     pending_move: Option<PendingMove>,
     confirm_delete_change: Option<u32>,
@@ -2323,10 +2433,12 @@ impl App {
             history_file_sort_col: 0,
             history_file_sort_asc: true,
             column_chooser: None,
-            description: String::new(),
             spec_text: String::new(),
-            submit_open: false,
-            submit_paths: Vec::new(),
+            submit: None,
+            submit_stage: SubmitStage::Idle,
+            submit_after_save: false,
+            submit_errors: Vec::new(),
+            submit_fstat_buf: BTreeMap::new(),
             pending_editor: None,
             pending_move: None,
             confirm_delete_change: None,
@@ -2749,6 +2861,8 @@ impl App {
             Job::Reopen => "Moving files between changelists…",
             Job::Fix => "Updating changelist jobs…",
             Job::Fixes => "Listing changelist jobs…",
+            Job::SubmitCheck => "Checking submit validation…",
+            Job::SubmitJobs => "Loading changelist jobs…",
         }
         .to_string();
         match job {
@@ -2837,6 +2951,7 @@ impl App {
         self.status = match job {
             Job::Reopen => "Moving files between changelists…",
             Job::Fix => "Updating changelist jobs…",
+            Job::SubmitCheck => "Checking submit validation…",
             _ => "Running command…",
         }
         .to_string();
@@ -2886,6 +3001,9 @@ impl App {
         for event in events {
             match event {
                 UiEvent::Line { text, error } => {
+                    if error && self.submit_stage != SubmitStage::Idle && self.submit.is_some() {
+                        self.submit_errors.push(text.clone());
+                    }
                     match self.busy {
                         Some(Job::Files) => {
                             if let Some(entry) = parse_file_entry(&text) {
@@ -2927,6 +3045,26 @@ impl App {
                                         editor.jobs.push(job);
                                     }
                                 }
+                            }
+                        }
+                        Some(Job::SubmitJobs) => {
+                            if let Some(job) = parse_fixed_job(&text) {
+                                if let Some(submit) = self.submit.as_mut() {
+                                    if !submit.jobs.contains(&job) {
+                                        submit.jobs.push(job.clone());
+                                        submit.original_jobs.insert(job);
+                                    }
+                                }
+                            }
+                        }
+                        Some(Job::SubmitCheck) => {
+                            if text.trim().is_empty() {
+                                self.flush_submit_fstat();
+                            } else if let Some((key, value)) = parse_fstat_field(&text) {
+                                if key == "depotFile" {
+                                    self.flush_submit_fstat();
+                                }
+                                self.submit_fstat_buf.insert(key, value);
                             }
                         }
                         Some(Job::SaveChange) => {
@@ -2977,6 +3115,7 @@ impl App {
         if let Some((job, error)) = finished {
             self.busy = None;
             self.rx = None;
+            let mut submit_handled = false;
             if error {
                 self.status = format!("{job:?} failed");
             } else {
@@ -2993,6 +3132,27 @@ impl App {
                 ) {
                     self.live_data = true;
                 }
+            }
+            if job == Job::SubmitCheck {
+                self.flush_submit_fstat();
+                self.finish_submit_check(error);
+                submit_handled = true;
+            }
+            if job == Job::SubmitJobs {
+                self.finish_submit_jobs_load(error);
+                submit_handled = true;
+            }
+            if job == Job::SaveChange && self.submit_stage == SubmitStage::Saving {
+                self.finish_submit_save(error);
+                submit_handled = true;
+            }
+            if job == Job::Fix && self.submit_stage == SubmitStage::Fixing {
+                self.finish_submit_job_sync(error);
+                submit_handled = true;
+            }
+            if job == Job::Submit && self.submit_stage == SubmitStage::Submitting {
+                self.finish_submit_command(error);
+                submit_handled = true;
             }
             if job == Job::Clients && self.workspace_check {
                 self.workspace_check = false;
@@ -3044,7 +3204,7 @@ impl App {
             if job == Job::DescribeChange {
                 self.finish_describe_change(error);
             }
-            if job == Job::SaveChange && !error {
+            if job == Job::SaveChange && !error && !submit_handled {
                 let created = self.created_change.take();
                 if let Some(editor) = self.pending_editor.as_mut() {
                     if let Some(number) = created {
@@ -3074,7 +3234,7 @@ impl App {
                 let select = self.pending_editor.as_ref().map(|editor| editor.target);
                 self.refresh_pending(select);
             }
-            if job == Job::Fix && !error {
+            if job == Job::Fix && !error && !submit_handled {
                 let number = self
                     .pending_editor
                     .as_ref()
@@ -3378,6 +3538,667 @@ impl App {
             vec!["-i".to_string()],
             Some(text),
         );
+    }
+
+    /// Build the submit working copy from the current selection and the Pending
+    /// model, then start the non-mutating `fstat` validation pass.
+    fn open_submit_dialog(&mut self) {
+        let selected_paths = self.selection_paths(self.active_tab);
+        let selected_pending: Vec<FileEntry> = selected_paths
+            .iter()
+            .filter_map(|path| self.pending.iter().find(|file| file.depot == *path).cloned())
+            .collect();
+        // A selected changelist row has no file path of its own; fall back to
+        // every file in that changelist instead of the address bar fallback.
+        let selected_paths = if self.active_tab == MainTab::Pending && selected_pending.is_empty() {
+            Vec::new()
+        } else {
+            selected_paths
+        };
+        let path_changes: BTreeSet<u32> = selected_pending.iter().map(|file| file.change).collect();
+        let target = if path_changes.len() == 1 {
+            path_changes.iter().next().copied().unwrap_or(0)
+        } else if let Some(change) = self.selected_change {
+            if path_changes.is_empty() || path_changes.contains(&change) {
+                change
+            } else {
+                path_changes.iter().next().copied().unwrap_or(0)
+            }
+        } else {
+            path_changes.iter().next().copied().unwrap_or(0)
+        };
+
+        let mut files = Vec::new();
+        let mut seen = BTreeSet::new();
+        if !selected_paths.is_empty() {
+            for path in &selected_paths {
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                let entry = self.pending.iter().find(|file| file.depot == *path);
+                files.push(SubmitFileState {
+                    depot: path.clone(),
+                    rev: entry.map_or(0, |file| file.rev),
+                    action: entry.map(|file| file.action.clone()).unwrap_or_default(),
+                    change: entry.map_or(target, |file| file.change),
+                    included: true,
+                    checked: false,
+                    head_rev: None,
+                    have_rev: None,
+                    action_owner: None,
+                });
+            }
+        } else {
+            for entry in self.pending.iter().filter(|file| file.change == target) {
+                if !seen.insert(entry.depot.clone()) {
+                    continue;
+                }
+                files.push(SubmitFileState {
+                    depot: entry.depot.clone(),
+                    rev: entry.rev,
+                    action: entry.action.clone(),
+                    change: entry.change,
+                    included: true,
+                    checked: false,
+                    head_rev: None,
+                    have_rev: None,
+                    action_owner: None,
+                });
+            }
+        }
+
+        let (meta_user, meta_description, _, meta_client) = self.pending_change_meta(target);
+        let description = if meta_description.trim() == "<enter description here>" {
+            String::new()
+        } else {
+            meta_description
+        };
+        let error = if path_changes.len() > 1 {
+            Some(format!(
+                "Selected files span {} changelists. Submit one changelist at a time.",
+                path_changes.len()
+            ))
+        } else {
+            None
+        };
+        let target_numbered = target > 0;
+        self.submit = Some(SubmitState {
+            change: target,
+            client: if meta_client.is_empty() {
+                self.client.clone()
+            } else {
+                meta_client
+            },
+            user: if meta_user.is_empty() {
+                self.user.clone()
+            } else {
+                meta_user
+            },
+            description,
+            files,
+            jobs: Vec::new(),
+            original_jobs: BTreeSet::new(),
+            removed_jobs: BTreeSet::new(),
+            job_input: String::new(),
+            unchanged: SubmitUnchanged::Submit,
+            keep_open: false,
+            checking: false,
+            loading_jobs: target_numbered,
+            jobs_unavailable: false,
+            error,
+            last_submitted: None,
+        });
+        self.submit_stage = SubmitStage::Idle;
+        self.submit_errors.clear();
+        self.submit_fstat_buf.clear();
+
+        let has_files = self.submit.as_ref().is_some_and(|state| !state.files.is_empty());
+        if self.busy.is_some() {
+            if let Some(state) = self.submit.as_mut() {
+                state.checking = false;
+                state.loading_jobs = false;
+                state.jobs_unavailable = target_numbered;
+            }
+        } else if has_files {
+            self.start_submit_check();
+        } else if target_numbered {
+            self.start_submit_jobs();
+        }
+    }
+
+    fn start_submit_check(&mut self) {
+        let Some(paths) = self
+            .submit
+            .as_ref()
+            .map(|state| state.files.iter().map(|file| file.depot.clone()).collect::<Vec<_>>())
+        else {
+            return;
+        };
+        if paths.is_empty() {
+            if let Some(state) = self.submit.as_mut() {
+                state.checking = false;
+            }
+            return;
+        }
+        if self.busy.is_some() {
+            if let Some(state) = self.submit.as_mut() {
+                state.checking = false;
+            }
+            return;
+        }
+        if let Some(state) = self.submit.as_mut() {
+            state.checking = true;
+        }
+        self.submit_fstat_buf.clear();
+        let arg_sets = paths.into_iter().map(|path| vec![path]).collect();
+        self.start_batch(Job::SubmitCheck, "user-fstat", arg_sets);
+        if self.busy.is_none() {
+            if let Some(state) = self.submit.as_mut() {
+                state.checking = false;
+                state.loading_jobs = false;
+                state.jobs_unavailable = true;
+            }
+        }
+    }
+
+    fn start_submit_jobs(&mut self) {
+        let Some(number) = self
+            .submit
+            .as_ref()
+            .map(|state| state.change)
+            .filter(|number| *number > 0)
+        else {
+            if let Some(state) = self.submit.as_mut() {
+                state.loading_jobs = false;
+            }
+            return;
+        };
+        if self.busy.is_some() {
+            if let Some(state) = self.submit.as_mut() {
+                state.loading_jobs = false;
+                state.jobs_unavailable = true;
+            }
+            return;
+        }
+        if let Some(state) = self.submit.as_mut() {
+            state.loading_jobs = true;
+            state.jobs_unavailable = false;
+        }
+        self.start(
+            Job::SubmitJobs,
+            "user-fixes",
+            vec!["-c".to_string(), number.to_string()],
+        );
+        if self.busy.is_none() {
+            if let Some(state) = self.submit.as_mut() {
+                state.loading_jobs = false;
+                state.jobs_unavailable = true;
+            }
+        }
+    }
+
+    fn flush_submit_fstat(&mut self) {
+        if self.submit_fstat_buf.is_empty() {
+            return;
+        }
+        let fields = std::mem::take(&mut self.submit_fstat_buf);
+        let Some(depot) = fields.get("depotFile").cloned() else {
+            return;
+        };
+        if let Some(state) = self.submit.as_mut() {
+            if let Some(file) = state.files.iter_mut().find(|file| file.depot == depot) {
+                file.checked = true;
+                file.head_rev = fields.get("headRev").and_then(|value| value.parse::<u32>().ok());
+                file.have_rev = fields.get("haveRev").and_then(|value| value.parse::<u32>().ok());
+                file.action_owner = fields.get("actionOwner").cloned();
+            }
+        }
+    }
+
+    fn submit_sync_state(&self, file: &SubmitFileState) -> Option<bool> {
+        let action = file.action.to_ascii_lowercase();
+        // Adds/branches have no previous revision to sync, and deletes do not
+        // submit content.
+        if action.contains("add") || action.contains("branch") || action.contains("delete") {
+            return Some(false);
+        }
+        let head = file.head_rev.or_else(|| {
+            self.files
+                .iter()
+                .find(|entry| entry.depot == file.depot)
+                .map(|entry| entry.rev)
+        });
+        // The fstat haveRev field is only a presence marker in this client
+        // core, so the have list is the authoritative synced revision.
+        let have = self.have.get(&file.depot).copied();
+        if file.checked && head.is_none() {
+            return Some(false);
+        }
+        match (head, have) {
+            (Some(head), Some(have)) => Some(have < head),
+            (Some(_), None) if !self.have.is_empty() => Some(true),
+            _ => None,
+        }
+    }
+
+    fn submit_validation(&self, state: &SubmitState) -> SubmitValidation {
+        let mut validation = SubmitValidation::default();
+        validation.total = state.files.len();
+        validation.included = state.files.iter().filter(|file| file.included).count();
+        if state.description.trim().is_empty() {
+            validation
+                .blockers
+                .push("Description is empty; a description is required before submit.".to_string());
+        }
+        if validation.included == 0 {
+            validation
+                .blockers
+                .push("No files are included; select at least one file.".to_string());
+        }
+        let changes: BTreeSet<u32> = state
+            .files
+            .iter()
+            .filter(|file| file.included)
+            .map(|file| file.change)
+            .collect();
+        if changes.len() > 1 {
+            validation.blockers.push(format!(
+                "Included files belong to {} changelists ({}); submit one changelist at a time.",
+                changes.len(),
+                changes
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        for job in &state.jobs {
+            if job.split_whitespace().count() != 1 {
+                validation
+                    .blockers
+                    .push(format!("Job name '{job}' is not well-formed."));
+            }
+        }
+        for file in state.files.iter().filter(|file| file.included) {
+            if file.action.is_empty() {
+                validation.blockers.push(format!(
+                    "{} is not opened in this changelist and cannot be submitted.",
+                    file.depot
+                ));
+                continue;
+            }
+            let action = file.action.to_ascii_lowercase();
+            if action.contains("delete") {
+                validation.warnings.push(format!(
+                    "{} is marked for delete and will be removed from the depot.",
+                    file.depot
+                ));
+            }
+            if action.contains("move") {
+                validation.warnings.push(format!(
+                    "{} is moved/renamed; verify both source and destination.",
+                    file.depot
+                ));
+            }
+            if let Some(owner) = file.action_owner.as_ref() {
+                if !owner.is_empty() && owner != &state.user {
+                    validation.warnings.push(format!(
+                        "{} is opened by {owner}.",
+                        file.depot
+                    ));
+                }
+            }
+            match self.submit_sync_state(file) {
+                Some(stale) => {
+                    validation.sync_known += 1;
+                    if stale {
+                        validation.sync_stale += 1;
+                    }
+                }
+                None => validation.sync_unknown += 1,
+            }
+        }
+        if validation.sync_stale > 0 {
+            validation.blockers.push(format!(
+                "{} included file(s) are not at head; sync before submit.",
+                validation.sync_stale
+            ));
+        }
+        if state.checking {
+            validation
+                .notes
+                .push("Files at head: checking with fstat…".to_string());
+        } else if validation.sync_unknown > 0 {
+            validation.notes.push(format!(
+                "Files at head: {} file(s) not checked (no head/have revision reported).",
+                validation.sync_unknown
+            ));
+        } else if validation.sync_known > 0 {
+            validation.notes.push(format!(
+                "Files at head: {} file(s) checked.",
+                validation.sync_known
+            ));
+        }
+        validation.notes.push(
+            "Pending resolve: not checked — this client core has no resolve-state query."
+                .to_string(),
+        );
+        validation.notes.push(
+            "Locked by others: not checked — this client core does not expose other users' locks."
+                .to_string(),
+        );
+        if state.loading_jobs {
+            validation.notes.push("Jobs: loading existing fixes…".to_string());
+        } else if state.jobs_unavailable {
+            validation.notes.push(
+                "Jobs: existing fixes could not be loaded; only jobs edited here will be applied."
+                    .to_string(),
+            );
+        }
+        validation
+    }
+
+    /// Build the change spec used by Save and by the pre-submit description
+    /// save. Only included files are listed.
+    fn build_submit_spec(&self, state: &SubmitState, change: &str) -> String {
+        let mut text = format!(
+            "Change:\t{change}\n\nDate:\t\n\nClient:\t{}\n\nUser:\t{}\n\nStatus:\tpending\n\nDescription:\n",
+            state.client, state.user
+        );
+        if state.description.is_empty() {
+            text.push_str("\t\n");
+        } else {
+            for line in state.description.lines() {
+                text.push('\t');
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        text.push_str("\nFiles:\n");
+        for file in state.files.iter().filter(|file| file.included) {
+            text.push('\t');
+            text.push_str(&file.depot);
+            if file.rev > 0 {
+                text.push('\t');
+                text.push('#');
+                text.push_str(&file.rev.to_string());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    fn take_submit_errors(&mut self, fallback: &str) -> String {
+        let errors = std::mem::take(&mut self.submit_errors);
+        if errors.is_empty() {
+            fallback.to_string()
+        } else {
+            errors.join("\n")
+        }
+    }
+
+    fn start_submit_save(&mut self, then_submit: bool) {
+        if self.busy.is_some() {
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some("Another operation is still running.".to_string());
+            }
+            return;
+        }
+        let Some(state) = self.submit.as_ref() else {
+            return;
+        };
+        let change = if state.change == 0 {
+            "new".to_string()
+        } else {
+            state.change.to_string()
+        };
+        let spec = self.build_submit_spec(state, &change);
+        self.submit_after_save = then_submit;
+        self.submit_errors.clear();
+        if let Some(state) = self.submit.as_mut() {
+            state.error = None;
+        }
+        self.submit_stage = SubmitStage::Saving;
+        self.start_with(
+            Job::SaveChange,
+            "user-change",
+            vec!["-i".to_string()],
+            Some(spec),
+        );
+        if self.busy.is_none() {
+            self.submit_stage = SubmitStage::Idle;
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some("Could not start the changelist save.".to_string());
+            }
+        }
+    }
+
+    fn start_submit_job_sync(&mut self) {
+        let Some(state) = self.submit.as_ref() else {
+            return;
+        };
+        let change = state.change;
+        let mut actions: Vec<(bool, String)> = Vec::new();
+        for job in &state.removed_jobs {
+            actions.push((false, job.clone()));
+        }
+        for job in &state.jobs {
+            if !state.original_jobs.contains(job) {
+                actions.push((true, job.clone()));
+            }
+        }
+        if actions.is_empty() {
+            self.start_submit_command();
+            return;
+        }
+        if change == 0 {
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some(
+                    "A numbered changelist is required before jobs can be attached.".to_string(),
+                );
+            }
+            self.submit_stage = SubmitStage::Idle;
+            return;
+        }
+        if self.busy.is_some() {
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some("Another operation is still running.".to_string());
+            }
+            self.submit_stage = SubmitStage::Idle;
+            return;
+        }
+        let arg_sets = actions
+            .into_iter()
+            .map(|(add, job)| {
+                if add {
+                    vec!["-c".to_string(), change.to_string(), job]
+                } else {
+                    vec![
+                        "-d".to_string(),
+                        "-c".to_string(),
+                        change.to_string(),
+                        job,
+                    ]
+                }
+            })
+            .collect();
+        self.submit_errors.clear();
+        if let Some(state) = self.submit.as_mut() {
+            state.error = None;
+        }
+        self.submit_stage = SubmitStage::Fixing;
+        self.start_batch(Job::Fix, "user-fix", arg_sets);
+        if self.busy.is_none() {
+            self.submit_stage = SubmitStage::Idle;
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some("Could not start the job update.".to_string());
+            }
+        }
+    }
+
+    fn start_submit_command(&mut self) {
+        let Some(state) = self.submit.as_ref() else {
+            return;
+        };
+        let change = state.change;
+        if change == 0 {
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some(
+                    "The changelist must be saved before the files can be submitted.".to_string(),
+                );
+            }
+            self.submit_stage = SubmitStage::Idle;
+            return;
+        }
+        let paths: Vec<String> = state
+            .files
+            .iter()
+            .filter(|file| file.included)
+            .map(|file| file.depot.clone())
+            .collect();
+        if paths.is_empty() {
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some("Select at least one file to submit.".to_string());
+            }
+            self.submit_stage = SubmitStage::Idle;
+            return;
+        }
+        let mut args = vec!["-c".to_string(), change.to_string()];
+        if state.unchanged.reopen() {
+            args.push("-r".to_string());
+        }
+        args.push("-d".to_string());
+        args.push(state.description.trim().to_string());
+        args.extend(paths);
+        if self.busy.is_some() {
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some("Another operation is still running.".to_string());
+            }
+            self.submit_stage = SubmitStage::Idle;
+            return;
+        }
+        self.submit_errors.clear();
+        if let Some(state) = self.submit.as_mut() {
+            state.error = None;
+        }
+        self.submit_stage = SubmitStage::Submitting;
+        self.start(Job::Submit, "user-submit", args);
+        if self.busy.is_none() {
+            self.submit_stage = SubmitStage::Idle;
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some("Could not start the submit.".to_string());
+            }
+        }
+    }
+
+    fn finish_submit_check(&mut self, _error: bool) {
+        if let Some(state) = self.submit.as_mut() {
+            state.checking = false;
+        }
+        if self.submit.as_ref().is_some_and(|state| state.loading_jobs)
+            && self.busy.is_none()
+        {
+            self.start_submit_jobs();
+        }
+    }
+
+    fn finish_submit_jobs_load(&mut self, error: bool) {
+        if let Some(state) = self.submit.as_mut() {
+            state.loading_jobs = false;
+            if error {
+                state.jobs_unavailable = true;
+            }
+        }
+    }
+
+    fn finish_submit_save(&mut self, error: bool) {
+        if error {
+            let message = self.take_submit_errors("The server rejected the changelist update.");
+            self.submit_stage = SubmitStage::Idle;
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some(message);
+            }
+            return;
+        }
+        let created = self.created_change.take();
+        if let Some(state) = self.submit.as_mut() {
+            if let Some(number) = created {
+                state.change = number;
+                for file in &mut state.files {
+                    if file.change == 0 {
+                        file.change = number;
+                    }
+                }
+            }
+        }
+        let then_submit = self.submit_after_save;
+        self.submit_stage = SubmitStage::Idle;
+        let change = self.submit.as_ref().map(|state| state.change).unwrap_or(0);
+        if change == 0 {
+            let message = self.take_submit_errors("The server did not return a changelist number.");
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some(message);
+            }
+            return;
+        }
+        self.submit_errors.clear();
+        if then_submit {
+            self.start_submit_job_sync();
+        } else {
+            self.status = format!("Description saved for changelist {change}");
+            if let Some(state) = self.submit.as_mut() {
+                state.error = None;
+            }
+            self.refresh_pending(Some(change));
+        }
+    }
+
+    fn finish_submit_job_sync(&mut self, error: bool) {
+        if error {
+            let message = self.take_submit_errors("The server rejected the job update.");
+            self.submit_stage = SubmitStage::Idle;
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some(message);
+                // A retry must not try to remove a fix that already went away.
+                state.removed_jobs.clear();
+            }
+            return;
+        }
+        if let Some(state) = self.submit.as_mut() {
+            state.original_jobs = state.jobs.iter().cloned().collect();
+            state.removed_jobs.clear();
+            state.error = None;
+        }
+        self.submit_stage = SubmitStage::Idle;
+        self.start_submit_command();
+    }
+
+    fn finish_submit_command(&mut self, error: bool) {
+        if error {
+            let message = self.take_submit_errors("The server rejected the submit.");
+            self.submit_stage = SubmitStage::Idle;
+            if let Some(state) = self.submit.as_mut() {
+                state.error = Some(message);
+            }
+            return;
+        }
+        let (keep_open, change) = self
+            .submit
+            .as_ref()
+            .map(|state| (state.keep_open, state.change))
+            .unwrap_or((false, 0));
+        self.submit_stage = SubmitStage::Idle;
+        self.submit_errors.clear();
+        if let Some(state) = self.submit.as_mut() {
+            state.error = None;
+            state.last_submitted = Some(change);
+        }
+        if keep_open {
+            self.status = format!("Change {change} submitted; submit window left open.");
+        } else {
+            self.submit = None;
+            self.submit_fstat_buf.clear();
+        }
     }
 
     fn delete_pending_change(&mut self, number: u32) {
@@ -3812,7 +4633,7 @@ impl App {
             || self.connection_open
             || self.preferences_open
             || self.search_open
-            || self.submit_open
+            || self.submit.is_some()
             || self.pending_editor.is_some()
             || self.pending_move.is_some()
             || self.confirm_delete_change.is_some()
@@ -3938,10 +4759,7 @@ impl App {
             Action::GetLatest => {
                 self.start_selected_paths(Job::Sync, "user-sync", &["-f"]);
             }
-            Action::SubmitDialog => {
-                self.submit_paths = self.selection_paths(self.active_tab);
-                self.submit_open = true;
-            }
+            Action::SubmitDialog => self.open_submit_dialog(),
             Action::NewChange => self.open_pending_editor(None),
             Action::CtxOpen
             | Action::CtxMarkAdd
@@ -11044,59 +11862,339 @@ impl App {
     }
 
     fn submit_dialog(&mut self, ctx: &egui::Context) {
-        if !self.submit_open {
+        let Some(mut state) = self.submit.take() else {
             return;
-        }
-        let mut open = self.submit_open;
-        egui::Window::new("Submit")
-            .frame(dialog_frame(ctx))
+        };
+        let validation = self.submit_validation(&state);
+        let busy = self.submit_stage != SubmitStage::Idle || self.busy.is_some();
+        let stage_text = match self.submit_stage {
+            SubmitStage::Idle if busy => self.status.clone(),
+            SubmitStage::Idle => String::new(),
+            SubmitStage::Saving => "Saving changelist description…".to_string(),
+            SubmitStage::Fixing => "Updating changelist jobs…".to_string(),
+            SubmitStage::Submitting => "Submitting…".to_string(),
+        };
+        let change_label = if state.change == 0 {
+            "default".to_string()
+        } else {
+            state.change.to_string()
+        };
+        let title = format!("Submit Changelist: {change_label}");
+        let mut open = true;
+        let mut do_save = false;
+        let mut do_submit = false;
+        let mut close = false;
+
+        egui::Window::new(title)
             .open(&mut open)
-            .resizable(false)
+            .default_size([720.0, 680.0])
+            .min_size([560.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                ui.label("Changelist description");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.description)
-                        .desired_rows(4)
-                        .desired_width(420.0),
-                );
-                if let Some(change) = self.selected_change.filter(|change| *change > 0) {
-                    ui.label(format!("Using changelist {change}"));
+                egui::Grid::new("submit-meta")
+                    .num_columns(2)
+                    .spacing([18.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Changelist:");
+                        ui.label(RichText::new(&change_label).color(ACCENT));
+                        ui.end_row();
+                        ui.label("Client:");
+                        ui.label(state.client.as_str());
+                        ui.end_row();
+                        ui.label("User:");
+                        ui.label(state.user.as_str());
+                        ui.end_row();
+                        if state.change == 0 {
+                            ui.label("Save/Submit:");
+                            ui.label(
+                                RichText::new(
+                                    "a new numbered changelist will be created; default-changelist files move with it, but only included files are submitted",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                            ui.end_row();
+                        }
+                    });
+                if let Some(change) = state.last_submitted {
+                    ui.label(
+                        RichText::new(format!("Change {change} was submitted.")).color(ACCENT),
+                    );
                 }
-                if !self.submit_paths.is_empty() {
-                    ui.label(format!(
-                        "Using {} selected file(s)",
-                        self.submit_paths.len()
-                    ));
+                ui.add_space(4.0);
+                ui.label("Description:");
+                ui.add(
+                    egui::TextEdit::multiline(&mut state.description)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+
+                ui.add_space(6.0);
+                egui::Frame::none()
+                    .fill(BG_ALT)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+                    .inner_margin(egui::Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Validation").strong());
+                        for blocker in &validation.blockers {
+                            ui.label(RichText::new(format!("✖ {blocker}")).color(RED));
+                        }
+                        for warning in &validation.warnings {
+                            ui.label(
+                                RichText::new(format!("! {warning}"))
+                                    .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                            );
+                        }
+                        for note in &validation.notes {
+                            ui.label(RichText::new(format!("• {note}")).color(TEXT_DIM));
+                        }
+                    });
+
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(format!(
+                    "Files ({} of {} included)",
+                    validation.included, validation.total
+                ))
+                .default_open(true)
+                .show(ui, |ui| {
+                    if state.files.is_empty() {
+                        ui.label(
+                            RichText::new("No open files are associated with this changelist.")
+                                .color(TEXT_DIM),
+                        );
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Select All").clicked() {
+                            for file in &mut state.files {
+                                file.included = true;
+                            }
+                        }
+                        if ui.small_button("Select None").clicked() {
+                            for file in &mut state.files {
+                                file.included = false;
+                            }
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("submit-files")
+                        .max_height(190.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for file in &mut state.files {
+                                let mut label = format!(
+                                    "{}  [{}]",
+                                    file.depot,
+                                    if file.action.is_empty() {
+                                        "unknown"
+                                    } else {
+                                        file.action.as_str()
+                                    }
+                                );
+                                if file.checked {
+                                    if let (Some(head), Some(have)) =
+                                        (file.head_rev, file.have_rev)
+                                    {
+                                        label.push_str(&format!("  head #{head} / have #{have}"));
+                                    }
+                                    if let Some(owner) = file.action_owner.as_ref() {
+                                        if !owner.is_empty() {
+                                            label.push_str(&format!("  opened by {owner}"));
+                                        }
+                                    }
+                                }
+                                if self.submit_sync_state(file) == Some(true) {
+                                    label.push_str("  NOT AT HEAD");
+                                }
+                                ui.checkbox(&mut file.included, label);
+                            }
+                        });
+                });
+
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(format!("Jobs ({})", state.jobs.len()))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if state.loading_jobs {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Loading existing jobs…");
+                            });
+                        }
+                        if state.jobs.is_empty() {
+                            ui.label(
+                                RichText::new("No jobs are fixed by this changelist.")
+                                    .color(TEXT_DIM),
+                            );
+                        } else {
+                            let jobs = state.jobs.clone();
+                            for job in jobs {
+                                ui.horizontal(|ui| {
+                                    ui.monospace(job.as_str());
+                                    if ui
+                                        .add_enabled(
+                                            !busy && !state.loading_jobs,
+                                            egui::Button::new("Remove"),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.jobs.retain(|candidate| candidate != &job);
+                                        if state.original_jobs.contains(&job) {
+                                            state.removed_jobs.insert(job.clone());
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Job:");
+                            ui.add_sized(
+                                [180.0, 22.0],
+                                egui::TextEdit::singleline(&mut state.job_input),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !busy && !state.loading_jobs && !state.job_input.trim().is_empty(),
+                                    egui::Button::new("Add"),
+                                )
+                                .clicked()
+                            {
+                                let job = state.job_input.trim().to_string();
+                                if job.split_whitespace().count() != 1 {
+                                    state.error = Some(
+                                        "Job names must not contain whitespace.".to_string(),
+                                    );
+                                } else if !state.jobs.contains(&job) {
+                                    state.jobs.push(job.clone());
+                                    state.removed_jobs.remove(&job);
+                                    state.job_input.clear();
+                                    state.error = None;
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Shelved (0)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Shelved files are not exposed by the current client core; none are shown or submitted from this window.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    });
+
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Options")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        egui::ComboBox::from_id_salt("submit-unchanged")
+                            .selected_text(state.unchanged.label())
+                            .show_ui(ui, |ui| {
+                                for option in SubmitUnchanged::ALL {
+                                    ui.selectable_value(
+                                        &mut state.unchanged,
+                                        option,
+                                        option.label(),
+                                    );
+                                }
+                            });
+                        ui.checkbox(
+                            &mut state.keep_open,
+                            "Keep this window open after a successful submit",
+                        );
+                        ui.label(
+                            RichText::new(
+                                "The current client core enforces reopen with submit -r; submitunchanged/revertunchanged/leaveunchanged are shown for parity but are not applied by the server.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    });
+
+                if let Some(error) = state.error.as_ref() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("submit-error")
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(error).color(RED));
+                        });
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(&stage_text).color(TEXT_DIM));
+                    });
                 }
                 ui.horizontal(|ui| {
+                    let can_edit = !busy && !state.loading_jobs;
                     if ui
-                        .add_enabled(
-                            self.busy.is_none() && !self.description.trim().is_empty(),
-                            egui::Button::new("Submit"),
-                        )
+                        .add_enabled(can_edit, egui::Button::new("Save"))
+                        .on_hover_text("Save the description without submitting")
                         .clicked()
                     {
-                        let mut args = Vec::new();
-                        if let Some(change) = self.selected_change.filter(|change| *change > 0) {
-                            args.push("-c".to_string());
-                            args.push(change.to_string());
-                        }
-                        args.push("-d".to_string());
-                        args.push(self.description.trim().to_string());
-                        args.extend(std::mem::take(&mut self.submit_paths));
-                        self.start(Job::Submit, "user-submit", args);
-                        self.submit_open = false;
+                        do_save = true;
                     }
-                    if ui.button("Cancel").clicked() {
-                        self.submit_paths.clear();
-                        self.submit_open = false;
+                    if ui
+                        .add_enabled(
+                            can_edit && validation.blockers.is_empty(),
+                            egui::Button::new("Submit"),
+                        )
+                        .on_hover_text(if validation.blockers.is_empty() {
+                            "Submit the included files"
+                        } else {
+                            "Resolve the validation blockers first"
+                        })
+                        .clicked()
+                    {
+                        do_submit = true;
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Cancel"))
+                        .on_hover_text("Close without submitting")
+                        .clicked()
+                    {
+                        close = true;
                     }
                 });
             });
-        self.submit_open = open && self.submit_open;
-        if !self.submit_open {
-            self.submit_paths.clear();
+
+        if do_save {
+            self.submit = Some(state);
+            self.start_submit_save(false);
+            return;
         }
+        if do_submit {
+            self.submit = Some(state);
+            let valid = self
+                .submit
+                .as_ref()
+                .map(|state| self.submit_validation(state).blockers.is_empty())
+                .unwrap_or(false);
+            if valid {
+                self.start_submit_save(true);
+            }
+            return;
+        }
+        if close || !open {
+            if self.submit_stage == SubmitStage::Idle {
+                self.submit = None;
+                self.submit_fstat_buf.clear();
+            } else {
+                // An in-flight submit keeps its working copy so a failure can
+                // return to an editable dialog.
+                self.submit = Some(state);
+            }
+            return;
+        }
+        self.submit = Some(state);
     }
 
     fn reconcile_dialog(&mut self, ctx: &egui::Context) {
