@@ -13108,6 +13108,363 @@ struct HtmlState {
     scroll: f32,
 }
 
+// ---------------------------------------------------------------------------
+// Context-menu and double-click preferences (P2-13)
+// ---------------------------------------------------------------------------
+//
+// Object types are stable strings. Context-menu items are identified by a
+// command key (the `Action` variant plus a normalised label where a command
+// appears more than once) rather than by the rendered label. Labels are only
+// used to disambiguate duplicate commands, so a renamed translated label still
+// finds its item; a genuinely new item is appended visible.
+const MENU_OBJECT_TYPE_COUNT: usize = 12;
+const CONTEXTMENU_STORE_PREFIX: &str = "ui.contextmenus.v1.";
+const DOUBLE_CLICK_STORE_PREFIX: &str = "ui.doubleclick.v1.";
+const MENU_PREF_MAX_ITEMS: usize = 160;
+const MENU_PREF_MAX_KEY: usize = 80;
+const MENU_PREF_MAX_RAW: usize = 12_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuObjectType {
+    TreeFile,
+    TreeFolder,
+    FileRow,
+    PendingFile,
+    PendingChange,
+    SubmittedChange,
+    Stream,
+    Workspace,
+    Branch,
+    Label,
+    Job,
+    RevisionCell,
+}
+
+const MENU_OBJECT_TYPES: [MenuObjectType; MENU_OBJECT_TYPE_COUNT] = [
+    MenuObjectType::TreeFile,
+    MenuObjectType::TreeFolder,
+    MenuObjectType::FileRow,
+    MenuObjectType::PendingFile,
+    MenuObjectType::PendingChange,
+    MenuObjectType::SubmittedChange,
+    MenuObjectType::Stream,
+    MenuObjectType::Workspace,
+    MenuObjectType::Branch,
+    MenuObjectType::Label,
+    MenuObjectType::Job,
+    MenuObjectType::RevisionCell,
+];
+
+impl MenuObjectType {
+    fn all() -> &'static [MenuObjectType] {
+        &MENU_OBJECT_TYPES
+    }
+
+    fn index(self) -> usize {
+        MENU_OBJECT_TYPES
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(0)
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            MenuObjectType::TreeFile => "treefile",
+            MenuObjectType::TreeFolder => "treefolder",
+            MenuObjectType::FileRow => "filerow",
+            MenuObjectType::PendingFile => "pendingfile",
+            MenuObjectType::PendingChange => "pendingchange",
+            MenuObjectType::SubmittedChange => "submittedchange",
+            MenuObjectType::Stream => "stream",
+            MenuObjectType::Workspace => "workspace",
+            MenuObjectType::Branch => "branch",
+            MenuObjectType::Label => "label",
+            MenuObjectType::Job => "job",
+            MenuObjectType::RevisionCell => "revisioncell",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            MenuObjectType::TreeFile => "Tree file",
+            MenuObjectType::TreeFolder => "Tree folder",
+            MenuObjectType::FileRow => "File row",
+            MenuObjectType::PendingFile => "Pending file",
+            MenuObjectType::PendingChange => "Pending changelist",
+            MenuObjectType::SubmittedChange => "Submitted change",
+            MenuObjectType::Stream => "Stream",
+            MenuObjectType::Workspace => "Workspace",
+            MenuObjectType::Branch => "Branch",
+            MenuObjectType::Label => "Label",
+            MenuObjectType::Job => "Job",
+            MenuObjectType::RevisionCell => "Revision cell",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ContextMenuPrefItem {
+    key: String,
+    visible: bool,
+}
+
+#[derive(Clone, Default)]
+struct ContextMenuPref {
+    /// Ordered top-level entries. Hidden entries stay in the list so a later
+    /// reset/toggle keeps their position; separators are not stored and are
+    /// regenerated when the group of neighbouring items changes.
+    items: Vec<ContextMenuPrefItem>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DoubleClickAction {
+    Default,
+    Open,
+    Preview,
+    Diff,
+    History,
+    Properties,
+    None,
+}
+
+impl DoubleClickAction {
+    fn key(self) -> &'static str {
+        match self {
+            DoubleClickAction::Default => "default",
+            DoubleClickAction::Open => "open",
+            DoubleClickAction::Preview => "preview",
+            DoubleClickAction::Diff => "diff",
+            DoubleClickAction::History => "history",
+            DoubleClickAction::Properties => "properties",
+            DoubleClickAction::None => "none",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            DoubleClickAction::Default => "Default",
+            DoubleClickAction::Open => "Open",
+            DoubleClickAction::Preview => "Preview",
+            DoubleClickAction::Diff => "Diff",
+            DoubleClickAction::History => "History",
+            DoubleClickAction::Properties => "Properties",
+            DoubleClickAction::None => "None",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(DoubleClickAction::Default),
+            "open" => Some(DoubleClickAction::Open),
+            "preview" => Some(DoubleClickAction::Preview),
+            "diff" => Some(DoubleClickAction::Diff),
+            "history" => Some(DoubleClickAction::History),
+            "properties" => Some(DoubleClickAction::Properties),
+            "none" => Some(DoubleClickAction::None),
+            _ => None,
+        }
+    }
+}
+
+fn double_click_actions(kind: MenuObjectType) -> &'static [DoubleClickAction] {
+    match kind {
+        MenuObjectType::TreeFile
+        | MenuObjectType::FileRow
+        | MenuObjectType::PendingFile => &[
+            DoubleClickAction::Default,
+            DoubleClickAction::Open,
+            DoubleClickAction::Preview,
+            DoubleClickAction::Diff,
+            DoubleClickAction::History,
+            DoubleClickAction::Properties,
+            DoubleClickAction::None,
+        ],
+        MenuObjectType::TreeFolder => &[
+            DoubleClickAction::Default,
+            DoubleClickAction::Open,
+            DoubleClickAction::None,
+        ],
+        MenuObjectType::PendingChange | MenuObjectType::SubmittedChange => &[
+            DoubleClickAction::Default,
+            DoubleClickAction::Open,
+            DoubleClickAction::None,
+        ],
+        MenuObjectType::RevisionCell => &[
+            DoubleClickAction::Default,
+            DoubleClickAction::Open,
+            DoubleClickAction::Preview,
+            DoubleClickAction::Diff,
+            DoubleClickAction::History,
+            DoubleClickAction::None,
+        ],
+        MenuObjectType::Stream
+        | MenuObjectType::Workspace
+        | MenuObjectType::Branch
+        | MenuObjectType::Label
+        | MenuObjectType::Job => &[
+            DoubleClickAction::Default,
+            DoubleClickAction::Open,
+            DoubleClickAction::None,
+        ],
+    }
+}
+
+/// Escape-free key used in the flat settings store. Keys and labels are reduced
+/// to lowercase ASCII words so the `key:visible|...` encoding never needs
+/// quoting.
+fn menu_pref_key_part(value: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    for ch in value.chars() {
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' => {
+                quote = Some(ch);
+            }
+            ch if ch.is_ascii_alphanumeric() => {
+                out.push(ch.to_ascii_lowercase());
+            }
+            _ => {
+                if !out.ends_with('_') {
+                    out.push('_');
+                }
+            }
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    out.chars().take(MENU_PREF_MAX_KEY).collect()
+}
+
+fn menu_node_stable_key(node: &MenuNode) -> Option<String> {
+    match node {
+        MenuNode::Separator => None,
+        MenuNode::Item { label, action, .. } => {
+            let label_key = menu_pref_key_part(label);
+            let action_key = (*action)
+                .map(|action| menu_pref_key_part(&format!("{action:?}")))
+                .unwrap_or_default();
+            let base = match (action_key.is_empty(), label_key.is_empty()) {
+                (false, false) => format!("{action_key}_{label_key}"),
+                (false, true) => action_key,
+                (true, false) => label_key,
+                (true, true) => "item".to_string(),
+            };
+            Some(base)
+        }
+        MenuNode::Submenu { label, .. } => {
+            let label_key = menu_pref_key_part(label);
+            Some(if label_key.is_empty() {
+                "submenu".to_string()
+            } else {
+                format!("submenu_{label_key}")
+            })
+        }
+    }
+}
+
+/// Keys every non-separator node, deduplicating repeated commands in one menu.
+/// The third element is the default separator group, used to rebuild separators
+/// after reordering.
+fn keyed_menu_nodes(entries: Vec<MenuNode>) -> Vec<(String, MenuNode, usize)> {
+    let mut group = 0usize;
+    let mut used: BTreeMap<String, usize> = BTreeMap::new();
+    let mut keyed = Vec::new();
+    for node in entries {
+        if matches!(&node, MenuNode::Separator) {
+            group += 1;
+            continue;
+        }
+        let Some(base) = menu_node_stable_key(&node) else {
+            continue;
+        };
+        let count = used.entry(base.clone()).or_insert(0);
+        *count += 1;
+        let key = if *count == 1 {
+            base
+        } else {
+            format!("{base}_{}", *count)
+        };
+        keyed.push((key, node, group));
+    }
+    keyed
+}
+
+fn encode_context_menu_pref(pref: &ContextMenuPref) -> String {
+    pref.items
+        .iter()
+        .take(MENU_PREF_MAX_ITEMS)
+        .map(|item| {
+            format!(
+                "{}:{}",
+                item.key,
+                if item.visible { '1' } else { '0' }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn decode_context_menu_pref(raw: &str) -> Option<ContextMenuPref> {
+    if raw.len() > MENU_PREF_MAX_RAW {
+        return None;
+    }
+    let mut items = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in raw.split('|').take(MENU_PREF_MAX_ITEMS) {
+        let (key, visible) = part.rsplit_once(':')?;
+        if key.is_empty()
+            || key.len() > MENU_PREF_MAX_KEY
+            || !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            return None;
+        }
+        let visible = match visible {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        if seen.insert(key.to_string()) {
+            items.push(ContextMenuPrefItem {
+                key: key.to_string(),
+                visible,
+            });
+        }
+    }
+    if items.is_empty() {
+        None
+    } else {
+        Some(ContextMenuPref { items })
+    }
+}
+
+fn load_context_menu_pref(
+    settings: &std::collections::HashMap<String, String>,
+    kind: MenuObjectType,
+) -> ContextMenuPref {
+    settings
+        .get(&format!("{CONTEXTMENU_STORE_PREFIX}{}", kind.key()))
+        .and_then(|raw| decode_context_menu_pref(raw))
+        .unwrap_or_default()
+}
+
+fn load_double_click_action(
+    settings: &std::collections::HashMap<String, String>,
+    kind: MenuObjectType,
+) -> DoubleClickAction {
+    settings
+        .get(&format!("{DOUBLE_CLICK_STORE_PREFIX}{}", kind.key()))
+        .and_then(|raw| DoubleClickAction::from_key(raw))
+        .filter(|action| double_click_actions(kind).contains(action))
+        .unwrap_or(DoubleClickAction::Default)
+}
+
 struct App {
     server: String,
     user: String,
@@ -13423,6 +13780,13 @@ struct App {
     pref_merge_encoding: bool,
     pref_show_fixed_fonts: bool,
     pref_show_item_count: bool,
+    /// Per-object context-menu visibility/order. An empty list means the
+    /// built-in menu is used unchanged.
+    context_menu_prefs: [ContextMenuPref; MENU_OBJECT_TYPE_COUNT],
+    /// Per-object double-click action; `Default` keeps the built-in handler.
+    doubleclick_actions: [DoubleClickAction; MENU_OBJECT_TYPE_COUNT],
+    /// Last object type selected on the Context Menus preferences page.
+    pref_context_object: usize,
     new_workspace_open: bool,
     nw_name: String,
     nw_root: String,
@@ -13517,11 +13881,79 @@ enum CtxKind {
     StreamRow,
     WorkspaceRow,
     SpecRow(SpecType),
+    SubmittedRow,
     Tab,
     RevisionCell,
     LogTab,
     TableHeader,
     LogArea,
+}
+
+impl MenuObjectType {
+    /// Object type whose context menu a `CtxKind` uses. Kinds that are built
+    /// from runtime state only (tabs, headers, log) deliberately return `None`
+    /// so they keep their built-in ordering.
+    fn for_context(kind: CtxKind) -> Option<MenuObjectType> {
+        match kind {
+            CtxKind::TreeFile => Some(MenuObjectType::TreeFile),
+            CtxKind::TreeFolder => Some(MenuObjectType::TreeFolder),
+            CtxKind::FileRow => Some(MenuObjectType::FileRow),
+            CtxKind::PendingFile => Some(MenuObjectType::PendingFile),
+            CtxKind::PendingRow => Some(MenuObjectType::PendingChange),
+            CtxKind::SubmittedRow => Some(MenuObjectType::SubmittedChange),
+            CtxKind::StreamRow => Some(MenuObjectType::Stream),
+            CtxKind::WorkspaceRow => Some(MenuObjectType::Workspace),
+            CtxKind::SpecRow(SpecType::Branch) => Some(MenuObjectType::Branch),
+            CtxKind::SpecRow(SpecType::Label) => Some(MenuObjectType::Label),
+            CtxKind::SpecRow(SpecType::Job) => Some(MenuObjectType::Job),
+            CtxKind::RevisionCell => Some(MenuObjectType::RevisionCell),
+            CtxKind::SpecRow(_)
+            | CtxKind::Tab
+            | CtxKind::LogTab
+            | CtxKind::LogArea
+            | CtxKind::TableHeader => None,
+        }
+    }
+
+    /// Representative context used by the preferences page to list the
+    /// built-in items without requiring a live selection.
+    fn sample_context(self) -> CtxKind {
+        match self {
+            MenuObjectType::TreeFile => CtxKind::TreeFile,
+            MenuObjectType::TreeFolder => CtxKind::TreeFolder,
+            MenuObjectType::FileRow => CtxKind::FileRow,
+            MenuObjectType::PendingFile => CtxKind::PendingFile,
+            MenuObjectType::PendingChange => CtxKind::PendingRow,
+            MenuObjectType::SubmittedChange => CtxKind::SubmittedRow,
+            MenuObjectType::Stream => CtxKind::StreamRow,
+            MenuObjectType::Workspace => CtxKind::WorkspaceRow,
+            MenuObjectType::Branch => CtxKind::SpecRow(SpecType::Branch),
+            MenuObjectType::Label => CtxKind::SpecRow(SpecType::Label),
+            MenuObjectType::Job => CtxKind::SpecRow(SpecType::Job),
+            MenuObjectType::RevisionCell => CtxKind::RevisionCell,
+        }
+    }
+}
+
+fn sample_context_menu(object: MenuObjectType) -> CtxMenu {
+    let kind = object.sample_context();
+    CtxMenu {
+        pos: Pos2::ZERO,
+        kind,
+        target: MainTab::Files.label().to_string(),
+        name: match object {
+            MenuObjectType::TreeFolder => "folder".to_string(),
+            MenuObjectType::TreeFile | MenuObjectType::FileRow => "file.txt".to_string(),
+            MenuObjectType::SubmittedChange => "1234".to_string(),
+            _ => object.label().to_string(),
+        },
+        workspace_path: String::new(),
+        depot_path: String::new(),
+        tracked: object == MenuObjectType::FileRow,
+        paths: Vec::new(),
+        change: None,
+        submenu: Vec::new(),
+    }
 }
 
 #[derive(Clone)]
@@ -15402,6 +15834,13 @@ impl App {
             pref_merge_encoding: false,
             pref_show_fixed_fonts: true,
             pref_show_item_count: true,
+            context_menu_prefs: std::array::from_fn(|index| {
+                load_context_menu_pref(&settings, MENU_OBJECT_TYPES[index])
+            }),
+            doubleclick_actions: std::array::from_fn(|index| {
+                load_double_click_action(&settings, MENU_OBJECT_TYPES[index])
+            }),
+            pref_context_object: 0,
             new_workspace_open: false,
             nw_name: String::new(),
             nw_root: String::new(),
@@ -16923,6 +17362,19 @@ impl App {
             "ui.refresh.interval".to_string(),
             self.refresh_interval_secs.min(MAX_REFRESH_SECS).to_string(),
         );
+        for kind in MENU_OBJECT_TYPES {
+            let context_key = format!("{CONTEXTMENU_STORE_PREFIX}{}", kind.key());
+            let pref = &self.context_menu_prefs[kind.index()];
+            if pref.items.is_empty() {
+                values.remove(&context_key);
+            } else {
+                values.insert(context_key, encode_context_menu_pref(pref));
+            }
+            values.insert(
+                format!("{DOUBLE_CLICK_STORE_PREFIX}{}", kind.key()),
+                self.doubleclick_actions[kind.index()].key().to_string(),
+            );
+        }
         values.insert(
             "ui.display.date_format".to_string(),
             self.pref_dates.key().to_string(),
@@ -28444,6 +28896,221 @@ impl App {
         })
     }
 
+    /// Object type used by the double-click matrix for a table row.
+    fn table_row_object_type(&self, tab: MainTab, row: &TableRow) -> MenuObjectType {
+        match tab {
+            MainTab::Files => MenuObjectType::FileRow,
+            MainTab::Pending => {
+                if row.span_all && row.path.is_some() {
+                    MenuObjectType::PendingFile
+                } else {
+                    MenuObjectType::PendingChange
+                }
+            }
+            MainTab::Submitted => MenuObjectType::SubmittedChange,
+            MainTab::History => {
+                if row.span_all {
+                    MenuObjectType::SubmittedChange
+                } else {
+                    MenuObjectType::RevisionCell
+                }
+            }
+            MainTab::Streams => MenuObjectType::Stream,
+            MainTab::Workspaces => MenuObjectType::Workspace,
+            MainTab::Branches => MenuObjectType::Branch,
+            MainTab::Labels => MenuObjectType::Label,
+            MainTab::Jobs => MenuObjectType::Job,
+            _ => MenuObjectType::FileRow,
+        }
+    }
+
+    /// Double-click dispatch for list and thumbnail rows. `Default` calls the
+    /// historical handler unchanged; every other choice maps to an existing
+    /// action (or an explicit status when the target cannot support it).
+    fn double_click_table_row(&mut self, tab: MainTab, index: usize, rows: &[TableRow]) {
+        let Some(row) = rows.get(index) else {
+            return;
+        };
+        let object = self.table_row_object_type(tab, row);
+        let action = self.doubleclick_actions[object.index()];
+        match action {
+            DoubleClickAction::Default => {
+                if row.expandable {
+                    self.toggle_table_row(row);
+                } else {
+                    self.open_table_row(index, rows);
+                }
+            }
+            DoubleClickAction::Open => self.double_click_open_row(tab, index, rows),
+            DoubleClickAction::Preview => self.double_click_preview_row(tab, index, rows),
+            DoubleClickAction::Diff => self.double_click_diff_row(tab, index, rows),
+            DoubleClickAction::History => self.double_click_history_row(tab, index, rows),
+            DoubleClickAction::Properties => self.double_click_properties_row(tab, index, rows),
+            DoubleClickAction::None => {}
+        }
+    }
+
+    fn toggle_table_row(&mut self, row: &TableRow) {
+        match row.toggle {
+            RowToggle::Change(change) => {
+                if !self.expanded_changes.remove(&change) {
+                    self.expanded_changes.insert(change);
+                }
+            }
+            RowToggle::HistoryRoot => {
+                self.history_root_expanded = !self.history_root_expanded;
+            }
+            RowToggle::None => {}
+        }
+    }
+
+    fn double_click_open_row(&mut self, tab: MainTab, index: usize, rows: &[TableRow]) {
+        if tab == MainTab::Submitted {
+            self.handle_action(Action::ViewChangelist);
+            return;
+        }
+        if tab == MainTab::Pending
+            && rows
+                .get(index)
+                .map(|row| !row.span_all)
+                .unwrap_or(false)
+        {
+            self.handle_action(Action::EditPendingChange);
+            return;
+        }
+        self.open_table_row(index, rows);
+    }
+
+    fn double_click_preview_row(&mut self, tab: MainTab, index: usize, rows: &[TableRow]) {
+        let Some(row) = rows.get(index) else {
+            return;
+        };
+        if tab == MainTab::History {
+            if row.span_all {
+                self.status = "Select a revision row to preview.".to_string();
+            } else {
+                self.history_preview();
+            }
+            return;
+        }
+        if !matches!(tab, MainTab::Files | MainTab::Pending) {
+            self.status = "Preview is only available for file rows.".to_string();
+            return;
+        }
+        self.show_preview_for_current_selection();
+    }
+
+    fn double_click_diff_row(&mut self, tab: MainTab, index: usize, rows: &[TableRow]) {
+        let Some(row) = rows.get(index) else {
+            return;
+        };
+        if tab == MainTab::History {
+            if row.span_all {
+                self.status = "Select a revision row to diff.".to_string();
+            } else {
+                self.history_diff_previous();
+            }
+            return;
+        }
+        if matches!(tab, MainTab::Files | MainTab::Pending) {
+            self.handle_action(Action::Diff);
+        } else {
+            self.status = "Diff is only available for file rows and revisions.".to_string();
+        }
+    }
+
+    fn double_click_history_row(&mut self, tab: MainTab, index: usize, rows: &[TableRow]) {
+        if rows.get(index).is_none() {
+            return;
+        }
+        if matches!(tab, MainTab::Files | MainTab::Pending) {
+            self.select_tab(MainTab::History);
+            self.status = "Opened the History view for the selected file.".to_string();
+        } else {
+            self.status = "History is only available for file rows.".to_string();
+        }
+    }
+
+    fn double_click_properties_row(&mut self, tab: MainTab, index: usize, rows: &[TableRow]) {
+        if rows.get(index).is_none() {
+            return;
+        }
+        if matches!(tab, MainTab::Files | MainTab::Pending) {
+            self.handle_action(Action::FileProperties);
+        } else {
+            self.status = "Properties are only available for file rows.".to_string();
+        }
+    }
+
+    fn show_preview_for_current_selection(&mut self) {
+        let Some(target) = self.preview_target() else {
+            self.status = "Preview is not available for this selection.".to_string();
+            return;
+        };
+        self.show_details = true;
+        self.details_expanded[self.active_tab.index()] = true;
+        let label = target.name.clone();
+        self.ensure_preview(&target);
+        self.status = format!("Previewing {label}");
+        self.mark_ui_dirty();
+    }
+
+    /// Tree double-click dispatch. Default keeps the historical behaviour
+    /// (open files, leave folders untouched); Open on a folder toggles it.
+    fn double_click_tree_node(&mut self, node: &TreeNode) {
+        let object = if node.is_file {
+            MenuObjectType::TreeFile
+        } else {
+            MenuObjectType::TreeFolder
+        };
+        self.selected_tree = Some(tree_selection(node));
+        self.selected_row[MainTab::Files.index()] = None;
+        let action = self.doubleclick_actions[object.index()];
+        match action {
+            DoubleClickAction::Default => {
+                if node.is_file {
+                    self.open_external(&node.workspace_path);
+                }
+            }
+            DoubleClickAction::Open => {
+                if node.is_file {
+                    self.open_external(&node.workspace_path);
+                } else if !self.expanded.remove(&node.id) {
+                    self.expanded.insert(node.id.clone());
+                }
+            }
+            DoubleClickAction::Preview => {
+                if node.is_file {
+                    self.show_preview_for_current_selection();
+                } else {
+                    self.status = "Preview is only available for files.".to_string();
+                }
+            }
+            DoubleClickAction::Diff => {
+                if node.is_file {
+                    self.handle_action(Action::Diff);
+                } else {
+                    self.status = "Diff is only available for files.".to_string();
+                }
+            }
+            DoubleClickAction::History => {
+                if node.is_file {
+                    self.select_tab(MainTab::History);
+                } else {
+                    self.status = "History is only available for files.".to_string();
+                }
+            }
+            DoubleClickAction::Properties => {
+                if node.is_file {
+                    self.handle_action(Action::FileProperties);
+                } else {
+                    self.status = "Properties are only available for files.".to_string();
+                }
+            }
+            DoubleClickAction::None => {}
+        }
+    }
+
     fn open_table_row(&mut self, index: usize, rows: &[TableRow]) {
         let Some(row) = rows.get(index) else {
             return;
@@ -31511,7 +32178,7 @@ impl App {
         let mut clicked = None;
         let mut toggled = None;
         let mut secondary = None;
-        let mut open_external = None;
+        let mut double_clicked_node = None;
         let selected_id = self
             .selected_tree
             .as_ref()
@@ -31663,8 +32330,8 @@ impl App {
                                         clicked = Some((*node).clone());
                                     }
                                 }
-                                if node.is_file && response.double_clicked() {
-                                    open_external = Some((*node).clone());
+                                if response.double_clicked() {
+                                    double_clicked_node = Some((*node).clone());
                                 }
                                 if response.secondary_clicked() {
                                     secondary = Some(((*node).clone(), row_rect));
@@ -31680,8 +32347,8 @@ impl App {
                 self.expanded.insert(id);
             }
         }
-        if let Some(node) = open_external {
-            self.open_external(&node.workspace_path);
+        if let Some(node) = double_clicked_node {
+            self.double_click_tree_node(&node);
         }
         if let Some((node, row_rect)) = secondary {
             let pointer = ui.input(|input| input.pointer.interact_pos()).unwrap_or(row_rect.center());
@@ -36721,7 +37388,7 @@ impl App {
             }
         }
         if let Some(index) = opened {
-            self.open_table_row(index, &rows);
+            self.double_click_table_row(tab, index, &rows);
         }
         if let Some((index, cell_rect)) = secondary {
             let pointer = ui
@@ -36910,10 +37577,7 @@ impl App {
                                         < row_rect.left() + 26.0 + row.depth as f32 * 20.0
                                 })
                                 .unwrap_or(false);
-                            if row.expandable
-                                && ((response.clicked() && near_triangle)
-                                    || response.double_clicked())
-                            {
+                            if row.expandable && response.clicked() && near_triangle {
                                 toggled = Some(row.toggle);
                             } else if response.double_clicked() {
                                 ui.memory_mut(|memory| memory.request_focus(table_focus_id));
@@ -36966,7 +37630,7 @@ impl App {
             }
         }
         if let Some(index) = opened {
-            self.open_table_row(index, &rows);
+            self.double_click_table_row(tab, index, &rows);
         }
         if let Some((index, row_rect)) = secondary {
             let pointer = ui
@@ -37035,6 +37699,11 @@ impl App {
                         CtxKind::StreamRow
                     }
                     MainTab::Workspaces => CtxKind::WorkspaceRow,
+                    MainTab::Submitted
+                        if row.as_ref().map(|row| !row.span_all).unwrap_or(false) =>
+                    {
+                        CtxKind::SubmittedRow
+                    }
                     MainTab::Branches
                         if row.as_ref().map(|row| !row.span_all).unwrap_or(false) =>
                     {
@@ -47421,6 +48090,7 @@ impl App {
                 SpecType::Branch | SpecType::Label | SpecType::Job => 250.0,
                 _ => 300.0,
             },
+            CtxKind::SubmittedRow => 300.0,
             CtxKind::Tab => 160.0,
             CtxKind::RevisionCell => 360.0,
             CtxKind::LogTab => 160.0,
@@ -47572,6 +48242,100 @@ impl App {
     }
 
     fn context_entries(&self, menu: &CtxMenu) -> Vec<MenuNode> {
+        let entries = self.context_entries_unfiltered(menu);
+        self.apply_context_menu_preferences(menu.kind, entries)
+    }
+
+    /// Rebuild a menu from the user model while keeping separators as group
+    /// boundaries. Hidden entries are dropped; entries missing from a saved
+    /// model (new commands, dynamically generated entries) are appended visible
+    /// in their built-in order.
+    fn apply_context_menu_preferences(
+        &self,
+        kind: CtxKind,
+        entries: Vec<MenuNode>,
+    ) -> Vec<MenuNode> {
+        let Some(object) = MenuObjectType::for_context(kind) else {
+            return entries;
+        };
+        let pref = &self.context_menu_prefs[object.index()];
+        if pref.items.is_empty() {
+            return entries;
+        }
+        let mut defaults = keyed_menu_nodes(entries);
+        let mut ordered: Vec<(MenuNode, usize)> = Vec::new();
+        for item in &pref.items {
+            let Some(position) = defaults
+                .iter()
+                .position(|(key, _, _)| key == &item.key)
+            else {
+                continue;
+            };
+            let (_, node, group) = defaults.remove(position);
+            if item.visible {
+                ordered.push((node, group));
+            }
+        }
+        for (_, node, group) in defaults {
+            ordered.push((node, group));
+        }
+        let mut rebuilt = Vec::new();
+        let mut last_group: Option<usize> = None;
+        for (node, group) in ordered {
+            if last_group.is_some_and(|previous| previous != group) {
+                rebuilt.push(separator());
+            }
+            rebuilt.push(node);
+            last_group = Some(group);
+        }
+        if rebuilt.is_empty() {
+            rebuilt.push(item_disabled_reason(
+                "No context-menu items are enabled",
+                "",
+                "Enable items on Preferences → Context Menus.",
+            ));
+        }
+        rebuilt
+    }
+
+    /// Built-in top-level items for the preferences editor, keyed and labelled.
+    /// The merge with a saved model is done by the caller so a malformed or
+    /// partial model never hides a newly added command.
+    fn context_menu_items_for(&self, object: MenuObjectType) -> Vec<(String, String, bool)> {
+        let entries = self.context_entries_unfiltered(&sample_context_menu(object));
+        let defaults = keyed_menu_nodes(entries)
+            .into_iter()
+            .map(|(key, node, _)| {
+                let label = match node {
+                    MenuNode::Item { label, .. } => label,
+                    MenuNode::Submenu { label, .. } => format!("{label} ▸"),
+                    MenuNode::Separator => String::new(),
+                };
+                (key, label)
+            })
+            .collect::<Vec<_>>();
+        let pref = &self.context_menu_prefs[object.index()];
+        let mut merged = Vec::new();
+        let mut seen = BTreeSet::new();
+        for item in &pref.items {
+            if let Some((key, label)) = defaults
+                .iter()
+                .find(|(key, _)| key == &item.key)
+            {
+                if seen.insert(key.clone()) {
+                    merged.push((key.clone(), label.clone(), item.visible));
+                }
+            }
+        }
+        for (key, label) in defaults {
+            if seen.insert(key.clone()) {
+                merged.push((key, label, true));
+            }
+        }
+        merged
+    }
+
+    fn context_entries_unfiltered(&self, menu: &CtxMenu) -> Vec<MenuNode> {
         let mut context_paths = menu.paths.clone();
         if context_paths.is_empty()
             && menu.kind != CtxKind::TreeFolder
@@ -48374,6 +49138,15 @@ impl App {
                 item(
                     "Open Unloaded Workspaces...",
                     Action::ShowUnloaded(UnloadKind::Workspace),
+                ),
+                separator(),
+                item("Refresh", Action::Refresh),
+            ],
+            CtxKind::SubmittedRow => vec![
+                item("View Changelist", Action::ViewChangelist),
+                item(
+                    "Copy Changelist Number",
+                    Action::CopyPendingChangeNumber,
                 ),
                 separator(),
                 item("Refresh", Action::Refresh),
@@ -51247,6 +52020,9 @@ impl App {
                         match self.preferences_page {
                             0 => self.pref_connections_page(ui),
                             2 => self.pref_performance_page(ui),
+                            7 => self.pref_drag_drop_page(ui),
+                            8 => self.pref_double_click_page(ui),
+                            9 => self.pref_context_menus_page(ui),
                             12 => self.pref_display_page(ui),
                             14 => self.pref_fonts_page(ui),
                             page => {
@@ -51403,6 +52179,286 @@ impl App {
             )
             .color(TEXT_DIM),
         );
+    }
+
+    fn pref_drag_drop_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.label(RichText::new("Drag and drop").strong());
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "File-on-file drag and drop is not available in this build. The table and tree \
+                 are custom-rendered with manual hit testing and a click-only gesture; adding a \
+                 drag source would replace that gesture and risk changing selection, so no drag \
+                 feedback or drop target is shown.",
+            )
+            .color(TEXT_DIM),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "File-to-changelist moves, directory integration and the reference \
+                 DiffOnFileDragAndDrop / MoveOnFileDragAndDrop / IntegrateOnDirDragAndDrop \
+                 options are therefore not implemented. No drag operation can change server \
+                 state.",
+            )
+            .color(TEXT_DIM),
+        );
+        ui.add_space(12.0);
+        let mut diff_on_drop = false;
+        let mut move_on_drop = false;
+        let mut integrate_on_drop = false;
+        ui.add_enabled(
+            false,
+            egui::Checkbox::new(&mut diff_on_drop, "Diff two files dropped on each other"),
+        );
+        ui.add_enabled(
+            false,
+            egui::Checkbox::new(&mut move_on_drop, "Move open files to the changelist dropped on"),
+        );
+        ui.add_enabled(
+            false,
+            egui::Checkbox::new(
+                &mut integrate_on_drop,
+                "Enable integration on directory-to-directory drag and drop",
+            ),
+        );
+    }
+
+    fn pref_double_click_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.label(RichText::new("Double-click action by object type").strong());
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Default keeps the built-in behaviour for that object. Only actions that the \
+                 current view can perform are offered; unavailable actions are called out below \
+                 each row. Changes are saved automatically and apply to the next double-click.",
+            )
+            .color(TEXT_DIM),
+        );
+        ui.add_space(8.0);
+        let all_actions = [
+            DoubleClickAction::Default,
+            DoubleClickAction::Open,
+            DoubleClickAction::Preview,
+            DoubleClickAction::Diff,
+            DoubleClickAction::History,
+            DoubleClickAction::Properties,
+            DoubleClickAction::None,
+        ];
+        let mut changed = false;
+        let mut reset = false;
+        egui::ScrollArea::vertical()
+            .max_height(462.0)
+            .id_salt("pref-doubleclick-scroll")
+            .show(ui, |ui| {
+            for kind in MenuObjectType::all().iter().copied() {
+                let supported = double_click_actions(kind);
+                let index = kind.index();
+                let mut current = self.doubleclick_actions[index];
+                if !supported.contains(&current) {
+                    current = DoubleClickAction::Default;
+                    self.doubleclick_actions[index] = current;
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(180.0, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(kind.label()).strong());
+                        },
+                    );
+                    egui::ComboBox::from_id_salt(("doubleclick", kind.key()))
+                        .selected_text(current.label())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for action in supported {
+                                ui.selectable_value(
+                                    &mut current,
+                                    *action,
+                                    action.label(),
+                                );
+                            }
+                        });
+                    if current != self.doubleclick_actions[index] {
+                        self.doubleclick_actions[index] = current;
+                        changed = true;
+                    }
+                });
+                let unavailable = all_actions
+                    .iter()
+                    .filter(|action| !supported.contains(action))
+                    .map(|action| action.label())
+                    .collect::<Vec<_>>();
+                if !unavailable.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Not available for {}: {}",
+                            kind.label(),
+                            unavailable.join(", ")
+                        ))
+                        .color(TEXT_MUTED)
+                        .size(10.5),
+                    );
+                }
+                ui.add_space(3.0);
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Reset all to Default").clicked() {
+                reset = true;
+            }
+            ui.label(
+                RichText::new(
+                    "Default: files open, folders stay unchanged, rows keep their existing handler.",
+                )
+                .color(TEXT_DIM),
+            );
+        });
+        if reset {
+            for kind in MenuObjectType::all() {
+                self.doubleclick_actions[kind.index()] = DoubleClickAction::Default;
+            }
+            self.mark_ui_dirty();
+        } else if changed {
+            self.mark_ui_dirty();
+        }
+    }
+
+    fn pref_context_menus_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Context menu for:").strong());
+            if self.pref_context_object >= MENU_OBJECT_TYPE_COUNT {
+                self.pref_context_object = 0;
+            }
+            let mut selected = self.pref_context_object;
+            egui::ComboBox::from_id_salt("pref-context-object")
+                .selected_text(MENU_OBJECT_TYPES[selected].label())
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    for (index, kind) in MENU_OBJECT_TYPES.iter().enumerate() {
+                        ui.selectable_value(&mut selected, index, kind.label());
+                    }
+                });
+            if selected != self.pref_context_object {
+                self.pref_context_object = selected;
+            }
+            let kind = MENU_OBJECT_TYPES[self.pref_context_object];
+            if ui.button("Reset this type").clicked() {
+                self.context_menu_prefs[kind.index()] = ContextMenuPref::default();
+                self.mark_ui_dirty();
+            }
+            if ui.button("Reset all").clicked() {
+                for kind in MENU_OBJECT_TYPES {
+                    self.context_menu_prefs[kind.index()] = ContextMenuPref::default();
+                }
+                self.mark_ui_dirty();
+            }
+        });
+        let kind = MENU_OBJECT_TYPES[self.pref_context_object];
+        let mut items = self.context_menu_items_for(kind);
+        let mut changed = false;
+        let mut move_request: Option<(usize, isize)> = None;
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Top-level items in display order. Hidden items keep their place so they can be \
+                 re-enabled later. Separators are generated automatically and collapse at the \
+                 ends or when the neighbouring items belong to the same group. Entries generated \
+                 at runtime (custom tools, bookmarks) are appended in their built-in order.",
+            )
+            .color(TEXT_DIM),
+        );
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .id_salt(("context-menu-items", kind.key()))
+            .show(ui, |ui| {
+                let count = items.len();
+                for (index, item) in items.iter_mut().enumerate() {
+                    let item_label = item.1.clone();
+                    let item_key = item.0.clone();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut item.2, item_label.as_str())
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new(item_key.as_str())
+                                .color(TEXT_MUTED)
+                                .size(9.5),
+                        )
+                        .on_hover_text(
+                            "Stable command key. New built-in commands are appended visible.",
+                        );
+                        if ui
+                            .add_enabled(
+                                index > 0,
+                                egui::Button::new("▲").small(),
+                            )
+                            .on_hover_text("Move up")
+                            .clicked()
+                        {
+                            move_request = Some((index, -1));
+                        }
+                        if ui
+                            .add_enabled(
+                                index + 1 < count,
+                                egui::Button::new("▼").small(),
+                            )
+                            .on_hover_text("Move down")
+                            .clicked()
+                        {
+                            move_request = Some((index, 1));
+                        }
+                    });
+                }
+            });
+        if let Some((from, delta)) = move_request {
+            let to = (from as isize + delta)
+                .clamp(0, items.len().saturating_sub(1) as isize)
+                as usize;
+            if from != to {
+                let item = items.remove(from);
+                items.insert(to, item);
+                changed = true;
+            }
+        }
+        ui.separator();
+        let preview = items
+            .iter()
+            .filter(|item| item.2)
+            .map(|item| item.1.as_str())
+            .take(10)
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        ui.label(RichText::new("Preview").strong());
+        ui.label(
+            RichText::new(if preview.is_empty() {
+                "No items are enabled; the live menu shows a single disabled note."
+            } else {
+                preview.as_str()
+            })
+            .color(TEXT_DIM),
+        );
+        if changed {
+            self.context_menu_prefs[kind.index()] = ContextMenuPref {
+                items: items
+                    .iter()
+                    .map(|(key, _, visible)| ContextMenuPrefItem {
+                        key: key.clone(),
+                        visible: *visible,
+                    })
+                    .collect(),
+            };
+            self.mark_ui_dirty();
+        }
     }
 
     fn pref_display_page(&mut self, ui: &mut egui::Ui) {
@@ -60307,9 +61363,13 @@ impl eframe::App for App {
                 self.details_expanded = [true; MAIN_TAB_COUNT];
             }
             if let Ok(page) = std::env::var("FORCECRAFT_GUI_PREF_PAGE") {
-                if let Ok(page) = page.parse::<usize>() {
-                    self.preferences_page = page;
-                }
+                let named = page.trim().to_ascii_lowercase();
+                self.preferences_page = match named.as_str() {
+                    "dragdrop" | "drag-drop" | "dnd" => 7,
+                    "doubleclick" | "double-click" => 8,
+                    "contextmenus" | "context-menus" => 9,
+                    _ => page.parse::<usize>().unwrap_or(self.preferences_page),
+                };
             }
             if std::env::var("FORCECRAFT_GUI_ACTIVITY")
                 .map(|value| value == "1")
