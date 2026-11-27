@@ -32,3 +32,14 @@ Verification:
   scripts/parity-client.sh: 69 passed, 0 failed
 
 Remaining core gap: user-resolve is still a stub; no resolve records or state.
+
+Pending add fstat (after `fcc add new.txt`, before submit):
+  //depot/new.txt
+  action add
+  change default
+  type text
+  actionOwner u
+  fileSize 12
+  digest ED25AE4CF6EF274798C47527230BBB08
+
+File Properties now consumes fileSize/digest/ourLock/otherLock/otherOpen.

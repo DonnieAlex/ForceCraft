@@ -26258,10 +26258,15 @@ impl App {
             self.properties_dialog = Some(dialog);
             return;
         }
-        if !self
-            .files
+        let pending_add = self
+            .pending
             .iter()
-            .any(|file| file.depot == target.depot)
+            .any(|file| file.depot == target.depot);
+        if !pending_add
+            && !self
+                .files
+                .iter()
+                .any(|file| file.depot == target.depot)
         {
             dialog.rows = self.local_property_rows(&target);
             dialog.note = Some(

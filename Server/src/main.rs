@@ -10027,6 +10027,103 @@ fn send_fstat(
         m.put("func", "client-FstatInfo");
         send(stream, &m)?;
     }
+
+    // Files opened for add/move and not yet submitted have no FileRecord yet.
+    // Report their workspace metadata so properties/fstat work before commit.
+    let existing: HashSet<String> = selected.iter().map(|(depot, _)| depot.clone()).collect();
+    let mut extras: Vec<OpenedFile> = opened
+        .values()
+        .filter(|o| o.client.is_empty() || o.client == client)
+        .filter(|o| !existing.contains(&o.depot_file))
+        .filter(|o| {
+            depot_matches(pattern, &o.depot_file)
+                || basename(pattern) == basename(&o.depot_file)
+                || basename(pattern) == basename(&o.local_file)
+        })
+        .cloned()
+        .collect();
+    extras.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
+    let extra_filter = msg
+        .args()
+        .iter()
+        .position(|a| *a == b"-T".as_slice())
+        .and_then(|index| msg.args().get(index + 1).copied())
+        .map(|value| {
+            String::from_utf8_lossy(value)
+                .split(',')
+                .map(str::trim)
+                .filter(|field| !field.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        });
+    let extra_wanted = |name: &str| {
+        extra_filter.as_ref().map_or(true, |patterns| {
+            patterns.iter().any(|pattern| {
+                pattern == "*"
+                    || pattern == name
+                    || (pattern.ends_with('*')
+                        && name.starts_with(&pattern[..pattern.len() - 1]))
+            })
+        })
+    };
+    for entry in extras {
+        let depot_path = &entry.depot_file;
+        if has_list_access(&state.lock().unwrap(), user, depot_path) == false {
+            continue;
+        }
+        let local = entry.local_file.clone();
+        let (size, digest) = std::fs::metadata(&local)
+            .ok()
+            .filter(|meta| meta.len() <= 16 * 1024 * 1024)
+            .and_then(|_| std::fs::read(&local).ok())
+            .map(|data| (data.len(), md5_hex(&data)))
+            .unwrap_or((0, String::new()));
+        let report = opened_report(&opened, &clients, client, user, depot_path);
+        let mut fields: Vec<(String, String)> = vec![
+            ("depotFile".to_string(), depot_path.clone()),
+            ("clientFile".to_string(), local.clone()),
+            ("isMapped".to_string(), String::new()),
+            ("action".to_string(), entry.action.clone()),
+            (
+                "change".to_string(),
+                if entry.change == 0 {
+                    "default".to_string()
+                } else {
+                    format!("change {}", entry.change)
+                },
+            ),
+            (
+                "type".to_string(),
+                if entry.file_type.is_empty() {
+                    "text".to_string()
+                } else {
+                    entry.file_type.clone()
+                },
+            ),
+            ("actionOwner".to_string(), user.to_string()),
+            ("fileSize".to_string(), size.to_string()),
+        ];
+        if !digest.is_empty() {
+            fields.push(("digest".to_string(), digest));
+        }
+        if report.other_open > 0 {
+            fields.push(("otherOpen".to_string(), report.other_open.to_string()));
+        }
+        if report.other_lock {
+            fields.push(("otherLock".to_string(), "1".to_string()));
+        }
+        if report.our_lock {
+            fields.push(("ourLock".to_string(), "1".to_string()));
+        }
+        let mut m = Message::new();
+        for (key, value) in fields {
+            if extra_wanted(&key) {
+                m.put(key, value);
+            }
+        }
+        m.put("func", "client-FstatInfo");
+        send(stream, &m)?;
+    }
     send_release(stream)
 }
 
