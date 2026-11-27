@@ -10027,7 +10027,7 @@ fn send_filelog(
                     ("date", &date),
                     ("user", &cu),
                     ("client", &cc),
-                    ("type", "text"),
+                    ("type", rec.head_type.as_str()),
                     ("description", &cdesc),
                 ],
             )?;
