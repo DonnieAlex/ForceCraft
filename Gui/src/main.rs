@@ -1237,6 +1237,27 @@ impl MainTab {
         }
     }
 
+    /// Views that can live in their own top-level viewport (P1-8). Only table
+    /// pages are safe to render without the shell; the stream graph and the
+    /// sandboxed HTML document own more of the window and are refused.
+    fn tearable(self) -> bool {
+        matches!(
+            self,
+            MainTab::Files
+                | MainTab::Pending
+                | MainTab::Submitted
+                | MainTab::History
+                | MainTab::Workspaces
+                | MainTab::Streams
+                | MainTab::Branches
+                | MainTab::Labels
+                | MainTab::Jobs
+                | MainTab::Groups
+                | MainTab::Repos
+                | MainTab::GitReferences
+        )
+    }
+
     fn icon(self) -> &'static str {
         match self {
             MainTab::Files => "files",
@@ -1436,6 +1457,32 @@ struct ColumnState {
     visible: bool,
 }
 
+/// Stable identity of the immediate viewport that hosts a torn-off tab. The
+/// persisted tab key is used rather than `index()` so saved state and window
+/// ids survive a schema reorder.
+fn torn_viewport_id(tab: MainTab) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("forcecraft-torn", tab.persist_key()))
+}
+
+fn torn_size_key(tab: MainTab) -> String {
+    format!("{TORN_SIZE_PREFIX}{}.size", tab.persist_key())
+}
+
+/// Parses the `"w,h"` child-window size. Both fields must be finite; the
+/// result is clamped to the same bounds used when the window is created.
+fn parse_torn_size(text: &str) -> Option<(f32, f32)> {
+    let (width, height) = text.split_once(',')?;
+    let width = width.trim().parse::<f32>().ok()?;
+    let height = height.trim().parse::<f32>().ok()?;
+    if !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    Some((
+        width.clamp(TORN_MIN_SIZE.0, TORN_MAX_SIZE.0),
+        height.clamp(TORN_MIN_SIZE.1, TORN_MAX_SIZE.1),
+    ))
+}
+
 /// Reference shortcut shown in both the View menu and the "+" menu. Views
 /// without a reserved shortcut return an empty string.
 fn tab_shortcut(tab: MainTab) -> &'static str {
@@ -1603,6 +1650,13 @@ enum Action {
     SelectTab(MainTab),
     SelectLeft(LeftTab),
     CloseTab(MainTab),
+    /// Move a data view out of the main tab strip into its own immediate
+    /// viewport (P1-8).
+    TearOffTab(MainTab),
+    /// Return a torn-off tab to the main strip and focus it there.
+    DockTab(MainTab),
+    /// Raise the window that hosts a torn-off tab.
+    FocusTornTab(MainTab),
     AddTab(MainTab),
     CloseLog,
     ToggleLog,
@@ -7425,6 +7479,8 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //
 //   ui.tabs=files,pending,history          open tabs, in display order
 //   ui.current_tab=pending                 stable tab key, validated on load
+//   ui.torn=pending,history                tabs hosted in their own viewports
+//   ui.torn.<tab>.size=960,620             last inner size of each torn window
 //   ui.window_w=2560 / ui.window_h=1391    best-effort inner window size
 //   ui.left_width=789 / ui.bottom_height=273
 //   ui.view.<tab>.columns=<name>:<width>:<visible>;...  column order/width/visibility
@@ -7562,6 +7618,17 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 // must bump this so `restore_ui_state` falls back to defaults instead.
 const UI_VERSION: &str = "1";
 const DEFAULT_WINDOW_SIZE: (f32, f32) = (2560.0, 1391.0);
+
+// P1-8 multi-window state. The torn list is stored as a comma-separated list
+// of stable tab keys and each child window keeps its own inner size. Both are
+// bounded and every malformed entry falls back to the main window.
+const TORN_STORE_KEY: &str = "ui.torn";
+const TORN_SIZE_PREFIX: &str = "ui.torn.";
+const MAX_TORN_TABS: usize = 8;
+const TORN_DEFAULT_SIZE: (f32, f32) = (960.0, 620.0);
+const TORN_MIN_SIZE: (f32, f32) = (520.0, 360.0);
+const TORN_MAX_SIZE: (f32, f32) = (5000.0, 4000.0);
+const TORN_HEADER_HEIGHT: f32 = 30.0;
 
 fn parse_f32_list(text: &str) -> Option<Vec<f32>> {
     let mut values = Vec::new();
@@ -13502,6 +13569,18 @@ struct App {
 
     active_tab: MainTab,
     open_tabs: Vec<MainTab>,
+    /// Tabs rendered in their own immediate viewport (P1-8). Always disjoint
+    /// from `open_tabs`: the registry is the single source of truth for which
+    /// window owns a view. Bounded by `MAX_TORN_TABS`.
+    torn_tabs: Vec<MainTab>,
+    /// Last known inner size of each torn window, keyed by `torn_size_key`.
+    torn_sizes: BTreeMap<String, (f32, f32)>,
+    /// Close/dock requests collected while child viewports draw. Drained after
+    /// every immediate viewport has been shown, so the registry is never
+    /// mutated from inside its own loop.
+    torn_dock_queue: Vec<MainTab>,
+    /// One-shot focus request sent after a tab is torn off.
+    torn_focus_pending: Option<MainTab>,
     left_tab: LeftTab,
     detail_tab: usize,
     details_expanded: [bool; MAIN_TAB_COUNT],
@@ -15579,6 +15658,10 @@ impl App {
             selected_tree: None,
             active_tab: initial,
             open_tabs,
+            torn_tabs: Vec::new(),
+            torn_sizes: BTreeMap::new(),
+            torn_dock_queue: Vec::new(),
+            torn_focus_pending: None,
             left_tab: if std::env::var("FORCECRAFT_GUI_LEFT")
                 .map(|value| value.eq_ignore_ascii_case("workspace"))
                 .unwrap_or(false)
@@ -15909,6 +15992,7 @@ impl App {
         // Load saved layout/tabs/per-view state before the first frame. Missing
         // or malformed values are ignored, leaving the defaults above intact.
         app.restore_ui_state(&settings);
+        app.restore_torn_state(&settings);
         app
     }
 
@@ -17329,6 +17413,31 @@ impl App {
             "ui.current_tab".to_string(),
             current_tab.persist_key().to_string(),
         );
+        // P1-8: the torn-off registry and per-window sizes. Stale size keys for
+        // tabs that are no longer torn are removed so the store stays small and
+        // a later tear-off starts from the documented default.
+        values.insert(
+            TORN_STORE_KEY.to_string(),
+            self.torn_tabs
+                .iter()
+                .map(|tab| tab.persist_key())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        for tab in MainTab::ALL_TABS {
+            values.remove(&torn_size_key(tab));
+        }
+        for tab in &self.torn_tabs {
+            let (width, height) = self
+                .torn_sizes
+                .get(&torn_size_key(*tab))
+                .copied()
+                .unwrap_or(TORN_DEFAULT_SIZE);
+            values.insert(
+                torn_size_key(*tab),
+                format!("{:.0},{:.0}", width, height),
+            );
+        }
         values.insert(
             "ui.window_w".to_string(),
             format!("{:.0}", self.window_size.x.max(1.0)),
@@ -22932,8 +23041,38 @@ impl App {
     fn run_acceptance_hooks(&mut self) {
         static APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        static DOCK_TAB_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(tab_key) = std::env::var("FORCECRAFT_GUI_DOCK_TAB") {
+            if !DOCK_TAB_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.started
+            {
+                if let Some(tab) = MainTab::from_persist_key(&tab_key) {
+                    if self.torn_tabs.contains(&tab) {
+                        DOCK_TAB_APPLIED
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.dock_tab(tab);
+                    }
+                }
+            }
+        }
         static UNLOADED_RELOAD_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        static TEAR_OFF_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        // P1-8 acceptance hook: tear off the named stable tab key once after
+        // startup. Inert unless FORCECRAFT_GUI_TEAR_OFF is set.
+        if let Ok(key) = std::env::var("FORCECRAFT_GUI_TEAR_OFF") {
+            if !TEAR_OFF_APPLIED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                match MainTab::from_persist_key(key.trim()) {
+                    Some(tab) => self.tear_off_tab(tab),
+                    None => {
+                        self.status =
+                            format!("Unknown FORCECRAFT_GUI_TEAR_OFF tab key: {}", key.trim())
+                    }
+                }
+            }
+        }
         if let Ok(target) = std::env::var("FORCECRAFT_GUI_UNLOADED_RELOAD") {
             if !UNLOADED_RELOAD_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
                 && self.connected
@@ -24625,7 +24764,421 @@ impl App {
         "//...".to_string()
     }
 
+    /// Restores the torn-off registry from `ui.torn`. The list is additive:
+    /// unknown, duplicate, non-tearable and over-limit keys are dropped, and a
+    /// malformed size falls back to the default window size. At least one view
+    /// always stays in the main window.
+    fn restore_torn_state(
+        &mut self,
+        settings: &std::collections::HashMap<String, String>,
+    ) {
+        let Some(raw) = settings.get(TORN_STORE_KEY) else {
+            return;
+        };
+        let mut torn: Vec<MainTab> = Vec::new();
+        for part in raw.split(',') {
+            if torn.len() >= MAX_TORN_TABS {
+                break;
+            }
+            let Some(tab) = MainTab::from_persist_key(part) else {
+                continue;
+            };
+            if !tab.tearable() || torn.contains(&tab) {
+                continue;
+            }
+            torn.push(tab);
+        }
+        if torn.is_empty() {
+            return;
+        }
+        for tab in &torn {
+            if let Some(size) = settings
+                .get(&torn_size_key(*tab))
+                .and_then(|value| parse_torn_size(value))
+            {
+                self.torn_sizes.insert(torn_size_key(*tab), size);
+            }
+        }
+        let torn_for_retain = torn.clone();
+        self.open_tabs.retain(|tab| !torn_for_retain.contains(tab));
+        if self.open_tabs.is_empty() {
+            // Files is the reference default view; keep it in the main window
+            // instead of leaving a shell without a tab.
+            if let Some(position) = torn.iter().position(|tab| *tab == MainTab::Files) {
+                torn.remove(position);
+            }
+            self.open_tabs.push(MainTab::Files);
+        }
+        if torn.contains(&self.active_tab) {
+            self.active_tab = self.open_tabs.first().copied().unwrap_or(MainTab::Files);
+            self.detail_tab = 0;
+        }
+        self.torn_tabs = torn;
+    }
+
+    /// Repairs the registry if another code path adds a tab directly to
+    /// `open_tabs` (view commands, bookmark navigation, startup load). A torn
+    /// tab must never also appear in the main strip or become active there.
+    fn reconcile_torn_state(&mut self) {
+        if self.torn_tabs.is_empty() {
+            return;
+        }
+        let before = self.open_tabs.len();
+        let torn = self.torn_tabs.clone();
+        self.open_tabs.retain(|tab| !torn.contains(tab));
+        if self.open_tabs.is_empty() {
+            if let Some(position) = self.torn_tabs.iter().position(|tab| *tab == MainTab::Files)
+            {
+                self.torn_tabs.remove(position);
+            }
+            self.open_tabs.push(MainTab::Files);
+            self.mark_ui_dirty();
+        }
+        if !self.open_tabs.contains(&self.active_tab) {
+            self.active_tab = self.open_tabs.first().copied().unwrap_or(MainTab::Files);
+            self.detail_tab = 0;
+            self.mark_ui_dirty();
+        } else if self.open_tabs.len() != before {
+            self.mark_ui_dirty();
+        }
+    }
+
+    /// Returns why a tab cannot be torn off right now. A `None` result means
+    /// the action is available; the string is shown as the disabled menu/tooltip
+    /// reason and as the refusal status for programmatic requests.
+    fn tear_off_blocker(&self, tab: MainTab) -> Option<String> {
+        if !tab.tearable() {
+            return Some(match tab {
+                MainTab::StreamGraph => {
+                    "The Stream Graph is not a table view and cannot be torn off."
+                        .to_string()
+                }
+                MainTab::Html => "HTML tabs cannot be torn off.".to_string(),
+                _ => "This view cannot be torn off.".to_string(),
+            });
+        }
+        if self.torn_tabs.contains(&tab) {
+            return Some("This tab is already in its own window.".to_string());
+        }
+        if !self.open_tabs.contains(&tab) {
+            return Some("The tab is not open in the main window.".to_string());
+        }
+        if self.open_tabs.len() <= 1 {
+            return Some(
+                "The last tab must stay in the main window; open another view first."
+                    .to_string(),
+            );
+        }
+        if self.busy.is_some() {
+            return Some("A command is already running; wait for it to finish.".to_string());
+        }
+        if self.torn_tabs.len() >= MAX_TORN_TABS {
+            return Some(format!(
+                "At most {MAX_TORN_TABS} torn-off windows can be open at once."
+            ));
+        }
+        None
+    }
+
+    /// Moves a data view from the main strip into its own immediate viewport.
+    /// The per-view state (filters, columns, selection) is untouched because
+    /// all of it is keyed by the stable `MainTab` index, not by the window.
+    fn tear_off_tab(&mut self, tab: MainTab) {
+        if let Some(reason) = self.tear_off_blocker(tab) {
+            self.status = format!("Cannot tear off {}: {reason}", tab.label());
+            return;
+        }
+        self.open_tabs.retain(|candidate| *candidate != tab);
+        if self.open_tabs.is_empty() {
+            // Defensive: the blocker above already requires another tab.
+            self.open_tabs.push(if tab == MainTab::Files {
+                MainTab::Pending
+            } else {
+                MainTab::Files
+            });
+        }
+        if !self.torn_tabs.contains(&tab) {
+            self.torn_tabs.push(tab);
+        }
+        self.torn_sizes
+            .entry(torn_size_key(tab))
+            .or_insert(TORN_DEFAULT_SIZE);
+        if !self.open_tabs.contains(&self.active_tab) {
+            self.active_tab = self.open_tabs.first().copied().unwrap_or(MainTab::Files);
+            self.detail_tab = 0;
+        }
+        // A deferred startup selection must not switch the shell back to a tab
+        // that now lives in its own window.
+        if self.startup_tab == Some(tab) {
+            self.startup_tab = None;
+        }
+        self.torn_focus_pending = Some(tab);
+        self.mark_ui_dirty();
+        // The reference writes the tab/floating set on change; do the same so
+        // the window registry survives an abrupt exit.
+        self.flush_ui_state(true);
+        self.status = format!("Tore off {} into its own window", tab.label());
+        // Best-effort fresh data for the new window. This is a read-only
+        // refresh and is skipped while the single worker is busy.
+        if self.connected && self.busy.is_none() {
+            self.refresh_tab_once(tab);
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// Runs `refresh_active` for an arbitrary tab and restores the main
+    /// selection. Used once after a tear-off so the new window is not stale.
+    fn refresh_tab_once(&mut self, tab: MainTab) {
+        if !self.connected || self.busy.is_some() {
+            return;
+        }
+        let saved = self.active_tab;
+        self.active_tab = tab;
+        self.refresh_active();
+        self.active_tab = saved;
+    }
+
+    /// Queues a dock request from a child viewport. The registry is mutated
+    /// only after every immediate viewport finished drawing.
+    fn queue_torn_dock(&mut self, tab: MainTab) {
+        if !self.torn_tabs.contains(&tab) {
+            return;
+        }
+        if !self.torn_dock_queue.contains(&tab) {
+            self.torn_dock_queue.push(tab);
+        }
+    }
+
+    /// Docks a torn tab exactly once: either because the native close button
+    /// was pressed, the child Dock button was clicked, or an action asked for
+    /// it. Filters, columns, sort and selection are retained by design.
+    fn dock_tab(&mut self, tab: MainTab) {
+        let Some(index) = self
+            .torn_tabs
+            .iter()
+            .position(|candidate| *candidate == tab)
+        else {
+            self.torn_dock_queue.retain(|candidate| *candidate != tab);
+            self.status = format!("{} is already in the main window", tab.label());
+            return;
+        };
+        self.torn_tabs.remove(index);
+        self.torn_dock_queue.retain(|candidate| *candidate != tab);
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab);
+        }
+        self.active_tab = tab;
+        self.detail_tab = 0;
+        if self.torn_focus_pending == Some(tab) {
+            self.torn_focus_pending = None;
+        }
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+        self.status = format!("Docked {} into the main window", tab.label());
+        self.ctx.request_repaint();
+    }
+
+    fn process_torn_dock_queue(&mut self) {
+        let queued = std::mem::take(&mut self.torn_dock_queue);
+        for tab in queued {
+            self.dock_tab(tab);
+        }
+    }
+
+    /// Raises the native window that hosts a torn-off tab.
+    fn focus_torn_tab(&mut self, tab: MainTab) {
+        if !self.torn_tabs.contains(&tab) {
+            self.status = format!("{} is not in its own window", tab.label());
+            return;
+        }
+        self.ctx
+            .send_viewport_cmd_to(torn_viewport_id(tab), egui::ViewportCommand::Focus);
+        self.status = format!("Focused the {} window", tab.label());
+        self.ctx.request_repaint();
+    }
+
+    /// Draws every torn tab in its own immediate viewport. Called after the
+    /// main panels so dialogs and menus stay in the root window.
+    fn draw_torn_windows(&mut self, ctx: &egui::Context) {
+        let torn = self.torn_tabs.clone();
+        for tab in torn {
+            if !self.torn_tabs.contains(&tab) {
+                continue;
+            }
+            let id = torn_viewport_id(tab);
+            let (width, height) = self
+                .torn_sizes
+                .get(&torn_size_key(tab))
+                .copied()
+                .unwrap_or(TORN_DEFAULT_SIZE);
+            let title = format!("{} — ForceCraft", tab.label());
+            let builder = egui::ViewportBuilder::default()
+                .with_title(title.clone())
+                .with_inner_size([width, height])
+                .with_min_inner_size([TORN_MIN_SIZE.0, TORN_MIN_SIZE.1]);
+            ctx.show_viewport_immediate(id, builder, |child_ctx, class| {
+                // A queued dock or another view command may have removed the
+                // tab between frames; never panic on a stale registry entry.
+                if !self.torn_tabs.contains(&tab) {
+                    return;
+                }
+                if let Some(size) = child_ctx.input(|input| {
+                    input.viewport().inner_rect.map(|rect| rect.size())
+                }) {
+                    let key = torn_size_key(tab);
+                    let stored = self
+                        .torn_sizes
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(TORN_DEFAULT_SIZE);
+                    let width = size.x.clamp(TORN_MIN_SIZE.0, TORN_MAX_SIZE.0);
+                    let height = size.y.clamp(TORN_MIN_SIZE.1, TORN_MAX_SIZE.1);
+                    if size.x >= TORN_MIN_SIZE.0
+                        && size.y >= TORN_MIN_SIZE.1
+                        && ((width - stored.0).abs() > 1.0
+                            || (height - stored.1).abs() > 1.0)
+                    {
+                        self.torn_sizes
+                            .insert(key, (width.round(), height.round()));
+                        self.mark_ui_dirty();
+                    }
+                }
+                let close_requested =
+                    child_ctx.input(|input| input.viewport().close_requested());
+                let mut dock_clicked = false;
+                match class {
+                    egui::ViewportClass::Embedded => {
+                        egui::Window::new(title.clone())
+                            .id(Id::new(("torn-window", tab.index())))
+                            .collapsible(false)
+                            .resizable(true)
+                            .fixed_size([width, height])
+                            .show(child_ctx, |ui| {
+                                dock_clicked = self.draw_torn_content(ui, tab);
+                            });
+                    }
+                    _ => {
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::none()
+                                    .fill(BG)
+                                    .inner_margin(egui::Margin::ZERO),
+                            )
+                            .show(child_ctx, |ui| {
+                                dock_clicked = self.draw_torn_content(ui, tab);
+                            });
+                    }
+                }
+                if close_requested || dock_clicked {
+                    self.queue_torn_dock(tab);
+                }
+            });
+        }
+        if let Some(tab) = self.torn_focus_pending.take() {
+            if self.torn_tabs.contains(&tab) {
+                ctx.send_viewport_cmd_to(
+                    torn_viewport_id(tab),
+                    egui::ViewportCommand::Focus,
+                );
+            }
+        }
+        self.process_torn_dock_queue();
+    }
+
+    /// The compact child-window body: title/Dock header plus the tab content
+    /// and details pane, with no main tab strip, navigation, menu or log.
+    fn draw_torn_content(&mut self, ui: &mut egui::Ui, tab: MainTab) -> bool {
+        if !self.torn_tabs.contains(&tab) {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("This view was docked.").color(TEXT_DIM));
+            });
+            return false;
+        }
+        let rect = ui.max_rect();
+        if rect.height() <= TORN_HEADER_HEIGHT {
+            return false;
+        }
+        let header_rect =
+            Rect::from_min_size(rect.min, Vec2::new(rect.width(), TORN_HEADER_HEIGHT));
+        let painter = ui.painter();
+        painter.rect_filled(header_rect, 0.0, BG_RAISED);
+        painter.line_segment(
+            [
+                Pos2::new(header_rect.left(), header_rect.bottom() - 0.5),
+                Pos2::new(header_rect.right(), header_rect.bottom() - 0.5),
+            ],
+            Stroke::new(1.0_f32, HAIRLINE),
+        );
+        painter.text(
+            Pos2::new(header_rect.left() + 12.0, header_rect.center().y),
+            Align2::LEFT_CENTER,
+            format!("{} — torn-off view", tab.label()),
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        let dock_rect = Rect::from_min_size(
+            Pos2::new(header_rect.right() - 76.0, header_rect.top() + 4.0),
+            Vec2::new(64.0, 22.0),
+        );
+        let dock_response = ui.interact(
+            dock_rect,
+            Id::new(("torn-dock", tab.index())),
+            Sense::click(),
+        );
+        if dock_response.hovered() {
+            painter.rect_filled(dock_rect, 2.0, HOVER);
+        }
+        painter.rect_stroke(dock_rect, 2.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.text(
+            dock_rect.center(),
+            Align2::CENTER_CENTER,
+            "Dock",
+            FontId::proportional(12.0),
+            TEXT_SOFT,
+        );
+        let dock_clicked = dock_response
+            .on_hover_text("Return this view to the main window")
+            .clicked();
+
+        let details_height = if self.show_details {
+            let content_height = if tab == MainTab::Files { 242.0 } else { 175.0 };
+            if self.details_expanded[tab.index()] {
+                38.0 + content_height
+            } else {
+                38.0
+            }
+        } else {
+            0.0
+        };
+        let content_rect = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + TORN_HEADER_HEIGHT),
+            Pos2::new(rect.right(), rect.bottom() - details_height),
+        );
+        let details_rect = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.bottom() - details_height),
+            rect.right_bottom(),
+        );
+        // `draw_active_view` and `draw_details_strip` both read `active_tab`
+        // and `detail_tab`; restore them so the main window keeps its state.
+        let saved_active = self.active_tab;
+        let saved_detail_tab = self.detail_tab;
+        self.active_tab = tab;
+        self.draw_active_view(ui, content_rect);
+        if details_height > 0.0 {
+            self.draw_details_strip(ui, details_rect);
+        }
+        self.active_tab = saved_active;
+        self.detail_tab = saved_detail_tab;
+        dock_clicked
+    }
+
     fn select_tab(&mut self, tab: MainTab) {
+        // A torn tab already has a window. Focusing it is the only meaningful
+        // answer to "open" and prevents the same view appearing twice.
+        if self.torn_tabs.contains(&tab) {
+            self.focus_torn_tab(tab);
+            return;
+        }
         let added = !self.open_tabs.contains(&tab);
         let changed = added || self.active_tab != tab;
         if added {
@@ -24666,9 +25219,14 @@ impl App {
         self.open_tabs.remove(index);
         if self.open_tabs.is_empty() {
             // Never leave the window without an active view: fall back to the
-            // reference default view.
-            self.open_tabs.push(MainTab::Files);
-            self.active_tab = MainTab::Files;
+            // reference default view. If Files is currently torn off, dock it
+            // instead of showing the same view in both windows.
+            if self.torn_tabs.contains(&MainTab::Files) {
+                self.dock_tab(MainTab::Files);
+            } else {
+                self.open_tabs.push(MainTab::Files);
+                self.active_tab = MainTab::Files;
+            }
         } else if self.active_tab == tab {
             // Prefer the neighbour on the left, then the tab that slid into
             // the closed slot when the last tab was closed.
@@ -29547,6 +30105,9 @@ impl App {
                 }
             }
             Action::CloseTab(tab) => self.close_tab(tab),
+            Action::TearOffTab(tab) => self.tear_off_tab(tab),
+            Action::DockTab(tab) => self.dock_tab(tab),
+            Action::FocusTornTab(tab) => self.focus_torn_tab(tab),
             Action::AddTab(tab) => self.select_tab(tab),
             Action::CloseLog => {
                 self.show_log = false;
@@ -31003,40 +31564,62 @@ impl App {
                 ],
             ),
         ];
-        let window = vec![
-            item("HTML Tab", Action::SelectTab(MainTab::Html)),
-            item("HTML API Help", Action::HtmlHelp),
-            separator(),
-            submenu_disabled_reason(
-                "Dock Window",
-                "Multi-window docking is not implemented.",
-            ),
-            item_disabled_reason(
-                "Undock Tab",
-                "",
-                "Multi-window docking is not implemented.",
-            ),
-            item("Close Tab", Action::CloseTab(self.active_tab)),
-            item("Notifications...", Action::NotificationCenter),
-            item("Errors...", Action::ErrorWindow),
-            item_disabled_reason(
-                "Reuse Existing Instance…",
-                "",
-                OPENWITH_SINGLE_INSTANCE_REASON,
-            ),
-            separator(),
-            item_check_disabled(
-                "Tear Off",
-                false,
-                "Tear-off and multi-window views are not implemented.",
-            ),
-            separator(),
-            item_check_disabled(
+        let window = {
+            let torn_tabs = self.torn_tabs.clone();
+            let tear_off_reason = self.tear_off_blocker(self.active_tab);
+            let dock_children = if torn_tabs.is_empty() {
+                vec![item_disabled("No torn-off windows", "")]
+            } else {
+                torn_tabs
+                    .iter()
+                    .map(|tab| item(tab.label(), Action::DockTab(*tab)))
+                    .collect()
+            };
+            let mut entries = vec![
+                item("HTML Tab", Action::SelectTab(MainTab::Html)),
+                item("HTML API Help", Action::HtmlHelp),
+                separator(),
+                item_sc_reason(
+                    "Tear Off Current Tab",
+                    "",
+                    Action::TearOffTab(self.active_tab),
+                    tear_off_reason,
+                ),
+                submenu("Dock Window", dock_children),
+                item("Close Tab", Action::CloseTab(self.active_tab)),
+                item("Notifications...", Action::NotificationCenter),
+                item("Errors...", Action::ErrorWindow),
+                item_disabled_reason(
+                    "Reuse Existing Instance…",
+                    "",
+                    OPENWITH_SINGLE_INSTANCE_REASON,
+                ),
+                separator(),
+                item_check_disabled(
+                    format!("Main Window — {}", self.connection_title()),
+                    true,
+                    "The main window owns the menu bar, navigation pane and remaining tabs.",
+                ),
+            ];
+            if torn_tabs.is_empty() {
+                entries.push(item_disabled("No torn-off windows", ""));
+            } else {
+                for tab in &torn_tabs {
+                    entries.push(item_check(
+                        format!("{} — torn-off window", tab.label()),
+                        true,
+                        Action::FocusTornTab(*tab),
+                    ));
+                }
+            }
+            entries.push(separator());
+            entries.push(item_check_disabled(
                 self.connection_title(),
                 true,
                 "Active connection (information only).",
-            ),
-        ];
+            ));
+            entries
+        };
         let help = vec![
             item_sc("System Info...", "Ctrl+I", Action::HelpSystemInfo),
             item("Debugging Info...", Action::HelpDebugInfo),
@@ -33113,6 +33696,10 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn right_panel(&mut self, ctx: &egui::Context) {
+        // Last-chance repair before any tab content is drawn. This keeps a
+        // torn tab from being painted in the main strip and its child window
+        // in the same frame after a programmatic selection.
+        self.reconcile_torn_state();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -33176,7 +33763,7 @@ impl App {
         let unopened: Vec<MainTab> = MainTab::ALL_TABS
             .iter()
             .copied()
-            .filter(|tab| !self.open_tabs.contains(tab))
+            .filter(|tab| !self.open_tabs.contains(tab) && !self.torn_tabs.contains(tab))
             .collect();
         let add_enabled = !unopened.is_empty();
         let add_rect = Rect::from_min_size(
@@ -33217,6 +33804,7 @@ impl App {
         let mut clicked_tab = None;
         let mut close_tab = None;
         let mut context_tab = None;
+        let mut tear_off_clicked = false;
         let open_tabs = self.open_tabs.clone();
         for tab in open_tabs {
             let active = self.active_tab == tab;
@@ -33375,17 +33963,21 @@ impl App {
                 MainTab::StreamGraph => "Show stream graph with filter or query",
                 _ => "Show items in a list",
             };
-            let tear_tooltip = match self.active_tab {
-                MainTab::Files => "Tear off this folder view",
-                MainTab::History => "Tear off this revision history",
-                MainTab::Streams => "Tear off this stream view",
-                MainTab::StreamGraph => "Tear off this stream graph view",
-                _ => "Tear off this view",
-            };
+            let tear_tooltip = self
+                .tear_off_blocker(self.active_tab)
+                .unwrap_or_else(|| match self.active_tab {
+                    MainTab::Files => "Tear off this folder view".to_string(),
+                    MainTab::History => "Tear off this revision history".to_string(),
+                    MainTab::Streams => "Tear off this stream view".to_string(),
+                    _ => "Tear off this view".to_string(),
+                });
             let main_response = main_response.on_hover_text(tooltip);
-            tear_response.on_hover_text(tear_tooltip);
+            let tear_response = tear_response.on_hover_text(tear_tooltip);
             if main_response.clicked() {
                 self.view_mode_open = !self.view_mode_open;
+            }
+            if tear_response.clicked() {
+                tear_off_clicked = true;
             }
         }
         if let Some(tab) = clicked_tab {
@@ -33393,6 +33985,9 @@ impl App {
         }
         if let Some(tab) = close_tab {
             self.handle_action(Action::CloseTab(tab));
+        }
+        if tear_off_clicked {
+            self.handle_action(Action::TearOffTab(self.active_tab));
         }
         if let Some((tab, tab_rect)) = context_tab {
             let pointer = ui
@@ -49192,12 +49787,24 @@ impl App {
                     .iter()
                     .copied()
                     .find(|tab| tab.label() == menu.target);
-                let mut entries = vec![
-                    item_disabled_reason(
-                        "Undock Tab",
+                let tear_entry = match tab {
+                    Some(tab) if self.torn_tabs.contains(&tab) => {
+                        item("Dock Tab", Action::DockTab(tab))
+                    }
+                    Some(tab) => item_sc_reason(
+                        "Tear Off Tab",
                         "",
-                        "Multi-window docking is not implemented.",
+                        Action::TearOffTab(tab),
+                        self.tear_off_blocker(tab),
                     ),
+                    None => item_disabled_reason(
+                        "Tear Off Tab",
+                        "",
+                        "The tab is no longer open.",
+                    ),
+                };
+                let mut entries = vec![
+                    tear_entry,
                     MenuNode::Item {
                         label: "Close Tab".to_string(),
                         shortcut: "",
@@ -49234,9 +49841,9 @@ impl App {
             }
             CtxKind::LogTab => vec![
                 item_disabled_reason(
-                    "Undock Tab",
+                    "Tear Off Tab",
                     "",
-                    "Multi-window docking is not implemented.",
+                    "The log stays in the main window; only data views can be torn off.",
                 ),
                 item("Close Tab", Action::CloseLog),
             ],
@@ -50759,7 +51366,7 @@ impl App {
             let missing: Vec<MainTab> = MainTab::ALL_TABS
                 .iter()
                 .copied()
-                .filter(|tab| !self.open_tabs.contains(tab))
+                .filter(|tab| !self.open_tabs.contains(tab) && !self.torn_tabs.contains(tab))
                 .collect();
             if missing.is_empty() {
                 self.add_tab_open = false;
@@ -61330,6 +61937,7 @@ impl eframe::App for App {
         }
         self.poll();
         self.run_acceptance_hooks();
+        self.reconcile_torn_state();
         self.maybe_fill_openwith_target();
         self.maybe_auto_reconnect();
         self.poll_preview();
@@ -61451,6 +62059,10 @@ impl eframe::App for App {
                 self.begin_initial_load();
             }
         }
+        // Startup/poll code above may have selected a tab that is currently
+        // torn off. Repair the registry before the shell draws so the same
+        // view never appears in both the main strip and a child window.
+        self.reconcile_torn_state();
         if self.exit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -61555,6 +62167,9 @@ impl eframe::App for App {
             self.navigation_panel(ctx);
         }
         self.right_panel(ctx);
+        // Child viewports are drawn after the main shell so their tab content
+        // uses the child rect while dialogs, menus and popups stay in the root.
+        self.draw_torn_windows(ctx);
 
         self.connection_dialog(ctx);
         self.manage_favorites_dialog(ctx);

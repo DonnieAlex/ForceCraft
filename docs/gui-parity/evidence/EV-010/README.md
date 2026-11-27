@@ -90,6 +90,8 @@ inert in normal use.
 | `46-double-click-prefs.png` | P2-13 | Double Click preference matrix per object type with unsupported actions explained. |
 | `47-context-menu-default.png` | P2-13 | Default tree-folder context menu includes “Folder History”. |
 | `48-context-menu-hidden.png` | P2-13 | Same menu with “Folder History” hidden via the persisted preference. |
+| `49-torn-off-pending.png` | P1-8 | Pending torn off: it is absent from the main tab strip and the Window menu lists “Main Window” and “Pending Changelists — torn off”. `xprop` showed two separate ForceCraft windows. |
+| `50-docked-pending.png` | P1-8 | After Dock: one window, “No torn-off windows” in the Window menu, Pending Changelists restored to the tab strip, and `ui.torn` cleared. Restart restored the torn window before docking. |
 
 ## Not covered by this run
 
