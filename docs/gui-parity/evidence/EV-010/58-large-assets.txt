@@ -1,0 +1,17 @@
+Large-asset transfer acceptance — 2026-11-27
+
+Client: official `p4` 2025.2 against a fresh ForceCraft server.
+Asset: 300 MiB random binary, submitted as `binary`, server restarted.
+
+  blob size: 314,572,800 bytes
+  state.json: 4,415 bytes
+  sync -f:    full 300 MiB, SHA-256 matched
+  print -q:   full 300 MiB, SHA-256 matched
+
+Root cause fixed: inbound `lbr-WriteFile` chunks replaced the content map on
+every chunk, so only the last chunk was stored. Chunks now append per depot
+path and are reset at each file open.
+
+Remaining limits: outbound transfers are a single frame (p4 length field is
+32-bit), so >4 GiB assets and bounded-memory streaming still need the next
+storage/transport phase.

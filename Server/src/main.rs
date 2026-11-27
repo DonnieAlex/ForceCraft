@@ -9158,6 +9158,9 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(s) = submit.as_mut() {
                     if let Some(path) = msg.get_str("path") {
                         s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
+                        if let Some(depot) = &s.current {
+                            s.content.remove(depot);
+                        }
                     }
                 }
             }
@@ -9166,6 +9169,9 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(s) = shelve.as_mut() {
                     if let Some(path) = msg.get_str("path") {
                         s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
+                        if let Some(depot) = &s.current {
+                            s.content.remove(depot);
+                        }
                     }
                 }
             }
@@ -9175,12 +9181,18 @@ fn handle_client<S: ClientIo + Send>(
                 if handle == "shelve" {
                     if let Some(s) = shelve.as_mut() {
                         if let (Some(depot), Some(data)) = (s.current.clone(), msg.get(b"data")) {
-                            s.content.insert(depot, data.to_vec());
+                            s.content
+                                .entry(depot)
+                                .or_default()
+                                .extend_from_slice(data);
                         }
                     }
                 } else if let Some(s) = submit.as_mut() {
                     if let (Some(depot), Some(data)) = (s.current.clone(), msg.get(b"data")) {
-                        s.content.insert(depot, data.to_vec());
+                        s.content
+                            .entry(depot)
+                            .or_default()
+                            .extend_from_slice(data);
                     }
                 }
             }

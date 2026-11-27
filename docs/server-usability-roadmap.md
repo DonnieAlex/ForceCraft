@@ -262,7 +262,8 @@ Targets (to be validated with a load harness):
 
 ### M3 — Concurrency and large assets
 - [ ] Remove global state mutex from command hot paths.
-- [ ] Chunked/resumable transfer pipeline; 64-bit quotas.
+- [x] Inbound transfer chunks append correctly; 300 MiB sync/print verified.
+- [ ] Outbound >4 GiB / bounded-memory streaming and resumable transfers; 64-bit quotas.
 - [ ] Load harness and published benchmarks.
 - [ ] Replica-aware lock routing.
 
