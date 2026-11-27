@@ -110,3 +110,6 @@ supervised acceptance run:
 
 Statuses therefore remain `Implemented (live verification pending)` until each
 task’s own acceptance check is exercised and recorded.
+
+| `54-typemap-editor.png` | Server typemap editor: ordered rows, comments, effective examples, test path. |
+| `55-typemap-saved.png` | GUI save round-trip, accepted and reloaded. |

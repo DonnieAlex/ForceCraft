@@ -293,6 +293,45 @@ const FILETYPE_DEFAULT_POS: (f32, f32) = (260.0, 150.0);
 const PROPERTIES_DEFAULT_SIZE: (f32, f32) = (620.0, 520.0);
 const PROPERTIES_DEFAULT_POS: (f32, f32) = (250.0, 120.0);
 
+// Server typemap administration. The window edits a working copy of the
+// server-wide TypeMap table and saves it through `user-typemap -i`.
+const TYPEMAP_DEFAULT_SIZE: (f32, f32) = (980.0, 780.0);
+const TYPEMAP_DEFAULT_POS: (f32, f32) = (180.0, 80.0);
+const TYPEMAP_IO_MAX_BYTES: u64 = 1024 * 1024;
+const TYPEMAP_MAX_MESSAGES: usize = 200;
+/// Base file types the local core accepts. The server stores the string
+/// verbatim, so this list is the client-side contract used for validation.
+const TYPEMAP_BASE_TYPES: [&str; 13] = [
+    "text",
+    "binary",
+    "symlink",
+    "apple",
+    "resource",
+    "unicode",
+    "utf8",
+    "utf16",
+    "utf16be",
+    "utf16le",
+    "utf32",
+    "utf32be",
+    "utf32le",
+];
+/// Modifiers accepted by the local core's fstat/filetype handling. Modifiers
+/// are case-sensitive; `+ko` is a single modifier, not `+k` followed by `+o`.
+const TYPEMAP_MODIFIERS: [&str; 12] = [
+    "l", "S", "C", "w", "x", "k", "ko", "m", "D", "E", "F", "X",
+];
+const TYPEMAP_HEADER: &str = "# File Type Mapping Specifications.\n\
+#\n\
+#  TypeMap: a list of filetype mappings; one per line.\n\
+#\n\
+#  Filetype: the file type to use on add or first open.\n\
+#  Path:     a depot path pattern (//depot/..., ....ext, or *).\n\
+#\n\
+# First matching row wins; later rows are ignored for the same path.\n\
+\n\
+TypeMap:\n";
+
 /// Common p4 filetype modifiers offered by the change-filetype picker. The
 /// server stores the type string verbatim, so unknown modifiers already on a
 /// file are preserved when the dialog re-emits the type.
@@ -1074,6 +1113,11 @@ enum Job {
     Reopen,
     Move,
     ReopenType,
+    /// Server-wide TypeMap read (`user-typemap -o`) and write
+    /// (`user-typemap -i`). The edited table belongs to the dialog, not to the
+    /// main views.
+    TypemapRead,
+    TypemapSave,
     FstatProps,
     Fix,
     Fixes,
@@ -1740,6 +1784,8 @@ enum Action {
     CtxRevertUnchangedSelected,
     RenameMove,
     ChangeFiletype,
+    /// Open the server-wide File Types (Typemap) editor.
+    TypemapEditor,
     FileProperties,
     ShelveFiles,
     Unshelve,
@@ -3097,6 +3143,171 @@ struct FiletypeDialog {
     modifiers: BTreeSet<String>,
     error: Option<String>,
     submitting: bool,
+}
+
+/// One line of the server TypeMap form. Comments, blank lines and
+/// unrecognised lines are kept verbatim so a round-trip does not silently drop
+/// text the server stores. Entry rows are edited as separate fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TypemapLine {
+    Entry { filetype: String, pattern: String },
+    Comment(String),
+    Blank,
+    Raw(String),
+}
+
+impl TypemapLine {
+    fn around_text(text: &str) -> TypemapLine {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            TypemapLine::Blank
+        } else if trimmed.starts_with('#') {
+            TypemapLine::Comment(trimmed.to_string())
+        } else if let Some((filetype, pattern)) = typemap_split_entry(trimmed) {
+            TypemapLine::Entry {
+                filetype: filetype.to_string(),
+                pattern: pattern.to_string(),
+            }
+        } else {
+            TypemapLine::Raw(trimmed.to_string())
+        }
+    }
+
+    fn rendered_line(&self) -> String {
+        match self {
+            TypemapLine::Entry { filetype, pattern } => format!("{filetype}\t{pattern}"),
+            TypemapLine::Comment(text) | TypemapLine::Raw(text) => text.clone(),
+            TypemapLine::Blank => String::new(),
+        }
+    }
+
+    /// The first two whitespace-separated tokens, which is exactly how the
+    /// server's `typemap_lookup` reads a non-comment line.
+    fn lookup_parts(&self) -> Option<(&str, &str)> {
+        match self {
+            TypemapLine::Entry { filetype, pattern } => {
+                Some((filetype.as_str(), pattern.as_str()))
+            }
+            TypemapLine::Raw(text) => {
+                let mut parts = text.split_whitespace();
+                let filetype = parts.next()?;
+                let pattern = parts.next()?;
+                Some((filetype, pattern))
+            }
+            TypemapLine::Comment(_) | TypemapLine::Blank => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypemapConfirm {
+    Close,
+    Reload,
+    Import,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypemapIoKind {
+    Import,
+    Export,
+}
+
+struct TypemapIoResult {
+    kind: TypemapIoKind,
+    path: String,
+    text: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct TypemapEditor {
+    rows: Vec<TypemapLine>,
+    original: Vec<TypemapLine>,
+    selected: Option<usize>,
+    loading: bool,
+    saving: bool,
+    load_error: Option<String>,
+    server_error: Option<String>,
+    notice: Option<String>,
+    /// Server output lines captured while the read/write command runs. They
+    /// are displayed verbatim in the dialog as well as the Log.
+    messages: Vec<String>,
+    load_capture: String,
+    show_diff: bool,
+    test_path: String,
+    io_path: String,
+    io_pending: bool,
+    io_notice: Option<String>,
+    io_error: Option<String>,
+    add_type: String,
+    add_pattern: String,
+    confirm: Option<TypemapConfirm>,
+    pending_import: Option<Vec<TypemapLine>>,
+}
+
+impl TypemapEditor {
+    fn new(show_diff: bool, test_path: String, io_path: String) -> Self {
+        Self {
+            rows: Vec::new(),
+            original: Vec::new(),
+            selected: None,
+            loading: true,
+            saving: false,
+            load_error: None,
+            server_error: None,
+            notice: None,
+            messages: Vec::new(),
+            load_capture: String::new(),
+            show_diff,
+            test_path,
+            io_path,
+            io_pending: false,
+            io_notice: None,
+            io_error: None,
+            add_type: String::new(),
+            add_pattern: String::new(),
+            confirm: None,
+            pending_import: None,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        !self.loading && self.rows != self.original
+    }
+}
+
+#[derive(Default)]
+struct TypemapValidation {
+    errors: Vec<(usize, String)>,
+    warnings: Vec<(usize, String)>,
+}
+
+impl TypemapValidation {
+    fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+    }
+
+    fn first_error(&self) -> Option<(usize, &str)> {
+        self.errors
+            .first()
+            .map(|(index, message)| (*index, message.as_str()))
+    }
+
+    fn row_errors(&self, index: usize) -> Vec<&str> {
+        self.errors
+            .iter()
+            .filter(|(row, _)| *row == index)
+            .map(|(_, message)| message.as_str())
+            .collect()
+    }
+
+    fn row_warnings(&self, index: usize) -> Vec<&str> {
+        self.warnings
+            .iter()
+            .filter(|(row, _)| *row == index)
+            .map(|(_, message)| message.as_str())
+            .collect()
+    }
 }
 
 /// Read-only file properties. Rows are pre-rendered from an fstat record plus
@@ -7556,6 +7767,10 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.workspace.advanced=1              raw-spec section expanded
 //   ui.rename.x/y/w/h                    rename/move dialog geometry
 //   ui.filetype.x/y/w/h                  change-filetype dialog geometry
+//   ui.typemap.x/y/w/h                   File Types (Typemap) window geometry
+//   ui.typemap.diff=1                    preview/diff section expanded
+//   ui.typemap.test_path=...             last depot path tested locally
+//   ui.typemap.io_path=...               last import/export file path
 //   ui.properties.x/y/w/h                read-only properties dialog geometry
 //   ui.bookmarks.v1                       encoded bookmark list (additive)
 //   ui.bookmarks.x/y/w/h                  Manage Bookmarks window geometry
@@ -10153,6 +10368,369 @@ fn render_filetype(base: &str, modifiers: &BTreeSet<String>) -> String {
         }
     }
     value
+}
+
+/// Split exactly two whitespace-separated tokens. The server stores and
+/// replays the whole line, but its matcher only reads the first two tokens.
+fn typemap_split_entry(text: &str) -> Option<(&str, &str)> {
+    let mut parts = text.split_whitespace();
+    let filetype = parts.next()?;
+    let pattern = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((filetype, pattern))
+}
+
+/// Parse a server TypeMap reply or an imported file. Header lines before
+/// `TypeMap:` are ignored; a bare table without the header is also accepted.
+fn parse_typemap_form(text: &str) -> Vec<TypemapLine> {
+    let mut rows = Vec::new();
+    let mut in_table = false;
+    let mut found_header = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !in_table {
+            if let Some(rest) = trimmed.strip_prefix("TypeMap:") {
+                in_table = true;
+                found_header = true;
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    rows.push(TypemapLine::around_text(rest));
+                }
+            }
+            continue;
+        }
+        rows.push(TypemapLine::around_text(trimmed));
+    }
+    if !found_header {
+        rows.clear();
+        for line in text.lines() {
+            rows.push(TypemapLine::around_text(line.trim()));
+        }
+    }
+    rows
+}
+
+/// Render the neutral form sent to `user-typemap -i` and shown in the preview.
+/// No vendor-specific text is added; the server preserves the body rows.
+fn render_typemap_form(rows: &[TypemapLine]) -> String {
+    let mut text = String::from(TYPEMAP_HEADER);
+    for row in rows {
+        match row {
+            TypemapLine::Blank => text.push('\n'),
+            _ => {
+                text.push('\t');
+                text.push_str(&row.rendered_line());
+                text.push('\n');
+            }
+        }
+    }
+    text
+}
+
+fn typemap_pattern_is_plausible(pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if pattern.starts_with("//") {
+        // A depot path, with or without `...`/`*` wildcards.
+        return true;
+    }
+    if pattern.starts_with("....") && pattern.len() > 4 {
+        return true;
+    }
+    pattern.contains("...")
+}
+
+/// Local mirror of the server's `typemap_lookup`. Comments and blank lines are
+/// ignored; every other line contributes its first two tokens, even when the
+/// editor marks the row as unrecognised. The match is case-sensitive, like the
+/// server's string comparisons.
+fn typemap_match_row(rows: &[TypemapLine], depot: &str) -> Option<(usize, String)> {
+    for (index, row) in rows.iter().enumerate() {
+        let Some((filetype, pattern)) = row.lookup_parts() else {
+            continue;
+        };
+        if typemap_pattern_matches(pattern, depot) {
+            return Some((index, filetype.to_string()));
+        }
+    }
+    None
+}
+
+fn typemap_pattern_matches(pattern: &str, depot: &str) -> bool {
+    if let Some(rest) = pattern.strip_prefix("//depot/") {
+        if let Some(stem) = rest.strip_prefix("....") {
+            depot.ends_with(&format!(".{stem}"))
+        } else if let Some(stem) = rest.strip_suffix("....") {
+            depot.contains(&format!("/{}", stem.trim_end_matches('.')))
+        } else {
+            typemap_depot_matches(pattern, depot)
+        }
+    } else if let Some(stem) = pattern.strip_prefix("....") {
+        depot.ends_with(&format!(".{stem}"))
+    } else {
+        typemap_depot_matches(pattern, depot)
+    }
+}
+
+fn typemap_depot_matches(pattern: &str, path: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix("...") {
+        return path.starts_with(prefix);
+    }
+    if pattern.contains('*') {
+        let mut rest = path;
+        for (i, part) in pattern.split('*').enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            if i == 0 {
+                if !rest.starts_with(part) {
+                    return false;
+                }
+                rest = &rest[part.len()..];
+            } else if let Some(pos) = rest.find(part) {
+                rest = &rest[pos + part.len()..];
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    pattern == path
+}
+
+fn typemap_example(pattern: &str) -> String {
+    if let Some(rest) = pattern.strip_prefix("//depot/") {
+        if let Some(stem) = rest.strip_prefix("....") {
+            return format!("//depot/file.{stem}");
+        }
+    }
+    if let Some(stem) = pattern.strip_prefix("....") {
+        return format!("//depot/file.{stem}");
+    }
+    if let Some(prefix) = pattern.strip_suffix("...") {
+        let prefix = prefix.trim_end_matches('/');
+        if prefix.is_empty() {
+            return "//depot/file.txt".to_string();
+        }
+        return format!("{prefix}/file.txt");
+    }
+    if pattern == "*" {
+        return "//depot/file.txt".to_string();
+    }
+    if pattern.contains('*') {
+        return pattern.replace('*', "file");
+    }
+    pattern.to_string()
+}
+
+fn validate_typemap_filetype(filetype: &str, errors: &mut Vec<String>) {
+    if filetype.trim().is_empty() {
+        errors.push("File type is empty.".to_string());
+        return;
+    }
+    if filetype
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch == '\t')
+    {
+        errors.push("File type must not contain whitespace.".to_string());
+        return;
+    }
+    let mut parts = filetype.split('+');
+    let base = parts.next().unwrap_or("");
+    if base.is_empty() {
+        errors.push("File type has no base type before '+'.".to_string());
+    } else if !TYPEMAP_BASE_TYPES
+        .iter()
+        .any(|known| (*known).eq_ignore_ascii_case(base))
+    {
+        errors.push(format!(
+            "Unknown base file type '{base}'. Supported: {}.",
+            TYPEMAP_BASE_TYPES.join(", ")
+        ));
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for modifier in parts {
+        if modifier.is_empty() {
+            errors.push("Empty modifier after '+'.".to_string());
+        } else if !TYPEMAP_MODIFIERS.iter().any(|known| *known == modifier) {
+            errors.push(format!(
+                "Unsupported modifier '+{modifier}'. Supported: +{}.",
+                TYPEMAP_MODIFIERS.join(", +")
+            ));
+        } else if !seen.insert(modifier) {
+            errors.push(format!("Duplicate modifier '+{modifier}'."));
+        }
+    }
+}
+
+fn typemap_validate(rows: &[TypemapLine]) -> TypemapValidation {
+    let mut validation = TypemapValidation::default();
+    let mut entries: Vec<(usize, String, String)> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        match row {
+            TypemapLine::Comment(_) | TypemapLine::Blank => {}
+            TypemapLine::Raw(text) => {
+                validation.errors.push((
+                    index,
+                    format!(
+                        "Unrecognised line '{text}'. Expected a comment or '<filetype> <pattern>'."
+                    ),
+                ));
+            }
+            TypemapLine::Entry { filetype, pattern } => {
+                let mut errors = Vec::new();
+                validate_typemap_filetype(filetype, &mut errors);
+                if pattern.trim().is_empty() {
+                    errors.push("Path pattern is empty.".to_string());
+                } else if pattern.chars().any(char::is_whitespace) {
+                    errors.push("Path pattern must not contain whitespace.".to_string());
+                } else if !typemap_pattern_is_plausible(pattern) {
+                    errors.push(
+                        "Path pattern must be a depot pattern such as //depot/..., ....ext, a \
+                         path containing ..., or *."
+                            .to_string(),
+                    );
+                }
+                for error in errors {
+                    validation.errors.push((index, error));
+                }
+                entries.push((index, filetype.clone(), pattern.clone()));
+            }
+        }
+    }
+    let mut first_by_pattern: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+    for (index, filetype, pattern) in &entries {
+        if let Some((earlier_index, earlier_filetype)) =
+            first_by_pattern.get(pattern.as_str()).copied()
+        {
+            if earlier_filetype == filetype.as_str() {
+                validation.warnings.push((
+                    *index,
+                    format!(
+                        "Duplicate row: the same type and pattern already appears at row {}.",
+                        earlier_index + 1
+                    ),
+                ));
+            } else {
+                validation.warnings.push((
+                    *index,
+                    format!(
+                        "Pattern also maps to '{earlier_filetype}' at row {}; first match wins.",
+                        earlier_index + 1
+                    ),
+                ));
+            }
+        } else {
+            first_by_pattern.insert(pattern.as_str(), (*index, filetype.as_str()));
+        }
+    }
+    validation
+}
+
+fn typemap_diff_rows(old: &[TypemapLine], new: &[TypemapLine]) -> Vec<(char, String)> {
+    let old_lines: Vec<String> = old
+        .iter()
+        .map(|row| {
+            let line = row.rendered_line();
+            if line.is_empty() {
+                "<blank>".to_string()
+            } else {
+                line
+            }
+        })
+        .collect();
+    let new_lines: Vec<String> = new
+        .iter()
+        .map(|row| {
+            let line = row.rendered_line();
+            if line.is_empty() {
+                "<blank>".to_string()
+            } else {
+                line
+            }
+        })
+        .collect();
+    let (n, m) = (old_lines.len(), new_lines.len());
+    if n.saturating_mul(m) > 250_000 {
+        let mut diff = Vec::new();
+        for line in &old_lines {
+            diff.push(('-', line.clone()));
+        }
+        for line in &new_lines {
+            diff.push(('+', line.clone()));
+        }
+        return diff;
+    }
+    let width = m + 1;
+    let mut dp = vec![0u32; (n + 1) * width];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * width + j] = if old_lines[i] == new_lines[j] {
+                dp[(i + 1) * width + j + 1] + 1
+            } else {
+                dp[(i + 1) * width + j].max(dp[i * width + j + 1])
+            };
+        }
+    }
+    let mut diff = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if old_lines[i] == new_lines[j] {
+            diff.push((' ', old_lines[i].clone()));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * width + j] >= dp[i * width + j + 1] {
+            diff.push(('-', old_lines[i].clone()));
+            i += 1;
+        } else {
+            diff.push(('+', new_lines[j].clone()));
+            j += 1;
+        }
+    }
+    while i < n {
+        diff.push(('-', old_lines[i].clone()));
+        i += 1;
+    }
+    while j < m {
+        diff.push(('+', new_lines[j].clone()));
+        j += 1;
+    }
+    diff
+}
+
+fn read_typemap_file(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("Could not open '{path}': {error}"))?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(TYPEMAP_IO_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read '{path}': {error}"))?;
+    if bytes.len() as u64 > TYPEMAP_IO_MAX_BYTES {
+        return Err(format!(
+            "'{path}' is larger than {} KiB; import a smaller TypeMap form.",
+            TYPEMAP_IO_MAX_BYTES / 1024
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("'{path}' is not valid UTF-8 text."))
+}
+
+/// Validate an imported form before it can replace the editor table. The first
+/// error is reported with its one-based table-row number.
+fn typemap_import_rows(text: &str) -> Result<Vec<TypemapLine>, String> {
+    let rows = parse_typemap_form(text);
+    if rows.iter().all(|row| matches!(row, TypemapLine::Blank)) {
+        return Err("The file contains no TypeMap rows.".to_string());
+    }
+    let validation = typemap_validate(&rows);
+    if let Some((index, message)) = validation.first_error() {
+        return Err(format!("Row {}: {message}", index + 1));
+    }
+    Ok(rows)
 }
 
 /// Copy the workspace file for a move. The old file is intentionally kept:
@@ -13755,6 +14333,11 @@ struct App {
     pending_move: Option<PendingMove>,
     rename_dialog: Option<RenameDialog>,
     filetype_dialog: Option<FiletypeDialog>,
+    typemap_editor: Option<TypemapEditor>,
+    typemap_io_rx: Option<Receiver<TypemapIoResult>>,
+    /// Set by the `FORCECRAFT_GUI_DIALOG=typemap` capture hook; the editor
+    /// opens once the initial connection is ready.
+    typemap_capture_pending: bool,
     properties_dialog: Option<PropertiesDialog>,
     /// One-shot target supplied by a context-menu action so a stale tree/table
     /// selection cannot redirect a menu command to another file.
@@ -13772,6 +14355,10 @@ struct App {
     unshelve_geometry: Option<Rect>,
     rename_geometry: Option<Rect>,
     filetype_geometry: Option<Rect>,
+    typemap_geometry: Option<Rect>,
+    typemap_show_diff: bool,
+    typemap_test_path: String,
+    typemap_io_path: String,
     properties_geometry: Option<Rect>,
     shelve_revert_after: bool,
     unshelve_delete_after: bool,
@@ -15820,6 +16407,9 @@ impl App {
             pending_move: None,
             rename_dialog: None,
             filetype_dialog: None,
+            typemap_editor: None,
+            typemap_io_rx: None,
+            typemap_capture_pending: false,
             properties_dialog: None,
             action_target: None,
             shelves: BTreeMap::new(),
@@ -15835,6 +16425,10 @@ impl App {
             unshelve_geometry: None,
             rename_geometry: None,
             filetype_geometry: None,
+            typemap_geometry: None,
+            typemap_show_diff: false,
+            typemap_test_path: String::new(),
+            typemap_io_path: String::new(),
             properties_geometry: None,
             shelve_revert_after: false,
             unshelve_delete_after: false,
@@ -17047,6 +17641,30 @@ impl App {
             Pos2::new(filetype_x, filetype_y),
             Vec2::new(filetype_w, filetype_h),
         ));
+        let typemap_x = parse_setting_f32(settings, "ui.typemap.x", -10000.0, 10000.0)
+            .unwrap_or(TYPEMAP_DEFAULT_POS.0);
+        let typemap_y = parse_setting_f32(settings, "ui.typemap.y", -10000.0, 10000.0)
+            .unwrap_or(TYPEMAP_DEFAULT_POS.1);
+        let typemap_w = parse_setting_f32(settings, "ui.typemap.w", 640.0, 5000.0)
+            .unwrap_or(TYPEMAP_DEFAULT_SIZE.0);
+        let typemap_h = parse_setting_f32(settings, "ui.typemap.h", 420.0, 4000.0)
+            .unwrap_or(TYPEMAP_DEFAULT_SIZE.1);
+        self.typemap_geometry = Some(Rect::from_min_size(
+            Pos2::new(typemap_x, typemap_y),
+            Vec2::new(typemap_w, typemap_h),
+        ));
+        self.typemap_show_diff = settings
+            .get("ui.typemap.diff")
+            .and_then(|value| parse_bool(value))
+            .unwrap_or(false);
+        self.typemap_test_path = settings
+            .get("ui.typemap.test_path")
+            .cloned()
+            .unwrap_or_default();
+        self.typemap_io_path = settings
+            .get("ui.typemap.io_path")
+            .cloned()
+            .unwrap_or_default();
         let properties_x = parse_setting_f32(settings, "ui.properties.x", -10000.0, 10000.0)
             .unwrap_or(PROPERTIES_DEFAULT_POS.0);
         let properties_y = parse_setting_f32(settings, "ui.properties.y", -10000.0, 10000.0)
@@ -18301,6 +18919,40 @@ impl App {
         values.insert(
             "ui.filetype.h".to_string(),
             format!("{:.1}", filetype_rect.height().max(1.0)),
+        );
+        let typemap_rect = self.typemap_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(TYPEMAP_DEFAULT_POS.0, TYPEMAP_DEFAULT_POS.1),
+                Vec2::new(TYPEMAP_DEFAULT_SIZE.0, TYPEMAP_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.typemap.x".to_string(),
+            format!("{:.1}", typemap_rect.min.x),
+        );
+        values.insert(
+            "ui.typemap.y".to_string(),
+            format!("{:.1}", typemap_rect.min.y),
+        );
+        values.insert(
+            "ui.typemap.w".to_string(),
+            format!("{:.1}", typemap_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.typemap.h".to_string(),
+            format!("{:.1}", typemap_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.typemap.diff".to_string(),
+            (self.typemap_show_diff as u8).to_string(),
+        );
+        values.insert(
+            "ui.typemap.test_path".to_string(),
+            self.typemap_test_path.clone(),
+        );
+        values.insert(
+            "ui.typemap.io_path".to_string(),
+            self.typemap_io_path.clone(),
         );
         let properties_rect = self.properties_geometry.unwrap_or_else(|| {
             Rect::from_min_size(
@@ -19589,6 +20241,8 @@ impl App {
             Job::Reopen => "Moving files between changelists…",
             Job::Move => "Renaming/moving the file…",
             Job::ReopenType => "Changing the filetype…",
+            Job::TypemapRead => "Reading the server typemap…",
+            Job::TypemapSave => "Saving the server typemap…",
             Job::FstatProps => "Reading file properties…",
             Job::Fix => "Updating changelist jobs…",
             Job::Fixes => "Listing changelist jobs…",
@@ -19748,6 +20402,20 @@ impl App {
                     dialog.spec = None;
                     dialog.stage = StreamSpecStage::Loading;
                     dialog.error = None;
+                }
+            }
+            Job::TypemapRead => {
+                if let Some(editor) = self.typemap_editor.as_mut() {
+                    editor.loading = true;
+                    editor.load_error = None;
+                    editor.load_capture.clear();
+                }
+            }
+            Job::TypemapSave => {
+                if let Some(editor) = self.typemap_editor.as_mut() {
+                    editor.saving = true;
+                    editor.server_error = None;
+                    editor.messages.clear();
                 }
             }
             Job::Shelves => self.shelf_scan.clear(),
@@ -19982,6 +20650,10 @@ impl App {
                 .job_pending_bridge
                 .as_ref()
                 .map(|bridge| bridge.changes.len()),
+            Job::TypemapRead | Job::TypemapSave => self
+                .typemap_editor
+                .as_ref()
+                .map(|editor| editor.rows.len()),
             Job::Shelves => Some(self.shelf_scan.len()),
             Job::Filelog => Some(self.revision_graph.nodes.len()),
             Job::TlvFilelog => Some(self.tlv.nodes.len()),
@@ -20678,6 +21350,7 @@ impl App {
 
     fn poll(&mut self) {
         self.poll_print_job();
+        self.poll_typemap_io();
         let mut finished = None;
         let mut events = Vec::new();
         if let Some(rx) = &self.rx {
@@ -21086,6 +21759,14 @@ impl App {
                                 editor.server_error = Some(text.clone());
                             }
                         }
+                        Some(Job::TypemapRead) | Some(Job::TypemapSave) => {
+                            if let Some(editor) = self.typemap_editor.as_mut() {
+                                if editor.messages.len() >= TYPEMAP_MAX_MESSAGES {
+                                    editor.messages.drain(..50);
+                                }
+                                editor.messages.push(text.clone());
+                            }
+                        }
                         _ => {}
                     }
                     if matches!(
@@ -21129,6 +21810,13 @@ impl App {
                             editor.load_error =
                                 Some("The server returned an empty client spec.".to_string());
                             editor.loading = false;
+                        }
+                    } else if self.busy == Some(Job::TypemapRead) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(editor) = self.typemap_editor.as_mut() {
+                            if editor.load_capture.len() < 1024 * 1024 {
+                                editor.load_capture.push_str(&text);
+                            }
                         }
                     } else if self.busy == Some(Job::StreamSpecRead) {
                         let text = String::from_utf8_lossy(&data).into_owned();
@@ -21786,6 +22474,64 @@ impl App {
                     self.editor_reload_jobs = Some(number);
                 }
                 self.refresh_pending(number.or(self.selected_change));
+            }
+            if job == Job::TypemapRead {
+                let mut loaded = false;
+                let mut handled = false;
+                if let Some(editor) = self.typemap_editor.as_mut() {
+                    handled = true;
+                    let capture = std::mem::take(&mut editor.load_capture);
+                    editor.loading = false;
+                    if error {
+                        editor.load_error = Some(
+                            "Could not load the typemap. The server message is shown below and in the Log; the previous table is kept."
+                                .to_string(),
+                        );
+                    } else if capture.trim().is_empty() {
+                        editor.load_error = Some(
+                            "The server returned an empty typemap response; the previous table is kept."
+                                .to_string(),
+                        );
+                    } else {
+                        editor.rows = parse_typemap_form(&capture);
+                        editor.original = editor.rows.clone();
+                        editor.selected = None;
+                        editor.load_error = None;
+                        loaded = true;
+                    }
+                }
+                if handled {
+                    if loaded {
+                        self.status = "File types loaded".to_string();
+                    } else {
+                        self.status = "Typemap load failed".to_string();
+                    }
+                }
+            }
+            if job == Job::TypemapSave {
+                let mut reload = false;
+                if let Some(editor) = self.typemap_editor.as_mut() {
+                    editor.saving = false;
+                    if error {
+                        editor.server_error = Some(
+                            "Save failed. The server message is shown below and in the Log; your changes are kept."
+                                .to_string(),
+                        );
+                    } else {
+                        editor.server_error = None;
+                        editor.notice = Some(
+                            "Typemap saved. Reloading the stored table to confirm it…"
+                                .to_string(),
+                        );
+                        reload = true;
+                    }
+                }
+                if error {
+                    self.status = "Typemap save failed".to_string();
+                }
+                if reload && self.typemap_editor.is_some() {
+                    self.start_typemap_read();
+                }
             }
             if let Job::GetSpec(spec) = job {
                 if let Some(editor) = self.spec_editor.as_mut() {
@@ -23041,6 +23787,23 @@ impl App {
     fn run_acceptance_hooks(&mut self) {
         static APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        static TYPEMAP_SAVE_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if std::env::var_os("FORCECRAFT_GUI_TYPEMAP_SAVE").is_some()
+            && !TYPEMAP_SAVE_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(editor) = self.typemap_editor.as_ref() {
+                if !editor.loading
+                    && !editor.saving
+                    && editor.load_error.is_none()
+                    && !editor.rows.is_empty()
+                {
+                    TYPEMAP_SAVE_APPLIED
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.save_typemap_editor();
+                }
+            }
+        }
         static DOCK_TAB_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if let Ok(tab_key) = std::env::var("FORCECRAFT_GUI_DOCK_TAB") {
@@ -23058,6 +23821,18 @@ impl App {
         }
         static UNLOADED_RELOAD_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        static TYPEMAP_CAPTURE_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if self.typemap_capture_pending
+            && !TYPEMAP_CAPTURE_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+            && self.connected
+            && self.busy.is_none()
+            && self.typemap_editor.is_none()
+        {
+            TYPEMAP_CAPTURE_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.typemap_capture_pending = false;
+            self.open_typemap_editor();
+        }
         static TEAR_OFF_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         // P1-8 acceptance hook: tear off the named stable tab key once after
@@ -26079,6 +26854,302 @@ impl App {
                 self.refresh_pending(None);
                 self.refresh_workspace_after_file_op = true;
             }
+        }
+    }
+
+    fn typemap_reason(&self) -> Option<String> {
+        if !self.connected {
+            Some("Connect to a server before editing the server-wide typemap.".to_string())
+        } else if self.busy.is_some() {
+            Some("Another operation is running; wait for it to finish.".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn open_typemap_editor(&mut self) {
+        if self.typemap_editor.is_some() {
+            self.status = "The File Types (Typemap) window is already open.".to_string();
+            return;
+        }
+        if let Some(reason) = self.typemap_reason() {
+            self.status = reason;
+            return;
+        }
+        // A previous window may have been closed while a local import/export
+        // thread was still running; its receiver is no longer useful.
+        self.typemap_io_rx = None;
+        self.typemap_editor = Some(TypemapEditor::new(
+            self.typemap_show_diff,
+            self.typemap_test_path.clone(),
+            self.typemap_io_path.clone(),
+        ));
+        self.start_typemap_read();
+        if self.busy == Some(Job::TypemapRead) {
+            self.status = "Reading the server typemap…".to_string();
+        }
+    }
+
+    fn start_typemap_read(&mut self) {
+        self.start(
+            Job::TypemapRead,
+            "user-typemap",
+            vec!["-o".to_string()],
+        );
+        if self.busy != Some(Job::TypemapRead) {
+            if let Some(editor) = self.typemap_editor.as_mut() {
+                editor.loading = false;
+                editor.load_error = Some(
+                    "Could not start the typemap read; check the server connection and the Log."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    fn reload_typemap_editor(&mut self) {
+        let Some((loading, saving, io_pending)) = self
+            .typemap_editor
+            .as_ref()
+            .map(|editor| (editor.loading, editor.saving, editor.io_pending))
+        else {
+            return;
+        };
+        if loading || saving || io_pending {
+            return;
+        }
+        if self.busy.is_some() {
+            self.status = "Another operation is running; wait for it to finish.".to_string();
+            return;
+        }
+        if let Some(editor) = self.typemap_editor.as_mut() {
+            editor.loading = true;
+            editor.load_error = None;
+            editor.load_capture.clear();
+            editor.server_error = None;
+            editor.pending_import = None;
+            editor.confirm = None;
+        }
+        self.start_typemap_read();
+        if self.busy == Some(Job::TypemapRead) {
+            self.status = "Reloading the server typemap…".to_string();
+        }
+    }
+
+    fn save_typemap_editor(&mut self) {
+        let Some(mut editor) = self.typemap_editor.take() else {
+            return;
+        };
+        if editor.loading || editor.saving {
+            self.typemap_editor = Some(editor);
+            return;
+        }
+        let validation = typemap_validate(&editor.rows);
+        if validation.has_errors() {
+            editor.server_error =
+                Some("Fix the highlighted rows before saving the typemap.".to_string());
+            self.typemap_editor = Some(editor);
+            return;
+        }
+        if self.busy.is_some() {
+            editor.server_error =
+                Some("Another operation is running; wait for it to finish.".to_string());
+            self.typemap_editor = Some(editor);
+            return;
+        }
+        let spec = render_typemap_form(&editor.rows);
+        editor.saving = true;
+        editor.server_error = None;
+        editor.notice = None;
+        editor.messages.clear();
+        editor.pending_import = None;
+        editor.confirm = None;
+        self.typemap_editor = Some(editor);
+        self.start_with(
+            Job::TypemapSave,
+            "user-typemap",
+            vec!["-i".to_string()],
+            Some(spec),
+        );
+        if self.busy != Some(Job::TypemapSave) {
+            if let Some(editor) = self.typemap_editor.as_mut() {
+                editor.saving = false;
+                editor.server_error = Some(
+                    "Could not start the typemap save; check the server connection and the Log."
+                        .to_string(),
+                );
+            }
+        } else {
+            self.status = "Saving the server typemap…".to_string();
+        }
+    }
+
+    fn start_typemap_import(&mut self, path: String) {
+        if self.typemap_io_rx.is_some() {
+            if let Some(editor) = self.typemap_editor.as_mut() {
+                editor.io_error = Some("A Typemap file operation is already running.".to_string());
+            }
+            return;
+        }
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            if let Some(editor) = self.typemap_editor.as_mut() {
+                editor.io_error = Some("Enter a file path to import.".to_string());
+            }
+            return;
+        }
+        let (tx, rx) = channel();
+        self.typemap_io_rx = Some(rx);
+        if let Some(editor) = self.typemap_editor.as_mut() {
+            editor.io_pending = true;
+            editor.io_error = None;
+            editor.io_notice = None;
+            editor.pending_import = None;
+            if editor.confirm == Some(TypemapConfirm::Import) {
+                editor.confirm = None;
+            }
+        }
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = read_typemap_file(&path);
+            let (text, error) = match result {
+                Ok(text) => (Some(text), None),
+                Err(error) => (None, Some(error)),
+            };
+            let _ = tx.send(TypemapIoResult {
+                kind: TypemapIoKind::Import,
+                path,
+                text,
+                error,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_typemap_export(&mut self, path: String) {
+        if self.typemap_io_rx.is_some() {
+            if let Some(editor) = self.typemap_editor.as_mut() {
+                editor.io_error = Some("A Typemap file operation is already running.".to_string());
+            }
+            return;
+        }
+        let Some(text) = self
+            .typemap_editor
+            .as_ref()
+            .map(|editor| render_typemap_form(&editor.rows))
+        else {
+            return;
+        };
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            if let Some(editor) = self.typemap_editor.as_mut() {
+                editor.io_error = Some("Enter a file path to export.".to_string());
+            }
+            return;
+        }
+        let (tx, rx) = channel();
+        self.typemap_io_rx = Some(rx);
+        if let Some(editor) = self.typemap_editor.as_mut() {
+            editor.io_pending = true;
+            editor.io_error = None;
+            editor.io_notice = None;
+        }
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let error = std::fs::write(&path, text)
+                .err()
+                .map(|error| format!("Could not write '{path}': {error}"));
+            let _ = tx.send(TypemapIoResult {
+                kind: TypemapIoKind::Export,
+                path,
+                text: None,
+                error,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_typemap_io(&mut self) {
+        let mut results = Vec::new();
+        if let Some(rx) = &self.typemap_io_rx {
+            while let Ok(result) = rx.try_recv() {
+                results.push(result);
+            }
+        }
+        if results.is_empty() {
+            return;
+        }
+        self.typemap_io_rx = None;
+        let mut log_messages = Vec::new();
+        for result in results {
+            let Some(editor) = self.typemap_editor.as_mut() else {
+                if let Some(error) = result.error {
+                    log_messages.push(format!("fcc: typemap {}: {error}", result.path));
+                }
+                continue;
+            };
+            editor.io_pending = false;
+            if let Some(error) = result.error {
+                editor.io_error = Some(error.clone());
+                log_messages.push(format!("fcc: {error}"));
+                continue;
+            }
+            match result.kind {
+                TypemapIoKind::Export => {
+                    editor.io_error = None;
+                    editor.io_notice = Some(format!("Exported the edited table to {}.", result.path));
+                    log_messages.push(format!(
+                        "fcc: typemap table exported to {}",
+                        result.path
+                    ));
+                }
+                TypemapIoKind::Import => {
+                    let Some(text) = result.text else {
+                        editor.io_error =
+                            Some("The import thread returned no text.".to_string());
+                        continue;
+                    };
+                    match typemap_import_rows(&text) {
+                        Ok(rows) => {
+                            let summary = format!(
+                                "Imported {} row(s) from {}.",
+                                rows.len(),
+                                result.path
+                            );
+                            if editor.is_dirty() {
+                                editor.pending_import = Some(rows);
+                                editor.confirm = Some(TypemapConfirm::Import);
+                                editor.io_notice = Some(format!(
+                                    "{summary} Confirm replacing the unsaved table."
+                                ));
+                            } else {
+                                editor.rows = rows;
+                                editor.selected = None;
+                                editor.io_notice = Some(summary);
+                                editor.io_error = None;
+                                editor.server_error = None;
+                                editor.load_error = None;
+                            }
+                            log_messages.push(format!(
+                                "fcc: typemap import from {}",
+                                result.path
+                            ));
+                        }
+                        Err(error) => {
+                            editor.io_error = Some(format!(
+                                "{error} Nothing was changed."
+                            ));
+                            log_messages.push(format!(
+                                "fcc: typemap import from {} rejected: {error}",
+                                result.path
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for message in log_messages {
+            self.push(message, false);
         }
     }
 
@@ -29878,6 +30949,7 @@ impl App {
             || self.pending_move.is_some()
             || self.rename_dialog.is_some()
             || self.filetype_dialog.is_some()
+            || self.typemap_editor.is_some()
             || self.properties_dialog.is_some()
             || self.shelve.is_some()
             || self.unshelve.is_some()
@@ -30338,6 +31410,7 @@ impl App {
             Action::SubmitDialog => self.open_submit_dialog(),
             Action::RenameMove => self.open_rename_dialog(),
             Action::ChangeFiletype => self.open_filetype_dialog(),
+            Action::TypemapEditor => self.open_typemap_editor(),
             Action::FileProperties => self.open_properties_dialog(),
             Action::ShelveFiles => {
                 let paths = self.selection_paths(self.active_tab);
@@ -30695,6 +31768,7 @@ impl App {
         let re_resolve_reason = self.re_resolve_reason();
         let rename_reason = self.rename_reason();
         let filetype_reason = self.change_filetype_reason();
+        let typemap_reason = self.typemap_reason();
         let properties_reason = self.properties_reason();
         let revgraph_reason = self.revision_graph_reason();
         let tlv_reason = self.tlv_reason();
@@ -31473,10 +32547,38 @@ impl App {
             item("Change Password...", Action::ChangePassword),
         ];
         let tools = vec![
-            item_disabled_reason(
+            submenu_w(
                 "Administration",
-                "Ctrl+Shift+A",
-                "Administration is not integrated; the reference admin tool is not launched by this client.",
+                280.0,
+                vec![
+                    item_sc_reason(
+                        "File Types (Typemap)...",
+                        "Ctrl+Shift+A",
+                        Action::TypemapEditor,
+                        typemap_reason,
+                    ),
+                    separator(),
+                    item_disabled_reason(
+                        "Users and Groups...",
+                        "",
+                        "Users and groups are edited through the User/Group spec editors; no administration console is integrated.",
+                    ),
+                    item_disabled_reason(
+                        "Protections...",
+                        "",
+                        "The client core exposes no protections spec or command.",
+                    ),
+                    item_disabled_reason(
+                        "Triggers...",
+                        "",
+                        "The client core exposes no triggers spec or command.",
+                    ),
+                    item_disabled_reason(
+                        "Server Configuration...",
+                        "",
+                        "The client core exposes no server configuration spec or command.",
+                    ),
+                ],
             ),
             separator(),
             item_sc(
@@ -54823,6 +55925,715 @@ impl App {
         }
     }
 
+    fn typemap_editor_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut editor) = self.typemap_editor.take() else {
+            return;
+        };
+        let validation = typemap_validate(&editor.rows);
+        let idle = self.busy.is_none() && !editor.loading && !editor.saving && !editor.io_pending;
+        let geometry = self.typemap_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(TYPEMAP_DEFAULT_POS.0, TYPEMAP_DEFAULT_POS.1),
+                Vec2::new(TYPEMAP_DEFAULT_SIZE.0, TYPEMAP_DEFAULT_SIZE.1),
+            )
+        });
+        let link_target = {
+            let test = editor.test_path.trim();
+            if test.starts_with("//") {
+                Some(self.file_target_for_raw(test))
+            } else {
+                None
+            }
+        };
+
+        let mut open = true;
+        let mut close_editor = false;
+        let mut save_requested = false;
+        let mut reload_requested = false;
+        let mut import_requested = false;
+        let mut export_requested = false;
+        let mut filetype_requested = false;
+        let mut add_entry = false;
+        let mut add_comment = false;
+        let mut confirm_yes = false;
+        let mut confirm_no = false;
+        let mut discard_confirmed = false;
+
+        #[derive(Clone, Copy)]
+        enum RowAction {
+            Up,
+            Down,
+            Duplicate,
+            Remove,
+        }
+        let mut row_action: Option<(RowAction, usize)> = None;
+
+        let response = egui::Window::new("File Types (Typemap)")
+            .id(Id::new("typemap-editor"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([760.0, 520.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Server-wide policy applied when files are added or first opened. \
+                             Existing submitted files keep their recorded type. The server allows \
+                             reads for any user and refuses saves without admin/super permission.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if editor.is_dirty() {
+                            ui.label(RichText::new("Unsaved changes").color(RED));
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(
+                        "First matching row wins. Base types: text, binary, symlink, apple, \
+                         resource, unicode, utf8/16/32 variants. Modifiers: +l exclusive open (one \
+                         client may edit/delete), +S head-only, +C compressed, +w writable, +x \
+                         executable, +k/+ko keyword, +m modtime, +D deleted, +E archive, +F full, \
+                         +X exclusive variant.",
+                    )
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                if editor.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Reading the server typemap…").color(TEXT_DIM));
+                    });
+                }
+                if let Some(error) = editor.load_error.as_ref() {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                if let Some(error) = editor.server_error.as_ref() {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                if let Some(notice) = editor.notice.as_ref() {
+                    ui.label(RichText::new(notice).color(ACCENT));
+                }
+                if let Some(error) = editor.io_error.as_ref() {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                if let Some(notice) = editor.io_notice.as_ref() {
+                    ui.label(RichText::new(notice).color(TEXT_DIM));
+                }
+                if !editor.messages.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("typemap-server-messages")
+                        .max_height(80.0)
+                        .show(ui, |ui| {
+                            for line in &editor.messages {
+                                ui.label(RichText::new(line.as_str()).monospace().color(TEXT_DIM));
+                            }
+                        });
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("New file type:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut editor.add_type)
+                            .desired_width(150.0)
+                            .hint_text("text+x"),
+                    );
+                    ui.label("Pattern:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut editor.add_pattern)
+                            .desired_width(280.0)
+                            .hint_text("....png"),
+                    );
+                    if ui
+                        .add_enabled(
+                            idle
+                                && !editor.add_type.trim().is_empty()
+                                && !editor.add_pattern.trim().is_empty(),
+                            egui::Button::new("Add entry"),
+                        )
+                        .clicked()
+                    {
+                        add_entry = true;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Add comment"))
+                        .clicked()
+                    {
+                        add_comment = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("typemap-rows")
+                    .max_height(240.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("typemap-table")
+                            .num_columns(5)
+                            .spacing([8.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("#").strong().color(TEXT_DIM));
+                                ui.label(RichText::new("File type").strong().color(TEXT_DIM));
+                                ui.label(RichText::new("Path pattern").strong().color(TEXT_DIM));
+                                ui.label(RichText::new("Effective example").strong().color(TEXT_DIM));
+                                ui.label(RichText::new("Actions").strong().color(TEXT_DIM));
+                                ui.end_row();
+                                for index in 0..editor.rows.len() {
+                                    if ui
+                                        .selectable_label(
+                                            editor.selected == Some(index),
+                                            format!("{}", index + 1),
+                                        )
+                                        .clicked()
+                                    {
+                                        editor.selected = Some(index);
+                                    }
+                                    let mut row = editor.rows[index].clone();
+                                    let mut example = String::new();
+                                    match &mut row {
+                                        TypemapLine::Entry { filetype, pattern } => {
+                                            ui.add_enabled(
+                                                idle,
+                                                egui::TextEdit::singleline(filetype)
+                                                    .desired_width(130.0)
+                                                    .font(egui::TextStyle::Monospace),
+                                            );
+                                            ui.add_enabled(
+                                                idle,
+                                                egui::TextEdit::singleline(pattern)
+                                                    .desired_width(280.0)
+                                                    .font(egui::TextStyle::Monospace),
+                                            );
+                                            example = typemap_example(pattern.as_str());
+                                        }
+                                        TypemapLine::Comment(text) => {
+                                            ui.add_enabled(
+                                                idle,
+                                                egui::TextEdit::singleline(text)
+                                                    .desired_width(130.0)
+                                                    .font(egui::TextStyle::Monospace),
+                                            );
+                                            ui.label(RichText::new("comment").color(TEXT_MUTED));
+                                        }
+                                        TypemapLine::Blank => {
+                                            ui.label(RichText::new("(blank)").color(TEXT_MUTED));
+                                            ui.label("");
+                                        }
+                                        TypemapLine::Raw(text) => {
+                                            ui.add_enabled(
+                                                idle,
+                                                egui::TextEdit::singleline(text)
+                                                    .desired_width(130.0)
+                                                    .font(egui::TextStyle::Monospace),
+                                            );
+                                            ui.label(RichText::new("unrecognised").color(RED));
+                                        }
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(240.0);
+                                        if !example.is_empty() {
+                                            ui.label(
+                                                RichText::new(example)
+                                                    .monospace()
+                                                    .color(TEXT_DIM),
+                                            );
+                                        }
+                                        for error in validation.row_errors(index) {
+                                            ui.add(
+                                                egui::Label::new(RichText::new(error).color(RED))
+                                                    .wrap(),
+                                            );
+                                        }
+                                        for warning in validation.row_warnings(index) {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(warning).color(
+                                                        Color32::from_rgb(0xE0, 0xB0, 0x40),
+                                                    ),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                idle && index > 0,
+                                                egui::Button::new("Move Up").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            row_action = Some((RowAction::Up, index));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                idle && index + 1 < editor.rows.len(),
+                                                egui::Button::new("Move Down").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            row_action = Some((RowAction::Down, index));
+                                        }
+                                        if ui
+                                            .add_enabled(idle, egui::Button::new("Duplicate").small())
+                                            .clicked()
+                                        {
+                                            row_action = Some((RowAction::Duplicate, index));
+                                        }
+                                        if ui
+                                            .add_enabled(idle, egui::Button::new("Remove").small())
+                                            .clicked()
+                                        {
+                                            row_action = Some((RowAction::Remove, index));
+                                        }
+                                    });
+                                    ui.end_row();
+                                    let edited = match &row {
+                                        TypemapLine::Entry { .. } => row.clone(),
+                                        TypemapLine::Comment(text) | TypemapLine::Raw(text) => {
+                                            TypemapLine::around_text(text.as_str())
+                                        }
+                                        TypemapLine::Blank => TypemapLine::Blank,
+                                    };
+                                    editor.rows[index] = edited;
+                                }
+                            });
+                        if editor.rows.is_empty() && !editor.loading {
+                            ui.label(
+                                RichText::new(
+                                    "No TypeMap rows. New files use the default type text until a \
+                                     row is added.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        } else if !editor.rows.iter().any(|row| matches!(row, TypemapLine::Entry { .. }))
+                            && !editor.loading
+                        {
+                            ui.label(
+                                RichText::new(
+                                    "No mapping rows; new files use the default type text.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
+                    });
+                if let Some((action, index)) = row_action {
+                    match action {
+                        RowAction::Up => {
+                            if index > 0 {
+                                editor.rows.swap(index, index - 1);
+                                editor.selected = Some(index - 1);
+                            }
+                        }
+                        RowAction::Down => {
+                            if index + 1 < editor.rows.len() {
+                                editor.rows.swap(index, index + 1);
+                                editor.selected = Some(index + 1);
+                            }
+                        }
+                        RowAction::Duplicate => {
+                            let copy = editor.rows[index].clone();
+                            editor.rows.insert(index + 1, copy);
+                            editor.selected = Some(index + 1);
+                        }
+                        RowAction::Remove => {
+                            if index < editor.rows.len() {
+                                editor.rows.remove(index);
+                                editor.selected = if editor.rows.is_empty() {
+                                    None
+                                } else {
+                                    Some(index.min(editor.rows.len() - 1))
+                                };
+                            }
+                        }
+                    }
+                }
+                if add_entry {
+                    let filetype = editor.add_type.trim().to_string();
+                    let pattern = editor.add_pattern.trim().to_string();
+                    if !filetype.is_empty() && !pattern.is_empty() {
+                        editor.rows.push(TypemapLine::Entry { filetype, pattern });
+                        editor.selected = Some(editor.rows.len() - 1);
+                        editor.add_type.clear();
+                        editor.add_pattern.clear();
+                    }
+                }
+                if add_comment {
+                    let at = editor
+                        .selected
+                        .map(|index| index + 1)
+                        .unwrap_or(editor.rows.len());
+                    editor.rows.insert(at, TypemapLine::Comment("# ".to_string()));
+                    editor.selected = Some(at);
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Test a path:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut editor.test_path)
+                            .desired_width(360.0)
+                            .hint_text("//depot/assets/logo.png"),
+                    );
+                    if let Some(target) = link_target.as_ref() {
+                        if ui
+                            .add_enabled(
+                                idle && target.open && !target.local.is_empty(),
+                                egui::Button::new("Change filetype…"),
+                            )
+                            .on_hover_text(if !target.open {
+                                "Open the file first; Change Filetype applies to open files."
+                            } else if target.local.is_empty() {
+                                "The workspace path for this file could not be resolved; sync it first."
+                            } else {
+                                "Open the per-file Change Filetype dialog for the test path"
+                            })
+                            .clicked()
+                        {
+                            filetype_requested = true;
+                        }
+                    }
+                });
+                let test = editor.test_path.trim().to_string();
+                if !test.is_empty() {
+                    if !test.starts_with("//") {
+                        ui.label(
+                            RichText::new("Enter a depot path starting with //.").color(
+                                Color32::from_rgb(0xE0, 0xB0, 0x40),
+                            ),
+                        );
+                    } else {
+                        match typemap_match_row(&editor.rows, &test) {
+                            Some((index, filetype)) => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Row {} matches: effective filetype {filetype}.",
+                                        index + 1
+                                    ))
+                                    .color(ACCENT),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  →  {}",
+                                        editor.rows[index].rendered_line(),
+                                        filetype
+                                    ))
+                                    .monospace()
+                                    .color(TEXT),
+                                );
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new(
+                                        "No match (add default: text). The server applies the same \
+                                         first-match rule.",
+                                    )
+                                    .color(TEXT_DIM),
+                                );
+                            }
+                        }
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        "Client-side preview only. The server remains authoritative and applies \
+                         this table on add/open.",
+                    )
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                let current_preview = render_typemap_form(&editor.rows);
+                let current_diff = typemap_diff_rows(&editor.original, &editor.rows);
+                collapsed_section(
+                    ui,
+                    "typemap-preview",
+                    "Preview / diff before saving",
+                    &mut editor.show_diff,
+                    |ui| {
+                        ui.label(RichText::new("Rendered TypeMap form:").color(TEXT_SOFT));
+                        let mut preview_text = current_preview.clone();
+                        egui::ScrollArea::vertical()
+                            .id_salt("typemap-preview-text")
+                            .max_height(100.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut preview_text)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(10)
+                                        .interactive(false),
+                                );
+                            });
+                        ui.label(RichText::new("Changed rows:").color(TEXT_SOFT));
+                        egui::ScrollArea::vertical()
+                            .id_salt("typemap-preview-diff")
+                            .max_height(100.0)
+                            .show(ui, |ui| {
+                                let mut changed = false;
+                                for (marker, line) in &current_diff {
+                                    let (color, text) = match *marker {
+                                        '-' => (DIFF_REMOVE, format!("- {line}")),
+                                        '+' => (DIFF_ADD, format!("+ {line}")),
+                                        _ => (TEXT_DIM, format!("  {line}")),
+                                    };
+                                    if *marker != ' ' {
+                                        changed = true;
+                                    }
+                                    ui.label(RichText::new(text).monospace().color(color));
+                                }
+                                if !changed {
+                                    ui.label(
+                                        RichText::new("The edited table matches the loaded table.")
+                                            .color(TEXT_DIM),
+                                    );
+                                }
+                            });
+                    },
+                );
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Import/Export file:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut editor.io_path)
+                            .desired_width(420.0)
+                            .hint_text("/tmp/typemap.txt"),
+                    );
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Import…"))
+                        .on_hover_text("Validate a TypeMap form before replacing the editor table")
+                        .clicked()
+                    {
+                        import_requested = true;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Export…"))
+                        .on_hover_text("Write the edited table as a TypeMap form")
+                        .clicked()
+                    {
+                        export_requested = true;
+                    }
+                    if editor.io_pending {
+                        ui.spinner();
+                    }
+                });
+                if let Some(confirm) = editor.confirm {
+                    ui.add_space(4.0);
+                    let (message, accept) = match confirm {
+                        TypemapConfirm::Close => (
+                            "Discard the unsaved TypeMap changes and close the window?",
+                            "Discard and close",
+                        ),
+                        TypemapConfirm::Reload => (
+                            "Reloading discards the unsaved TypeMap changes. Continue?",
+                            "Discard and reload",
+                        ),
+                        TypemapConfirm::Import => (
+                            "Replacing the editor table discards the unsaved TypeMap changes. Continue?",
+                            "Replace with import",
+                        ),
+                    };
+                    egui::Frame::none()
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xE0, 0xB0, 0x40)))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(message)
+                                    .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button(accept).clicked() {
+                                    confirm_yes = true;
+                                }
+                                if ui.button("Keep editing").clicked() {
+                                    confirm_no = true;
+                                }
+                            });
+                        });
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                let live_validation = typemap_validate(&editor.rows);
+                ui.horizontal(|ui| {
+                    if editor.loading || editor.saving {
+                        ui.spinner();
+                        ui.label(RichText::new("Working…").color(TEXT_DIM));
+                    }
+                    if live_validation.has_errors() {
+                        ui.label(
+                            RichText::new(
+                                "Save is disabled until the highlighted rows are fixed.",
+                            )
+                            .color(RED),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                idle && editor.is_dirty() && !live_validation.has_errors(),
+                                egui::Button::new("Save"),
+                            )
+                            .on_hover_text(if editor.is_dirty() {
+                                "Save the table with user-typemap -i and reload it"
+                            } else {
+                                "No changes to save"
+                            })
+                            .clicked()
+                        {
+                            save_requested = true;
+                        }
+                        if ui
+                            .add_enabled(!editor.saving, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            close_editor = true;
+                        }
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Reload"))
+                            .on_hover_text("Discard the editor table and read the server table again")
+                            .clicked()
+                        {
+                            reload_requested = true;
+                        }
+                    });
+                });
+            });
+
+        let mut ui_settings_changed = false;
+        if self.typemap_show_diff != editor.show_diff {
+            self.typemap_show_diff = editor.show_diff;
+            ui_settings_changed = true;
+        }
+        if self.typemap_test_path != editor.test_path {
+            self.typemap_test_path = editor.test_path.clone();
+            ui_settings_changed = true;
+        }
+        if self.typemap_io_path != editor.io_path {
+            self.typemap_io_path = editor.io_path.clone();
+            ui_settings_changed = true;
+        }
+        if ui_settings_changed {
+            self.mark_ui_dirty();
+        }
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if rect.width() > 1.0
+                && rect.height() > 1.0
+                && self
+                    .typemap_geometry
+                    .map(|saved| {
+                        (saved.min - rect.min).length() > 0.5
+                            || (saved.size() - rect.size()).length() > 0.5
+                    })
+                    .unwrap_or(true)
+            {
+                self.typemap_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+
+        if confirm_yes {
+            match editor.confirm.take() {
+                Some(TypemapConfirm::Close) => {
+                    close_editor = true;
+                    discard_confirmed = true;
+                }
+                Some(TypemapConfirm::Reload) => {
+                    reload_requested = true;
+                    discard_confirmed = true;
+                }
+                Some(TypemapConfirm::Import) => {
+                    if let Some(rows) = editor.pending_import.take() {
+                        editor.rows = rows;
+                        editor.selected = None;
+                        editor.notice =
+                            Some("Imported table ready; review it and Save to apply.".to_string());
+                        editor.io_error = None;
+                        editor.server_error = None;
+                        editor.load_error = None;
+                    }
+                }
+                None => {}
+            }
+        }
+        if confirm_no {
+            editor.confirm = None;
+        }
+        if !open && !close_editor && !editor.saving {
+            close_editor = true;
+        }
+        if close_editor && !editor.saving {
+            if editor.is_dirty() && !discard_confirmed {
+                editor.confirm = Some(TypemapConfirm::Close);
+                close_editor = false;
+            } else {
+                editor.confirm = None;
+            }
+        } else if editor.saving {
+            close_editor = false;
+        }
+        if editor.confirm.is_some() {
+            close_editor = false;
+        }
+        if close_editor {
+            self.typemap_editor = None;
+            self.typemap_io_rx = None;
+            self.status = "File Types (Typemap) closed".to_string();
+            return;
+        }
+
+        self.typemap_editor = Some(editor);
+        if save_requested {
+            if let Some(editor) = self.typemap_editor.as_mut() {
+                editor.confirm = None;
+                editor.pending_import = None;
+            }
+            self.save_typemap_editor();
+        } else if reload_requested {
+            let dirty = self
+                .typemap_editor
+                .as_ref()
+                .map(|editor| editor.is_dirty())
+                .unwrap_or(false);
+            if dirty && !discard_confirmed {
+                if let Some(editor) = self.typemap_editor.as_mut() {
+                    editor.confirm = Some(TypemapConfirm::Reload);
+                }
+            } else {
+                self.reload_typemap_editor();
+            }
+        } else if import_requested {
+            let path = self
+                .typemap_editor
+                .as_ref()
+                .map(|editor| editor.io_path.clone())
+                .unwrap_or_default();
+            self.start_typemap_import(path);
+        } else if export_requested {
+            let path = self
+                .typemap_editor
+                .as_ref()
+                .map(|editor| editor.io_path.clone())
+                .unwrap_or_default();
+            self.start_typemap_export(path);
+        } else if filetype_requested {
+            if let Some(target) = link_target {
+                self.action_target = Some(target);
+                self.open_filetype_dialog();
+            }
+        }
+    }
+
     fn change_filetype_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.filetype_dialog.take() else {
             return;
@@ -54843,6 +56654,7 @@ impl App {
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
+        let mut typemap_requested = false;
         let response = egui::Window::new(title)
             .open(&mut open)
             .default_pos(geometry.min)
@@ -54948,9 +56760,38 @@ impl App {
                         {
                             cancel = true;
                         }
+                        if ui
+                            .add_enabled(
+                                !dialog.submitting,
+                                egui::Button::new("Edit server typemap…"),
+                            )
+                            .on_hover_text(
+                                "Open the server-wide File Types (Typemap) editor for this path",
+                            )
+                            .clicked()
+                        {
+                            typemap_requested = true;
+                        }
                     });
                 });
             });
+        if typemap_requested {
+            if self.typemap_editor.is_some() {
+                self.status = "The File Types (Typemap) window is already open.".to_string();
+                self.filetype_dialog = Some(dialog);
+                return;
+            }
+            if let Some(reason) = self.typemap_reason() {
+                dialog.error = Some(reason);
+                self.filetype_dialog = Some(dialog);
+                return;
+            }
+            self.typemap_test_path = dialog.depot.clone();
+            self.mark_ui_dirty();
+            self.filetype_dialog = None;
+            self.open_typemap_editor();
+            return;
+        }
         if apply {
             self.apply_filetype(dialog);
             return;
@@ -62077,6 +63918,9 @@ impl eframe::App for App {
                             .is_some_and(|dialog| dialog.target.local.is_empty());
                     }
                     "associations" | "manage-associations" => self.open_manage_associations(),
+                    "typemap" | "filetypes" | "file-types" => {
+                        self.typemap_capture_pending = true
+                    }
                     _ => {}
                 }
             }
@@ -62171,6 +64015,16 @@ impl eframe::App for App {
         if !self.modal_open()
             && !ctx.wants_keyboard_input()
             && ctx.input(|input| {
+                input.modifiers.command
+                    && input.modifiers.shift
+                    && input.key_pressed(egui::Key::A)
+            })
+        {
+            self.handle_action(Action::TypemapEditor);
+        }
+        if !self.modal_open()
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|input| {
                 (input.modifiers.command || input.modifiers.ctrl)
                     && !input.modifiers.shift
                     && input.key_pressed(egui::Key::P)
@@ -62211,6 +64065,7 @@ impl eframe::App for App {
         self.pending_move_dialog(ctx);
         self.rename_move_dialog(ctx);
         self.change_filetype_dialog(ctx);
+        self.typemap_editor_dialog(ctx);
         self.file_properties_dialog(ctx);
         self.shelve_dialog(ctx);
         self.unshelve_dialog(ctx);

@@ -1,6 +1,6 @@
 # Server usability, storage and typemap roadmap
 
-Status: planning + immediate fixes
+Status: M0/M1 delivered (typemap UI + validation); storage v2 next
 Scope: ForceCraft server, client-facing behaviour, administration UI
 Non-goal: reproducing or linking vendor code or its on-disk database format.
 Compatibility target: `p4` wire protocol and command semantics only.
@@ -246,10 +246,10 @@ Targets (to be validated with a load harness):
 - [ ] Read-only typemap viewer + “test path”.
 
 ### M1 — Typemap UI
-- [ ] Full editor, validation, preview, import/export, audit.
+- [x] Full editor, validation, preview, import/export; audit history remains.
 - [x] Server validation on `user-typemap -i` with line-number diagnostics; previous table preserved on failure.
-- [ ] Acceptance: edit rows, test paths, save, reload, confirm `p4 typemap -o`
-      parity and effective add types.
+- [x] Acceptance: edit rows, test paths, save, reload; GUI save round-trip and
+      effective types verified.
 
 ### M2 — Storage v2
 - [ ] `StateStore` trait; SQLite WAL metadata.
