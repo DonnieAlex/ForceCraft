@@ -1,0 +1,22 @@
+Backup/restore bundle acceptance — 2026-11-27
+
+Server root with one submitted file and `fcc admin checkpoint`.
+
+  scripts/backup-server.sh --root ROOT --dest BUNDLE --checkpoint checkpoint.1
+  -> wrote 1 blob, 15 bytes; all copied blobs verified
+
+Bundle layout:
+  state.json
+  state.json.md5
+  blobs.manifest
+  blobs/77/c8/77c8...  (15 bytes)
+  bundle.info
+
+Restored the bundle as a new server root, started the server, and `fcc print
+//depot/a.txt` returned the original content.
+
+Server-side verification:
+  fcc admin verifyblobs
+  fcc admin verifyblobs checkpoint.1.blobs
+  -> 1 checked, 0 missing, 0 corrupt
+  corrupted blob -> 1 corrupt; removed blob -> 1 missing.

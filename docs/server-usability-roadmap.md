@@ -257,7 +257,7 @@ Targets (to be validated with a load harness):
 - [ ] `StateStore` trait; SQLite WAL metadata.
 - [x] CAS blob store for revisions/shelves/archives; streaming transfers remain.
 - [x] Blob garbage collection (reference-aware, grace period) and checkpoint `blobs.manifest`.
-- [ ] Migration and shadow verification.
+- [ ] Migration and shadow verification (SQLite).
 - [ ] Durability: commit-before-release; checkpoint/backup.
 
 ### M3 — Concurrency and large assets

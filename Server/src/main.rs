@@ -1543,8 +1543,7 @@ fn write_text_atomic(path: &std::path::Path, body: &str) -> std::io::Result<()> 
     Ok(())
 }
 
-fn write_blob_manifest(root: &str, state: &State) -> std::io::Result<()> {
-    let root_path = std::path::Path::new(root);
+fn manifest_text(root: &str, state: &State) -> String {
     let mut lines = String::new();
     for id in referenced_blob_ids(root, state) {
         let size = blob_path(root, &id)
@@ -1553,7 +1552,42 @@ fn write_blob_manifest(root: &str, state: &State) -> std::io::Result<()> {
             .unwrap_or(0);
         lines.push_str(&format!("{id} {size}\n"));
     }
-    write_text_atomic(&root_path.join("blobs.manifest"), &lines)
+    lines
+}
+
+fn write_blob_manifest(root: &str, state: &State) -> std::io::Result<()> {
+    let root_path = std::path::Path::new(root);
+    write_text_atomic(&root_path.join("blobs.manifest"), &manifest_text(root, state))
+}
+
+fn write_named_blob_manifest(root: &str, name: &str, state: &State) -> std::io::Result<()> {
+    let root_path = std::path::Path::new(root);
+    write_text_atomic(
+        &root_path.join(format!("{name}.blobs")),
+        &manifest_text(root, state),
+    )
+}
+
+fn verify_blob_manifest(root: &str, manifest: &str) -> (usize, usize, usize) {
+    let (mut checked, mut missing, mut corrupt) = (0usize, 0usize, 0usize);
+    for line in manifest.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(id) = parts.next() else { continue };
+        checked += 1;
+        let Some(path) = blob_path(root, id) else {
+            corrupt += 1;
+            continue;
+        };
+        match std::fs::read(&path) {
+            Ok(data) => {
+                if sha256_hex(&data) != id {
+                    corrupt += 1;
+                }
+            }
+            Err(_) => missing += 1,
+        }
+    }
+    (checked, missing, corrupt)
 }
 
 fn gc_unreferenced_blobs(
@@ -7982,6 +8016,7 @@ fn handle_client<S: ClientIo + Send>(
                         {
                             let st = state.write().unwrap();
                             write_blob_manifest(root, &st)?;
+                            write_named_blob_manifest(root, &format!("checkpoint.{}", n), &st)?;
                         }
                         send_release(&mut stream)?;
                     }
@@ -8002,6 +8037,23 @@ fn handle_client<S: ClientIo + Send>(
                         )?;
                         send_release(&mut stream)?;
                     }
+                    Some("verifyblobs") => {
+                        let name = args.get(1).cloned().unwrap_or_else(|| "blobs.manifest".to_string());
+                        let path = std::path::Path::new(root).join(&name);
+                        let manifest = std::fs::read_to_string(&path).unwrap_or_default();
+                        let (checked, missing, corrupt) = verify_blob_manifest(root, &manifest);
+                        send_message_line(
+                            &mut stream,
+                            "301996901",
+                            "Verified %checked% blob(s): %missing% missing, %corrupt% corrupt.",
+                            &[
+                                ("checked", &checked.to_string()),
+                                ("missing", &missing.to_string()),
+                                ("corrupt", &corrupt.to_string()),
+                            ],
+                        )?;
+                        send_release(&mut stream)?;
+                    }
                     Some("stop") | Some("restart") => {
                         send_release(&mut stream)?;
                         let _ = stream.flush();
@@ -8009,7 +8061,7 @@ fn handle_client<S: ClientIo + Send>(
                         std::process::exit(0);
                     }
                     _ => {
-                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | gcblobs | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile }'%", &[])?;
+                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | gcblobs | verifyblobs | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile }'%", &[])?;
                         send_release(&mut stream)?;
                     }
                 }
@@ -13495,6 +13547,21 @@ mod storage_blob_tests {
         assert_eq!(one, two);
         assert_eq!(read_blob(&root_s, &one).unwrap(), b"hello");
         assert!(blob_path(&root_s, &one).unwrap().is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_verification_detects_missing_and_corrupt_blobs() {
+        let root = scratch("verify");
+        let root_s = root.to_string_lossy().into_owned();
+        let id = write_blob(&root_s, b"payload").unwrap();
+        let manifest = format!("{id} 7\n");
+        assert_eq!(verify_blob_manifest(&root_s, &manifest), (1, 0, 0));
+        let path = blob_path(&root_s, &id).unwrap();
+        std::fs::write(&path, b"broken!").unwrap();
+        assert_eq!(verify_blob_manifest(&root_s, &manifest), (1, 0, 1));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(verify_blob_manifest(&root_s, &manifest), (1, 1, 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 

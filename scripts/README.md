@@ -12,6 +12,17 @@
 
 Only one server process should own a given state directory.
 
+# Backup and restore
+
+- `backup-server.sh` copies a checkpoint (or the current state) plus exactly the
+  referenced content-addressed blobs into a root-shaped destination and verifies
+  every blob by size and SHA-256. Use `--checkpoint checkpoint.N`, `--force`
+  for a non-empty destination, and `--no-verify` only for trusted local copies.
+- Create a checkpoint first (`fcc admin checkpoint`) so the bundle is a stable
+  point in time.
+- Restore by stopping the server, replacing `state.json`/`state.json.prev` and
+  `blobs/` with the bundle contents, then running `fcc admin verifyblobs`.
+
 # Parity harness
 
 `scripts/parity.sh` checks that the ForceCraft server behaves the same for the
