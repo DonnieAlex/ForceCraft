@@ -4297,8 +4297,8 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-reopen" => {
                 let file = last_nonflag_arg(&msg).unwrap_or_default();
-                let depot = depot_path(&file);
-                let local = format!("{}/{}", cwd, basename(&file));
+                let depot = depot_for(&cwd, &file);
+                let local = local_for(&cwd, &file);
                 let mut change_arg: Option<u32> = None;
                 let mut type_arg = String::new();
                 let args = msg.args();
