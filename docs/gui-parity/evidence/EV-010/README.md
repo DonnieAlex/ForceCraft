@@ -68,6 +68,12 @@ inert in normal use.
 | `24-context-header.png` | P0-13 | Table-header context menu: column toggles, Export, Print Preview and the disabled print backend. |
 | `25-jobs-views.png` | P2-2 | Jobs view selector, New/Save As/Edit/Rename/Delete/Use in Pending, query preview and note that file-path filtering is unavailable. |
 | `26-job-view-builder.png` | P2-2 | New Job View builder with field/operator/value rows, query preview, Copy and inline name validation. |
+| `27-image-diff-side-by-side.png` | P2-3 | PNG revision vs workspace in Side-by-side mode with dimensions, byte sizes and format/limits notes. |
+| `28-image-diff-overlay.png` | P2-3 | Overlay mode at 50% opacity. |
+| `29-image-diff-slider.png` | P2-3 | Slider mode with the draggable divider. |
+| `30-image-diff-tween.png` | P2-3 | Tween mode (crossfade). |
+| `31-folder-diff.png` | P2-3 | Folder Diff: changed/unique classification, counts, filters and pair actions. |
+| `32-folder-diff-changed-filter.png` | P2-3 | Folder Diff filtered to Changed only. |
 
 ## Not covered by this run
 

@@ -74,6 +74,24 @@ const DIFF_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DIFF_DEFAULT_SIZE: (f32, f32) = (1120.0, 720.0);
 const DIFF_DEFAULT_POS: (f32, f32) = (220.0, 120.0);
 
+// Image diff (P2-3). The depot side arrives as raw bytes from
+// `user-print -q`; the workspace side is read from disk. Both reads are
+// bounded and happen off the UI thread. The installed egui image loader in
+// this build is compiled with the PNG decoder only, so JPG/GIF/BMP/WebP
+// headers are parsed for dimensions but their pixels are not rendered.
+const IMAGE_DIFF_MAX_BYTES: usize = 16 * 1024 * 1024;
+const IMAGE_DIFF_MAX_PIXELS: u64 = 16_000_000;
+const IMAGE_DIFF_MIN_ZOOM: f32 = 0.1;
+const IMAGE_DIFF_MAX_ZOOM: f32 = 8.0;
+const IMAGE_DIFF_FORMATS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "webp"];
+
+// Folder diff (P2-3). `user-files -m` bounds each side. The capture limit is
+// a second guard for `@label` queries, which the core does not bound with -m.
+const FOLDER_DIFF_DEFAULT_SIZE: (f32, f32) = (1080.0, 650.0);
+const FOLDER_DIFF_DEFAULT_POS: (f32, f32) = (180.0, 110.0);
+const FOLDER_DIFF_MAX_RESULTS: usize = 2_000;
+const FOLDER_DIFF_MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
 // Print/export (P1-11). The export dialog and print preview are ordinary
 // floating windows; their options and geometry live in the additive UI store.
 const EXPORT_DEFAULT_SIZE: (f32, f32) = (760.0, 560.0);
@@ -823,6 +841,13 @@ enum Job {
     Passwd,
     Trust,
     Diff,
+    /// Image diff: one `user-print -q <depot>#<rev>` fetch per side. The
+    /// workspace side is read on a local thread instead.
+    DiffImage,
+    /// Folder diff: `user-files` is run once per side, sequentially, so the
+    /// single worker never interleaves replies from the two queries.
+    FolderDiffLeft,
+    FolderDiffRight,
     Filelog,
     TlvFilelog,
     TlvPrint,
@@ -1313,6 +1338,7 @@ enum Action {
     Revert,
     Diff,
     DiffPrevious,
+    FolderDiff,
     RevisionGraph,
     Timelapse,
     HistoryGetRevision,
@@ -2865,6 +2891,181 @@ struct DiffCommand {
     args: Vec<String>,
 }
 
+/// Image-diff render modes. A mode switch is only shown when both sides are
+/// image extensions; text diffs keep their original controls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ImageDiffMode {
+    SideBySide,
+    Overlay,
+    Slider,
+    Tween,
+}
+
+impl ImageDiffMode {
+    const ALL: [ImageDiffMode; 4] = [
+        ImageDiffMode::SideBySide,
+        ImageDiffMode::Overlay,
+        ImageDiffMode::Slider,
+        ImageDiffMode::Tween,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ImageDiffMode::SideBySide => "Side-by-side",
+            ImageDiffMode::Overlay => "Overlay",
+            ImageDiffMode::Slider => "Slider",
+            ImageDiffMode::Tween => "Tween",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            ImageDiffMode::SideBySide => "side_by_side",
+            ImageDiffMode::Overlay => "overlay",
+            ImageDiffMode::Slider => "slider",
+            ImageDiffMode::Tween => "tween",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "side_by_side" | "sidebyside" | "side-by-side" => Some(ImageDiffMode::SideBySide),
+            "overlay" => Some(ImageDiffMode::Overlay),
+            "slider" => Some(ImageDiffMode::Slider),
+            "tween" => Some(ImageDiffMode::Tween),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ImageDiffSide {
+    Left,
+    Right,
+}
+
+impl ImageDiffSide {
+    fn slug(self) -> &'static str {
+        match self {
+            ImageDiffSide::Left => "left",
+            ImageDiffSide::Right => "right",
+        }
+    }
+}
+
+/// One side's fetched bytes and header-derived metadata. `key` identifies the
+/// request (depot revision or workspace path+mtime+size), so a late reply for a
+/// previous pair is discarded instead of being shown as the current one.
+#[derive(Default)]
+struct ImageDiffSideState {
+    key: String,
+    spec: String,
+    local: bool,
+    ext: String,
+    loading: bool,
+    error: Option<String>,
+    bytes: Option<Arc<[u8]>>,
+    byte_len: usize,
+    /// FNV-1a content hash, retained even when unsupported-format bytes are
+    /// released, so the UI can truthfully say that the raw streams differ.
+    hash: u64,
+    dims: Option<(u32, u32)>,
+    /// PNG pixels decoded on a background thread, and the GPU texture built
+    /// from them on the UI thread.
+    decoded: Option<egui::ColorImage>,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl ImageDiffSideState {
+    fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+}
+
+enum ImageDiffMessage {
+    Bytes {
+        generation: u64,
+        side: ImageDiffSide,
+        key: String,
+        result: Result<Vec<u8>, String>,
+    },
+    Decoded {
+        generation: u64,
+        side: ImageDiffSide,
+        result: Result<egui::ColorImage, String>,
+    },
+}
+
+struct ImageDiffState {
+    /// True only when both selected sides have an image extension. The text
+    /// diff UI is replaced in that case.
+    available: bool,
+    /// Increments for every new pair; stale worker/local replies are ignored.
+    generation: u64,
+    mode: ImageDiffMode,
+    opacity: f32,
+    zoom: f32,
+    fit: bool,
+    pan: Vec2,
+    slider: f32,
+    tween: f32,
+    tween_play: bool,
+    tween_started: Option<f64>,
+    dragging_slider: bool,
+    left: ImageDiffSideState,
+    right: ImageDiffSideState,
+    /// Depot fetch in progress: which side and its bounded buffer.
+    fetch_side: Option<ImageDiffSide>,
+    fetch_key: String,
+    fetch_buf: Vec<u8>,
+    fetch_oversize: bool,
+    rx: Option<Receiver<ImageDiffMessage>>,
+}
+
+impl Default for ImageDiffState {
+    fn default() -> Self {
+        Self {
+            available: false,
+            generation: 0,
+            mode: ImageDiffMode::SideBySide,
+            opacity: 0.5,
+            zoom: 1.0,
+            fit: true,
+            pan: Vec2::ZERO,
+            slider: 0.5,
+            tween: 0.0,
+            tween_play: false,
+            tween_started: None,
+            dragging_slider: false,
+            left: ImageDiffSideState::default(),
+            right: ImageDiffSideState::default(),
+            fetch_side: None,
+            fetch_key: String::new(),
+            fetch_buf: Vec::new(),
+            fetch_oversize: false,
+            rx: None,
+        }
+    }
+}
+
+impl ImageDiffState {
+    /// Clears per-pair data while keeping the user's display preferences.
+    fn reset_pair(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.available = false;
+        self.left = ImageDiffSideState::default();
+        self.right = ImageDiffSideState::default();
+        self.fetch_side = None;
+        self.fetch_key.clear();
+        self.fetch_buf.clear();
+        self.fetch_oversize = false;
+        self.rx = None;
+        self.pan = Vec2::ZERO;
+        self.dragging_slider = false;
+        self.tween_started = None;
+    }
+}
+
 struct DiffWindow {
     open: bool,
     loading: bool,
@@ -2900,6 +3101,7 @@ struct DiffWindow {
     export_path: String,
     export_confirm: bool,
     export_status: Option<(bool, String)>,
+    image: ImageDiffState,
 }
 
 impl Default for DiffWindow {
@@ -2936,7 +3138,231 @@ impl Default for DiffWindow {
             export_path: String::new(),
             export_confirm: false,
             export_status: None,
+            image: ImageDiffState::default(),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Folder diff model (P2-3)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FolderDiffFilter {
+    All,
+    Identical,
+    Changed,
+    Unique,
+    Moved,
+}
+
+impl FolderDiffFilter {
+    const ALL: [FolderDiffFilter; 5] = [
+        FolderDiffFilter::All,
+        FolderDiffFilter::Identical,
+        FolderDiffFilter::Changed,
+        FolderDiffFilter::Unique,
+        FolderDiffFilter::Moved,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            FolderDiffFilter::All => "All",
+            FolderDiffFilter::Identical => "Identical",
+            FolderDiffFilter::Changed => "Changed",
+            FolderDiffFilter::Unique => "Unique",
+            FolderDiffFilter::Moved => "Moved",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            FolderDiffFilter::All => "all",
+            FolderDiffFilter::Identical => "identical",
+            FolderDiffFilter::Changed => "changed",
+            FolderDiffFilter::Unique => "unique",
+            FolderDiffFilter::Moved => "moved",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(FolderDiffFilter::All),
+            "identical" => Some(FolderDiffFilter::Identical),
+            "changed" => Some(FolderDiffFilter::Changed),
+            "unique" => Some(FolderDiffFilter::Unique),
+            "moved" => Some(FolderDiffFilter::Moved),
+            _ => None,
+        }
+    }
+
+    fn matches(self, class: FolderDiffClass) -> bool {
+        match self {
+            FolderDiffFilter::All => true,
+            FolderDiffFilter::Identical => class == FolderDiffClass::Identical,
+            FolderDiffFilter::Changed => class == FolderDiffClass::Changed,
+            FolderDiffFilter::Unique => {
+                matches!(
+                    class,
+                    FolderDiffClass::UniqueLeft | FolderDiffClass::UniqueRight
+                )
+            }
+            FolderDiffFilter::Moved => class == FolderDiffClass::Moved,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FolderDiffClass {
+    Identical,
+    Changed,
+    UniqueLeft,
+    UniqueRight,
+    Moved,
+}
+
+impl FolderDiffClass {
+    fn label(self) -> &'static str {
+        match self {
+            FolderDiffClass::Identical => "Identical",
+            FolderDiffClass::Changed => "Changed",
+            FolderDiffClass::UniqueLeft => "Unique left",
+            FolderDiffClass::UniqueRight => "Unique right",
+            FolderDiffClass::Moved => "Moved",
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            FolderDiffClass::Identical => DIFF_ADD,
+            FolderDiffClass::Changed => ACCENT,
+            FolderDiffClass::UniqueLeft => REVGRAPH_INTEGRATION,
+            FolderDiffClass::UniqueRight => REVGRAPH_MOVE,
+            FolderDiffClass::Moved => TEXT_SOFT,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FolderDiffSide {
+    path: String,
+    rel: String,
+    rev: u32,
+    action: String,
+}
+
+#[derive(Clone)]
+struct FolderDiffRow {
+    class: FolderDiffClass,
+    display: String,
+    left: Option<FolderDiffSide>,
+    right: Option<FolderDiffSide>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FolderDiffStage {
+    Idle,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Default)]
+struct FolderSpec {
+    /// Folder path without the optional `@label`/`#rev` suffix and with a
+    /// trailing `/...` wildcard, suitable for `user-files`.
+    pattern: String,
+    /// Folder prefix used to make paths relative and to filter label results.
+    base: String,
+    label: Option<String>,
+    rev: Option<u32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FolderDiffCounts {
+    identical: usize,
+    changed: usize,
+    unique_left: usize,
+    unique_right: usize,
+    moved: usize,
+}
+
+impl FolderDiffCounts {
+    fn total(self) -> usize {
+        self.identical + self.changed + self.unique_left + self.unique_right + self.moved
+    }
+
+    fn unique(self) -> usize {
+        self.unique_left + self.unique_right
+    }
+}
+
+struct FolderDiffWindow {
+    open: bool,
+    loading: bool,
+    stage: FolderDiffStage,
+    left_input: String,
+    right_input: String,
+    left_spec: Option<FolderSpec>,
+    right_spec: Option<FolderSpec>,
+    left_entries: Vec<FileEntry>,
+    right_entries: Vec<FileEntry>,
+    left_truncated: bool,
+    right_truncated: bool,
+    capture: String,
+    capture_truncated: bool,
+    rows: Vec<FolderDiffRow>,
+    counts: FolderDiffCounts,
+    filter: FolderDiffFilter,
+    selected: Option<usize>,
+    error: Option<String>,
+    notice: Option<String>,
+    geometry: Option<Rect>,
+}
+
+impl Default for FolderDiffWindow {
+    fn default() -> Self {
+        Self {
+            open: false,
+            loading: false,
+            stage: FolderDiffStage::Idle,
+            left_input: String::new(),
+            right_input: String::new(),
+            left_spec: None,
+            right_spec: None,
+            left_entries: Vec::new(),
+            right_entries: Vec::new(),
+            left_truncated: false,
+            right_truncated: false,
+            capture: String::new(),
+            capture_truncated: false,
+            rows: Vec::new(),
+            counts: FolderDiffCounts::default(),
+            filter: FolderDiffFilter::All,
+            selected: None,
+            error: None,
+            notice: None,
+            geometry: None,
+        }
+    }
+}
+
+impl FolderDiffWindow {
+    fn reset_run(&mut self) {
+        self.loading = false;
+        self.stage = FolderDiffStage::Idle;
+        self.left_spec = None;
+        self.right_spec = None;
+        self.left_entries.clear();
+        self.right_entries.clear();
+        self.left_truncated = false;
+        self.right_truncated = false;
+        self.capture.clear();
+        self.capture_truncated = false;
+        self.rows.clear();
+        self.counts = FolderDiffCounts::default();
+        self.selected = None;
+        self.error = None;
+        self.notice = None;
     }
 }
 
@@ -4748,7 +5174,7 @@ struct DiffSummaryState {
 }
 
 fn is_image_ext(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")
+    IMAGE_DIFF_FORMATS.contains(&ext)
 }
 
 fn is_markdown_ext(ext: &str) -> bool {
@@ -4930,6 +5356,17 @@ fn read_u24_le(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from(raw[0]) | (u32::from(raw[1]) << 8) | (u32::from(raw[2]) << 16))
 }
 
+/// Stable, dependency-free content hash used only to compare the two fetched
+/// byte streams for the image-diff summary. It is not a cryptographic digest.
+fn image_bytes_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Read image dimensions from the file header. This works for every listed
 /// format even when the build's image loader cannot decode it, so the pane can
 /// still report the size and an explicit unsupported message.
@@ -5046,6 +5483,405 @@ fn read_local_preview(path: &str, kind: PreviewKind) -> Result<(Vec<u8>, bool), 
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Read {path}: {error}"))?;
     Ok((bytes, truncated))
+}
+
+/// Read a workspace image for the image diff. Unlike the preview reader, a
+/// truncated image is never acceptable: a partial PNG cannot be decoded, so an
+/// oversized file is an explicit error instead of a torn texture.
+fn read_local_image_bytes(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let metadata =
+        std::fs::metadata(path).map_err(|error| format!("Read {path}: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("Not a regular file: {path}"));
+    }
+    if metadata.len() > IMAGE_DIFF_MAX_BYTES as u64 {
+        return Err(format!(
+            "The workspace image is larger than {} MiB; it was not loaded.",
+            IMAGE_DIFF_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("Open {path}: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(IMAGE_DIFF_MAX_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Read {path}: {error}"))?;
+    if bytes.len() > IMAGE_DIFF_MAX_BYTES {
+        return Err(format!(
+            "The workspace image is larger than {} MiB; it was not loaded.",
+            IMAGE_DIFF_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+fn human_bytes(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value >= KIB * KIB {
+        format!("{:.1} MiB", value / (KIB * KIB))
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn image_side_summary(state: &ImageDiffSideState, label: &str) -> String {
+    let mut out = label.to_string();
+    if let Some((width, height)) = state.dims {
+        out.push_str(&format!(" · {width}×{height} px"));
+    }
+    if state.byte_len() > 0 {
+        out.push_str(&format!(" · {}", human_bytes(state.byte_len())));
+    }
+    if state.loading {
+        out.push_str(" · loading…");
+    }
+    if state.error.is_some() {
+        out.push_str(" · unavailable");
+    }
+    out
+}
+
+fn image_byte_relation(left: &ImageDiffSideState, right: &ImageDiffSideState) -> String {
+    if left.byte_len() == 0 || right.byte_len() == 0 {
+        return "Raw bytes: not comparable (one side is unavailable).".to_string();
+    }
+    if left.byte_len == right.byte_len && left.hash == right.hash {
+        "Raw bytes: identical (content hash)".to_string()
+    } else {
+        format!(
+            "Raw bytes: differ ({} vs {})",
+            human_bytes(left.byte_len),
+            human_bytes(right.byte_len)
+        )
+    }
+}
+
+fn image_side_texture(
+    ctx: &egui::Context,
+    generation: u64,
+    side: ImageDiffSide,
+    state: &mut ImageDiffSideState,
+) -> Option<egui::TextureHandle> {
+    if let Some(texture) = &state.texture {
+        return Some(texture.clone());
+    }
+    let image = state.decoded.take()?;
+    let max_side = ctx.input(|input| input.max_texture_side);
+    if image.width() > max_side || image.height() > max_side {
+        state.error = Some(format!(
+            "The decoded image is {}×{} px, beyond the renderer's {max_side} px texture limit.",
+            image.width(),
+            image.height()
+        ));
+        return None;
+    }
+    let texture = ctx.load_texture(
+        format!("imagediff/{generation}/{}.png", side.slug()),
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    state.texture = Some(texture.clone());
+    Some(texture)
+}
+
+fn image_fit_scale(view: Vec2, image: Vec2) -> f32 {
+    if image.x <= 0.0 || image.y <= 0.0 || view.x <= 0.0 || view.y <= 0.0 {
+        return 1.0;
+    }
+    (view.x / image.x)
+        .min(view.y / image.y)
+        .max(0.01)
+}
+
+fn paint_diff_texture(
+    painter: &egui::Painter,
+    texture: &egui::TextureHandle,
+    rect: Rect,
+    tint: Color32,
+    clip: Rect,
+) {
+    if !rect.intersects(clip) {
+        return;
+    }
+    let painter = painter.with_clip_rect(clip);
+    let options = egui::widgets::ImageOptions {
+        tint,
+        ..Default::default()
+    };
+    let sized = egui::load::SizedTexture::from_handle(texture);
+    egui::widgets::paint_texture_at(&painter, rect, &options, &sized);
+}
+
+fn paint_image_diff_canvas(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    response: &egui::Response,
+    image: &mut ImageDiffState,
+) {
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, 0.0, BG_ALT);
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+    let view = rect.shrink(10.0);
+    if view.width() < 16.0 || view.height() < 16.0 {
+        return;
+    }
+
+    // Refuse dimensions the renderer cannot allocate before a texture is
+    // uploaded.
+    let max_side = ui.input(|input| input.max_texture_side) as u32;
+    for (label, state) in [
+        ("Left", &image.left),
+        ("Right", &image.right),
+    ] {
+        if let Some((width, height)) = state.dims {
+            if width > max_side || height > max_side {
+                painter.text(
+                    view.center(),
+                    Align2::CENTER_CENTER,
+                    format!(
+                        "{label} is {width}×{height} px, beyond the renderer's {max_side} px \
+                         texture limit."
+                    ),
+                    FontId::proportional(12.0),
+                    DIFF_REMOVE,
+                );
+                return;
+            }
+        }
+    }
+    let generation = image.generation;
+    let left_texture = image_side_texture(
+        ui.ctx(),
+        generation,
+        ImageDiffSide::Left,
+        &mut image.left,
+    );
+    let right_texture = image_side_texture(
+        ui.ctx(),
+        generation,
+        ImageDiffSide::Right,
+        &mut image.right,
+    );
+    let (Some(left_texture), Some(right_texture)) = (left_texture, right_texture) else {
+        let message = if image.left.error.is_some() || image.right.error.is_some() {
+            "An image side is unavailable; see the error above."
+        } else if image.left.loading || image.right.loading {
+            "Loading the images…"
+        } else if image.left.byte_len > 0 && image.right.byte_len > 0 {
+            "Decoding the images…"
+        } else {
+            "Waiting for the current operation before loading the images…"
+        };
+        painter.text(
+            view.center(),
+            Align2::CENTER_CENTER,
+            message,
+            FontId::proportional(12.0),
+            TEXT_DIM,
+        );
+        ui.ctx().request_repaint();
+        return;
+    };
+    let left_size = left_texture.size_vec2();
+    let right_size = right_texture.size_vec2();
+    if left_size.x <= 0.0 || left_size.y <= 0.0 || right_size.x <= 0.0 || right_size.y <= 0.0 {
+        painter.text(
+            view.center(),
+            Align2::CENTER_CENTER,
+            "The image dimensions are not usable.",
+            FontId::proportional(12.0),
+            DIFF_REMOVE,
+        );
+        return;
+    }
+
+    // Pan and zoom input. In slider mode a drag that starts on the divider
+    // moves the divider; every other drag pans both images.
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        if image.mode == ImageDiffMode::Slider {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let split = view.left() + view.width() * image.slider;
+                image.dragging_slider = (pos.x - split).abs() <= 12.0;
+            }
+        }
+    }
+    if response.dragged_by(egui::PointerButton::Primary) {
+        if image.mode == ImageDiffMode::Slider && image.dragging_slider {
+            if let Some(pos) = response.interact_pointer_pos() {
+                image.slider = ((pos.x - view.left()) / view.width()).clamp(0.0, 1.0);
+            }
+        } else {
+            image.pan += ui.input(|input| input.pointer.delta());
+        }
+    }
+    if response.drag_stopped_by(egui::PointerButton::Primary) {
+        image.dragging_slider = false;
+    }
+    if response.hovered() {
+        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+        if scroll.abs() > 0.01 {
+            let factor = (scroll * 0.002).exp();
+            image.zoom =
+                (image.zoom * factor).clamp(IMAGE_DIFF_MIN_ZOOM, IMAGE_DIFF_MAX_ZOOM);
+            image.fit = false;
+        }
+    }
+
+    if image.mode == ImageDiffMode::Tween && image.tween_play {
+        let now = ui.input(|input| input.time);
+        let started = *image.tween_started.get_or_insert(now);
+        image.tween = (((now - started) * 0.5).rem_euclid(1.0)) as f32;
+        ui.ctx().request_repaint();
+    } else if !image.tween_play {
+        image.tween_started = None;
+    }
+
+    let full_tint = Color32::WHITE;
+    match image.mode {
+        ImageDiffMode::SideBySide => {
+            let gap = 10.0;
+            let column_width = ((view.width() - gap) * 0.5).max(1.0);
+            let left_column =
+                Rect::from_min_size(view.min, Vec2::new(column_width, view.height()));
+            let right_column = Rect::from_min_size(
+                Pos2::new(view.right() - column_width, view.top()),
+                Vec2::new(column_width, view.height()),
+            );
+            let left_scale = if image.fit {
+                image_fit_scale(left_column.size(), left_size)
+            } else {
+                image.zoom
+            };
+            let right_scale = if image.fit {
+                image_fit_scale(right_column.size(), right_size)
+            } else {
+                image.zoom
+            };
+            let left_rect = Rect::from_center_size(
+                left_column.center() + image.pan,
+                left_size * left_scale,
+            );
+            let right_rect = Rect::from_center_size(
+                right_column.center() + image.pan,
+                right_size * right_scale,
+            );
+            paint_diff_texture(
+                &painter,
+                &left_texture,
+                left_rect,
+                full_tint,
+                left_column,
+            );
+            paint_diff_texture(
+                &painter,
+                &right_texture,
+                right_rect,
+                full_tint,
+                right_column,
+            );
+            painter.text(
+                Pos2::new(left_column.left() + 4.0, left_column.top() + 4.0),
+                Align2::LEFT_TOP,
+                "Left",
+                FontId::proportional(11.0),
+                TEXT_DIM,
+            );
+            painter.text(
+                Pos2::new(right_column.left() + 4.0, right_column.top() + 4.0),
+                Align2::LEFT_TOP,
+                "Right",
+                FontId::proportional(11.0),
+                TEXT_DIM,
+            );
+        }
+        ImageDiffMode::Overlay | ImageDiffMode::Slider | ImageDiffMode::Tween => {
+            let scale = if image.fit {
+                image_fit_scale(view.size(), left_size)
+                    .min(image_fit_scale(view.size(), right_size))
+            } else {
+                image.zoom
+            };
+            let left_rect =
+                Rect::from_center_size(view.center() + image.pan, left_size * scale);
+            let right_rect =
+                Rect::from_center_size(view.center() + image.pan, right_size * scale);
+            match image.mode {
+                ImageDiffMode::Overlay => {
+                    paint_diff_texture(&painter, &left_texture, left_rect, full_tint, view);
+                    let alpha = (image.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    paint_diff_texture(
+                        &painter,
+                        &right_texture,
+                        right_rect,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                        view,
+                    );
+                }
+                ImageDiffMode::Slider => {
+                    let split = view.left() + view.width() * image.slider;
+                    let left_clip =
+                        Rect::from_min_max(view.min, Pos2::new(split, view.bottom()));
+                    let right_clip =
+                        Rect::from_min_max(Pos2::new(split, view.top()), view.max);
+                    paint_diff_texture(&painter, &left_texture, left_rect, full_tint, left_clip);
+                    paint_diff_texture(
+                        &painter,
+                        &right_texture,
+                        right_rect,
+                        full_tint,
+                        right_clip,
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(split, view.top()),
+                            Pos2::new(split, view.bottom()),
+                        ],
+                        Stroke::new(1.0_f32, TEXT),
+                    );
+                    painter.circle_filled(Pos2::new(split, view.center().y), 5.0, ACCENT);
+                }
+                ImageDiffMode::Tween => {
+                    paint_diff_texture(&painter, &left_texture, left_rect, full_tint, view);
+                    let alpha = (image.tween.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    paint_diff_texture(
+                        &painter,
+                        &right_texture,
+                        right_rect,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                        view,
+                    );
+                    painter.text(
+                        Pos2::new(view.left() + 4.0, view.bottom() - 4.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("blend {:.2}", image.tween),
+                        FontId::monospace(10.0),
+                        TEXT_DIM,
+                    );
+                }
+                ImageDiffMode::SideBySide => {}
+            }
+        }
+    }
+
+    // A small, truthful position readout; pixel deltas are not computed.
+    painter.text(
+        Pos2::new(view.right() - 4.0, view.bottom() - 4.0),
+        Align2::RIGHT_BOTTOM,
+        format!(
+            "{}×{} / {}×{} px",
+            image.left.dims.map(|d| d.0).unwrap_or(0),
+            image.left.dims.map(|d| d.1).unwrap_or(0),
+            image.right.dims.map(|d| d.0).unwrap_or(0),
+            image.right.dims.map(|d| d.1).unwrap_or(0),
+        ),
+        FontId::monospace(10.0),
+        TEXT_MUTED,
+    );
 }
 
 #[derive(Clone)]
@@ -6247,6 +7083,124 @@ fn trust_server(cfg: &Config) -> Result<String, String> {
     let mut store = net::TrustStore::load_from(&cfg.trust);
     store.set(&cfg.addr.key(), &fingerprint);
     Ok(format!("Pinned {} for {}", fingerprint, cfg.addr.key()))
+}
+
+/// Parse a folder-diff side specification: a depot folder plus an optional
+/// `@label` or `#revision`. `user-files` has no folder revision selector and
+/// only recognizes `@label` as a whole query, so the label is kept for the
+/// caller to issue `user-files @label` and filter client-side.
+fn parse_folder_diff_spec(input: &str, side: &str) -> Result<FolderSpec, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err(format!(
+            "Enter the {side} folder path, for example //depot/main/..."
+        ));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(format!("The {side} folder path contains control characters."));
+    }
+    if !raw.starts_with("//") {
+        return Err(format!(
+            "The {side} folder must be a depot path starting with //."
+        ));
+    }
+    let mut value = raw;
+    let mut rev = None;
+    if let Some((rest, tail)) = value.rsplit_once('#') {
+        if !tail.is_empty() && tail.chars().all(|ch| ch.is_ascii_digit()) {
+            rev = Some(
+                tail.parse::<u32>()
+                    .map_err(|_| format!("The {side} revision is not a valid number."))?,
+            );
+            value = rest;
+        }
+    }
+    let mut label = None;
+    if let Some((rest, tail)) = value.rsplit_once('@') {
+        if tail.is_empty() {
+            return Err(format!("The {side} label name is empty."));
+        }
+        if tail
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch == '@' || ch == '#')
+        {
+            return Err(format!(
+                "The {side} label name contains characters that are not valid in a label."
+            ));
+        }
+        label = Some(tail.to_string());
+        value = rest;
+    }
+    let value = value.trim_end_matches('/');
+    if value.is_empty() || value == "//" {
+        return Err(format!("The {side} folder path is incomplete."));
+    }
+    let (pattern, base) = if let Some((head, _)) = value.split_once('*') {
+        let base = match head.rsplit_once('/') {
+            Some((dir, _)) => dir.to_string(),
+            None => head.to_string(),
+        };
+        (value.to_string(), base)
+    } else if let Some(head) = value.strip_suffix("...") {
+        (value.to_string(), head.trim_end_matches('/').to_string())
+    } else {
+        (format!("{value}/..."), value.to_string())
+    };
+    if base.is_empty() || base == "//" {
+        return Err(format!(
+            "The {side} folder path does not name a folder below the depot root."
+        ));
+    }
+    Ok(FolderSpec {
+        pattern,
+        base,
+        label,
+        rev,
+    })
+}
+
+fn folder_relative_path(path: &str, base: &str) -> String {
+    let prefix = format!("{}/", base.trim_end_matches('/'));
+    path.strip_prefix(&prefix).unwrap_or(path).to_string()
+}
+
+/// Parse one side's `user-files` capture into bounded entries. Label queries
+/// return files from the whole depot, so they are filtered to the folder here.
+fn parse_folder_diff_entries(
+    capture: &str,
+    spec: &FolderSpec,
+    capture_truncated: bool,
+) -> (Vec<FileEntry>, bool) {
+    let mut entries = Vec::new();
+    let mut truncated = capture_truncated;
+    let prefix = format!("{}/", spec.base.trim_end_matches('/'));
+    for line in capture.lines() {
+        if entries.len() >= FOLDER_DIFF_MAX_RESULTS {
+            truncated = true;
+            break;
+        }
+        let Some(entry) = parse_file_entry(line) else {
+            continue;
+        };
+        if spec.label.is_some()
+            && entry.depot != spec.base
+            && !entry.depot.starts_with(&prefix)
+        {
+            continue;
+        }
+        entries.push(entry);
+    }
+    if entries.len() >= FOLDER_DIFF_MAX_RESULTS {
+        truncated = true;
+    }
+    (entries, truncated)
+}
+
+fn folder_side_revision(side: Option<&FolderDiffSide>) -> String {
+    match side {
+        Some(side) => format!("#{} {}", side.rev, side.action),
+        None => "— (missing)".to_string(),
+    }
 }
 
 fn parse_file_entry(line: &str) -> Option<FileEntry> {
@@ -11262,6 +12216,7 @@ struct App {
     groups: Vec<GroupEntry>,
     repos: Vec<RepoEntry>,
     diff: DiffWindow,
+    folder_diff: FolderDiffWindow,
     export_dialog: ExportDialog,
     print_preview: PrintPreview,
     print_columns: BTreeMap<String, BTreeSet<String>>,
@@ -13042,6 +13997,7 @@ impl App {
             groups: Vec::new(),
             repos: Vec::new(),
             diff: DiffWindow::default(),
+            folder_diff: FolderDiffWindow::default(),
             export_dialog: ExportDialog::default(),
             print_preview: PrintPreview::default(),
             print_columns: BTreeMap::new(),
@@ -13691,6 +14647,60 @@ impl App {
         }
         if let Some(value) = settings.get("ui.diff.export") {
             self.diff.export_path = sanitize_graph_text(value, 512);
+        }
+        // Image-diff display preferences (P2-3). Every key is independent so a
+        // malformed value only falls back for itself. Bytes and the pair are
+        // never persisted.
+        if let Some(mode) = settings
+            .get("ui.imagediff.mode")
+            .and_then(|value| ImageDiffMode::from_key(value))
+        {
+            self.diff.image.mode = mode;
+        }
+        if let Some(opacity) =
+            parse_setting_f32(settings, "ui.imagediff.opacity", 0.0, 1.0)
+        {
+            self.diff.image.opacity = opacity;
+        }
+        if let Some(zoom) = parse_setting_f32(
+            settings,
+            "ui.imagediff.zoom",
+            IMAGE_DIFF_MIN_ZOOM,
+            IMAGE_DIFF_MAX_ZOOM,
+        ) {
+            self.diff.image.zoom = zoom;
+        }
+        if let Some(fit) = settings
+            .get("ui.imagediff.fit")
+            .and_then(|value| parse_bool(value))
+        {
+            self.diff.image.fit = fit;
+        }
+
+        // Folder-diff window geometry, last specs and filter (P2-3).
+        let fd_x = parse_setting_f32(settings, "ui.folderdiff.x", -10000.0, 10000.0)
+            .unwrap_or(FOLDER_DIFF_DEFAULT_POS.0);
+        let fd_y = parse_setting_f32(settings, "ui.folderdiff.y", -10000.0, 10000.0)
+            .unwrap_or(FOLDER_DIFF_DEFAULT_POS.1);
+        let fd_w = parse_setting_f32(settings, "ui.folderdiff.w", 520.0, 5000.0)
+            .unwrap_or(FOLDER_DIFF_DEFAULT_SIZE.0);
+        let fd_h = parse_setting_f32(settings, "ui.folderdiff.h", 320.0, 4000.0)
+            .unwrap_or(FOLDER_DIFF_DEFAULT_SIZE.1);
+        self.folder_diff.geometry = Some(Rect::from_min_size(
+            Pos2::new(fd_x, fd_y),
+            Vec2::new(fd_w, fd_h),
+        ));
+        if let Some(value) = settings.get("ui.folderdiff.left") {
+            self.folder_diff.left_input = sanitize_graph_text(value, 512);
+        }
+        if let Some(value) = settings.get("ui.folderdiff.right") {
+            self.folder_diff.right_input = sanitize_graph_text(value, 512);
+        }
+        if let Some(filter) = settings
+            .get("ui.folderdiff.filter")
+            .and_then(|value| FolderDiffFilter::from_key(value))
+        {
+            self.folder_diff.filter = filter;
         }
 
         // Print/export dialog geometry and options. Each key is independent and
@@ -14587,6 +15597,62 @@ impl App {
         values.insert(
             "ui.diff.export".to_string(),
             sanitize_graph_text(&self.diff.export_path, 512),
+        );
+        values.insert(
+            "ui.imagediff.mode".to_string(),
+            self.diff.image.mode.key().to_string(),
+        );
+        values.insert(
+            "ui.imagediff.opacity".to_string(),
+            format!("{:.3}", self.diff.image.opacity.clamp(0.0, 1.0)),
+        );
+        values.insert(
+            "ui.imagediff.zoom".to_string(),
+            format!(
+                "{:.3}",
+                self.diff
+                    .image
+                    .zoom
+                    .clamp(IMAGE_DIFF_MIN_ZOOM, IMAGE_DIFF_MAX_ZOOM)
+            ),
+        );
+        values.insert(
+            "ui.imagediff.fit".to_string(),
+            (self.diff.image.fit as u8).to_string(),
+        );
+        let folder_rect = self.folder_diff.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(FOLDER_DIFF_DEFAULT_POS.0, FOLDER_DIFF_DEFAULT_POS.1),
+                Vec2::new(FOLDER_DIFF_DEFAULT_SIZE.0, FOLDER_DIFF_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.folderdiff.x".to_string(),
+            format!("{:.1}", folder_rect.min.x),
+        );
+        values.insert(
+            "ui.folderdiff.y".to_string(),
+            format!("{:.1}", folder_rect.min.y),
+        );
+        values.insert(
+            "ui.folderdiff.w".to_string(),
+            format!("{:.1}", folder_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.folderdiff.h".to_string(),
+            format!("{:.1}", folder_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.folderdiff.left".to_string(),
+            sanitize_graph_text(&self.folder_diff.left_input, 512),
+        );
+        values.insert(
+            "ui.folderdiff.right".to_string(),
+            sanitize_graph_text(&self.folder_diff.right_input, 512),
+        );
+        values.insert(
+            "ui.folderdiff.filter".to_string(),
+            self.folder_diff.filter.key().to_string(),
         );
         let export_rect = self.export_dialog.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
@@ -16295,6 +17361,9 @@ impl App {
             Job::Logout => "Logging out…",
             Job::Passwd => "Changing password…",
             Job::Diff => "Comparing file…",
+            Job::DiffImage => "Loading image revision…",
+            Job::FolderDiffLeft => "Listing the left folder…",
+            Job::FolderDiffRight => "Listing the right folder…",
             Job::Filelog => "Reading file history…",
             Job::TlvFilelog => "Reading time-lapse history…",
             Job::TlvPrint => "Loading time-lapse revision…",
@@ -17780,6 +18849,12 @@ impl App {
                         }
                         _ => {}
                     }
+                    if matches!(
+                        self.busy,
+                        Some(Job::FolderDiffLeft) | Some(Job::FolderDiffRight)
+                    ) {
+                        self.append_folder_diff_capture(&text);
+                    }
                     if self.busy == Some(Job::Diff) && !error {
                         self.append_diff_line(&text);
                     }
@@ -17890,6 +18965,17 @@ impl App {
                             }
                             if let Some(spec) = editor.spec.as_mut() {
                                 spec.raw.push_str(&text);
+                            }
+                        }
+                    } else if self.busy == Some(Job::DiffImage) {
+                        if !self.diff.image.fetch_oversize {
+                            let room = IMAGE_DIFF_MAX_BYTES
+                                .saturating_sub(self.diff.image.fetch_buf.len());
+                            if data.len() > room {
+                                self.diff.image.fetch_oversize = true;
+                                self.diff.image.fetch_buf.clear();
+                            } else {
+                                self.diff.image.fetch_buf.extend_from_slice(&data);
                             }
                         }
                     } else if self.busy == Some(Job::Diff) {
@@ -18364,6 +19450,15 @@ impl App {
             }
             if job == Job::Diff {
                 self.finish_diff(error);
+            }
+            if job == Job::DiffImage {
+                self.finish_image_fetch(error);
+            }
+            if job == Job::FolderDiffLeft {
+                self.finish_folder_diff_left(error);
+            }
+            if job == Job::FolderDiffRight {
+                self.finish_folder_diff_right(error);
             }
             if job == Job::Sync && error {
                 self.refresh_after_history_sync = false;
@@ -19513,6 +20608,21 @@ impl App {
     fn run_acceptance_hooks(&mut self) {
         static APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        static FOLDER_DIFF_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(left) = std::env::var("FORCECRAFT_GUI_FOLDERDIFF_LEFT") {
+            if !FOLDER_DIFF_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.connected
+                && self.busy.is_none()
+            {
+                FOLDER_DIFF_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.folder_diff.open = true;
+                self.folder_diff.left_input = left;
+                self.folder_diff.right_input =
+                    std::env::var("FORCECRAFT_GUI_FOLDERDIFF_RIGHT").unwrap_or_default();
+                self.run_folder_diff();
+            }
+        }
         static FIND_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if let Ok(pattern) = std::env::var("FORCECRAFT_GUI_FIND") {
@@ -22664,6 +23774,7 @@ impl App {
         self.diff.capture_truncated = false;
         self.diff.export_confirm = false;
         self.diff.export_status = None;
+        self.diff.image.reset_pair();
         if self.diff.export_path.trim().is_empty() {
             let stem = if self.diff.depot.trim().is_empty() {
                 "diff".to_string()
@@ -22688,6 +23799,14 @@ impl App {
     }
 
     fn start_diff(&mut self) {
+        // Both sides are images: fetch raw bytes instead of running a text
+        // diff. This branch is intentionally before the busy check because
+        // image loads are sequential and may wait for the worker to be free.
+        if let Some(ext) = self.diff_image_extension() {
+            self.begin_image_diff(ext);
+            return;
+        }
+        self.diff.image.reset_pair();
         if self.busy.is_some() {
             self.diff.loading = false;
             self.diff.error = Some("Another operation is running; try again when it finishes.".to_string());
@@ -22907,6 +24026,1471 @@ impl App {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Image diff (P2-3)
+    // -----------------------------------------------------------------------
+
+    /// Returns the shared image extension when both selected sides are images.
+    /// The workspace side is checked too, because its local path may carry a
+    /// different extension than the depot path.
+    fn diff_image_extension(&self) -> Option<String> {
+        let depot = self.diff.depot.trim();
+        if depot.is_empty() {
+            return None;
+        }
+        let ext = extension(basename(depot)).to_ascii_lowercase();
+        if !is_image_ext(&ext) {
+            return None;
+        }
+        for side in [self.diff.left, self.diff.right] {
+            if side == DiffSide::Workspace {
+                let local = self.local_path_for_depot(depot).unwrap_or_default();
+                if !local.is_empty() {
+                    let local_ext = extension(basename(&local)).to_ascii_lowercase();
+                    if !is_image_ext(&local_ext) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(ext)
+    }
+
+    /// Resolve one side to a request key and either a `user-print` spec or a
+    /// workspace path. Missing workspace files are an explicit error, never an
+    /// empty image.
+    fn image_side_target(
+        &self,
+        side: DiffSide,
+    ) -> Result<(String, String, bool, String), String> {
+        let depot = self.diff.depot.trim();
+        if side == DiffSide::Workspace {
+            let local = self
+                .local_path_for_depot(depot)
+                .unwrap_or_default();
+            if local.is_empty() {
+                return Err(
+                    "No workspace path is known for this file; sync it or compare two depot revisions."
+                        .to_string(),
+                );
+            }
+            let path = std::path::Path::new(&local);
+            if !path.is_file() {
+                return Err(format!(
+                    "The workspace file is not present at {local}; sync it or compare two depot revisions."
+                ));
+            }
+            let metadata = std::fs::metadata(path)
+                .map_err(|error| format!("Read {local}: {error}"))?;
+            let stamp = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| format!("{}:{}", duration.as_secs(), duration.subsec_nanos()))
+                .unwrap_or_else(|| "0".to_string());
+            let ext = extension(basename(&local)).to_ascii_lowercase();
+            let key = format!("local:{local}:{stamp}:{}", metadata.len());
+            Ok((key, local, true, ext))
+        } else {
+            let rev = self.side_revision(side)?;
+            let key = format!("{depot}#{rev}");
+            let ext = extension(basename(depot)).to_ascii_lowercase();
+            Ok((key.clone(), key, false, ext))
+        }
+    }
+
+    fn begin_image_diff(&mut self, ext: String) {
+        let left_label = self.diff_side_label(self.diff.left);
+        let right_label = self.diff_side_label(self.diff.right);
+        let left_target = self.image_side_target(self.diff.left);
+        let right_target = self.image_side_target(self.diff.right);
+        let same_revision = match (
+            self.side_revision(self.diff.left),
+            self.side_revision(self.diff.right),
+        ) {
+            (Ok(left), Ok(right)) if left == right => Some(left),
+            _ => None,
+        };
+
+        self.diff.image.reset_pair();
+        self.diff.image.available = true;
+        {
+            let image = &mut self.diff.image;
+            image.left.ext = ext.clone();
+            image.right.ext = ext.clone();
+            match left_target {
+                Ok((key, spec, local, ext)) => {
+                    image.left = ImageDiffSideState {
+                        key,
+                        spec,
+                        local,
+                        ext,
+                        ..ImageDiffSideState::default()
+                    };
+                }
+                Err(reason) => {
+                    image.left.error =
+                        Some(format!("Left ({left_label}): {reason}"));
+                }
+            }
+            match right_target {
+                Ok((key, spec, local, ext)) => {
+                    image.right = ImageDiffSideState {
+                        key,
+                        spec,
+                        local,
+                        ext,
+                        ..ImageDiffSideState::default()
+                    };
+                }
+                Err(reason) => {
+                    image.right.error =
+                        Some(format!("Right ({right_label}): {reason}"));
+                }
+            }
+            if let Some(revision) = same_revision {
+                let reason = format!(
+                    "Both sides are revision #{revision}; choose two different revisions."
+                );
+                if image.left.error.is_none() {
+                    image.left.error = Some(reason.clone());
+                }
+                if image.right.error.is_none() {
+                    image.right.error = Some(reason);
+                }
+            }
+        }
+        self.diff.loading = false;
+        self.diff.error = None;
+        self.diff.note = None;
+        self.diff.raw_rows.clear();
+        self.diff.rows.clear();
+        self.diff.chunks.clear();
+        self.diff.added = 0;
+        self.diff.removed = 0;
+        self.diff.capture.clear();
+        self.diff.capture_truncated = false;
+        self.pump_image_diff();
+    }
+
+    /// Starts the next side when the worker and local reader are both idle.
+    /// This is called from the draw pass, so it also resumes after an unrelated
+    /// command finishes.
+    fn pump_image_diff(&mut self) {
+        if !self.diff.open
+            || !self.diff.image.available
+            || self.diff.image.fetch_side.is_some()
+            || self.diff.image.rx.is_some()
+            || self.busy.is_some()
+        {
+            return;
+        }
+        let next = if !self.diff.image.left.loading
+            && self.diff.image.left.byte_len == 0
+            && self.diff.image.left.error.is_none()
+        {
+            Some(ImageDiffSide::Left)
+        } else if !self.diff.image.right.loading
+            && self.diff.image.right.byte_len == 0
+            && self.diff.image.right.error.is_none()
+        {
+            Some(ImageDiffSide::Right)
+        } else {
+            None
+        };
+        let Some(side) = next else {
+            return;
+        };
+        let (key, spec, local) = match side {
+            ImageDiffSide::Left => (
+                self.diff.image.left.key.clone(),
+                self.diff.image.left.spec.clone(),
+                self.diff.image.left.local,
+            ),
+            ImageDiffSide::Right => (
+                self.diff.image.right.key.clone(),
+                self.diff.image.right.spec.clone(),
+                self.diff.image.right.local,
+            ),
+        };
+        if spec.trim().is_empty() {
+            match side {
+                ImageDiffSide::Left => {
+                    self.diff.image.left.loading = false;
+                    self.diff.image.left.error =
+                        Some("No source is known for the left side.".to_string());
+                }
+                ImageDiffSide::Right => {
+                    self.diff.image.right.loading = false;
+                    self.diff.image.right.error =
+                        Some("No source is known for the right side.".to_string());
+                }
+            }
+            return;
+        }
+
+        if local {
+            let generation = self.diff.image.generation;
+            let (tx, rx) = channel();
+            self.diff.image.rx = Some(rx);
+            match side {
+                ImageDiffSide::Left => self.diff.image.left.loading = true,
+                ImageDiffSide::Right => self.diff.image.right.loading = true,
+            }
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let result = read_local_image_bytes(&spec);
+                let _ = tx.send(ImageDiffMessage::Bytes {
+                    generation,
+                    side,
+                    key,
+                    result,
+                });
+                ctx.request_repaint();
+            });
+            return;
+        }
+
+        match side {
+            ImageDiffSide::Left => self.diff.image.left.loading = true,
+            ImageDiffSide::Right => self.diff.image.right.loading = true,
+        }
+        self.diff.image.fetch_side = Some(side);
+        self.diff.image.fetch_key = key;
+        self.diff.image.fetch_buf.clear();
+        self.diff.image.fetch_oversize = false;
+        self.push(format!("fcc: user-print -q {spec}"), false);
+        self.start(
+            Job::DiffImage,
+            "user-print",
+            vec!["-q".to_string(), spec],
+        );
+        if self.busy != Some(Job::DiffImage) {
+            self.diff.image.fetch_side = None;
+            self.diff.image.fetch_buf.clear();
+            self.diff.image.fetch_key.clear();
+            match side {
+                ImageDiffSide::Left => {
+                    self.diff.image.left.loading = false;
+                    self.diff.image.left.error =
+                        Some("Could not start the image fetch; see the Log pane.".to_string());
+                }
+                ImageDiffSide::Right => {
+                    self.diff.image.right.loading = false;
+                    self.diff.image.right.error =
+                        Some("Could not start the image fetch; see the Log pane.".to_string());
+                }
+            }
+        }
+    }
+
+    fn poll_image_diff(&mut self) {
+        let mut messages = Vec::new();
+        if let Some(rx) = &self.diff.image.rx {
+            while let Ok(message) = rx.try_recv() {
+                messages.push(message);
+            }
+        }
+        if !messages.is_empty() {
+            self.diff.image.rx = None;
+        }
+        for message in messages {
+            match message {
+                ImageDiffMessage::Bytes {
+                    generation,
+                    side,
+                    key,
+                    result,
+                } => {
+                    if generation != self.diff.image.generation {
+                        continue;
+                    }
+                    let matches = match side {
+                        ImageDiffSide::Left => self.diff.image.left.key == key,
+                        ImageDiffSide::Right => self.diff.image.right.key == key,
+                    };
+                    if !matches {
+                        continue;
+                    }
+                    match result {
+                        Ok(bytes) => self.assign_image_bytes(side, bytes),
+                        Err(reason) => match side {
+                            ImageDiffSide::Left => {
+                                self.diff.image.left.loading = false;
+                                self.diff.image.left.error = Some(reason);
+                            }
+                            ImageDiffSide::Right => {
+                                self.diff.image.right.loading = false;
+                                self.diff.image.right.error = Some(reason);
+                            }
+                        },
+                    }
+                }
+                ImageDiffMessage::Decoded {
+                    generation,
+                    side,
+                    result,
+                } => {
+                    if generation != self.diff.image.generation {
+                        continue;
+                    }
+                    match (side, result) {
+                        (ImageDiffSide::Left, Ok(image)) => {
+                            self.diff.image.left.decoded = Some(image);
+                            self.diff.image.left.bytes = None;
+                        }
+                        (ImageDiffSide::Right, Ok(image)) => {
+                            self.diff.image.right.decoded = Some(image);
+                            self.diff.image.right.bytes = None;
+                        }
+                        (ImageDiffSide::Left, Err(reason)) => {
+                            self.diff.image.left.bytes = None;
+                            self.diff.image.left.error = Some(reason)
+                        }
+                        (ImageDiffSide::Right, Err(reason)) => {
+                            self.diff.image.right.bytes = None;
+                            self.diff.image.right.error = Some(reason)
+                        }
+                    }
+                }
+            }
+        }
+        self.pump_image_diff();
+    }
+
+    fn finish_image_fetch(&mut self, error: bool) {
+        let Some(side) = self.diff.image.fetch_side.take() else {
+            return;
+        };
+        let key = std::mem::take(&mut self.diff.image.fetch_key);
+        let bytes = std::mem::take(&mut self.diff.image.fetch_buf);
+        let oversize = std::mem::take(&mut self.diff.image.fetch_oversize);
+        let key_matches = match side {
+            ImageDiffSide::Left => self.diff.image.left.key == key,
+            ImageDiffSide::Right => self.diff.image.right.key == key,
+        };
+        match side {
+            ImageDiffSide::Left => self.diff.image.left.loading = false,
+            ImageDiffSide::Right => self.diff.image.right.loading = false,
+        }
+        if !key_matches {
+            self.pump_image_diff();
+            return;
+        }
+        let failure = if oversize {
+            Some(format!(
+                "The depot image is larger than {} MiB; it was not loaded.",
+                IMAGE_DIFF_MAX_BYTES / (1024 * 1024)
+            ))
+        } else if error {
+            Some(
+                "user-print failed; the server error is shown in the Log pane.".to_string(),
+            )
+        } else {
+            None
+        };
+        if let Some(reason) = failure {
+            match side {
+                ImageDiffSide::Left => {
+                    self.diff.image.left.bytes = None;
+                    self.diff.image.left.error = Some(reason);
+                }
+                ImageDiffSide::Right => {
+                    self.diff.image.right.bytes = None;
+                    self.diff.image.right.error = Some(reason);
+                }
+            }
+        } else {
+            self.assign_image_bytes(side, bytes);
+        }
+        self.pump_image_diff();
+    }
+
+    fn assign_image_bytes(&mut self, side: ImageDiffSide, bytes: Vec<u8>) {
+        let state = match side {
+            ImageDiffSide::Left => &mut self.diff.image.left,
+            ImageDiffSide::Right => &mut self.diff.image.right,
+        };
+        let ext = state.ext.to_ascii_lowercase();
+        let byte_len = bytes.len();
+        let hash = image_bytes_hash(&bytes);
+        let dims = image_dimensions(&bytes, &ext);
+        state.loading = false;
+        state.byte_len = byte_len;
+        state.hash = hash;
+        state.dims = dims;
+        state.error = None;
+        state.bytes = Some(Arc::from(bytes.into_boxed_slice()));
+        if ext != "png" {
+            state.bytes = None;
+            let measured = dims
+                .map(|(width, height)| format!(" ({width}×{height} px)"))
+                .unwrap_or_default();
+            state.error = Some(format!(
+                "{} rendering is unavailable: this build's image loader decodes PNG only.{measured}",
+                ext.to_ascii_uppercase()
+            ));
+        } else if dims.is_none() {
+            state.bytes = None;
+            state.error = Some(
+                "The PNG header could not be read; the image may be corrupt or incomplete."
+                    .to_string(),
+            );
+        } else if let Some((width, height)) = dims {
+            if width == 0
+                || height == 0
+                || u64::from(width) * u64::from(height) > IMAGE_DIFF_MAX_PIXELS
+            {
+                state.bytes = None;
+                state.error = Some(format!(
+                    "The PNG is {width}×{height}; this view refuses to decode more than {} megapixels.",
+                    IMAGE_DIFF_MAX_PIXELS / 1_000_000
+                ));
+            }
+        }
+        let decode_bytes = if state.error.is_none() {
+            state.bytes.clone()
+        } else {
+            None
+        };
+        if let Some(bytes) = decode_bytes {
+            let generation = self.diff.image.generation;
+            let (tx, rx) = channel();
+            self.diff.image.rx = Some(rx);
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let result = egui_extras::image::load_image_bytes(&bytes[..])
+                    .map_err(|error| format!("PNG decoding failed: {error}"));
+                let _ = tx.send(ImageDiffMessage::Decoded {
+                    generation,
+                    side,
+                    result,
+                });
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn draw_image_diff(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Mode:").color(TEXT_DIM));
+            let mut chosen = self.diff.image.mode;
+            for mode in ImageDiffMode::ALL {
+                if ui
+                    .selectable_label(chosen == mode, mode.label())
+                    .clicked()
+                {
+                    chosen = mode;
+                }
+            }
+            if chosen != self.diff.image.mode {
+                self.diff.image.mode = chosen;
+                self.diff.image.tween_started = None;
+                self.mark_ui_dirty();
+            }
+            ui.separator();
+            match self.diff.image.mode {
+                ImageDiffMode::Overlay => {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.diff.image.opacity, 0.0..=1.0)
+                                .text("Opacity")
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        self.mark_ui_dirty();
+                    }
+                }
+                ImageDiffMode::Slider => {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.diff.image.slider, 0.0..=1.0)
+                                .text("Divider")
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        self.mark_ui_dirty();
+                    }
+                }
+                ImageDiffMode::Tween => {
+                    let mut playing = self.diff.image.tween_play;
+                    if ui.checkbox(&mut playing, "Play").changed() {
+                        self.diff.image.tween_play = playing;
+                        self.diff.image.tween_started = None;
+                    }
+                    let enabled = !self.diff.image.tween_play;
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Slider::new(&mut self.diff.image.tween, 0.0..=1.0)
+                                .text("Blend")
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        self.mark_ui_dirty();
+                    }
+                }
+                ImageDiffMode::SideBySide => {}
+            }
+            ui.separator();
+            let mut zoom = self.diff.image.zoom;
+            let mut fit = self.diff.image.fit;
+            if ui.selectable_label(fit, "Fit").clicked() {
+                fit = true;
+                self.diff.image.pan = Vec2::ZERO;
+            }
+            if ui.selectable_label(!fit, "1:1").clicked() {
+                fit = false;
+                zoom = 1.0;
+            }
+            if ui
+                .add_enabled(
+                    fit || zoom > IMAGE_DIFF_MIN_ZOOM,
+                    egui::Button::new("−").small(),
+                )
+                .clicked()
+            {
+                zoom = (zoom / 1.25).clamp(IMAGE_DIFF_MIN_ZOOM, IMAGE_DIFF_MAX_ZOOM);
+                fit = false;
+            }
+            if ui
+                .add_enabled(
+                    !fit && zoom < IMAGE_DIFF_MAX_ZOOM,
+                    egui::Button::new("+").small(),
+                )
+                .clicked()
+            {
+                zoom = (zoom * 1.25).clamp(IMAGE_DIFF_MIN_ZOOM, IMAGE_DIFF_MAX_ZOOM);
+                fit = false;
+            }
+            ui.label(
+                RichText::new(if fit {
+                    "fit".to_string()
+                } else {
+                    format!("{:.0}%", zoom * 100.0)
+                })
+                .monospace()
+                .size(11.0)
+                .color(TEXT_DIM),
+            );
+            if zoom != self.diff.image.zoom || fit != self.diff.image.fit {
+                self.diff.image.zoom = zoom;
+                self.diff.image.fit = fit;
+                self.mark_ui_dirty();
+            }
+        });
+
+        let left_label = self.diff_side_label(self.diff.left);
+        let right_label = self.diff_side_label(self.diff.right);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Left: {}",
+                    image_side_summary(&self.diff.image.left, &left_label)
+                ))
+                .size(11.0)
+                .color(TEXT_SOFT),
+            );
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "Right: {}",
+                    image_side_summary(&self.diff.image.right, &right_label)
+                ))
+                .size(11.0)
+                .color(TEXT_SOFT),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            let left = &self.diff.image.left;
+            let right = &self.diff.image.right;
+            ui.label(
+                RichText::new(image_byte_relation(left, right))
+                    .size(11.0)
+                    .color(TEXT_DIM),
+            );
+            if let (Some((lw, lh)), Some((rw, rh))) = (left.dims, right.dims) {
+                let relation = if (lw, lh) == (rw, rh) {
+                    "same dimensions".to_string()
+                } else {
+                    format!("dimensions differ ({lw}×{lh} vs {rw}×{rh})")
+                };
+                ui.separator();
+                ui.label(RichText::new(relation).size(11.0).color(TEXT_DIM));
+            }
+            ui.separator();
+            ui.label(
+                RichText::new("Pixel delta metrics are unavailable: the core returns bytes only.")
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.label(
+            RichText::new(
+                "Format support: PNG (installed image loader). JPG/JPEG, GIF, BMP and WebP \
+                 headers are measured but their pixels are not rendered in this build. Limits: \
+                 16 MiB and 16 megapixels per side.",
+            )
+            .size(10.0)
+            .color(TEXT_MUTED),
+        );
+        if self.diff.image.left.error.is_some() || self.diff.image.right.error.is_some() {
+            for (side, state) in [
+                ("Left", &self.diff.image.left),
+                ("Right", &self.diff.image.right),
+            ] {
+                if let Some(error) = &state.error {
+                    ui.label(
+                        RichText::new(format!("{side}: {error}"))
+                            .size(11.0)
+                            .color(DIFF_REMOVE),
+                    );
+                }
+            }
+        }
+        ui.separator();
+        let content_height = ui.available_height().max(240.0);
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), content_height),
+            Sense::click_and_drag(),
+        );
+        let zoom_before = self.diff.image.zoom;
+        let fit_before = self.diff.image.fit;
+        paint_image_diff_canvas(ui, rect, &response, &mut self.diff.image);
+        if (self.diff.image.zoom - zoom_before).abs() > f32::EPSILON
+            || self.diff.image.fit != fit_before
+        {
+            self.mark_ui_dirty();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Folder diff (P2-3)
+    // -----------------------------------------------------------------------
+
+    fn folder_diff_reason(&self) -> Option<String> {
+        if !self.connected {
+            Some("Open a connection before comparing folders.".to_string())
+        } else if self.busy.is_some() {
+            Some("Wait for the current operation to finish.".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn open_folder_diff(&mut self) {
+        self.folder_diff.open = true;
+    }
+
+    fn append_folder_diff_capture(&mut self, text: &str) {
+        if self.folder_diff.stage == FolderDiffStage::Idle {
+            return;
+        }
+        if self.folder_diff.capture_truncated {
+            return;
+        }
+        let room = FOLDER_DIFF_MAX_CAPTURE_BYTES
+            .saturating_sub(self.folder_diff.capture.len());
+        if room == 0 {
+            self.folder_diff.capture_truncated = true;
+            return;
+        }
+        if text.len() >= room {
+            let cut = floor_char_boundary(text, room.saturating_sub(1));
+            self.folder_diff.capture.push_str(&text[..cut]);
+            self.folder_diff.capture_truncated = true;
+        } else {
+            self.folder_diff.capture.push_str(text);
+        }
+        self.folder_diff.capture.push('\n');
+    }
+
+    fn run_folder_diff(&mut self) {
+        if self.busy.is_some() {
+            self.folder_diff.error =
+                Some("Another operation is running; wait for it to finish.".to_string());
+            return;
+        }
+        if !self.connected {
+            self.folder_diff.error =
+                Some("Open a connection before comparing folders.".to_string());
+            return;
+        }
+        let left = match parse_folder_diff_spec(&self.folder_diff.left_input, "left") {
+            Ok(spec) => spec,
+            Err(reason) => {
+                self.folder_diff.error = Some(reason);
+                return;
+            }
+        };
+        let right = match parse_folder_diff_spec(&self.folder_diff.right_input, "right") {
+            Ok(spec) => spec,
+            Err(reason) => {
+                self.folder_diff.error = Some(reason);
+                return;
+            }
+        };
+        if left.rev.is_some() || right.rev.is_some() {
+            let side = if left.rev.is_some() { "left" } else { "right" };
+            self.folder_diff.error = Some(format!(
+                "The {side} #revision selector cannot be applied to a folder: `user-files` \
+                 reports head revisions only. Remove the #revision or compare individual files."
+            ));
+            return;
+        }
+        self.folder_diff.reset_run();
+        self.folder_diff.left_spec = Some(left);
+        self.folder_diff.right_spec = Some(right);
+        self.folder_diff.loading = true;
+        self.folder_diff.stage = FolderDiffStage::Left;
+        self.folder_diff.capture.clear();
+        self.folder_diff.capture_truncated = false;
+        self.start_folder_diff_side(FolderDiffStage::Left);
+    }
+
+    fn start_folder_diff_side(&mut self, stage: FolderDiffStage) {
+        let spec = match stage {
+            FolderDiffStage::Left => self.folder_diff.left_spec.clone(),
+            FolderDiffStage::Right => self.folder_diff.right_spec.clone(),
+            FolderDiffStage::Idle => return,
+        };
+        let Some(spec) = spec else {
+            self.folder_diff.loading = false;
+            self.folder_diff.stage = FolderDiffStage::Idle;
+            self.folder_diff.error = Some("A folder specification is missing.".to_string());
+            return;
+        };
+        let pattern = match &spec.label {
+            Some(label) => format!("@{label}"),
+            None => spec.pattern.clone(),
+        };
+        // `send_files` treats every non-flag argv as a pattern, including the
+        // value of `-m`. A label query must therefore contain only `@label`,
+        // otherwise `all(p.starts_with('@'))` is false and the label branch is
+        // skipped. The core ignores -m for labels anyway, so the client cap in
+        // `parse_folder_diff_entries` bounds that result.
+        let (args, log) = if spec.label.is_some() {
+            (
+                vec![pattern.clone()],
+                format!("fcc: user-files {pattern}"),
+            )
+        } else {
+            (
+                vec![
+                    pattern.clone(),
+                    "-m".to_string(),
+                    FOLDER_DIFF_MAX_RESULTS.to_string(),
+                ],
+                format!("fcc: user-files {pattern} -m {FOLDER_DIFF_MAX_RESULTS}"),
+            )
+        };
+        let job = match stage {
+            FolderDiffStage::Left => Job::FolderDiffLeft,
+            FolderDiffStage::Right => Job::FolderDiffRight,
+            FolderDiffStage::Idle => return,
+        };
+        self.push(log, false);
+        self.start(job, "user-files", args);
+        if self.busy != Some(job) {
+            self.folder_diff.loading = false;
+            self.folder_diff.stage = FolderDiffStage::Idle;
+            self.folder_diff.error =
+                Some("Could not start the folder query; see the Log pane.".to_string());
+        }
+    }
+
+    fn finish_folder_diff_left(&mut self, error: bool) {
+        if self.folder_diff.stage != FolderDiffStage::Left {
+            return;
+        }
+        self.folder_diff.loading = false;
+        if error {
+            self.folder_diff.stage = FolderDiffStage::Idle;
+            self.folder_diff.error = Some(
+                "The left folder query failed; the server error is shown in the Log pane."
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(spec) = self.folder_diff.left_spec.clone() else {
+            self.folder_diff.stage = FolderDiffStage::Idle;
+            return;
+        };
+        let (entries, truncated) = parse_folder_diff_entries(
+            &self.folder_diff.capture,
+            &spec,
+            self.folder_diff.capture_truncated,
+        );
+        if entries.is_empty()
+            && (self
+                .folder_diff
+                .capture
+                .contains("Invalid changelist/client/label/date")
+                || self
+                    .folder_diff
+                    .capture
+                    .contains("must refer to client")
+                || self.folder_diff.capture.contains("no such file"))
+        {
+            self.folder_diff.stage = FolderDiffStage::Idle;
+            self.folder_diff.error = Some(if self
+                .folder_diff
+                .capture
+                .contains("Invalid changelist/client/label/date")
+            {
+                "The left label does not exist (or is not readable).".to_string()
+            } else {
+                "The left folder query matched no readable depot path; see the Log pane."
+                    .to_string()
+            });
+            return;
+        }
+        self.folder_diff.left_entries = entries;
+        self.folder_diff.left_truncated = truncated;
+        self.folder_diff.stage = FolderDiffStage::Right;
+        self.folder_diff.loading = true;
+        self.folder_diff.capture.clear();
+        self.folder_diff.capture_truncated = false;
+        self.start_folder_diff_side(FolderDiffStage::Right);
+    }
+
+    fn finish_folder_diff_right(&mut self, error: bool) {
+        if self.folder_diff.stage != FolderDiffStage::Right {
+            return;
+        }
+        self.folder_diff.loading = false;
+        self.folder_diff.stage = FolderDiffStage::Idle;
+        if error {
+            self.folder_diff.error = Some(
+                "The right folder query failed; the server error is shown in the Log pane."
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(spec) = self.folder_diff.right_spec.clone() else {
+            return;
+        };
+        let (entries, truncated) = parse_folder_diff_entries(
+            &self.folder_diff.capture,
+            &spec,
+            self.folder_diff.capture_truncated,
+        );
+        if entries.is_empty()
+            && (self
+                .folder_diff
+                .capture
+                .contains("Invalid changelist/client/label/date")
+                || self
+                    .folder_diff
+                    .capture
+                    .contains("must refer to client")
+                || self.folder_diff.capture.contains("no such file"))
+        {
+            self.folder_diff.error = Some(if self
+                .folder_diff
+                .capture
+                .contains("Invalid changelist/client/label/date")
+            {
+                "The right label does not exist (or is not readable).".to_string()
+            } else {
+                "The right folder query matched no readable depot path; see the Log pane."
+                    .to_string()
+            });
+            return;
+        }
+        self.folder_diff.right_entries = entries;
+        self.folder_diff.right_truncated = truncated;
+        self.folder_diff.capture.clear();
+        self.folder_diff.capture_truncated = false;
+        self.build_folder_diff_rows();
+        self.mark_ui_dirty();
+    }
+
+    fn build_folder_diff_rows(&mut self) {
+        let Some(left_spec) = self.folder_diff.left_spec.clone() else {
+            return;
+        };
+        let Some(right_spec) = self.folder_diff.right_spec.clone() else {
+            return;
+        };
+        let mut left_map: BTreeMap<String, FolderDiffSide> = BTreeMap::new();
+        for entry in &self.folder_diff.left_entries {
+            let rel = folder_relative_path(&entry.depot, &left_spec.base);
+            left_map.insert(
+                rel.clone(),
+                FolderDiffSide {
+                    path: entry.depot.clone(),
+                    rel,
+                    rev: entry.rev,
+                    action: entry.action.clone(),
+                },
+            );
+        }
+        let mut right_map: BTreeMap<String, FolderDiffSide> = BTreeMap::new();
+        for entry in &self.folder_diff.right_entries {
+            let rel = folder_relative_path(&entry.depot, &right_spec.base);
+            right_map.insert(
+                rel.clone(),
+                FolderDiffSide {
+                    path: entry.depot.clone(),
+                    rel,
+                    rev: entry.rev,
+                    action: entry.action.clone(),
+                },
+            );
+        }
+        let mut rows: Vec<FolderDiffRow> = Vec::new();
+        let mut unique_left: Vec<FolderDiffSide> = Vec::new();
+        let mut unique_right: Vec<FolderDiffSide> = Vec::new();
+        let keys: BTreeSet<String> = left_map
+            .keys()
+            .chain(right_map.keys())
+            .cloned()
+            .collect();
+        for rel in keys {
+            match (left_map.get(&rel), right_map.get(&rel)) {
+                (Some(left), Some(right)) => {
+                    let class = if left.rev == right.rev && left.action == right.action {
+                        FolderDiffClass::Identical
+                    } else {
+                        FolderDiffClass::Changed
+                    };
+                    rows.push(FolderDiffRow {
+                        class,
+                        display: rel,
+                        left: Some(left.clone()),
+                        right: Some(right.clone()),
+                    });
+                }
+                (Some(left), None) => unique_left.push(left.clone()),
+                (None, Some(right)) => unique_right.push(right.clone()),
+                (None, None) => {}
+            }
+        }
+        unique_left.sort_by(|a, b| a.rel.cmp(&b.rel));
+        unique_right.sort_by(|a, b| a.rel.cmp(&b.rel));
+        let mut used_right: BTreeSet<String> = BTreeSet::new();
+        for left in unique_left {
+            let moved = unique_right.iter().find(|right| {
+                !used_right.contains(&right.rel)
+                    && right.rel != left.rel
+                    && right.rev == left.rev
+                    && basename(&right.rel) == basename(&left.rel)
+            });
+            if let Some(right) = moved {
+                used_right.insert(right.rel.clone());
+                rows.push(FolderDiffRow {
+                    class: FolderDiffClass::Moved,
+                    display: format!("{} → {}", left.rel, right.rel),
+                    left: Some(left),
+                    right: Some(right.clone()),
+                });
+            } else {
+                rows.push(FolderDiffRow {
+                    class: FolderDiffClass::UniqueLeft,
+                    display: left.rel.clone(),
+                    left: Some(left),
+                    right: None,
+                });
+            }
+        }
+        for right in unique_right {
+            if used_right.contains(&right.rel) {
+                continue;
+            }
+            rows.push(FolderDiffRow {
+                class: FolderDiffClass::UniqueRight,
+                display: right.rel.clone(),
+                left: None,
+                right: Some(right),
+            });
+        }
+        rows.sort_by(|a, b| a.display.cmp(&b.display));
+        let mut counts = FolderDiffCounts::default();
+        for row in &rows {
+            match row.class {
+                FolderDiffClass::Identical => counts.identical += 1,
+                FolderDiffClass::Changed => counts.changed += 1,
+                FolderDiffClass::UniqueLeft => counts.unique_left += 1,
+                FolderDiffClass::UniqueRight => counts.unique_right += 1,
+                FolderDiffClass::Moved => counts.moved += 1,
+            }
+        }
+        self.folder_diff.counts = counts;
+        self.folder_diff.rows = rows;
+        self.folder_diff.selected = None;
+        if counts.total() == 0 {
+            self.folder_diff.notice =
+                Some("Both folder queries returned no files.".to_string());
+        } else if self.folder_diff.left_truncated || self.folder_diff.right_truncated {
+            self.folder_diff.notice = Some(format!(
+                "One or both queries were capped at {FOLDER_DIFF_MAX_RESULTS} files (or the \
+                 capture limit); the classification and counts may be incomplete."
+            ));
+        } else if self.folder_diff.left_spec.as_ref().is_some_and(|spec| spec.label.is_some())
+            || self
+                .folder_diff
+                .right_spec
+                .as_ref()
+                .is_some_and(|spec| spec.label.is_some())
+        {
+            self.folder_diff.notice = Some(
+                "A label query returns every labelled file; the result was filtered to the \
+                 requested folder on the client."
+                    .to_string(),
+            );
+        } else {
+            self.folder_diff.notice = None;
+        }
+    }
+
+    fn folder_diff_visible(&self) -> Vec<usize> {
+        self.folder_diff
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.folder_diff.filter.matches(row.class))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn open_folder_diff_row(&mut self, index: usize) {
+        let Some(row) = self.folder_diff.rows.get(index).cloned() else {
+            return;
+        };
+        match row.class {
+            FolderDiffClass::Changed => {
+                let (Some(left), Some(right)) = (row.left, row.right) else {
+                    self.status =
+                        "This pair has a missing side, so there is no content diff.".to_string();
+                    return;
+                };
+                if left.path != right.path {
+                    self.status = format!(
+                        "The pair is on different depot paths ({} and {}); the Diff window \
+                         compares two revisions of one file.",
+                        left.path, right.path
+                    );
+                    return;
+                }
+                if left.rev == right.rev {
+                    self.status = format!(
+                        "Both sides are revision #{}; there is no revision difference.",
+                        left.rev
+                    );
+                    return;
+                }
+                let head = left.rev.max(right.rev);
+                let have = left.rev.min(right.rev);
+                self.open_diff_target(
+                    DiffTarget {
+                        depot: left.path,
+                        head: Some(head),
+                        have: Some(have),
+                        selected: Some(right.rev),
+                    },
+                    DiffSide::Revision(left.rev),
+                    DiffSide::Revision(right.rev),
+                );
+            }
+            FolderDiffClass::Identical => {
+                self.status = format!(
+                    "{} has the same revision and action on both sides; there is nothing to diff.",
+                    row.display
+                );
+            }
+            FolderDiffClass::UniqueLeft => {
+                self.status = format!(
+                    "{} exists only on the left; there is no right revision to diff.",
+                    row.display
+                );
+            }
+            FolderDiffClass::UniqueRight => {
+                self.status = format!(
+                    "{} exists only on the right; there is no left revision to diff.",
+                    row.display
+                );
+            }
+            FolderDiffClass::Moved => {
+                let (Some(left), Some(right)) = (row.left, row.right) else {
+                    return;
+                };
+                self.status = format!(
+                    "Moved pair {} → {}: different depot paths cannot be compared in the Diff \
+                     window, which compares revisions of one file.",
+                    left.path, right.path
+                );
+            }
+        }
+    }
+
+    fn draw_folder_diff_dialog(&mut self, ctx: &egui::Context) {
+        if !self.folder_diff.open {
+            return;
+        }
+        let geometry = self.folder_diff.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(FOLDER_DIFF_DEFAULT_POS.0, FOLDER_DIFF_DEFAULT_POS.1),
+                Vec2::new(FOLDER_DIFF_DEFAULT_SIZE.0, FOLDER_DIFF_DEFAULT_SIZE.1),
+            )
+        });
+        let mut open = self.folder_diff.open;
+        let response = egui::Window::new("Folder Diff")
+            .id(Id::new("folder-diff-window"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([720.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_min_width(700.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Left:");
+                    let mut changed = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.folder_diff.left_input)
+                                .hint_text("//depot/main/... or //depot/main/...@label")
+                                .desired_width(280.0),
+                        )
+                        .changed();
+                    ui.label("Right:");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.folder_diff.right_input)
+                                .hint_text("//depot/dev/... or //depot/dev/...@label")
+                                .desired_width(280.0),
+                        )
+                        .changed();
+                    if changed {
+                        self.mark_ui_dirty();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let can_run = !self.busy.is_some() && self.connected;
+                    if ui
+                        .add_enabled(can_run, egui::Button::new("Run"))
+                        .on_hover_text(
+                            "Run `user-files` for both sides and classify the pairs",
+                        )
+                        .clicked()
+                    {
+                        self.run_folder_diff();
+                    }
+                    if ui.button("Clear Results").clicked() {
+                        self.folder_diff.reset_run();
+                    }
+                    if self.folder_diff.loading {
+                        ui.spinner();
+                        ui.label(match self.folder_diff.stage {
+                            FolderDiffStage::Left => "Querying the left folder…",
+                            FolderDiffStage::Right => "Querying the right folder…",
+                            FolderDiffStage::Idle => "Querying…",
+                        });
+                    }
+                    if !self.connected {
+                        ui.label(
+                            RichText::new("Open a connection first.")
+                                .size(11.0)
+                                .color(TEXT_DIM),
+                        );
+                    } else if self.busy.is_some() {
+                        ui.label(
+                            RichText::new("An operation is running; Run will resume when idle.")
+                                .size(11.0)
+                                .color(TEXT_DIM),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            self.folder_diff.open = false;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(
+                        "Pairing is by path relative to each folder root. `@label` queries all \
+                         labelled files and filters them to the folder. A folder `#revision` is \
+                         not supported by `user-files` and is refused rather than guessed.",
+                    )
+                    .size(10.0)
+                    .color(TEXT_MUTED),
+                );
+
+                if let Some(error) = &self.folder_diff.error {
+                    ui.label(RichText::new(error).color(DIFF_REMOVE));
+                }
+                if let Some(notice) = &self.folder_diff.notice {
+                    ui.label(
+                        RichText::new(notice)
+                            .size(11.0)
+                            .color(if self.folder_diff.left_truncated
+                                || self.folder_diff.right_truncated
+                            {
+                                ACCENT
+                            } else {
+                                TEXT_DIM
+                            }),
+                    );
+                }
+                let counts = self.folder_diff.counts;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Total {} · Identical {} · Changed {} · Unique {} (left {} / right \
+                             {}) · Moved {}",
+                            counts.total(),
+                            counts.identical,
+                            counts.changed,
+                            counts.unique(),
+                            counts.unique_left,
+                            counts.unique_right,
+                            counts.moved
+                        ))
+                        .size(11.0)
+                        .color(TEXT_SOFT),
+                    );
+                });
+                let mut chosen = self.folder_diff.filter;
+                ui.horizontal_wrapped(|ui| {
+                    for filter in FolderDiffFilter::ALL {
+                        let count = match filter {
+                            FolderDiffFilter::All => counts.total(),
+                            FolderDiffFilter::Identical => counts.identical,
+                            FolderDiffFilter::Changed => counts.changed,
+                            FolderDiffFilter::Unique => counts.unique(),
+                            FolderDiffFilter::Moved => counts.moved,
+                        };
+                        let label = format!("{} ({count})", filter.label());
+                        if ui
+                            .selectable_label(chosen == filter, label)
+                            .clicked()
+                        {
+                            chosen = filter;
+                        }
+                    }
+                    ui.separator();
+                    let selected_row = self
+                        .folder_diff
+                        .selected
+                        .and_then(|index| self.folder_diff.rows.get(index));
+                    let open_enabled = selected_row.is_some();
+                    let left_path = selected_row
+                        .and_then(|row| row.left.as_ref())
+                        .map(|side| side.path.clone());
+                    let right_path = selected_row
+                        .and_then(|row| row.right.as_ref())
+                        .map(|side| side.path.clone());
+                    if ui
+                        .add_enabled(open_enabled, egui::Button::new("Open Pair"))
+                        .on_hover_text("Open a changed pair in the Diff window")
+                        .clicked()
+                    {
+                        if let Some(index) = self.folder_diff.selected {
+                            self.open_folder_diff_row(index);
+                        }
+                    }
+                    if ui
+                        .add_enabled(open_enabled, egui::Button::new("Copy Left Path"))
+                        .clicked()
+                    {
+                        if let Some(path) = left_path {
+                            self.ctx.copy_text(path);
+                            self.status = "Copied the left path".to_string();
+                        }
+                    }
+                    if ui
+                        .add_enabled(open_enabled, egui::Button::new("Copy Right Path"))
+                        .clicked()
+                    {
+                        if let Some(path) = right_path {
+                            self.ctx.copy_text(path);
+                            self.status = "Copied the right path".to_string();
+                        }
+                    }
+                });
+                if chosen != self.folder_diff.filter {
+                    self.folder_diff.filter = chosen;
+                    self.folder_diff.selected = None;
+                    self.mark_ui_dirty();
+                }
+
+                if self.folder_diff.rows.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(if self.folder_diff.loading {
+                            "Waiting for the folder queries…"
+                        } else if self.folder_diff.notice.is_some() {
+                            "No folder rows to show."
+                        } else {
+                            "Enter two depot folders and press Run."
+                        })
+                        .color(TEXT_DIM),
+                    );
+                } else {
+                    ui.separator();
+                    self.draw_folder_diff_table(ui);
+                    ui.label(
+                        RichText::new(
+                            "Double-click a Changed row to open its two revisions. Unique, \
+                             identical and moved rows explain why they cannot be opened.",
+                        )
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                    );
+                }
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .folder_diff
+                .geometry
+                .map(|saved| saved != rect)
+                .unwrap_or(true);
+            if changed {
+                self.folder_diff.geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if !open {
+            self.folder_diff.open = false;
+        }
+    }
+
+    fn draw_folder_diff_table(&mut self, ui: &mut egui::Ui) {
+        let visible = self.folder_diff_visible();
+        let selected = self.folder_diff.selected;
+        let rows = &self.folder_diff.rows;
+        let height = ui.available_height().max(180.0);
+        let (outer, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+        let header_rect =
+            Rect::from_min_size(outer.min, Vec2::new(outer.width(), 23.0));
+        paint_table_header(&ui.painter(), header_rect);
+        let file_width = (outer.width() - 120.0 - 120.0 - 110.0).max(120.0);
+        let widths = [file_width, 120.0, 120.0, 110.0];
+        let headers = ["File", "Left revision", "Right revision", "Classification"];
+        let mut x = header_rect.left();
+        let painter = ui.painter();
+        for (title, width) in headers.iter().zip(widths.iter()) {
+            painter.with_clip_rect(header_rect).text(
+                Pos2::new(x + 6.0, header_rect.center().y),
+                Align2::LEFT_CENTER,
+                *title,
+                FontId::new(12.0, bold_family()),
+                HEADER_TEXT,
+            );
+            x += *width;
+        }
+        let body_rect = Rect::from_min_max(
+            Pos2::new(outer.left(), header_rect.bottom()),
+            outer.right_bottom(),
+        );
+        let mut clicked = None;
+        let mut opened = None;
+        let mut copy_left: Option<String> = None;
+        let mut copy_right: Option<String> = None;
+        let _child = ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(body_rect);
+                ui.set_width(body_rect.width());
+                egui::ScrollArea::vertical()
+                    .id_salt("folder-diff-rows")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(body_rect.width());
+                        for index in visible.iter().copied() {
+                            let Some(row) = rows.get(index) else {
+                                continue;
+                            };
+                            let (row_rect, response) = ui.allocate_exact_size(
+                                Vec2::new(body_rect.width(), 21.0),
+                                Sense::click(),
+                            );
+                            let response = response.interact(Sense::click());
+                            if selected == Some(index) {
+                                ui.painter().rect_filled(row_rect, 0.0, SELECTION);
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(row_rect, 0.0, HOVER);
+                            }
+                            let cells = [
+                                row.display.clone(),
+                                folder_side_revision(row.left.as_ref()),
+                                folder_side_revision(row.right.as_ref()),
+                                row.class.label().to_string(),
+                            ];
+                            let colors = [TEXT, TEXT_SOFT, TEXT_SOFT, row.class.color()];
+                            let mut cx = row_rect.left();
+                            for (cell_index, (cell, width)) in
+                                cells.iter().zip(widths.iter()).enumerate()
+                            {
+                                let cell_rect = Rect::from_min_size(
+                                    Pos2::new(cx, row_rect.top()),
+                                    Vec2::new(*width, row_rect.height()),
+                                );
+                                ui.painter().with_clip_rect(cell_rect).text(
+                                    Pos2::new(cell_rect.left() + 6.0, cell_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    truncate_text(
+                                        ui.ctx(),
+                                        cell,
+                                        12.0,
+                                        (cell_rect.width() - 8.0).max(10.0),
+                                    ),
+                                    FontId::proportional(12.0),
+                                    colors[cell_index],
+                                );
+                                cx += *width;
+                            }
+                            if response.clicked() {
+                                clicked = Some(index);
+                            }
+                            if response.double_clicked() {
+                                opened = Some(index);
+                            }
+                            response.context_menu(|ui| {
+                                if let Some(left) = row.left.as_ref() {
+                                    if ui.button("Copy Left Path").clicked() {
+                                        copy_left = Some(left.path.clone());
+                                        ui.close_menu();
+                                    }
+                                }
+                                if let Some(right) = row.right.as_ref() {
+                                    if ui.button("Copy Right Path").clicked() {
+                                        copy_right = Some(right.path.clone());
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
+                        ui.allocate_space(Vec2::new(body_rect.width(), 0.0));
+                    });
+            },
+        );
+        if let Some(index) = clicked {
+            self.folder_diff.selected = Some(index);
+        }
+        if let Some(index) = opened {
+            self.folder_diff.selected = Some(index);
+            self.open_folder_diff_row(index);
+        }
+        if let Some(path) = copy_left {
+            self.ctx.copy_text(path);
+            self.status = "Copied the left path".to_string();
+        }
+        if let Some(path) = copy_right {
+            self.ctx.copy_text(path);
+            self.status = "Copied the right path".to_string();
+        }
+    }
+
     fn append_diff_capture(&mut self, text: &str) {
         if self.diff.capture_truncated {
             return;
@@ -22933,6 +25517,12 @@ impl App {
     }
 
     fn finish_diff(&mut self, error: bool) {
+        // A side change can switch the pair to images while the previous text
+        // diff is still running; its output must not overwrite the image UI.
+        if self.diff.image.available {
+            self.diff.loading = false;
+            return;
+        }
         self.diff.loading = false;
         if self.diff.capture.trim().is_empty() {
             self.diff.error = Some(if error {
@@ -24856,6 +27446,7 @@ impl App {
             Action::DiffPrevious => {
                 self.open_diff_for_selection(DiffSide::Previous, DiffSide::Head);
             }
+            Action::FolderDiff => self.open_folder_diff(),
             Action::RevisionGraph => self.open_revision_graph(),
             Action::Timelapse => self.open_tlv(),
             Action::HistoryGetRevision => self.history_get_revision(),
@@ -24925,6 +27516,7 @@ impl App {
         let properties_reason = self.properties_reason();
         let revgraph_reason = self.revision_graph_reason();
         let tlv_reason = self.tlv_reason();
+        let folder_diff_reason = self.folder_diff_reason();
         let bookmark_add_reason = self.bookmark_add_reason();
         let terminal_reason = detect_external_terminal()
             .is_none()
@@ -25687,6 +28279,12 @@ impl App {
                 "Diff Files Against...",
                 "Ctrl+Shift+D",
                 Action::Diff,
+            ),
+            item_sc_reason(
+                "Folder Diff...",
+                "",
+                Action::FolderDiff,
+                folder_diff_reason,
             ),
             separator(),
             item_sc_reason(
@@ -35891,6 +38489,7 @@ impl App {
         if !self.diff.open {
             return;
         }
+        self.poll_image_diff();
         let mut open = self.diff.open;
         let mut close_requested = false;
         let mut window = egui::Window::new("Diff")
@@ -35967,11 +38566,19 @@ impl App {
                 pair_changed = true;
             }
             ui.separator();
-            ui.label(
-                RichText::new(format!("+{} / −{}", self.diff.added, self.diff.removed))
-                    .monospace()
-                    .color(TEXT_SOFT),
-            );
+            if !self.diff.image.available {
+                ui.label(
+                    RichText::new(format!("+{} / −{}", self.diff.added, self.diff.removed))
+                        .monospace()
+                        .color(TEXT_SOFT),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Image diff")
+                        .monospace()
+                        .color(TEXT_SOFT),
+                );
+            }
             if self.diff.right == DiffSide::Workspace {
                 if let (Some(have), Some(head)) = (self.diff.have, self.diff.head) {
                     if have != head {
@@ -35988,6 +38595,13 @@ impl App {
         });
         if pair_changed {
             self.diff.pending_reload = true;
+        }
+
+        if self.diff.image.available {
+            if !pair_changed {
+                self.draw_image_diff(ui);
+            }
+            return close;
         }
 
         ui.horizontal(|ui| {
@@ -53064,6 +55678,7 @@ impl eframe::App for App {
                     "jobview" | "job-view" | "jobviews" => {
                         self.open_job_view_dialog(JobViewDialogMode::New)
                     }
+                    "folderdiff" | "folder-diff" => self.open_folder_diff(),
                     _ => {}
                 }
             }
@@ -53195,6 +55810,7 @@ impl eframe::App for App {
         self.log_filter_dialog(ctx);
         self.filters_dialog(ctx);
         self.job_view_dialog(ctx);
+        self.draw_folder_diff_dialog(ctx);
         self.draw_diff_window(ctx);
         self.draw_export_dialog(ctx);
         self.draw_print_preview(ctx);
