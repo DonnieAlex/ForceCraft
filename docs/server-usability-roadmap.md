@@ -267,6 +267,7 @@ Targets (to be validated with a load harness):
 ### M3 — Concurrency and large assets
 - [x] `Arc<RwLock<State>>` with shared read guards for query paths and exclusive write guards for mutations.
 - [x] Bounded 1 MiB connection stacks; 4 concurrent 50 MiB uploads/downloads at ~10 MiB RSS.
+- [x] SQLite WAL validation: 4 concurrent submits + 60 parallel reads + 4 syncs, no busy errors, ~12 MiB RSS.
 - [x] Archive mirror hardlinks immutable blobs instead of copying multi-GiB bodies under the state lock.
 - [x] Spooled blobs are finalized/published before the state write lock, keeping bulk I/O out of the critical section.
 - [ ] Further concurrency work: striped/row locks and connection pooling if benchmarks demand it.
