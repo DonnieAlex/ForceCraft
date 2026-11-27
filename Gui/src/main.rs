@@ -26505,8 +26505,11 @@ impl App {
         );
         add("Action owner", get("actionOwner"));
         add("Work revision", get("workRev"));
-        add(
-            "Locked",
+        let locked = if get("ourLock") == "1" {
+            "yes (our lock)".to_string()
+        } else if get("otherLock") == "1" {
+            "yes (locked by another client)".to_string()
+        } else {
             match self.pending.iter().find(|file| file.depot == depot) {
                 Some(file) => {
                     if file.locked {
@@ -26515,9 +26518,13 @@ impl App {
                         "no".to_string()
                     }
                 }
-                None => "not reported by fstat (not open on this client)".to_string(),
-            },
-        );
+                None => "no".to_string(),
+            }
+        };
+        add("Locked", locked);
+        if !get("otherOpen").is_empty() {
+            add("Other clients with file open", get("otherOpen"));
+        }
         add(
             "Head time",
             self.display_unix_timestamp(&get("headTime")),
@@ -26529,7 +26536,11 @@ impl App {
         let metadata = std::fs::metadata(&local).ok();
         add(
             "Size (depot)",
-            "not reported by fstat (use `fcc sizes`)".to_string(),
+            if get("fileSize").is_empty() {
+                "not reported by fstat".to_string()
+            } else {
+                format!("{} bytes", get("fileSize"))
+            },
         );
         add(
             "Size (workspace)",
@@ -26553,7 +26564,11 @@ impl App {
         );
         add(
             "Digest",
-            "not reported by fstat (use `fcc verify` or the archive)".to_string(),
+            if get("digest").is_empty() {
+                "not reported by fstat".to_string()
+            } else {
+                get("digest")
+            },
         );
         for (key, value) in fields {
             if let Some(name) = key
