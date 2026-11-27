@@ -4152,6 +4152,37 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
+                let move_type = request.filetype.clone().or_else(|| {
+                    let st = state.lock().unwrap();
+                    st.files
+                        .get(&from_depot)
+                        .map(|rec| rec.head_type.clone())
+                }).unwrap_or_else(|| "text".to_string());
+                let move_exclusive = filetype_is_exclusive(&move_type);
+                let open_conflict = {
+                    let st = state.lock().unwrap();
+                    exclusive_open_conflict(&st, &client, &to_depot)
+                };
+                if let Some((owner, other_client)) = open_conflict {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - can't move exclusive file already opened",
+                        &[("depotFile", &to_depot)],
+                    )?;
+                    send_message_line(
+                        &mut stream,
+                        "805379478",
+                        "... %depotFile% - also opened by %user%@%client%",
+                        &[
+                            ("depotFile", &to_depot),
+                            ("user", &owner),
+                            ("client", &other_client),
+                        ],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 send_message_line(
                     &mut stream,
                     "335550951",
@@ -4164,7 +4195,7 @@ fn handle_client<S: ClientIo + Send>(
                     ],
                 )?;
                 if !request.preview {
-                    let file_type = request.filetype.clone().unwrap_or_default();
+                    let file_type = move_type;
                     let mut st = state.lock().unwrap();
                     if let Some(of) = st.opened.get_mut(&from_local) {
                         of.action = "move/delete".to_string();
@@ -4179,7 +4210,7 @@ fn handle_client<S: ClientIo + Send>(
                             action: "move/add".to_string(),
                             local_file: to_local.clone(),
                             change: change_number,
-                            locked: false,
+                            locked: move_exclusive,
                             client: client.clone(),
                             file_type,
                         },
@@ -4696,6 +4727,38 @@ fn handle_client<S: ClientIo + Send>(
                 let from_depot = depot_for(&cwd, &from);
                 let to_depot = depot_for(&cwd, &to);
                 let local = local_for(&cwd, &to);
+                let merge_type = {
+                    let st = state.lock().unwrap();
+                    st.files
+                        .get(&from_depot)
+                        .map(|rec| rec.head_type.clone())
+                        .unwrap_or_else(|| "text".to_string())
+                };
+                let merge_exclusive = filetype_is_exclusive(&merge_type);
+                let open_conflict = {
+                    let st = state.lock().unwrap();
+                    exclusive_open_conflict(&st, &client, &to_depot)
+                };
+                if let Some((owner, other_client)) = open_conflict {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - can't merge exclusive file already opened",
+                        &[("depotFile", &to_depot)],
+                    )?;
+                    send_message_line(
+                        &mut stream,
+                        "805379478",
+                        "... %depotFile% - also opened by %user%@%client%",
+                        &[
+                            ("depotFile", &to_depot),
+                            ("user", &owner),
+                            ("client", &other_client),
+                        ],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 {
                     let mut st = state.lock().unwrap();
                     // `p4 merge` always has a base and target; when the target
@@ -4719,9 +4782,9 @@ fn handle_client<S: ClientIo + Send>(
                             action: "branch".to_string(),
                             local_file: local,
                             change: 0,
-                            locked: false,
+                            locked: merge_exclusive,
                             client: client.clone(),
-                            file_type: String::new(),
+                            file_type: merge_type,
                         },
                     );
                 }
@@ -5447,6 +5510,31 @@ fn handle_client<S: ClientIo + Send>(
                         } else {
                             "branch"
                         };
+                        let exclusive = filetype_is_exclusive(&source.head_type);
+                        let open_conflict = {
+                            let st = state.lock().unwrap();
+                            exclusive_open_conflict(&st, &client, &to_depot)
+                        };
+                        if let Some((owner, other_client)) = open_conflict {
+                            send_message_line(
+                                &mut stream,
+                                "805379477",
+                                "%depotFile% - can't integrate exclusive file already opened",
+                                &[("depotFile", &to_depot)],
+                            )?;
+                            send_message_line(
+                                &mut stream,
+                                "805379478",
+                                "... %depotFile% - also opened by %user%@%client%",
+                                &[
+                                    ("depotFile", &to_depot),
+                                    ("user", &owner),
+                                    ("client", &other_client),
+                                ],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         // Never send source bytes over a workspace file that
                         // holds local work. Record the conflict instead.
                         let conflict = {
@@ -5536,9 +5624,9 @@ fn handle_client<S: ClientIo + Send>(
                                     action: "branch".to_string(),
                                     local_file: local.clone(),
                                     change: 0,
-                                    locked: false,
+                                    locked: exclusive,
                                     client: client.clone(),
-                                    file_type: String::new(),
+                                    file_type: source.head_type.clone(),
                                 },
                             );
                         }
