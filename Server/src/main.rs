@@ -11,11 +11,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::ops::Deref;
 use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod metadata;
 mod spec_help;
 mod store;
 
@@ -58,11 +60,15 @@ impl ClientIo for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
 }
 
 /// One revision of a depot file.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 struct Revision {
+    #[serde(default)]
     rev: u32,
+    #[serde(default)]
     action: String,
+    #[serde(default)]
     change: u32,
+    #[serde(default)]
     time: i64,
     #[serde(default, skip_serializing)]
     content: Vec<u8>,
@@ -75,14 +81,21 @@ struct Revision {
 }
 
 /// A depot file's head revision (what `files`/`fstat` report) plus its history.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 struct FileRecord {
+    #[serde(default)]
     head_rev: u32,
+    #[serde(default)]
     head_action: String,
+    #[serde(default)]
     head_type: String,
+    #[serde(default)]
     head_time: i64,
+    #[serde(default)]
     head_change: u32,
+    #[serde(default)]
     head_mod_time: i64,
+    #[serde(default)]
     client_file: String,
     #[serde(default, skip_serializing)]
     content: Vec<u8>,
@@ -709,11 +722,200 @@ impl UnloadKind {
     }
 }
 
-/// Shared server state, persisted to `root/state.json`.
+/// A `HashMap` that remembers which keys changed since the last durable flush.
+///
+/// Reads go through `Deref<Target = HashMap<..>>` and never touch the tracking
+/// sets. Every mutating method records the affected key so the metadata store
+/// can write only changed files/revisions. `Clone` deliberately produces a
+/// clean map (no dirty/removed keys) because callers use clones as read-only
+/// snapshots.
+struct DirtyMap<K, V> {
+    inner: HashMap<K, V>,
+    dirty: HashSet<K>,
+    removed: HashSet<K>,
+}
+
+impl<K, V> DirtyMap<K, V> {
+    fn new() -> Self {
+        Self {
+            inner: HashMap::new(),
+            dirty: HashSet::new(),
+            removed: HashSet::new(),
+        }
+    }
+
+    /// Build a clean map around an existing plain map (used when loading).
+    fn from_inner(inner: HashMap<K, V>) -> Self {
+        Self {
+            inner,
+            dirty: HashSet::new(),
+            removed: HashSet::new(),
+        }
+    }
+
+    fn dirty_keys(&self) -> &HashSet<K> {
+        &self.dirty
+    }
+
+    fn removed_keys(&self) -> &HashSet<K> {
+        &self.removed
+    }
+
+    #[allow(dead_code)]
+    fn take_dirty(&mut self) -> HashSet<K> {
+        std::mem::take(&mut self.dirty)
+    }
+
+    #[allow(dead_code)]
+    fn take_removed(&mut self) -> HashSet<K> {
+        std::mem::take(&mut self.removed)
+    }
+
+    /// Forget all tracking after a successful commit.
+    fn clear_tracking(&mut self) {
+        self.dirty.clear();
+        self.removed.clear();
+    }
+
+    fn clone_inner(&self) -> HashMap<K, V>
+    where
+        K: Clone,
+        V: Clone,
+    {
+        self.inner.clone()
+    }
+}
+
+impl<K, V> DirtyMap<K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.removed.remove(&key);
+        self.dirty.insert(key.clone());
+        self.inner.insert(key, value)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let old = self.inner.remove(key);
+        if old.is_some() {
+            self.dirty.remove(key);
+            self.removed.insert(key.clone());
+        }
+        old
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if self.inner.contains_key(key) {
+            self.removed.remove(key);
+            self.dirty.insert(key.clone());
+        }
+        self.inner.get_mut(key)
+    }
+
+    #[allow(dead_code)]
+    fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        self.inner.retain(&mut f);
+        self.mark_all_dirty();
+    }
+
+    #[allow(dead_code)]
+    fn clear(&mut self) {
+        self.removed.extend(self.inner.keys().cloned());
+        self.inner.clear();
+        self.dirty.clear();
+    }
+
+    /// Bulk mutation marks every remaining key dirty: callers cannot tell us
+    /// afterwards which entries they touched.
+    #[allow(dead_code)]
+    fn values_mut(&mut self) -> std::collections::hash_map::ValuesMut<'_, K, V> {
+        self.mark_all_dirty();
+        self.inner.values_mut()
+    }
+
+    /// Bulk maintenance (hydration/blob metadata/trim) changes bookkeeping, not
+    /// entity identity, so it must not force a full metadata rewrite.
+    fn values_mut_untracked(&mut self) -> std::collections::hash_map::ValuesMut<'_, K, V> {
+        self.inner.values_mut()
+    }
+
+    #[allow(dead_code)]
+    fn iter_mut(&mut self) -> std::collections::hash_map::IterMut<'_, K, V> {
+        self.mark_all_dirty();
+        self.inner.iter_mut()
+    }
+
+    /// Mark every loaded entry for a full rewrite (startup migration or a
+    /// format transition). Pending removals stay queued so a later save still
+    /// deletes those rows.
+    fn mark_all_dirty(&mut self) {
+        self.dirty.extend(self.inner.keys().cloned());
+    }
+}
+
+impl<K, V> Default for DirtyMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: Clone, V: Clone> Clone for DirtyMap<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            dirty: HashSet::new(),
+            removed: HashSet::new(),
+        }
+    }
+}
+
+impl<K, V> Deref for DirtyMap<K, V> {
+    type Target = HashMap<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<K, V> IntoIterator for DirtyMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::collections::hash_map::IntoIter<K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.into_iter()
+    }
+}
+
+impl<K: Serialize + Eq + std::hash::Hash, V: Serialize> Serialize for DirtyMap<K, V> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.inner.serialize(serializer)
+    }
+}
+
+impl<'de, K: Deserialize<'de> + Eq + std::hash::Hash, V: Deserialize<'de>> Deserialize<'de>
+    for DirtyMap<K, V>
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let inner = HashMap::<K, V>::deserialize(deserializer)?;
+        Ok(Self::from_inner(inner))
+    }
+}
+
+/// Shared server state. File/revision metadata lives in `root/metadata.db`;
+/// the remaining fields are still persisted as one JSON row inside that
+/// database (and in JSON snapshots for named checkpoints/journals).
 #[derive(Serialize, Deserialize)]
 struct State {
     clients: HashMap<String, String>,
-    files: HashMap<String, FileRecord>,
+    #[serde(default)]
+    files: DirtyMap<String, FileRecord>,
     changes: HashMap<u32, ChangeRecord>,
     opened: HashMap<String, OpenedFile>,
     have: HashMap<String, String>, // depot path -> local path
@@ -1105,7 +1307,7 @@ fn stretch_password(secret: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
 /// Hash a client-supplied password value for storage at rest.
 ///
 /// The server never needs the plaintext; the exact bytes the client sends are
-/// salted and stretched with SHA-256 so a copied `state.json` does not disclose
+/// salted and stretched with SHA-256 so a copied metadata snapshot does not disclose
 /// reusable password material.
 fn hash_password(secret: &str) -> String {
     let salt = random_bytes(16);
@@ -1539,7 +1741,7 @@ fn default_state() -> State {
     counters.insert("upgrade".to_string(), "58".to_string());
     State {
         clients: HashMap::new(),
-        files: HashMap::new(),
+        files: DirtyMap::new(),
         changes: HashMap::new(),
         opened: HashMap::new(),
         have: HashMap::new(),
@@ -1754,7 +1956,7 @@ fn store_content_blob(
 /// serialized state keeps only content ids, sizes and digests, so snapshots no
 /// longer grow with depot bytes.
 fn store_blobs(root: &str, state: &mut State) -> std::io::Result<()> {
-    for file in state.files.values_mut() {
+    for file in state.files.values_mut_untracked() {
         for revision in &mut file.revisions {
             store_content_blob(
                 root,
@@ -1793,7 +1995,7 @@ fn store_blobs(root: &str, state: &mut State) -> std::io::Result<()> {
         )?;
     }
     // Migrate the legacy in-memory undo buffer to blob references. This also
-    // keeps large undo bodies out of state.json on the next save.
+    // keeps large undo bodies out of JSON snapshots on the next save.
     let legacy = std::mem::take(&mut state.undo_content);
     for (depot, mut content) in legacy {
         if content.is_empty() {
@@ -1826,7 +2028,7 @@ fn store_blobs(root: &str, state: &mut State) -> std::io::Result<()> {
 /// the lazy read paths reopen the blob on demand.
 fn trim_large_content(state: &mut State) {
     let limit = INLINE_CONTENT_LIMIT;
-    for file in state.files.values_mut() {
+    for file in state.files.values_mut_untracked() {
         for revision in &mut file.revisions {
             if revision.content.len() as u64 > limit && !revision.content_id.is_empty() {
                 revision.content = Vec::new();
@@ -1894,7 +2096,7 @@ fn hydrate_entry(
 /// snapshot load. Large bodies stay lazy; legacy snapshots that still contain
 /// inline content keep working.
 fn hydrate_blobs(root: &str, state: &mut State) {
-    for file in state.files.values_mut() {
+    for file in state.files.values_mut_untracked() {
         for revision in &mut file.revisions {
             hydrate_entry(
                 root,
@@ -1988,7 +2190,12 @@ fn blob_ids_in_state(state: &State) -> std::collections::BTreeSet<String> {
 fn referenced_blob_ids(root: &str, state: &State) -> std::collections::BTreeSet<String> {
     let mut ids = blob_ids_in_state(state);
     let root_path = std::path::Path::new(root);
-    // Protect snapshots that may still be restored.
+    // Protect the authoritative metadata store and snapshots that may still be
+    // restored.
+    let primary = metadata::db_path(root);
+    if primary.is_file() {
+        ids.extend(metadata::blob_ids_from_db(&primary));
+    }
     let mut snapshots = vec![root_path.join("state.json.prev")];
     if let Ok(entries) = std::fs::read_dir(root_path) {
         for entry in entries.flatten() {
@@ -1999,9 +2206,14 @@ fn referenced_blob_ids(root: &str, state: &State) -> std::collections::BTreeSet<
         }
     }
     for path in snapshots {
+        if path.extension().and_then(|e| e.to_str()) == Some("db") {
+            ids.extend(metadata::blob_ids_from_db(&path));
+            continue;
+        }
         let Ok(bytes) = std::fs::read(&path) else { continue };
-        let Ok(snapshot) = serde_json::from_slice::<State>(&bytes) else { continue };
-        ids.extend(blob_ids_in_state(&snapshot));
+        if let Ok(snapshot) = serde_json::from_slice::<State>(&bytes) {
+            ids.extend(blob_ids_in_state(&snapshot));
+        }
     }
     ids
 }
@@ -2121,9 +2333,11 @@ fn gc_unreferenced_blobs(
     Ok(removed)
 }
 
-/// Load persisted state, or a fresh one.
+/// Load persisted state, or a fresh one. The SQLite metadata store is
+/// authoritative once it exists; otherwise the legacy `state.json` snapshot is
+/// loaded and migrated in place (the JSON files are left as read-only backup).
 fn load_state(root: &str) -> State {
-    if let Some(mut state) = store::load::<State>(std::path::Path::new(root)) {
+    if let Some(mut state) = metadata::load(root) {
         hydrate_blobs(root, &mut state);
         // Migrate any legacy inline bodies to the blob store and release large
         // ones before the server starts serving requests.
@@ -2133,24 +2347,42 @@ fn load_state(root: &str) -> State {
         trim_large_content(&mut state);
         return state;
     }
+    if let Some(mut state) = store::load::<State>(std::path::Path::new(root)) {
+        hydrate_blobs(root, &mut state);
+        if let Err(error) = store_blobs(root, &mut state) {
+            eprintln!("forcecraft: failed to migrate startup state to blobs: {error}");
+        }
+        trim_large_content(&mut state);
+        if let Err(error) = metadata::migrate_from_json(root, &mut state) {
+            eprintln!("forcecraft: failed to migrate state.json into metadata.db: {error}");
+        } else if let Err(error) = write_blob_manifest(root, &state) {
+            eprintln!("forcecraft: failed to write blobs.manifest after migration: {error}");
+        }
+        return state;
+    }
     default_state()
 }
 
-/// Persist state to `root/state.json` with fsync and a previous-generation copy.
+/// Persist state to the primary store (`metadata.db`) with fsync/transaction
+/// semantics. Failures are logged; callers never silently continue.
 fn save_state(root: &str, state: &Arc<RwLock<State>>) {
     if let Err(error) = save_state_to(root, "state.json", state) {
         eprintln!("forcecraft: failed to persist state: {error}");
     }
 }
 
-/// Persist state durably to `root/<name>` (atomic replace + fsync).
+/// Persist state durably. The primary name routes to SQLite metadata; named
+/// checkpoints/journals remain JSON snapshots (including files) for now.
 fn save_state_to(root: &str, name: &str, state: &Arc<RwLock<State>>) -> std::io::Result<()> {
     let mut state = state.write().unwrap();
     store_blobs(root, &mut state)?;
     trim_large_content(&mut state);
     let dir = std::path::Path::new(root);
     if name == "state.json" {
-        store::save_primary(dir, &*state)
+        metadata::save(root, &mut *state)?;
+        // Keep the blob manifest current for backups and `admin verifyblobs`.
+        write_blob_manifest(root, &*state)?;
+        Ok(())
     } else {
         store::save_named(dir, name, &*state)
     }
@@ -3075,7 +3307,7 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(data) = msg.get_str("data") {
                     if let Ok(mut new_state) = serde_json::from_str::<State>(data) {
                         hydrate_blobs(root, &mut new_state);
-                        let snapshot = new_state.files.clone();
+                        let snapshot = new_state.files.clone_inner();
                         *state.write().unwrap() = new_state;
                         for (depot, rec) in snapshot {
                             let _ = write_archive_record(
@@ -4251,7 +4483,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let needle = if ignore_case { pattern.to_lowercase() } else { pattern.clone() };
-                let all_files = { state.read().unwrap().files.clone() };
+                let all_files = { state.read().unwrap().files.clone_inner() };
                 let mut paths: Vec<(String, FileRecord)> = all_files
                     .into_iter()
                     .filter(|(depot, _)| files.iter().any(|p| depot_matches(p, depot)))
@@ -4439,7 +4671,7 @@ fn handle_client<S: ClientIo + Send>(
                         (
                             st.label_revs.clone(),
                             st.labels.clone(),
-                            st.files.clone(),
+                            st.files.clone_inner(),
                             st.have.clone(),
                             st.have_rev.clone(),
                         )
@@ -4572,7 +4804,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let (files, have, have_rev) = {
                     let st = state.write().unwrap();
-                    (st.files.clone(), st.have.clone(), st.have_rev.clone())
+                    (st.files.clone_inner(), st.have.clone(), st.have_rev.clone())
                 };
                 let mut list: Vec<(String, FileRecord)> = files
                     .into_iter()
@@ -6095,7 +6327,7 @@ fn handle_client<S: ClientIo + Send>(
                 let patterns: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
                 let (files, opened) = {
                     let st = state.read().unwrap();
-                    (st.files.clone(), st.opened.clone())
+                    (st.files.clone_inner(), st.opened.clone())
                 };
                 // Default to opened files; otherwise match the arguments.
                 let mut selected: Vec<(String, String)> = if patterns.is_empty() {
@@ -6227,7 +6459,7 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 let f1 = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let f2 = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let files = { state.read().unwrap().files.clone() };
+                let files = { state.read().unwrap().files.clone_inner() };
                 let (p1, want1) = split_rev(&f1);
                 let (p2, want2) = split_rev(&f2);
                 {
@@ -7549,7 +7781,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let src_prefix = format!("{}/", src_root);
                 let dst_prefix = format!("{}/", dst_root);
-                let files = { state.write().unwrap().files.clone() };
+                let files = { state.write().unwrap().files.clone_inner() };
                 let mut plan: Vec<(String, String, ContentSnapshot, String)> = Vec::new();
                 for (depot, rec) in &files {
                     let Some(rel) = depot.strip_prefix(&src_prefix) else { continue };
@@ -8652,18 +8884,30 @@ fn handle_client<S: ClientIo + Send>(
                         if let Ok(entries) = std::fs::read_dir(dir) {
                             for e in entries.flatten() {
                                 let name = e.file_name().to_string_lossy().into_owned();
-                                if let Some(rest) = name.strip_prefix("checkpoint.") {
-                                    if let Some(num) = rest.split('.').next().and_then(|v| v.parse::<u32>().ok()) {
-                                        n = n.max(num + 1);
-                                    }
+                                let Some(rest) = name.strip_prefix("checkpoint.") else {
+                                    continue;
+                                };
+                                let number = rest
+                                    .strip_suffix(".db")
+                                    .unwrap_or(rest)
+                                    .split('.')
+                                    .next()
+                                    .and_then(|v| v.parse::<u32>().ok());
+                                if let Some(number) = number {
+                                    n = n.max(number + 1);
                                 }
                             }
                         }
-                        save_state_to(root, &format!("checkpoint.{}", n), state)?;
+                        // Flush pending metadata first, then take a consistent
+                        // SQLite snapshot (`VACUUM INTO`).
+                        save_state_to(root, "state.json", state)?;
+                        let name = format!("checkpoint.{}", n);
+                        let destination = dir.join(format!("{name}.db"));
+                        metadata::checkpoint(root, &destination)?;
                         {
                             let st = state.write().unwrap();
                             write_blob_manifest(root, &st)?;
-                            write_named_blob_manifest(root, &format!("checkpoint.{}", n), &st)?;
+                            write_named_blob_manifest(root, &name, &st)?;
                         }
                         send_release(&mut stream)?;
                     }
@@ -11815,7 +12059,7 @@ fn send_files(
             HashMap<String, FileRecord>,
         ) = {
             let st = state.read().unwrap();
-            (st.label_revs.clone(), st.labels.clone(), st.files.clone())
+            (st.label_revs.clone(), st.labels.clone(), st.files.clone_inner())
         };
         for pat in &patterns {
             let name = &pat[1..];
@@ -11866,7 +12110,7 @@ fn send_files(
         }
         return send_release(stream);
     }
-    let files = { state.read().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone_inner() };
     let mut selected: Vec<(String, FileRecord)> = files
         .into_iter()
         .filter(|(depot, _)| {
@@ -12078,7 +12322,7 @@ fn send_fstat(
     let (files, opened, attributes, have, have_rev, clients) = {
         let st = state.read().unwrap();
         (
-            st.files.clone(),
+            st.files.clone_inner(),
             st.opened.clone(),
             st.attributes.clone(),
             st.have.clone(),
@@ -12749,7 +12993,7 @@ fn send_describe(
         }
     }
     send_output_text(stream, "Affected files ...\n\n")?;
-    let files = { state.read().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone_inner() };
     let mut affected = rec.files.clone();
     affected.sort();
     for depot in &affected {
@@ -12787,7 +13031,7 @@ fn send_describe(
     if !short {
         send_output_text(stream, "\nDifferences ...\n")?;
     }
-    let files = { state.read().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone_inner() };
     for depot in &affected {
         if short {
             break;
@@ -12989,7 +13233,7 @@ fn send_print(
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     let (files, archives, attributes) = {
         let st = state.read().unwrap();
-        (st.files.clone(), st.archives.clone(), st.attributes.clone())
+        (st.files.clone_inner(), st.archives.clone(), st.attributes.clone())
     };
     let trait_name = flag_value(&msg.args(), "-T").unwrap_or_default();
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
@@ -13170,7 +13414,7 @@ fn send_filelog(
     let limit = flag_value(&msg.args(), "-m")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
-    let files = { state.read().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone_inner() };
     let changes = { state.read().unwrap().changes.clone() };
     let mut selected: Vec<(String, FileRecord)> = files
         .into_iter()
@@ -13222,7 +13466,7 @@ fn send_annotate(
     pattern: &str,
     user: &str,
 ) -> std::io::Result<()> {
-    let files = { state.read().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone_inner() };
     let Some(rec) = files.get(pattern).cloned() else {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
@@ -13399,7 +13643,7 @@ fn send_opened(
                 .filter(|o| change_filter.map(|c| o.change == c).unwrap_or(true))
                 .cloned()
                 .collect(),
-            st.files.clone(),
+            st.files.clone_inner(),
         )
     };
     opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
@@ -13488,7 +13732,7 @@ fn send_where(
     pattern: &str,
 ) -> std::io::Result<()> {
     let depot_pat = depot_for(cwd, pattern);
-    let files = { state.read().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone_inner() };
     let mut selected: Vec<String> = files
         .keys()
         .filter(|d| depot_matches(&depot_pat, d) || basename(&depot_pat) == basename(d))
@@ -14386,7 +14630,7 @@ fn send_sizes(
         .collect();
     let summary = args.iter().any(|a| a == "-s");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let files = { state.read().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone_inner() };
     let mut list: Vec<(String, FileRecord)> = files
         .into_iter()
         .filter(|(depot, _)| {

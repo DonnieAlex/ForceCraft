@@ -1,0 +1,13 @@
+SQLite metadata cutover — 2026-11-27
+
+- Server now loads/saves file/revision metadata from `root/metadata.db`.
+- WAL + synchronous=FULL; DB/WAL files are mode 0600.
+- DirtyMap tracks insert/get_mut/remove; blob maintenance uses untracked
+  iteration so it no longer rewrites every file.
+- Non-file metadata remains in a JSON `meta('state')` row for this phase.
+- Live test: fresh root produced metadata.db (files=2, revisions=2, meta=1),
+  restart listed files, printing returned the content, and editing one file
+  added only one revision.
+- `admin checkpoint` produced checkpoint.1.db + blob manifest.
+- backup-server.sh bundled metadata.db + blobs; restored root printed content.
+- All workspace suites pass; fcc parity 69/69.

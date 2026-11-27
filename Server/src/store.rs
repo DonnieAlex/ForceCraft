@@ -1,15 +1,19 @@
-//! Crash-consistent persistence for server state.
+//! Crash-consistent persistence for legacy JSON server state and named
+//! snapshots.
 //!
-//! The primary snapshot (`state.json`) is replaced atomically and the previous
-//! good snapshot is kept as `state.json.prev`. Both files are flushed with
-//! `fsync` before the rename and the containing directory is fsynced after it,
-//! so a crash cannot leave a torn snapshot in place of the last committed one.
-//! A sidecar `.md5` records the checksum of each file; loading prefers a file
-//! that parses as JSON and falls back to the previous snapshot if the primary
-//! is missing or unreadable.
+//! `state.json` was the primary snapshot before the SQLite metadata cutover;
+//! it is still read as migration input and written for named snapshots
+//! (checkpoints/journals). The primary snapshot (`state.json`) is replaced
+//! atomically and the previous good snapshot is kept as `state.json.prev`. Both
+//! files are flushed with `fsync` before the rename and the containing directory
+//! is fsynced after it, so a crash cannot leave a torn snapshot in place of the
+//! last committed one. A sidecar `.md5` records the checksum of each file;
+//! loading prefers a file that parses as JSON and falls back to the previous
+//! snapshot if the primary is missing or unreadable.
 //!
-//! Named snapshots (checkpoints, journals) use the same durable write path but
-//! keep no previous generation.
+//! Named JSON snapshots (journals and legacy checkpoints) use the same durable
+//! write path but keep no previous generation. New `admin checkpoint` files are
+//! SQLite snapshots handled by [`crate::metadata`].
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -108,6 +112,7 @@ fn ensure_root(root: &Path) -> io::Result<()> {
 }
 
 /// Atomically replace the primary state snapshot, keeping the previous one.
+#[allow(dead_code)]
 pub fn save_primary<T: Serialize>(root: &Path, value: &T) -> io::Result<()> {
     ensure_root(root)?;
     let json = serde_json::to_vec_pretty(value)
@@ -120,7 +125,7 @@ pub fn save_primary<T: Serialize>(root: &Path, value: &T) -> io::Result<()> {
     // Preserve the current committed snapshot before touching it.
     if let Ok(old) = fs::read(&primary) {
         durable_write(&previous, &old)?;
-        let _ = write_sidecar_quiet(root, "state.json.prev", &old);
+        let _ = write_sidecar(root, "state.json.prev", &old);
     }
 
     // Stage the new snapshot, flush it, then publish it atomically.
@@ -130,9 +135,6 @@ pub fn save_primary<T: Serialize>(root: &Path, value: &T) -> io::Result<()> {
     sync_dir(root)
 }
 
-fn write_sidecar_quiet(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    write_sidecar(root, name, bytes)
-}
 
 /// Durably write a named snapshot (checkpoint, journal) without rotation.
 pub fn save_named<T: Serialize>(root: &Path, name: &str, value: &T) -> io::Result<()> {

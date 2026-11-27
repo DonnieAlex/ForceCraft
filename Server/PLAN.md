@@ -9,7 +9,8 @@ used only to confirm understanding — never to copy code.
 - **Wire-protocol parity is the target.** The `p4` client must be able to do
   everything it can do against the reference server.
 - **On-disk storage is ForceCraft's own design** (durability matters; the byte
-  layout does not have to match). Currently JSON (`state.json`) + archives.
+  layout does not have to match). Currently SQLite metadata (`metadata.db`) +
+  content-addressed blobs, with legacy `state.json` as migration input.
 - **Linux first, then Windows. No macOS.**
 - Each feature: implement, verify against the `p4` client, commit, push, update README.
 

@@ -110,9 +110,14 @@ sudo install -d -m 0700 -o root -g root /etc/forcecraft
 
 ForceCraft writes its state to `FORCECRAFT_ROOT`:
 
-- `state.json` — metadata, users, protections, changes, file revisions
-- `archive/` — depot file content
-- `checkpoint.N`, `journal` — admin snapshots
+- `metadata.db` — authoritative metadata (SQLite/WAL): files, revisions, other
+  server state
+- `state.json`/`state.json.prev` — legacy snapshots, used as read-only
+  migration input after the first start
+- `blobs/` — content-addressed depot file content
+- `blobs.manifest` — checksums/sizes of referenced blobs
+- `checkpoint.N.db`, `journal` — admin snapshots (SQLite checkpoint and JSON
+  journal respectively)
 
 The server enforces `0700` on the state root and `0600` on state/archive files.
 
@@ -646,6 +651,11 @@ hashes, and tickets.
 
 Restore while the service is stopped, then start it and verify with `p4 info`,
 `p4 files`, and `p4 login -s`.
+
+The authoritative metadata store is `metadata.db` (SQLite, WAL); back up that
+file (or a consistent `sqlite3 metadata.db ".backup"` copy) together with
+`blobs/`. `state.json`/`state.json.prev` are read-only migration inputs after
+the first start; a restored JSON-only backup is migrated automatically.
 
 ---
 

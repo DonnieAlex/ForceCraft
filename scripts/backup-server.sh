@@ -2,9 +2,10 @@
 #
 # ForceCraft server backup bundle.
 #
-# Copies one state snapshot (current state.json or a checkpoint) plus exactly
-# the content-addressed blobs it references into a root-shaped destination
-# directory. Every copied blob is verified by size and SHA-256.
+# Copies one state snapshot (the SQLite metadata store, or a legacy JSON
+# state/checkpoint) plus exactly the content-addressed blobs it references into
+# a root-shaped destination directory. Every copied blob is verified by size and
+# SHA-256.
 #
 # Usage:
 #   scripts/backup-server.sh --root DIR --dest DIR [--checkpoint checkpoint.N]
@@ -13,13 +14,15 @@
 # Restore:
 #   1. Stop the server.
 #   2. Keep the existing root as a safety copy.
-#   3. Replace the root's state.json/state.json.prev and blobs/ with the bundle
-#      contents (the bundle already uses the root layout).
+#   3. Replace the root's metadata.db (and the blob manifest) with the bundle
+#      contents. For pre-cutover bundles, replace state.json/state.json.prev
+#      instead; the server migrates that JSON into metadata.db on startup.
 #   4. Start the server and run: fcc admin verifyblobs
 #
 # The server should be quiescent or checkpointed before backing up; blobs are
 # immutable, so concurrent uploads not referenced by the chosen snapshot are
-# simply not copied.
+# simply not copied. When sqlite3 is available the database is copied with
+# `.backup`, which produces a consistent copy including WAL contents.
 
 set -euo pipefail
 
@@ -30,7 +33,7 @@ VERIFY=1
 FORCE=0
 
 usage() {
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -48,19 +51,46 @@ done
 [[ -n $ROOT && -n $DEST ]] || { usage; exit 2; }
 [[ -d $ROOT ]] || { echo "backup-server: root not found: $ROOT" >&2; exit 2; }
 
+DB_SRC=""
+STATE_SRC=""
+PREV_SRC=""
 if [[ -n $CHECKPOINT ]]; then
-    STATE_SRC="$ROOT/$CHECKPOINT"
-    MANIFEST_SRC="$ROOT/$CHECKPOINT.blobs"
-    STATE_LABEL=$CHECKPOINT
-    PREV_SRC=""
+    if [[ -f "$ROOT/$CHECKPOINT.db" ]]; then
+        DB_SRC="$ROOT/$CHECKPOINT.db"
+        STATE_LABEL="$CHECKPOINT.db"
+        MANIFEST_SRC="$ROOT/$CHECKPOINT.blobs"
+    else
+        STATE_SRC="$ROOT/$CHECKPOINT"
+        STATE_LABEL=$CHECKPOINT
+        MANIFEST_SRC="$ROOT/$CHECKPOINT.blobs"
+    fi
+elif [[ -f "$ROOT/metadata.db" ]]; then
+    DB_SRC="$ROOT/metadata.db"
+    STATE_LABEL="metadata.db"
+    MANIFEST_SRC="$ROOT/blobs.manifest"
+    # Keep the JSON generation for compatibility with pre-cutover restore
+    # tooling; metadata.db remains authoritative on load.
+    [[ -f "$ROOT/state.json" ]] && STATE_SRC="$ROOT/state.json"
+    PREV_SRC="$ROOT/state.json.prev"
 else
     STATE_SRC="$ROOT/state.json"
-    MANIFEST_SRC="$ROOT/blobs.manifest"
     STATE_LABEL="state.json"
+    MANIFEST_SRC="$ROOT/blobs.manifest"
     PREV_SRC="$ROOT/state.json.prev"
 fi
 
-[[ -f $STATE_SRC ]] || { echo "backup-server: snapshot not found: $STATE_SRC" >&2; exit 2; }
+[[ -n $DB_SRC || -n $STATE_SRC ]] || {
+    echo "backup-server: snapshot not found in $ROOT" >&2
+    exit 2
+}
+[[ -z $DB_SRC || -f $DB_SRC ]] || {
+    echo "backup-server: metadata database not found: $DB_SRC" >&2
+    exit 2
+}
+[[ -z $STATE_SRC || -f $STATE_SRC ]] || {
+    echo "backup-server: snapshot not found: $STATE_SRC" >&2
+    exit 2
+}
 [[ -f $MANIFEST_SRC ]] || {
     echo "backup-server: manifest not found: $MANIFEST_SRC" >&2
     echo "backup-server: run 'fcc admin checkpoint' first" >&2
@@ -73,13 +103,27 @@ if [[ -e $DEST && -n $(ls -A "$DEST" 2>/dev/null) && $FORCE -eq 0 ]]; then
 fi
 
 mkdir -p "$DEST/blobs"
-cp -p "$STATE_SRC" "$DEST/state.json"
-cp -p "$MANIFEST_SRC" "$DEST/blobs.manifest"
+
+if [[ -n $DB_SRC ]]; then
+    if command -v sqlite3 >/dev/null 2>&1; then
+        # Consistent online-style copy including WAL contents.
+        sqlite3 "$DB_SRC" ".backup '$DEST/metadata.db'"
+    else
+        cp -p "$DB_SRC" "$DEST/metadata.db"
+        [[ -f "$DB_SRC-wal" ]] && cp -p "$DB_SRC-wal" "$DEST/metadata.db-wal"
+        [[ -f "$DB_SRC-shm" ]] && cp -p "$DB_SRC-shm" "$DEST/metadata.db-shm"
+    fi
+fi
+
+if [[ -n $STATE_SRC ]]; then
+    cp -p "$STATE_SRC" "$DEST/state.json"
+    [[ -f $STATE_SRC.md5 ]] && cp -p "$STATE_SRC.md5" "$DEST/state.json.md5"
+fi
 if [[ -n $PREV_SRC && -f $PREV_SRC ]]; then
     cp -p "$PREV_SRC" "$DEST/state.json.prev"
     [[ -f $PREV_SRC.md5 ]] && cp -p "$PREV_SRC.md5" "$DEST/state.json.prev.md5"
 fi
-[[ -f $STATE_SRC.md5 ]] && cp -p "$STATE_SRC.md5" "$DEST/state.json.md5"
+cp -p "$MANIFEST_SRC" "$DEST/blobs.manifest"
 
 copied=0
 bytes=0
@@ -115,6 +159,7 @@ done < "$MANIFEST_SRC"
 {
     echo "source=$ROOT"
     echo "snapshot=$STATE_LABEL"
+    if [[ -n $DB_SRC ]]; then echo "storage=sqlite"; else echo "storage=json"; fi
     echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "blobs=$copied"
     echo "bytes=$bytes"

@@ -26,10 +26,16 @@ running server.
   referenced content-addressed blobs into a root-shaped destination and verifies
   every blob by size and SHA-256. Use `--checkpoint checkpoint.N`, `--force`
   for a non-empty destination, and `--no-verify` only for trusted local copies.
+- The primary metadata store is `metadata.db` (SQLite, WAL). The script copies
+  it with `sqlite3 ... ".backup"` when available (otherwise as a database plus
+  `-wal`/`-shm`); legacy `state.json` roots are still accepted as a fallback.
 - Create a checkpoint first (`fcc admin checkpoint`) so the bundle is a stable
-  point in time.
-- Restore by stopping the server, replacing `state.json`/`state.json.prev` and
-  `blobs/` with the bundle contents, then running `fcc admin verifyblobs`.
+  point in time. Checkpoints are SQLite snapshots (`checkpoint.N.db`) plus a
+  `checkpoint.N.blobs` manifest.
+- Restore by stopping the server, replacing `metadata.db` (or legacy
+  `state.json`/`state.json.prev`) and `blobs/` with the bundle contents, then
+  running `fcc admin verifyblobs`. A restored legacy JSON is migrated to
+  `metadata.db` on the next server start.
 
 # Parity harness
 
