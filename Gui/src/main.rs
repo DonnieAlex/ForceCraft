@@ -96,6 +96,16 @@ const REVGRAPH_MAX_NODES: usize = 5_000;
 const REVGRAPH_INTEGRATION: Color32 = Color32::from_rgb(0xE0, 0xA8, 0x4E);
 const REVGRAPH_MOVE: Color32 = Color32::from_rgb(0xB4, 0x8E, 0xDE);
 
+// History viewer (P1-15). File history comes from `user-filelog`; folder
+// history comes from `user-changes -l` plus a bounded `user-filelog` scan for
+// the per-change file lists the change reply does not carry. The cache is
+// keyed by mode+path+limit and filters are applied to cached rows only.
+const HISTORY_DEFAULT_LIMIT: u32 = 200;
+const HISTORY_MAX_LIMIT: u32 = 5_000;
+const HISTORY_MAX_ROWS: usize = 5_000;
+const HISTORY_DESCRIPTION_CHARS: usize = 400;
+const HISTORY_FILES_SHOWN: usize = 4;
+
 // Stream graph (P1-13). The stream list reports path/type/parent/title only,
 // so the hierarchy is laid out from the reported Parent field. Copy/merge
 // sources, deletion state and status are not in the reply; the UI says so
@@ -791,6 +801,11 @@ enum Job {
     Filelog,
     TlvFilelog,
     TlvPrint,
+    /// History viewer probes. They are separate from `Changes` and `Filelog`
+    /// so a History refresh cannot clear or reselect the Submitted/revision
+    /// graph views.
+    HistoryFilelog,
+    HistoryChanges,
     GetClientSpec,
     SaveClientSpec,
     Edit,
@@ -1054,10 +1069,12 @@ impl MainTab {
                 Column::new("files", "Files", 60.0),
             ],
             MainTab::History => vec![
-                Column::new("change", "Revision (Changelist)", 100.0),
-                Column::new("date_submitted", "Date Submitted", 201.0),
-                Column::new("submitted_by", "Submitted By", 100.0),
-                Column::flex("description", "Description", 1358.0),
+                Column::new("change", "Change", 90.0),
+                Column::new("date_submitted", "Date", 150.0),
+                Column::new("submitted_by", "User", 110.0),
+                Column::new("client", "Client", 130.0),
+                Column::flex("description", "Description", 900.0),
+                Column::new("files", "Files", 300.0),
             ],
             MainTab::Workspaces => vec![
                 Column::new("workspace", "Workspace", 429.0),
@@ -1190,10 +1207,11 @@ fn history_file_columns() -> Vec<Column> {
     vec![
         Column::new("revision", "Revision", 100.0),
         Column::new("changelist", "Changelist", 100.0),
-        Column::new("date_submitted", "Date Submitted", 100.0),
-        Column::new("submitted_by", "Submitted By", 100.0),
-        Column::new("filetype", "FileType", 100.0),
-        Column::flex("description", "Description", 1363.0),
+        Column::new("date_submitted", "Date Submitted", 150.0),
+        Column::new("submitted_by", "Submitted By", 110.0),
+        Column::new("filetype", "FileType", 90.0),
+        Column::new("action", "Action", 90.0),
+        Column::flex("description", "Description", 1203.0),
     ]
 }
 
@@ -1266,6 +1284,13 @@ enum Action {
     DiffPrevious,
     RevisionGraph,
     Timelapse,
+    HistoryGetRevision,
+    HistoryDiffPrevious,
+    HistoryDiffSelected,
+    HistoryPreview,
+    HistoryAnnotate,
+    HistoryCopyPath,
+    HistoryRevisionGraph,
     Lock,
     Unlock,
     ReconcileDialog,
@@ -3298,6 +3323,336 @@ struct RevisionGraphLayout {
 }
 
 // ---------------------------------------------------------------------------
+// History viewer model (P1-15)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HistoryMode {
+    File,
+    Folder,
+}
+
+impl HistoryMode {
+    fn label(self) -> &'static str {
+        match self {
+            HistoryMode::File => "file",
+            HistoryMode::Folder => "folder",
+        }
+    }
+}
+
+/// One submitted change shown in folder history. `files` is filled by the
+/// bounded folder `user-filelog` scan because `user-changes` does not enumerate
+/// the files in a changelist.
+#[derive(Clone, Default)]
+struct HistoryChange {
+    number: u32,
+    date: String,
+    user: String,
+    client: String,
+    description: String,
+    files: Vec<String>,
+}
+
+#[derive(Clone)]
+struct HistoryFilters {
+    date_from: String,
+    date_to: String,
+    user: String,
+    change: String,
+    action: String,
+    text: String,
+    match_case: bool,
+    expanded: bool,
+}
+
+impl Default for HistoryFilters {
+    fn default() -> Self {
+        Self {
+            date_from: String::new(),
+            date_to: String::new(),
+            user: String::new(),
+            change: String::new(),
+            action: String::new(),
+            text: String::new(),
+            match_case: false,
+            expanded: true,
+        }
+    }
+}
+
+impl HistoryFilters {
+    fn is_active(&self) -> bool {
+        !self.date_from.trim().is_empty()
+            || !self.date_to.trim().is_empty()
+            || !self.user.trim().is_empty()
+            || !self.change.trim().is_empty()
+            || !self.action.trim().is_empty()
+            || !self.text.trim().is_empty()
+    }
+
+    fn clear_values(&mut self) {
+        let expanded = self.expanded;
+        *self = HistoryFilters::default();
+        self.expanded = expanded;
+    }
+
+    fn malformed_dates(&self) -> bool {
+        (!self.date_from.trim().is_empty() && history_bound_date(&self.date_from).is_none())
+            || (!self.date_to.trim().is_empty() && history_bound_date(&self.date_to).is_none())
+    }
+
+    fn matches_node(&self, node: &RevisionNode) -> bool {
+        if !self.matches_common_date_user_change(&node.date, &node.user, node.change) {
+            return false;
+        }
+        if !self.action.trim().is_empty()
+            && !contains_text(&node.action, self.action.trim(), self.match_case)
+        {
+            return false;
+        }
+        if !self.text.trim().is_empty() {
+            let haystack = format!(
+                "{} {} {} {} {} {}",
+                node.depot,
+                node.description,
+                node.action,
+                node.filetype,
+                node.user,
+                node.change
+            );
+            if !contains_text(&haystack, self.text.trim(), self.match_case) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches_change(&self, change: &HistoryChange) -> bool {
+        if !self.matches_common_date_user_change(
+            &change.date,
+            &change.user,
+            change.number,
+        ) {
+            return false;
+        }
+        // The change reply has no action field; the action filter is a file
+        // history filter and is reported as such in the filter bar.
+        if !self.text.trim().is_empty() {
+            let haystack = format!(
+                "{} {} {} {} {}",
+                change.number,
+                change.description,
+                change.user,
+                change.client,
+                change.files.join(" ")
+            );
+            if !contains_text(&haystack, self.text.trim(), self.match_case) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches_common_date_user_change(&self, date: &str, user: &str, change: u32) -> bool {
+        if !self.user.trim().is_empty()
+            && !contains_text(user, self.user.trim(), self.match_case)
+        {
+            return false;
+        }
+        let change_filter = self.change.trim();
+        if !change_filter.is_empty() {
+            let change_text = change.to_string();
+            if let Ok(wanted) = change_filter.parse::<u32>() {
+                if wanted != change {
+                    return false;
+                }
+            } else if !contains_text(&change_text, change_filter, self.match_case) {
+                return false;
+            }
+        }
+        let Some(day) = history_date_key(date) else {
+            return self.date_from.trim().is_empty() && self.date_to.trim().is_empty();
+        };
+        if let Some(from) = history_bound_date(&self.date_from) {
+            if day < from {
+                return false;
+            }
+        }
+        if let Some(to) = history_bound_date(&self.date_to) {
+            if day > to {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn contains_text(haystack: &str, needle: &str, match_case: bool) -> bool {
+    if match_case {
+        haystack.contains(needle)
+    } else {
+        haystack.to_lowercase().contains(&needle.to_lowercase())
+    }
+}
+
+/// Normalize the date part of a `user-filelog`/`user-changes` timestamp to
+/// `YYYY/MM/DD`. Timestamps may also be ISO `YYYY-MM-DDTHH:MM:SS`.
+fn history_date_key(text: &str) -> Option<String> {
+    let date = text.split_whitespace().next()?.split('T').next()?;
+    normalize_graph_date(date)
+}
+
+/// Accept a date or a full timestamp in a History filter field; the time part
+/// is ignored because the range is compared by day.
+fn history_bound_date(text: &str) -> Option<String> {
+    let date = text.split_whitespace().next()?.split('T').next()?;
+    normalize_graph_date(date)
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn history_folder_files_label(files: &[String]) -> String {
+    if files.is_empty() {
+        return "not reported by the core".to_string();
+    }
+    let labels: Vec<&str> = files
+        .iter()
+        .take(HISTORY_FILES_SHOWN)
+        .map(|path| basename(path))
+        .collect();
+    let mut text = format!("{}: {}", files.len(), labels.join(", "));
+    if files.len() > labels.len() {
+        text.push_str(&format!(" (+{})", files.len() - labels.len()));
+    }
+    text
+}
+
+#[derive(Clone, Default)]
+struct HistoryCacheEntry {
+    file_nodes: Vec<RevisionNode>,
+    changes: Vec<HistoryChange>,
+    loaded: bool,
+    note: Option<String>,
+    error: Option<String>,
+}
+
+struct HistoryState {
+    filters: HistoryFilters,
+    limit: u32,
+    limit_text: String,
+    cache: BTreeMap<String, HistoryCacheEntry>,
+    /// Key currently displayed/requested for the active selection.
+    key: Option<String>,
+    /// Key of the running history job (or folder file-list job).
+    fetch_key: Option<String>,
+    request_key: String,
+    request_mode: HistoryMode,
+    request_path: String,
+    request_limit: u32,
+    /// True while the folder `user-filelog` pass is collecting file lists.
+    filelog_for_folder: bool,
+    loading: bool,
+    error: Option<String>,
+    filelog_error: Option<String>,
+    note: Option<String>,
+    /// Revision of the lead selected History file row, maintained by the table
+    /// so toolbar/menu enabled states do not rebuild and sort the row model.
+    selected_revision: Option<u32>,
+    /// Changelist of the lead selected folder-history row.
+    selected_change: Option<u32>,
+    /// A manual refresh arrived while a history job was running.
+    refresh_pending: bool,
+    file_nodes_buf: Vec<RevisionNode>,
+    changes_buf: Vec<HistoryChange>,
+    capture_file: String,
+    capture_active: bool,
+}
+
+impl Default for HistoryState {
+    fn default() -> Self {
+        Self {
+            filters: HistoryFilters::default(),
+            limit: HISTORY_DEFAULT_LIMIT,
+            limit_text: HISTORY_DEFAULT_LIMIT.to_string(),
+            cache: BTreeMap::new(),
+            key: None,
+            fetch_key: None,
+            request_key: String::new(),
+            request_mode: HistoryMode::File,
+            request_path: String::new(),
+            request_limit: HISTORY_DEFAULT_LIMIT,
+            filelog_for_folder: false,
+            loading: false,
+            error: None,
+            filelog_error: None,
+            note: None,
+            selected_revision: None,
+            selected_change: None,
+            refresh_pending: false,
+            file_nodes_buf: Vec::new(),
+            changes_buf: Vec::new(),
+            capture_file: String::new(),
+            capture_active: false,
+        }
+    }
+}
+
+fn history_cache_key(mode: HistoryMode, path: &str, limit: u32) -> String {
+    format!("{}|{}|{}", mode.label(), path, limit)
+}
+
+fn encode_history_filters(filters: &HistoryFilters) -> String {
+    [
+        escape_filter_value(&filters.date_from),
+        escape_filter_value(&filters.date_to),
+        escape_filter_value(&filters.user),
+        escape_filter_value(&filters.change),
+        escape_filter_value(&filters.action),
+        escape_filter_value(&filters.text),
+        (filters.match_case as u8).to_string(),
+        (filters.expanded as u8).to_string(),
+    ]
+    .join("|")
+}
+
+fn decode_history_filters(raw: &str) -> Option<HistoryFilters> {
+    let parts = split_filter_rows(raw);
+    if parts.len() < 6 {
+        return None;
+    }
+    let value = |index: usize| {
+        parts
+            .get(index)
+            .map(|value| unescape_filter_value(value))
+            .unwrap_or_default()
+    };
+    let flag = |index: usize, default: bool| {
+        parts
+            .get(index)
+            .and_then(|value| parse_bool(value))
+            .unwrap_or(default)
+    };
+    Some(HistoryFilters {
+        date_from: sanitize_graph_text(&value(0), 64),
+        date_to: sanitize_graph_text(&value(1), 64),
+        user: sanitize_graph_text(&value(2), 128),
+        change: sanitize_graph_text(&value(3), 32),
+        action: sanitize_graph_text(&value(4), 64),
+        text: sanitize_graph_text(&value(5), 512),
+        match_case: flag(6, false),
+        expanded: flag(7, true),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Stream graph model (P1-13)
 // ---------------------------------------------------------------------------
 
@@ -3506,6 +3861,9 @@ struct TlvWindow {
 
     bounds_low: u32,
     bounds_high: u32,
+    /// Upper bound requested by a History "Annotate" action; applied when the
+    /// filelog reply supplies the revision range.
+    pending_high: Option<u32>,
     selected_rev: u32,
     attribution_start: u32,
 
@@ -3552,6 +3910,7 @@ impl Default for TlvWindow {
             max_rev: 0,
             bounds_low: 0,
             bounds_high: 0,
+            pending_high: None,
             selected_rev: 0,
             attribution_start: 0,
             color: TlvColorMode::Age,
@@ -5151,6 +5510,8 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.view.historyfile.cols=...           legacy History per-file widths
 //   ui.view.<tab>.sort=<column-name>:1     sort column id + ascending flag
 //   ui.view.historyfile.sort=...           History per-file sort
+//   ui.history.limit=200                   History query row limit
+//   ui.history.filters=from|to|...         History filter editor values
 //   ui.view.<tab>.details=1                details pane expanded
 //   ui.view.<tab>.filter=1;0;1;1;0:0:foo   expanded;flags;ws;ctx;rows
 //   ui.filters.version=1                   saved-filter schema version
@@ -5715,6 +6076,41 @@ fn parse_change_entry(line: &str) -> Option<ChangeEntry> {
         user: user.to_string(),
         client: client.to_string(),
         description: description.to_string(),
+    })
+}
+
+/// Parse `user-changes -l`: the header is the same as the short record, but the
+/// description follows on subsequent indented lines instead of a quoted suffix.
+fn parse_history_change(line: &str) -> Option<HistoryChange> {
+    let raw = strip_record_indent(line);
+    let rest = raw.strip_prefix("Change ")?;
+    let (number, rest) = rest.split_once(' ')?;
+    let number = number.parse::<u32>().ok()?;
+    let rest = rest.strip_prefix("on ").unwrap_or(rest);
+    let (date, rest) = rest.split_once(" by ")?;
+    let (who, description) = match rest.split_once('\n') {
+        Some((who, description)) => (who, description),
+        None => rest
+            .split_once(" '")
+            .map(|(who, description)| (who, description.trim_end_matches('\'')))
+            .unwrap_or((rest, "")),
+    };
+    let (user, client) = who.split_once('@').unwrap_or((who, ""));
+    let client = client.trim();
+    let client = client.strip_suffix(" *pending*").unwrap_or(client);
+    let description = description
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(HistoryChange {
+        number,
+        date: date.trim().to_string(),
+        user: user.to_string(),
+        client: client.to_string(),
+        description: truncate_chars(description.trim(), HISTORY_DESCRIPTION_CHARS),
+        files: Vec::new(),
     })
 }
 
@@ -8485,6 +8881,8 @@ struct TableRow {
     status: Option<FileStatus>,
     stale: bool,
     path: Option<String>,
+    /// Revision represented by a History file row; unused by other views.
+    revision: Option<u32>,
 }
 
 impl TableRow {
@@ -8501,6 +8899,7 @@ impl TableRow {
             status: None,
             stale: false,
             path: None,
+            revision: None,
         }
     }
 
@@ -8543,6 +8942,11 @@ impl TableRow {
 
     fn with_path(mut self, path: impl Into<String>) -> Self {
         self.path = Some(path.into());
+        self
+    }
+
+    fn with_revision(mut self, revision: u32) -> Self {
+        self.revision = Some(revision);
         self
     }
 }
@@ -9910,6 +10314,10 @@ struct App {
     expanded: BTreeSet<String>,
     column_state: [Vec<ColumnState>; MAIN_TAB_COUNT],
     history_file_state: Vec<ColumnState>,
+    history: HistoryState,
+    /// True after a History "Get Revision" sync so the finish chain refreshes
+    /// Files and the have list without disturbing the selected revision row.
+    refresh_after_history_sync: bool,
     sort_col: [usize; MAIN_TAB_COUNT],
     sort_asc: [bool; MAIN_TAB_COUNT],
     history_file_sort_col: usize,
@@ -11657,13 +12065,15 @@ impl App {
             expanded,
             column_state,
             history_file_state,
+            history: HistoryState::default(),
+            refresh_after_history_sync: false,
             sort_col: [0; MAIN_TAB_COUNT],
             sort_asc: [
                 true, true, false, true, false, true, true, true, true, true, true, true, true, true,
                 true,
             ],
             history_file_sort_col: 0,
-            history_file_sort_asc: true,
+            history_file_sort_asc: false,
             column_chooser: None,
             workspace_editor: None,
             workspace_geometry: None,
@@ -12027,6 +12437,24 @@ impl App {
         }
         if let Some(value) = settings.get("ui.find.asc").and_then(|value| parse_bool(value)) {
             self.find.ascending = value;
+        }
+        // History filters/limit are additive, so a UI schema mismatch does not
+        // silently discard them. Malformed values fall back independently.
+        if let Some(limit) = settings
+            .get("ui.history.limit")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            self.history.limit = limit.clamp(1, HISTORY_MAX_LIMIT);
+            self.history.limit_text = self.history.limit.to_string();
+        }
+        if let Some(raw) = settings.get("ui.history.filters") {
+            match decode_history_filters(raw) {
+                Some(filters) => self.history.filters = filters,
+                None => self.push(
+                    "fcc: history filters could not be read; using defaults".to_string(),
+                    true,
+                ),
+            }
         }
         let find_x = parse_setting_f32(settings, "ui.find.x", -10000.0, 10000.0)
             .unwrap_or(FIND_DEFAULT_POS.0);
@@ -13888,6 +14316,14 @@ impl App {
                 self.history_file_sort_asc,
             ),
         );
+        values.insert(
+            "ui.history.limit".to_string(),
+            self.history.limit.clamp(1, HISTORY_MAX_LIMIT).to_string(),
+        );
+        values.insert(
+            "ui.history.filters".to_string(),
+            encode_history_filters(&self.history.filters),
+        );
         if let Err(error) = save_settings(&values) {
             self.push(format!("fcc: {error}"), true);
         }
@@ -14713,6 +15149,8 @@ impl App {
             Job::Filelog => "Reading file history…",
             Job::TlvFilelog => "Reading time-lapse history…",
             Job::TlvPrint => "Loading time-lapse revision…",
+            Job::HistoryFilelog => "Reading history revisions…",
+            Job::HistoryChanges => "Reading folder history…",
             Job::Trust => "Pinning server certificate…",
             Job::GetClientSpec => "Loading client spec…",
             Job::SaveClientSpec => "Saving client spec…",
@@ -14880,6 +15318,26 @@ impl App {
                 self.tlv.nodes.clear();
                 self.tlv.capture_file.clear();
                 self.tlv.capture_active = false;
+            }
+            Job::HistoryFilelog => {
+                self.history.loading = true;
+                self.history.filelog_error = None;
+                self.history.file_nodes_buf.clear();
+                self.history.capture_file.clear();
+                self.history.capture_active = false;
+                if !self.history.filelog_for_folder {
+                    self.history.note = None;
+                }
+            }
+            Job::HistoryChanges => {
+                self.history.loading = true;
+                self.history.error = None;
+                self.history.note = None;
+                self.history.filelog_error = None;
+                self.history.changes_buf.clear();
+                self.history.file_nodes_buf.clear();
+                self.history.capture_file.clear();
+                self.history.capture_active = false;
             }
             Job::FstatProps => {
                 self.fstat_buf.clear();
@@ -15069,6 +15527,10 @@ impl App {
             Job::Filelog => Some(self.revision_graph.nodes.len()),
             Job::TlvFilelog => Some(self.tlv.nodes.len()),
             Job::TlvPrint => Some(usize::from(self.tlv.fetch_rev.is_some())),
+            Job::HistoryFilelog => Some(
+                self.history.file_nodes_buf.len() + self.history.changes_buf.len(),
+            ),
+            Job::HistoryChanges => Some(self.history.changes_buf.len()),
             Job::Fixes => self
                 .pending_editor
                 .as_ref()
@@ -15566,6 +16028,12 @@ impl App {
                                     }
                                 }
                             }
+                        }
+                        Some(Job::HistoryFilelog) => {
+                            self.append_history_filelog_line(&text, error);
+                        }
+                        Some(Job::HistoryChanges) => {
+                            self.append_history_change_line(&text, error);
                         }
                         Some(Job::Changes) => {
                             if let Some(entry) = parse_change_entry(&text) {
@@ -16219,6 +16687,9 @@ impl App {
             if job == Job::Diff {
                 self.finish_diff(error);
             }
+            if job == Job::Sync && error {
+                self.refresh_after_history_sync = false;
+            }
             if job == Job::Filelog {
                 self.finish_revision_graph(error);
             }
@@ -16227,6 +16698,12 @@ impl App {
             }
             if job == Job::TlvPrint {
                 self.finish_tlv_print(error);
+            }
+            if job == Job::HistoryFilelog {
+                self.finish_history_filelog(error);
+            }
+            if job == Job::HistoryChanges {
+                self.finish_history_changes(error);
             }
             if job == Job::Move {
                 self.finish_move(error);
@@ -16616,6 +17093,16 @@ impl App {
                 };
                 self.start(Job::Files, "user-files", vec![address]);
             }
+            if self.refresh_after_history_sync && self.busy.is_none() {
+                self.refresh_after_history_sync = false;
+                let address = if self.address.trim().starts_with("//") {
+                    self.address.trim().to_string()
+                } else {
+                    self.depot_target()
+                };
+                self.start(Job::Files, "user-files", vec![address]);
+                self.start(Job::Have, "user-have", vec![]);
+            }
             self.in_finish = false;
             if matches!(job, Job::Clients | Job::Files)
                 && !error
@@ -16641,7 +17128,8 @@ impl App {
         match self.active_tab {
             MainTab::Files => self.start(Job::Files, "user-files", vec![address]),
             MainTab::Pending => self.start(Job::Opened, "user-opened", vec![]),
-            MainTab::History | MainTab::Submitted => {
+            MainTab::History => self.refresh_history(true),
+            MainTab::Submitted => {
                 self.start(Job::Changes, "user-changes", vec![])
             }
             MainTab::Workspaces => self.start(Job::Clients, "user-clients", vec![]),
@@ -18964,8 +19452,14 @@ impl App {
     }
 
     fn history_is_file(&self) -> bool {
-        self.selected_tree_is_file()
-            || self.selected_row[MainTab::Files.index()].is_some()
+        if let Some(selection) = &self.selected_tree {
+            return selection.is_file;
+        }
+        self.selected_row[MainTab::Files.index()].is_some()
+            || self
+                .files
+                .iter()
+                .any(|entry| entry.depot == self.address.trim().trim_end_matches('/'))
     }
 
     fn history_file_path(&self) -> String {
@@ -18975,8 +19469,11 @@ impl App {
             }
         }
         if let Some(index) = self.selected_row[MainTab::Files.index()] {
-            let rows = self.table_rows(MainTab::Files);
+            let rows = self.visible_rows(MainTab::Files);
             if let Some(row) = rows.get(index) {
+                if let Some(path) = row.path.as_ref().filter(|path| !path.is_empty()) {
+                    return path.clone();
+                }
                 if let Some(name) = row.cells.first() {
                     return format!(
                         "{}/{}",
@@ -18986,7 +19483,7 @@ impl App {
                 }
             }
         }
-        self.address.clone()
+        self.address.trim_end_matches('/').to_string()
     }
 
     fn history_depot_path(&self) -> String {
@@ -18995,7 +19492,67 @@ impl App {
                 return selection.depot_path.clone();
             }
         }
+        if let Some(index) = self.selected_row[MainTab::Files.index()] {
+            let rows = self.visible_rows(MainTab::Files);
+            if let Some(path) = rows
+                .get(index)
+                .and_then(|row| row.path.as_ref())
+                .filter(|path| !path.is_empty())
+            {
+                return path.clone();
+            }
+        }
         self.history_file_path()
+    }
+
+    /// Depot folder shown by folder history. The selected tree folder wins;
+    /// otherwise the address bar supplies the current folder.
+    fn history_folder_path(&self) -> String {
+        if let Some(selection) = &self.selected_tree {
+            if !selection.is_file {
+                return selection.depot_path.trim().trim_end_matches('/').to_string();
+            }
+        }
+        let address = self.address.trim().trim_end_matches('/');
+        if address == "//..." {
+            return String::new();
+        }
+        if address.starts_with("//") {
+            return address.to_string();
+        }
+        let target = self.depot_target();
+        if target.trim() == "//..." {
+            String::new()
+        } else {
+            target.trim().trim_end_matches('/').to_string()
+        }
+    }
+
+    fn history_request(&self) -> Result<(HistoryMode, String, u32), String> {
+        let limit = self.history.limit.clamp(1, HISTORY_MAX_LIMIT);
+        if self.history_is_file() {
+            let depot = self.history_depot_path().trim().to_string();
+            if depot.is_empty() {
+                Err("Select a file in the depot tree or Files view first.".to_string())
+            } else if !depot.starts_with("//") {
+                Err(format!(
+                    "'{depot}' is not a depot path; file history needs a mapped depot file."
+                ))
+            } else {
+                Ok((HistoryMode::File, depot, limit))
+            }
+        } else {
+            let folder = self.history_folder_path();
+            if folder.is_empty() {
+                Err("Select a depot folder in the tree first.".to_string())
+            } else if !folder.starts_with("//") {
+                Err(format!(
+                    "'{folder}' is not a depot folder; folder history needs a depot path."
+                ))
+            } else {
+                Ok((HistoryMode::Folder, folder, limit))
+            }
+        }
     }
 
     fn active_row(&self) -> Option<usize> {
@@ -19046,8 +19603,8 @@ impl App {
     /// Rows exactly as `draw_table` renders them for this tab, so selection
     /// indices and the paths used by bulk actions stay in sync.
     fn visible_rows(&self, tab: MainTab) -> Vec<TableRow> {
-        if tab == MainTab::History && self.history_is_file() {
-            self.history_file_rows()
+        if tab == MainTab::History {
+            self.history_rows()
         } else if tab == MainTab::Pending {
             self.pending_rows()
         } else {
@@ -21621,6 +22178,10 @@ impl App {
         let Some(row) = rows.get(index) else {
             return;
         };
+        if self.active_tab == MainTab::History {
+            self.history_preview();
+            return;
+        }
         if let Some(note) = unsupported_view_note(self.active_tab) {
             self.status = note.to_string();
             return;
@@ -22169,6 +22730,13 @@ impl App {
             }
             Action::RevisionGraph => self.open_revision_graph(),
             Action::Timelapse => self.open_tlv(),
+            Action::HistoryGetRevision => self.history_get_revision(),
+            Action::HistoryDiffPrevious => self.history_diff_previous(),
+            Action::HistoryDiffSelected => self.history_diff_selected(),
+            Action::HistoryPreview => self.history_preview(),
+            Action::HistoryAnnotate => self.history_annotate(),
+            Action::HistoryCopyPath => self.history_copy_path(),
+            Action::HistoryRevisionGraph => self.history_revision_graph(),
             Action::Lock => {
                 self.start_selected_paths(Job::Lock, "user-lock", &[]);
             }
@@ -22683,7 +23251,58 @@ impl App {
                 "Ctrl+Shift+G",
                 Action::GetLatest,
             ),
-            item("Get Revision...", Action::Noop),
+            item_sc_reason(
+                "Get Revision...",
+                "",
+                Action::HistoryGetRevision,
+                if self.active_tab == MainTab::History {
+                    self.history_get_revision_reason()
+                } else {
+                    Some("Open the History tab and select a file revision.".to_string())
+                },
+            ),
+            submenu_w(
+                "History Revision",
+                260.0,
+                vec![
+                    item_sc_reason(
+                        "Preview Revision",
+                        "",
+                        Action::HistoryPreview,
+                        self.history_preview_reason(),
+                    ),
+                    item_sc_reason(
+                        "Diff Against Previous Revision",
+                        "",
+                        Action::HistoryDiffPrevious,
+                        self.history_diff_previous_reason(),
+                    ),
+                    item_sc_reason(
+                        "Diff Selected Revisions",
+                        "",
+                        Action::HistoryDiffSelected,
+                        self.history_diff_selected_reason(),
+                    ),
+                    item_sc_reason(
+                        "Annotate Revision",
+                        "",
+                        Action::HistoryAnnotate,
+                        self.history_annotate_reason(),
+                    ),
+                    item_sc_reason(
+                        "Copy Path",
+                        "",
+                        Action::HistoryCopyPath,
+                        self.history_copy_path_reason(),
+                    ),
+                    item_sc_reason(
+                        "Open in Revision Graph",
+                        "",
+                        Action::HistoryRevisionGraph,
+                        self.history_revision_graph_reason(),
+                    ),
+                ],
+            ),
             item_disabled("Remove from Workspace", ""),
             item_disabled("Delete Local File", ""),
             separator(),
@@ -24414,6 +25033,7 @@ impl App {
         }
         let mut top = rect.top();
         if tab == MainTab::History {
+            self.history_sync();
             let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 26.0));
             let painter = ui.painter();
             painter.rect_filled(header, 0.0, BG);
@@ -24426,22 +25046,23 @@ impl App {
             let path = if is_file {
                 self.history_file_path().trim_end_matches('/').to_string()
             } else {
-                self.address.trim_end_matches('/').to_string()
+                self.history_folder_path()
             };
-            painter.text(
-                Pos2::new(header.left() + 10.0, header.center().y),
-                Align2::LEFT_CENTER,
-                format!(
-                    "History of {}: {}",
-                    if is_file { "File" } else { "Folder" },
-                    path
-                ),
-                FontId::proportional(13.0),
-                TEXT_SOFT,
-            );
+            self.draw_history_header_toolbar(ui, header, is_file, &path);
             top += 26.0;
         }
-        let filter_height = if matches!(
+        let history_filter_height = if tab == MainTab::History {
+            if self.history.filters.expanded {
+                96.0
+            } else {
+                30.0
+            }
+        } else {
+            0.0
+        };
+        let filter_height = if history_filter_height > 0.0 {
+            history_filter_height
+        } else if matches!(
             tab,
             MainTab::Pending
                 | MainTab::Workspaces
@@ -24460,7 +25081,9 @@ impl App {
         };
         let filter_rect =
             Rect::from_min_size(Pos2::new(rect.left(), top), Vec2::new(rect.width(), filter_height));
-        if filter_height > 0.0 {
+        if tab == MainTab::History {
+            self.draw_history_filter_bar(ui, filter_rect);
+        } else if filter_height > 0.0 {
             self.draw_filter_bar(ui, tab, filter_rect);
         }
         let table_rect = Rect::from_min_max(
@@ -25513,6 +26136,415 @@ impl App {
     // Filter bars
     // -----------------------------------------------------------------------
 
+    fn draw_history_header_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        header: Rect,
+        is_file: bool,
+        path: &str,
+    ) {
+        let entries: [(&str, Action, Option<String>); 7] = [
+            (
+                "Refresh",
+                Action::Refresh,
+                None,
+            ),
+            ("Get Rev", Action::HistoryGetRevision, self.history_get_revision_reason()),
+            (
+                "Diff Prev",
+                Action::HistoryDiffPrevious,
+                self.history_diff_previous_reason(),
+            ),
+            (
+                "Diff 2",
+                Action::HistoryDiffSelected,
+                self.history_diff_selected_reason(),
+            ),
+            (
+                "Preview",
+                Action::HistoryPreview,
+                self.history_preview_reason(),
+            ),
+            (
+                "Annotate",
+                Action::HistoryAnnotate,
+                self.history_annotate_reason(),
+            ),
+            (
+                "Copy",
+                Action::HistoryCopyPath,
+                self.history_copy_path_reason(),
+            ),
+        ];
+        let painter = ui.painter().clone();
+        let mut clicked = None;
+        let mut right = header.right() - 8.0;
+        for (label, action, reason) in entries.iter().rev() {
+            let width = (text_width(ui.ctx(), label, 12.0) + 18.0).max(46.0);
+            let button = Rect::from_min_size(
+                Pos2::new(right - width, header.top() + 4.0),
+                Vec2::new(width, 18.0),
+            );
+            right -= width + 4.0;
+            let enabled = reason.is_none();
+            let response = ui.interact(
+                button,
+                Id::new(("history-toolbar", label)),
+                if enabled { Sense::click() } else { Sense::hover() },
+            );
+            if response.hovered() && enabled {
+                painter.rect_filled(button, 2.0, HOVER);
+            }
+            painter.text(
+                button.center(),
+                Align2::CENTER_CENTER,
+                *label,
+                FontId::proportional(12.0),
+                if enabled { TEXT_SOFT } else { TEXT_DISABLED },
+            );
+            let tip = reason.clone().unwrap_or_else(|| (*label).to_string());
+            response.clone().on_hover_text(tip);
+            if response.clicked() && enabled {
+                clicked = Some(*action);
+            }
+        }
+        let title = format!(
+            "History of {}: {}",
+            if is_file { "File" } else { "Folder" },
+            path
+        );
+        painter.with_clip_rect(Rect::from_min_max(
+            header.min,
+            Pos2::new(right.max(header.left() + 10.0), header.bottom()),
+        ))
+        .text(
+            Pos2::new(header.left() + 10.0, header.center().y),
+            Align2::LEFT_CENTER,
+            truncate_text(
+                ui.ctx(),
+                &title,
+                13.0,
+                (right - header.left() - 14.0).max(80.0),
+            ),
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
+        if let Some(action) = clicked {
+            self.handle_action(action);
+        }
+    }
+
+    fn draw_history_field(
+        ui: &mut egui::Ui,
+        rect: Rect,
+        label: &str,
+        value: &mut String,
+        hint: &str,
+    ) -> bool {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, BG_PRESSED);
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.text(
+            Pos2::new(rect.left() + 5.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.0),
+            TEXT_DIM,
+        );
+        let label_width = text_width(ui.ctx(), label, 12.0) + 10.0;
+        let field = Rect::from_min_max(
+            Pos2::new(rect.left() + label_width, rect.top() + 2.0),
+            Pos2::new(rect.right() - 4.0, rect.bottom() - 2.0),
+        );
+        ui.put(
+            field,
+            egui::TextEdit::singleline(value)
+                .frame(false)
+                .font(FontId::proportional(12.0))
+                .margin(egui::Margin::ZERO)
+                .text_color(TEXT)
+                .hint_text(hint),
+        )
+        .changed()
+    }
+
+    fn draw_history_filter_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, 0.0, BG_FILTER);
+        let header_y = rect.top() + 4.0;
+        let header_height = 22.0;
+        let mut filters = self.history.filters.clone();
+        let mut limit_text = self.history.limit_text.clone();
+        let mut toggled = false;
+        let mut cleared = false;
+        let mut refreshed = false;
+        let limit_changed;
+
+        let triangle_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 16.0, header_y + header_height / 2.0),
+            Vec2::splat(17.0),
+        );
+        let triangle = if filters.expanded {
+            vec![
+                Pos2::new(triangle_rect.left() + 4.0, triangle_rect.center().y - 2.0),
+                Pos2::new(triangle_rect.right() - 4.0, triangle_rect.center().y - 2.0),
+                Pos2::new(triangle_rect.center().x, triangle_rect.center().y + 3.0),
+            ]
+        } else {
+            vec![
+                Pos2::new(triangle_rect.left() + 5.0, triangle_rect.center().y - 4.0),
+                Pos2::new(triangle_rect.left() + 5.0, triangle_rect.center().y + 4.0),
+                Pos2::new(triangle_rect.right() - 4.0, triangle_rect.center().y),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            triangle,
+            TEXT_DIM,
+            Stroke::NONE,
+        ));
+        let disclosure = ui.interact(
+            triangle_rect,
+            Id::new("history-filter-disclosure"),
+            Sense::click(),
+        );
+        if disclosure.clicked() {
+            toggled = true;
+        }
+        painter.text(
+            Pos2::new(rect.left() + 31.0, header_y + header_height / 2.0),
+            Align2::LEFT_CENTER,
+            "Filter:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+
+        let (visible, total) = self.history_counts();
+        let count_text = if self.history.loading && total == 0 {
+            "loading history…".to_string()
+        } else if self.history.error.is_some() && total == 0 {
+            "history unavailable".to_string()
+        } else if filters.is_active() {
+            format!("{visible} of {total} match")
+        } else if self.history_is_file() {
+            format!("{total} revision(s)")
+        } else {
+            format!("{total} change(s)")
+        };
+        let mut x = rect.left() + 78.0;
+        for (text, color) in [
+            (
+                if filters.is_active() {
+                    "filtered"
+                } else {
+                    "none applied"
+                },
+                if filters.is_active() { ACCENT } else { TEXT_MUTED },
+            ),
+            (count_text.as_str(), TEXT_DIM),
+        ] {
+            painter.text(
+                Pos2::new(x, header_y + header_height / 2.0),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(12.0),
+                color,
+            );
+            x += text_width(ui.ctx(), text, 12.0) + 14.0;
+        }
+        if filters.malformed_dates() {
+            painter.text(
+                Pos2::new(x, header_y + header_height / 2.0),
+                Align2::LEFT_CENTER,
+                "invalid date ignored",
+                FontId::proportional(11.0),
+                REVGRAPH_INTEGRATION,
+            );
+            x += text_width(ui.ctx(), "invalid date ignored", 11.0) + 12.0;
+        }
+        if let Some(note) = self.history.note.as_deref().filter(|note| !note.is_empty()) {
+            painter.text(
+                Pos2::new(x, header_y + header_height / 2.0),
+                Align2::LEFT_CENTER,
+                truncate_text(
+                    ui.ctx(),
+                    note,
+                    11.0,
+                    (rect.right() - 300.0 - x).max(20.0),
+                ),
+                FontId::proportional(11.0),
+                TEXT_MUTED,
+            );
+        }
+
+        let limit_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 128.0, header_y + 2.0),
+            Vec2::new(64.0, 19.0),
+        );
+        painter.text(
+            Pos2::new(limit_rect.left() - 4.0, limit_rect.center().y),
+            Align2::RIGHT_CENTER,
+            "Limit",
+            FontId::proportional(11.0),
+            TEXT_DIM,
+        );
+        painter.rect_filled(limit_rect, 0.0, BG_PRESSED);
+        painter.rect_stroke(limit_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        limit_changed = ui
+            .put(
+                limit_rect.shrink2(Vec2::new(4.0, 1.0)),
+                egui::TextEdit::singleline(&mut limit_text)
+                    .frame(false)
+                    .font(FontId::proportional(11.0))
+                    .margin(egui::Margin::ZERO)
+                    .text_color(TEXT),
+            )
+            .changed();
+        let clear_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 204.0, header_y + 2.0),
+            Vec2::new(62.0, 19.0),
+        );
+        let refresh_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 272.0, header_y + 2.0),
+            Vec2::new(60.0, 19.0),
+        );
+        for (button, label, tip) in [
+            (
+                clear_rect,
+                "Clear",
+                "Clear all history filter fields",
+            ),
+            (
+                refresh_rect,
+                "Refresh",
+                "Re-read this history query from the server",
+            ),
+        ] {
+            let response = ui.interact(button, Id::new(("history-filter-button", label)), Sense::click());
+            if response.hovered() {
+                painter.rect_filled(button, 2.0, HOVER);
+            }
+            painter.text(
+                button.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(11.0),
+                TEXT_SOFT,
+            );
+            let clicked = response.clicked();
+            response.on_hover_text(tip);
+            if clicked {
+                if label == "Clear" {
+                    cleared = true;
+                } else {
+                    refreshed = true;
+                }
+            }
+        }
+
+        if filters.expanded {
+            let gap = 8.0;
+            let left = rect.left() + 10.0;
+            let available = (rect.width() - 20.0).max(300.0);
+            let row1 = Rect::from_min_size(
+                Pos2::new(left, rect.top() + 32.0),
+                Vec2::new(available, 25.0),
+            );
+            let row2 = Rect::from_min_size(
+                Pos2::new(left, rect.top() + 62.0),
+                Vec2::new(available, 25.0),
+            );
+            let quarter = ((row1.width() - gap * 3.0) / 4.0).max(96.0);
+            let mut changed = false;
+            changed |= Self::draw_history_field(
+                ui,
+                Rect::from_min_size(row1.min, Vec2::new(quarter, row1.height())),
+                "From",
+                &mut filters.date_from,
+                "yyyy/mm/dd",
+            );
+            changed |= Self::draw_history_field(
+                ui,
+                Rect::from_min_size(
+                    Pos2::new(row1.left() + quarter + gap, row1.top()),
+                    Vec2::new(quarter, row1.height()),
+                ),
+                "To",
+                &mut filters.date_to,
+                "yyyy/mm/dd",
+            );
+            changed |= Self::draw_history_field(
+                ui,
+                Rect::from_min_size(
+                    Pos2::new(row1.left() + (quarter + gap) * 2.0, row1.top()),
+                    Vec2::new(quarter, row1.height()),
+                ),
+                "User",
+                &mut filters.user,
+                "substring",
+            );
+            changed |= Self::draw_history_field(
+                ui,
+                Rect::from_min_size(
+                    Pos2::new(row1.left() + (quarter + gap) * 3.0, row1.top()),
+                    Vec2::new(quarter, row1.height()),
+                ),
+                "Change",
+                &mut filters.change,
+                "number",
+            );
+            let action_width = quarter;
+            changed |= Self::draw_history_field(
+                ui,
+                Rect::from_min_size(row2.min, Vec2::new(action_width, row2.height())),
+                "Action",
+                &mut filters.action,
+                "action (file history)",
+            );
+            changed |= Self::draw_history_field(
+                ui,
+                Rect::from_min_size(
+                    Pos2::new(row2.left() + action_width + gap, row2.top()),
+                    Vec2::new(
+                        (row2.right() - (row2.left() + action_width + gap)).max(120.0),
+                        row2.height(),
+                    ),
+                ),
+                "Path/Text",
+                &mut filters.text,
+                "path, description, user, filetype",
+            );
+            if changed {
+                self.history.filters = filters.clone();
+                self.mark_ui_dirty();
+            }
+        }
+
+        if toggled {
+            filters.expanded = !filters.expanded;
+            self.history.filters = filters.clone();
+            self.mark_ui_dirty();
+        }
+        if cleared {
+            filters.clear_values();
+            self.history.filters = filters.clone();
+            self.mark_ui_dirty();
+        }
+        if limit_changed {
+            let parsed = limit_text
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(HISTORY_DEFAULT_LIMIT)
+                .clamp(1, HISTORY_MAX_LIMIT);
+            self.history.limit = parsed;
+            self.history.limit_text = parsed.to_string();
+            self.mark_ui_dirty();
+            self.history_sync();
+        }
+        if refreshed {
+            self.refresh_history(true);
+        }
+    }
+
     fn draw_filter_bar(&mut self, ui: &mut egui::Ui, tab: MainTab, rect: Rect) {
         let index = tab.index();
         let filter = self.filters[index].clone();
@@ -26433,6 +27465,12 @@ impl App {
             let page = ((body_rect.height() / row_height).floor() as usize).max(1);
             scroll_to = self.handle_table_keyboard(ui.ctx(), tab, &rows, page);
         }
+        if tab == MainTab::History {
+            let row = self.selected_row[MainTab::History.index()]
+                .and_then(|index| rows.get(index));
+            self.history.selected_revision = row.and_then(|row| row.revision);
+            self.history.selected_change = row.and_then(|row| row.change);
+        }
         let selected_row = self.selected_row[tab.index()];
         let selected_set = self.selected_rows[tab.index()].clone();
         let mut clicked = None;
@@ -26668,8 +27706,7 @@ impl App {
                     .unwrap_or_default()
             };
             let in_revision = tab == MainTab::History
-                && row.as_ref().map(|row| !row.span_all).unwrap_or(false)
-                && pointer.x < row_rect.left() + widths[0];
+                && row.as_ref().map(|row| !row.span_all).unwrap_or(false);
             let kind = if in_revision {
                 CtxKind::RevisionCell
             } else {
@@ -26744,19 +27781,45 @@ impl App {
                         .collect();
                 }
             }
+            let (target, name, workspace_path, depot_path, paths) =
+                if tab == MainTab::History && matches!(kind, CtxKind::RevisionCell) {
+                    let path = if self.history_is_file() {
+                        self.history_depot_path()
+                    } else {
+                        self.history_folder_path()
+                    };
+                    let paths = if path.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![path.clone()]
+                    };
+                    (
+                        path.clone(),
+                        basename(&path).to_string(),
+                        String::new(),
+                        path,
+                        paths,
+                    )
+                } else {
+                    (
+                        name.clone(),
+                        name,
+                        row.as_ref()
+                            .and_then(|row| row.path.clone())
+                            .unwrap_or_default(),
+                        row.as_ref()
+                            .and_then(|row| row.path.clone())
+                            .unwrap_or_default(),
+                        paths,
+                    )
+                };
             self.context = Some(CtxMenu {
                 pos: pointer,
                 kind,
-                target: name.clone(),
+                target,
                 name,
-                workspace_path: row
-                    .as_ref()
-                    .and_then(|row| row.path.clone())
-                    .unwrap_or_default(),
-                depot_path: row
-                    .as_ref()
-                    .and_then(|row| row.path.clone())
-                    .unwrap_or_default(),
+                workspace_path,
+                depot_path,
                 tracked: tab == MainTab::Files || tab == MainTab::Pending,
                 paths,
                 change: row.as_ref().and_then(|row| row.change),
@@ -27028,6 +28091,9 @@ impl App {
     }
 
     fn table_rows_unfiltered(&self, tab: MainTab) -> Vec<TableRow> {
+        if tab == MainTab::History {
+            return self.history_rows();
+        }
         if tab == MainTab::Pending {
             return self.pending_rows();
         }
@@ -27321,6 +28387,10 @@ impl App {
                 }
             }
             MainTab::History | MainTab::Submitted => {
+                if tab == MainTab::History {
+                    self.history.selected_revision = if row.span_all { None } else { row.revision };
+                    self.history.selected_change = if row.span_all { None } else { row.change };
+                }
                 if !row.span_all {
                     self.selected_change_row = Some(index);
                     self.selected_change = row
@@ -27528,15 +28598,264 @@ impl App {
         rows
     }
 
+    fn history_current_entry(&self) -> Option<&HistoryCacheEntry> {
+        self.history
+            .key
+            .as_ref()
+            .and_then(|key| self.history.cache.get(key))
+    }
+
+    fn history_rows(&self) -> Vec<TableRow> {
+        if self.history_is_file() {
+            self.history_file_rows()
+        } else {
+            self.history_folder_rows()
+        }
+    }
+
+    fn history_counts(&self) -> (usize, usize) {
+        let Some(entry) = self.history_current_entry() else {
+            return (0, 0);
+        };
+        if self.history_is_file() {
+            let visible = entry
+                .file_nodes
+                .iter()
+                .filter(|node| self.history.filters.matches_node(node))
+                .count();
+            (visible, entry.file_nodes.len())
+        } else {
+            let visible = entry
+                .changes
+                .iter()
+                .filter(|change| self.history.filters.matches_change(change))
+                .count();
+            (visible, entry.changes.len())
+        }
+    }
+
+    fn history_notice_rows(&self, message: String) -> Vec<TableRow> {
+        let columns = self.columns_for(MainTab::History).len();
+        unsupported_view_row(columns, &message)
+    }
+
+    fn history_selected_revisions(&self) -> Vec<u32> {
+        if self.active_tab != MainTab::History || !self.history_is_file() {
+            return Vec::new();
+        }
+        let rows = self.history_rows();
+        let mut revisions: Vec<u32> = self.selected_rows[MainTab::History.index()]
+            .iter()
+            .filter_map(|index| rows.get(*index))
+            .filter(|row| !row.span_all)
+            .filter_map(|row| row.revision)
+            .collect();
+        if revisions.is_empty() {
+            if let Some(revision) = self.history.selected_revision {
+                revisions.push(revision);
+            }
+        }
+        revisions.sort_unstable();
+        revisions.dedup();
+        revisions
+    }
+
+    fn history_selected_revision(&self) -> Option<u32> {
+        if self.active_tab != MainTab::History || !self.history_is_file() {
+            return None;
+        }
+        self.history.selected_revision
+    }
+
+    fn history_selected_change(&self) -> Option<u32> {
+        if self.active_tab != MainTab::History || self.history_is_file() {
+            return None;
+        }
+        self.history.selected_change
+    }
+
     fn history_file_rows(&self) -> Vec<TableRow> {
         let depot = self.history_depot_path();
         if depot.is_empty() {
-            return Vec::new();
+            return self.history_notice_rows(
+                "Select a file in the depot tree or Files view to load its history.".to_string(),
+            );
         }
-        let name = depot.rsplit('/').next().unwrap_or(&depot).to_string();
-        vec![TableRow::new(vec![cell(depot)], Some(file_icon(&name)))
-            .span_all()
-            .tree(0, self.history_root_expanded, RowToggle::HistoryRoot, None)]
+        let Some(entry) = self.history_current_entry() else {
+            if self.history.loading {
+                return self.history_notice_rows("Loading history…".to_string());
+            }
+            if let Some(error) = &self.history.error {
+                return self.history_notice_rows(format!("History unavailable: {error}"));
+            }
+            return self.history_notice_rows(
+                "Select a file in the depot tree or Files view to load its history.".to_string(),
+            );
+        };
+        if let Some(error) = &entry.error {
+            return self.history_notice_rows(format!("History unavailable: {error}"));
+        }
+        if entry.file_nodes.is_empty() {
+            return self.history_notice_rows(
+                entry
+                    .note
+                    .clone()
+                    .unwrap_or_else(|| "No revisions were reported for this file.".to_string()),
+            );
+        }
+        let columns = history_file_columns();
+        let mut nodes: Vec<RevisionNode> = entry
+            .file_nodes
+            .iter()
+            .filter(|node| self.history.filters.matches_node(node))
+            .cloned()
+            .collect();
+        let (sort_column, sort_ascending) = self.sort_state(MainTab::History);
+        let sort_column = sort_column.min(columns.len().saturating_sub(1));
+        nodes.sort_by(|left, right| {
+            let order = match sort_column {
+                0 => left.rev.cmp(&right.rev),
+                1 => left.change.cmp(&right.change),
+                2 => left.date.cmp(&right.date),
+                3 => left.user.to_lowercase().cmp(&right.user.to_lowercase()),
+                4 => left.filetype.to_lowercase().cmp(&right.filetype.to_lowercase()),
+                5 => left.action.to_lowercase().cmp(&right.action.to_lowercase()),
+                _ => left
+                    .description
+                    .to_lowercase()
+                    .cmp(&right.description.to_lowercase()),
+            };
+            if sort_ascending {
+                order
+            } else {
+                order.reverse()
+            }
+        });
+        if nodes.is_empty() {
+            return self.history_notice_rows(
+                "No revisions match the current history filter.".to_string(),
+            );
+        }
+        nodes
+            .into_iter()
+            .map(|node| {
+                let name = basename(&node.depot).to_string();
+                let description = node
+                    .description
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                TableRow::new(
+                    cells_for(
+                        &columns,
+                        &[
+                            ("revision", cell(format!("#{}", node.rev))),
+                            ("changelist", cell(node.change.to_string())),
+                            ("date_submitted", cell(display_date(&node.date))),
+                            ("submitted_by", cell(&node.user)),
+                            ("filetype", cell(&node.filetype)),
+                            ("action", cell(&node.action)),
+                            (
+                                "description",
+                                cell(truncate_chars(
+                                    &description,
+                                    HISTORY_DESCRIPTION_CHARS,
+                                )),
+                            ),
+                        ],
+                    ),
+                    Some(file_icon(&name)),
+                )
+                .with_change(node.change)
+                .with_path(node.depot.clone())
+                .with_revision(node.rev)
+            })
+            .collect()
+    }
+
+    fn history_folder_rows(&self) -> Vec<TableRow> {
+        let Some(entry) = self.history_current_entry() else {
+            if self.history.loading {
+                return self.history_notice_rows("Loading folder history…".to_string());
+            }
+            if let Some(error) = &self.history.error {
+                return self.history_notice_rows(format!("History unavailable: {error}"));
+            }
+            return self.history_notice_rows(
+                "Select a depot folder to load its history.".to_string(),
+            );
+        };
+        if let Some(error) = &entry.error {
+            return self.history_notice_rows(format!("History unavailable: {error}"));
+        }
+        if entry.changes.is_empty() {
+            return self.history_notice_rows(
+                entry
+                    .note
+                    .clone()
+                    .unwrap_or_else(|| "No changes were reported for this folder.".to_string()),
+            );
+        }
+        let columns = MainTab::History.columns();
+        let file_lists_pending = !entry.loaded;
+        let mut changes: Vec<HistoryChange> = entry
+            .changes
+            .iter()
+            .filter(|change| self.history.filters.matches_change(change))
+            .cloned()
+            .collect();
+        let (sort_column, sort_ascending) = self.sort_state(MainTab::History);
+        let sort_column = sort_column.min(columns.len().saturating_sub(1));
+        changes.sort_by(|left, right| {
+            let order = match sort_column {
+                0 => left.number.cmp(&right.number),
+                1 => left.date.cmp(&right.date),
+                2 => left.user.to_lowercase().cmp(&right.user.to_lowercase()),
+                3 => left.client.to_lowercase().cmp(&right.client.to_lowercase()),
+                4 => left
+                    .description
+                    .to_lowercase()
+                    .cmp(&right.description.to_lowercase()),
+                _ => left.files.len().cmp(&right.files.len()),
+            };
+            if sort_ascending {
+                order
+            } else {
+                order.reverse()
+            }
+        });
+        if changes.is_empty() {
+            return self.history_notice_rows(
+                "No changes match the current history filter.".to_string(),
+            );
+        }
+        changes
+            .into_iter()
+            .map(|change| {
+                let description =
+                    truncate_chars(&change.description, HISTORY_DESCRIPTION_CHARS);
+                let files = if file_lists_pending {
+                    "loading file list…".to_string()
+                } else {
+                    history_folder_files_label(&change.files)
+                };
+                TableRow::new(
+                    cells_for(
+                        &columns,
+                        &[
+                            ("change", cell(change.number.to_string())),
+                            ("date_submitted", cell(display_date(&change.date))),
+                            ("submitted_by", cell(&change.user)),
+                            ("client", cell(&change.client)),
+                            ("description", cell(description)),
+                            ("files", cell(files)),
+                        ],
+                    ),
+                    Some("changeset"),
+                )
+                .with_change(change.number)
+            })
+            .collect()
     }
 
     fn pending_change_meta(&self, change: u32) -> (String, String, String, String) {
@@ -27808,13 +29127,21 @@ impl App {
 
     fn preview_target(&self) -> Option<PreviewTarget> {
         let raw = self.selected_preview_raw()?;
+        let history_rev = if self.active_tab == MainTab::History && self.history_is_file() {
+            self.history_selected_revision()
+        } else {
+            None
+        };
         let FileTarget {
             depot,
             local,
             tracked,
             ..
         } = self.file_target_for_raw(&raw);
-        let local = if !local.is_empty() {
+        let local = if history_rev.is_some() {
+            // Preview the selected depot revision, never the workspace copy.
+            String::new()
+        } else if !local.is_empty() {
             local
         } else {
             self.local_path_for_depot(&depot).unwrap_or_default()
@@ -27830,7 +29157,7 @@ impl App {
             .find(|entry| entry.depot == depot)
             .map(|entry| entry.rev);
         let have = self.have.get(&depot).copied();
-        let rev = have.or(head);
+        let rev = history_rev.or(have).or(head);
         let name = if !depot.is_empty() {
             basename(&depot).to_string()
         } else {
@@ -28626,7 +29953,7 @@ impl App {
                     if self.history_is_file() {
                         self.draw_file_history_details(ui, rect)
                     } else {
-                        self.draw_change_details(ui, rect)
+                        self.draw_folder_history_details(ui, rect)
                     }
                 }
                 MainTab::Submitted => self.draw_change_details(ui, rect),
@@ -29097,46 +30424,68 @@ impl App {
     }
 
     fn draw_file_history_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let painter = ui.painter();
         let depot = self.history_depot_path();
-        let rows = self.history_file_rows();
-        let selected = self.selected_row[MainTab::History.index()]
-            .and_then(|index| rows.get(index))
-            .filter(|row| row.cells.len() >= 6);
-        let revision = selected
-            .and_then(|row| row.cells[0].text.parse::<u32>().ok())
-            .unwrap_or(0);
-        let changelist = selected
-            .and_then(|row| row.cells.get(1).map(|cell| cell.text.clone()))
-            .unwrap_or_default();
-        let date = selected
-            .and_then(|row| row.cells.get(2).cloned())
-            .unwrap_or_else(|| cell(""));
-        let submitted_by = selected
-            .and_then(|row| row.cells.get(3).cloned())
-            .unwrap_or_else(|| cell(""));
-        let filetype = selected
-            .and_then(|row| row.cells.get(4).cloned())
-            .unwrap_or_else(|| cell(""));
-        let description = selected
-            .and_then(|row| row.cells.get(5).cloned())
-            .unwrap_or_else(|| cell(""));
-        let revision_text = format!("{depot}#{revision}");
+        let revision = self.history_selected_revision();
+        let node = revision.and_then(|revision| {
+            self.history_current_entry().and_then(|entry| {
+                entry
+                    .file_nodes
+                    .iter()
+                    .find(|node| node.rev == revision)
+                    .cloned()
+            })
+        });
+        let Some(node) = node else {
+            let painter = ui.painter();
+            painter.text(
+                Pos2::new(rect.left() + 20.0, rect.top() + 14.0),
+                Align2::LEFT_TOP,
+                "Select a revision row to see revision details.",
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            return;
+        };
+        let painter = ui.painter();
+        let revision_text = format!("{depot}#{}", node.rev);
+        let changelist = node.change.to_string();
+        let date = display_date(&node.date);
+        let submitted_by = node.user.clone();
+        let client = if node.client.trim().is_empty() {
+            "not reported".to_string()
+        } else {
+            node.client.clone()
+        };
+        let action = if node.action.trim().is_empty() {
+            "not reported".to_string()
+        } else {
+            node.action.clone()
+        };
+        let filetype = if node.filetype.trim().is_empty() {
+            "not reported".to_string()
+        } else {
+            node.filetype.clone()
+        };
+        let description = if node.description.trim().is_empty() {
+            "(no description reported)".to_string()
+        } else {
+            node.description.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
         let left_x = rect.left() + 20.0;
         let value_x = rect.left() + 150.0;
         let right_label_x = rect.left() + 880.0;
         let right_value_x = rect.left() + 1010.0;
         let left = [
             ("Revision:", revision_text.as_str()),
-            ("Date submitted:", date.text.as_str()),
-            ("Submitted by:", submitted_by.text.as_str()),
-            ("Workspace:", self.demo_workspace()),
-            ("Action:", ""),
+            ("Date submitted:", date.as_str()),
+            ("Submitted by:", submitted_by.as_str()),
+            ("Workspace:", client.as_str()),
+            ("Action:", action.as_str()),
         ];
         let right = [
             ("Changelist:", changelist.as_str()),
-            ("Filetype:", filetype.text.as_str()),
-            ("File size:", ""),
+            ("Filetype:", filetype.as_str()),
+            ("File size:", "not reported by user-filelog"),
         ];
         let mut y = rect.top() + 6.0;
         for index in 0..left.len() {
@@ -29205,7 +30554,7 @@ impl App {
         painter.text(
             Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
             Align2::LEFT_TOP,
-            &description.text,
+            &description,
             FontId::proportional(13.0),
             TEXT_SOFT,
         );
@@ -29219,7 +30568,105 @@ impl App {
         }
         icon_image("markdown", 16.0)
             .paint_at(ui, Rect::from_center_size(md_rect.center(), Vec2::splat(16.0)));
-        md_response.on_hover_text("Click to view the rendered Markdown");
+        md_response.on_hover_text("The description is shown as plain text");
+    }
+
+    fn draw_folder_history_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let change_number = self.history_selected_change();
+        let change = change_number.and_then(|number| {
+            self.history_current_entry()
+                .and_then(|entry| entry.changes.iter().find(|change| change.number == number))
+                .cloned()
+        });
+        let Some(change) = change else {
+            let painter = ui.painter();
+            painter.text(
+                Pos2::new(rect.left() + 20.0, rect.top() + 14.0),
+                Align2::LEFT_TOP,
+                "Select a change row to see its details.",
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            return;
+        };
+        let painter = ui.painter();
+        let left_x = rect.left() + 20.0;
+        let value_x = rect.left() + 150.0;
+        let right_label_x = rect.left() + 880.0;
+        let right_value_x = rect.left() + 1010.0;
+        let number = change.number.to_string();
+        let date = display_date(&change.date);
+        let files = history_folder_files_label(&change.files);
+        let left = [
+            ("Change:", number.as_str()),
+            ("Date:", date.as_str()),
+            ("User:", change.user.as_str()),
+            ("Client:", change.client.as_str()),
+        ];
+        let right = [("Files:", files.as_str())];
+        let mut y = rect.top() + 6.0;
+        for (index, (label, value)) in left.iter().enumerate() {
+            painter.text(
+                Pos2::new(left_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                *label,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            painter.text(
+                Pos2::new(value_x, y + 8.0),
+                Align2::LEFT_CENTER,
+                truncate_text(ui.ctx(), value, 13.0, right_label_x - value_x - 20.0),
+                FontId::proportional(13.0),
+                TEXT,
+            );
+            if index == 0 {
+                painter.text(
+                    Pos2::new(right_label_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    right[0].0,
+                    FontId::proportional(13.0),
+                    TEXT_DIM,
+                );
+                painter.text(
+                    Pos2::new(right_value_x, y + 8.0),
+                    Align2::LEFT_CENTER,
+                    truncate_text(
+                        ui.ctx(),
+                        right[0].1,
+                        13.0,
+                        (rect.right() - right_value_x - 20.0).max(100.0),
+                    ),
+                    FontId::proportional(13.0),
+                    TEXT,
+                );
+            }
+            y += 23.0;
+        }
+        painter.text(
+            Pos2::new(left_x, y + 8.0),
+            Align2::LEFT_CENTER,
+            "Description:",
+            FontId::proportional(13.0),
+            TEXT_DIM,
+        );
+        let box_rect = Rect::from_min_size(
+            Pos2::new(value_x, y),
+            Vec2::new((rect.right() - value_x - 20.0).max(200.0), 50.0),
+        );
+        painter.rect_filled(box_rect, 0.0, BG_PRESSED);
+        painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        painter.text(
+            Pos2::new(box_rect.left() + 8.0, box_rect.top() + 7.0),
+            Align2::LEFT_TOP,
+            if change.description.trim().is_empty() {
+                "(no description reported)"
+            } else {
+                change.description.as_str()
+            },
+            FontId::proportional(13.0),
+            TEXT_SOFT,
+        );
     }
 
     fn draw_file_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -29537,8 +30984,9 @@ impl App {
     }
 
     fn rows_for_view(&self, tab: MainTab, history_file: bool) -> Vec<TableRow> {
-        if tab == MainTab::History && history_file {
-            self.history_file_rows()
+        if tab == MainTab::History {
+            let _ = history_file;
+            self.history_rows()
         } else if tab == MainTab::Pending {
             self.pending_rows()
         } else {
@@ -31043,6 +32491,643 @@ impl App {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // History viewer (P1-15)
+    // -----------------------------------------------------------------------
+
+    fn append_history_filelog_line(&mut self, text: &str, error: bool) {
+        if error {
+            if self.history.filelog_for_folder {
+                if self.history.filelog_error.is_none() {
+                    self.history.filelog_error = Some(text.to_string());
+                }
+            } else if self.history.error.is_none() {
+                self.history.error = Some(text.to_string());
+            }
+            return;
+        }
+        let Some(header) = parse_filelog_header(text) else {
+            if self.history.capture_active {
+                if let Some(mut node) = parse_filelog_line(text) {
+                    node.depot = self.history.capture_file.clone();
+                    if self.history.file_nodes_buf.len() < HISTORY_MAX_ROWS {
+                        self.history.file_nodes_buf.push(node);
+                    }
+                }
+            }
+            return;
+        };
+        self.history.capture_file = header.clone();
+        self.history.capture_active = match self.history.request_mode {
+            HistoryMode::File => header == self.history.request_path,
+            HistoryMode::Folder => {
+                let folder = self.history.request_path.trim_end_matches('/');
+                header == folder || header.starts_with(&format!("{folder}/"))
+            }
+        };
+    }
+
+    fn append_history_change_line(&mut self, text: &str, error: bool) {
+        if error {
+            if self.history.error.is_none() {
+                self.history.error = Some(text.to_string());
+            }
+            return;
+        }
+        if let Some(change) = parse_history_change(text) {
+            if self.history.changes_buf.len() < HISTORY_MAX_ROWS {
+                self.history.changes_buf.push(change);
+            }
+        }
+    }
+
+    fn refresh_history(&mut self, force: bool) {
+        if self.active_tab != MainTab::History {
+            return;
+        }
+        if force {
+            if let Some(key) = self.history.key.clone() {
+                self.history.cache.remove(&key);
+            }
+            self.history.loading = true;
+            self.history.error = None;
+            self.history.note = None;
+            self.history.fetch_key = None;
+            self.history.selected_revision = None;
+            self.history.selected_change = None;
+            if self.busy.is_some() {
+                self.history.refresh_pending = true;
+            }
+        }
+        self.history_sync();
+    }
+
+    /// Ensure the active History selection has data. This runs once per frame
+    /// but only starts a command when the mode/path/limit key changes and the
+    /// key is not already cached, so it cannot refetch in a render loop.
+    fn history_sync(&mut self) {
+        if self.active_tab != MainTab::History {
+            return;
+        }
+        let request = match self.history_request() {
+            Ok(request) => request,
+            Err(reason) => {
+                self.history.key = None;
+                self.history.loading = false;
+                self.history.error = Some(reason);
+                self.history.note = None;
+                self.history.fetch_key = None;
+                self.history.refresh_pending = false;
+                self.history.selected_revision = None;
+                self.history.selected_change = None;
+                return;
+            }
+        };
+        let (mode, path, limit) = request;
+        let key = history_cache_key(mode, &path, limit);
+        if self.history.key.as_deref() != Some(key.as_str()) {
+            self.history.key = Some(key.clone());
+            self.history.loading = true;
+            self.history.error = None;
+            self.history.note = None;
+            self.history.selected_revision = None;
+            self.history.selected_change = None;
+        }
+        if let Some(entry) = self.history.cache.get(&key) {
+            self.history.loading = false;
+            self.history.error = entry.error.clone();
+            self.history.note = entry.note.clone();
+            return;
+        }
+        if self.history.loading
+            && self.busy.is_none()
+            && self.history.fetch_key.as_deref() != Some(key.as_str())
+            && self.history.refresh_pending
+        {
+            self.history.refresh_pending = false;
+            self.start_history_fetch(mode, path, limit, key);
+        } else if self.history.loading
+            && self.busy.is_none()
+            && self.history.fetch_key.as_deref() != Some(key.as_str())
+        {
+            self.start_history_fetch(mode, path, limit, key);
+        }
+    }
+
+    fn start_history_fetch(
+        &mut self,
+        mode: HistoryMode,
+        path: String,
+        limit: u32,
+        key: String,
+    ) {
+        if !self.connected {
+            self.history.loading = false;
+            self.history.error =
+                Some("Open a connection before loading revision history.".to_string());
+            self.history.fetch_key = Some(key);
+            return;
+        }
+        self.history.request_key = key.clone();
+        self.history.request_mode = mode;
+        self.history.request_path = path.clone();
+        self.history.request_limit = limit;
+        self.history.fetch_key = Some(key);
+        match mode {
+            HistoryMode::File => {
+                self.history.filelog_for_folder = false;
+                self.history.file_nodes_buf.clear();
+                self.push(
+                    format!("fcc: user-filelog -m {limit} {path}"),
+                    false,
+                );
+                self.start(
+                    Job::HistoryFilelog,
+                    "user-filelog",
+                    vec!["-m".to_string(), limit.to_string(), path],
+                );
+                if self.busy != Some(Job::HistoryFilelog) {
+                    self.history.loading = false;
+                    self.history.error =
+                        Some("Could not start the history command; see the Log pane.".to_string());
+                }
+            }
+            HistoryMode::Folder => {
+                self.history.filelog_for_folder = false;
+                self.history.changes_buf.clear();
+                let pattern = format!("{}/...", path.trim_end_matches('/'));
+                self.push(
+                    format!("fcc: user-changes -l -m {limit} {pattern}"),
+                    false,
+                );
+                self.start(
+                    Job::HistoryChanges,
+                    "user-changes",
+                    vec![
+                        "-l".to_string(),
+                        "-m".to_string(),
+                        limit.to_string(),
+                        pattern,
+                    ],
+                );
+                if self.busy != Some(Job::HistoryChanges) {
+                    self.history.loading = false;
+                    self.history.error =
+                        Some("Could not start the history command; see the Log pane.".to_string());
+                }
+            }
+        }
+    }
+
+    fn start_history_folder_files(&mut self, key: String) {
+        let limit = self.history.request_limit;
+        let path = self.history.request_path.clone();
+        let pattern = format!("{}/...", path.trim_end_matches('/'));
+        self.history.filelog_for_folder = true;
+        self.history.file_nodes_buf.clear();
+        self.history.filelog_error = None;
+        self.history.fetch_key = Some(key.clone());
+        if let Some(entry) = self.history.cache.get_mut(&key) {
+            entry.note = Some("Loading per-change file lists…".to_string());
+        }
+        self.history.note = Some("Loading per-change file lists…".to_string());
+        self.push(
+            format!("fcc: user-filelog -m {limit} {pattern}"),
+            false,
+        );
+        self.start(
+            Job::HistoryFilelog,
+            "user-filelog",
+            vec!["-m".to_string(), limit.to_string(), pattern],
+        );
+        if self.busy != Some(Job::HistoryFilelog) {
+            self.history.filelog_for_folder = false;
+            self.history.filelog_error =
+                Some("Could not start the folder file-list scan; see the Log pane.".to_string());
+            self.finish_history_filelog(true);
+        }
+    }
+
+    fn finish_history_changes(&mut self, error: bool) {
+        let key = std::mem::take(&mut self.history.request_key);
+        let mut entry = HistoryCacheEntry {
+            changes: std::mem::take(&mut self.history.changes_buf),
+            loaded: false,
+            ..HistoryCacheEntry::default()
+        };
+        if error {
+            entry.error = self
+                .history
+                .error
+                .clone()
+                .or_else(|| Some("Could not read the folder history.".to_string()));
+            entry.loaded = true;
+        }
+        if entry.changes.is_empty() && !error {
+            entry.loaded = true;
+            entry.note = Some("The server returned no changes for this folder.".to_string());
+        }
+        if !key.is_empty() {
+            self.history.cache.insert(key.clone(), entry);
+        }
+        if self.history.refresh_pending && self.history.key.as_deref() == Some(key.as_str()) {
+            self.history.refresh_pending = false;
+            self.history.cache.remove(&key);
+            self.history.loading = true;
+            self.history.fetch_key = None;
+            return;
+        }
+        self.history.loading = false;
+        if self.history.key.as_deref() == Some(key.as_str()) {
+            if let Some(entry) = self.history.cache.get(&key) {
+                self.history.error = entry.error.clone();
+                self.history.note = entry.note.clone();
+            }
+        }
+        if !error
+            && !key.is_empty()
+            && self.history.key.as_deref() == Some(key.as_str())
+            && self
+                .history
+                .cache
+                .get(&key)
+                .is_some_and(|entry| !entry.changes.is_empty())
+            && self.busy.is_none()
+        {
+            self.start_history_folder_files(key);
+        } else if let Some(entry) = self.history.cache.get_mut(&key) {
+            if !entry.loaded && !error {
+                entry.loaded = true;
+                entry.note = Some(
+                    "Per-change file lists were not loaded because the history selection changed; refresh to load them."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    fn finish_history_filelog(&mut self, error: bool) {
+        let Some(key) = std::mem::take(&mut self.history.fetch_key) else {
+            return;
+        };
+        let mode = self.history.request_mode;
+        let folder_scan = self.history.filelog_for_folder;
+        self.history.filelog_for_folder = false;
+        let nodes = std::mem::take(&mut self.history.file_nodes_buf);
+        let mut entry = if mode == HistoryMode::Folder {
+            self.history
+                .cache
+                .get(&key)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            HistoryCacheEntry::default()
+        };
+        if mode == HistoryMode::File {
+            entry.file_nodes = nodes;
+            entry.loaded = true;
+            if error {
+                entry.error = self
+                    .history
+                    .error
+                    .clone()
+                    .or_else(|| Some("Could not read the file history.".to_string()));
+            } else if entry.file_nodes.is_empty() {
+                entry.note =
+                    Some("The server returned no revisions for this file.".to_string());
+            } else if entry.file_nodes.len() >= HISTORY_MAX_ROWS {
+                entry.note = Some(format!(
+                    "History is limited to {HISTORY_MAX_ROWS} revisions; raise the limit or filter the file."
+                ));
+            }
+        } else {
+            entry.loaded = true;
+            if error || self.history.filelog_error.is_some() {
+                entry.note = Some(
+                    "The change list loaded, but per-change file lists could not be read."
+                        .to_string(),
+                );
+            } else {
+                let mut files_by_change: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+                for node in &nodes {
+                    if node.change == 0 || node.depot.is_empty() {
+                        continue;
+                    }
+                    let files = files_by_change.entry(node.change).or_default();
+                    if !files.iter().any(|path| path == &node.depot) {
+                        files.push(node.depot.clone());
+                    }
+                }
+                for change in &mut entry.changes {
+                    if let Some(mut files) = files_by_change.remove(&change.number) {
+                        files.sort();
+                        change.files = files;
+                    }
+                }
+                if nodes.len() >= HISTORY_MAX_ROWS {
+                    entry.note = Some(format!(
+                        "Per-change file lists were truncated at {HISTORY_MAX_ROWS} revisions."
+                    ));
+                } else {
+                    let missing = entry
+                        .changes
+                        .iter()
+                        .filter(|change| change.files.is_empty())
+                        .count();
+                    if missing > 0 {
+                        entry.note = Some(format!(
+                            "{missing} change(s) have no file list in the bounded folder scan."
+                        ));
+                    }
+                }
+            }
+        }
+        self.history.cache.insert(key.clone(), entry);
+        self.history.filelog_error = None;
+        if self.history.refresh_pending && self.history.key.as_deref() == Some(key.as_str()) {
+            self.history.refresh_pending = false;
+            self.history.cache.remove(&key);
+            self.history.loading = true;
+            return;
+        }
+        if self.history.key.as_deref() == Some(key.as_str()) {
+            self.history.loading = false;
+            if let Some(entry) = self.history.cache.get(&key) {
+                self.history.error = entry.error.clone();
+                self.history.note = entry.note.clone();
+            }
+            if folder_scan {
+                self.status = format!(
+                    "Folder history: {} change(s)",
+                    self.history
+                        .cache
+                        .get(&key)
+                        .map(|entry| entry.changes.len())
+                        .unwrap_or(0)
+                );
+            } else {
+                self.status = format!(
+                    "File history: {} revision(s)",
+                    self.history
+                        .cache
+                        .get(&key)
+                        .map(|entry| entry.file_nodes.len())
+                        .unwrap_or(0)
+                );
+            }
+        }
+    }
+
+    fn history_file_context_reason(&self) -> Option<String> {
+        if self.active_tab != MainTab::History {
+            return Some("Open the History tab and select a file revision.".to_string());
+        }
+        if !self.history_is_file() {
+            return Some(
+                "This action needs file history; folder history has no file revision target."
+                    .to_string(),
+            );
+        }
+        if !self.connected {
+            return Some("Open a connection before using revision actions.".to_string());
+        }
+        if self.busy.is_some() {
+            return Some("Another operation is running; wait for it to finish.".to_string());
+        }
+        let depot = self.history_depot_path();
+        if depot.is_empty() {
+            return Some("Select a file in the depot tree or Files view first.".to_string());
+        }
+        if !depot.starts_with("//") {
+            return Some("The selected file is not mapped to a depot path.".to_string());
+        }
+        if self.history.selected_revision.is_none() {
+            return Some("Select a revision row first.".to_string());
+        }
+        None
+    }
+
+    fn history_get_revision_reason(&self) -> Option<String> {
+        self.history_file_context_reason()
+    }
+
+    fn history_diff_previous_reason(&self) -> Option<String> {
+        if let Some(reason) = self.history_file_context_reason() {
+            return Some(reason);
+        }
+        match self.history_selected_revision() {
+            Some(rev) if rev > 1 => None,
+            Some(_) => Some("This revision has no previous revision.".to_string()),
+            None => Some("Select a revision row first.".to_string()),
+        }
+    }
+
+    fn history_diff_selected_reason(&self) -> Option<String> {
+        if let Some(reason) = self.history_file_context_reason() {
+            return Some(reason);
+        }
+        let count = self.selected_rows[MainTab::History.index()]
+            .len()
+            .max(usize::from(self.history.selected_revision.is_some()));
+        match count {
+            2 => None,
+            0 | 1 => Some("Select exactly two revision rows (Ctrl+click).".to_string()),
+            _ => Some("Select at most two revisions to diff.".to_string()),
+        }
+    }
+
+    fn history_preview_reason(&self) -> Option<String> {
+        if self.active_tab != MainTab::History {
+            return Some("Open the History tab and select a file revision.".to_string());
+        }
+        if !self.history_is_file() {
+            return Some("Preview is available for file history, not folder history.".to_string());
+        }
+        if !self.connected {
+            return Some("Open a connection before previewing a depot revision.".to_string());
+        }
+        if self.history_selected_revision().is_none() {
+            return Some("Select a revision row first.".to_string());
+        }
+        if self.history_depot_path().is_empty() {
+            return Some("The selected file is not mapped to a depot path.".to_string());
+        }
+        if !self.history_depot_path().starts_with("//") {
+            return Some("Revision preview needs a depot path, not a workspace-only path.".to_string());
+        }
+        None
+    }
+
+    fn history_annotate_reason(&self) -> Option<String> {
+        if let Some(reason) = self.history_file_context_reason() {
+            return Some(reason);
+        }
+        if self.history_selected_revision().is_none() {
+            return Some("Select a revision row first.".to_string());
+        }
+        let target = self.file_target_for_raw(&self.history_depot_path());
+        Self::tlv_target_reason(&target)
+    }
+
+    fn history_copy_path_reason(&self) -> Option<String> {
+        if self.active_tab != MainTab::History {
+            return Some("Open the History tab first.".to_string());
+        }
+        let path = if self.history_is_file() {
+            self.history_depot_path()
+        } else {
+            self.history_folder_path()
+        };
+        if path.is_empty() {
+            Some("Select a file or folder first.".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn history_revision_graph_reason(&self) -> Option<String> {
+        if self.active_tab == MainTab::History {
+            if !self.history_is_file() {
+                return Some(
+                    "The revision graph is per file; folder history has no file target."
+                        .to_string(),
+                );
+            }
+            if self.busy.is_some() {
+                return Some("Another operation is running; wait for it to finish.".to_string());
+            }
+            if !self.connected {
+                return Some("Open a connection before opening the revision graph.".to_string());
+            }
+            let depot = self.history_depot_path();
+            if depot.is_empty() {
+                Some("Select a file in the depot tree or Files view first.".to_string())
+            } else {
+                None
+            }
+        } else {
+            self.revision_graph_reason()
+        }
+    }
+
+    fn history_get_revision(&mut self) {
+        if let Some(reason) = self.history_get_revision_reason() {
+            self.status = reason;
+            return;
+        }
+        let depot = self.history_depot_path();
+        let Some(rev) = self.history_selected_revision() else {
+            self.status = "Select a revision row first.".to_string();
+            return;
+        };
+        let spec = format!("{depot}#{rev}");
+        self.push(format!("fcc: user-sync {spec}"), false);
+        self.start(Job::Sync, "user-sync", vec![spec]);
+        if self.busy == Some(Job::Sync) {
+            self.refresh_after_history_sync = true;
+            self.status = format!("Getting {depot}#{rev}…");
+        }
+    }
+
+    fn history_diff_previous(&mut self) {
+        if let Some(reason) = self.history_diff_previous_reason() {
+            self.status = reason;
+            return;
+        }
+        let depot = self.history_depot_path();
+        let Some(rev) = self.history_selected_revision() else {
+            return;
+        };
+        self.open_diff_for_path(&depot, DiffSide::Revision(rev - 1), DiffSide::Revision(rev));
+    }
+
+    fn history_diff_selected(&mut self) {
+        if let Some(reason) = self.history_diff_selected_reason() {
+            self.status = reason;
+            return;
+        }
+        let revisions = self.history_selected_revisions();
+        let depot = self.history_depot_path();
+        if revisions.len() == 2 {
+            self.open_diff_for_path(
+                &depot,
+                DiffSide::Revision(revisions[0]),
+                DiffSide::Revision(revisions[1]),
+            );
+        } else {
+            self.status = "Select exactly two revision rows (Ctrl+click).".to_string();
+        }
+    }
+
+    fn history_preview(&mut self) {
+        if let Some(reason) = self.history_preview_reason() {
+            self.status = reason;
+            return;
+        }
+        let labels = self.detail_labels(MainTab::History);
+        if let Some(index) = labels.iter().position(|label| label.starts_with("Preview")) {
+            self.detail_tab = index;
+            self.show_details = true;
+            self.details_expanded[MainTab::History.index()] = true;
+            let rev = self
+                .history_selected_revision()
+                .map(|rev| format!("#{rev}"))
+                .unwrap_or_default();
+            self.status = format!("Previewing revision {rev} from the depot.");
+            self.mark_ui_dirty();
+        } else {
+            self.status = "Revision preview is not supported for this view.".to_string();
+        }
+    }
+
+    fn history_annotate(&mut self) {
+        if let Some(reason) = self.history_annotate_reason() {
+            self.status = reason;
+            return;
+        }
+        let depot = self.history_depot_path();
+        let Some(rev) = self.history_selected_revision() else {
+            return;
+        };
+        let target = self.file_target_for_raw(&depot);
+        self.open_tlv_for_target(&target);
+        if self.busy == Some(Job::TlvFilelog) {
+            self.tlv.pending_high = Some(rev);
+            self.status = format!("Annotating {depot}#{rev}…");
+        }
+    }
+
+    fn history_copy_path(&mut self) {
+        if let Some(reason) = self.history_copy_path_reason() {
+            self.status = reason;
+            return;
+        }
+        let path = if self.history_is_file() {
+            self.history_depot_path()
+        } else {
+            self.history_folder_path()
+        };
+        self.ctx.copy_text(path.clone());
+        self.status = format!("Copied {path}");
+    }
+
+    fn history_revision_graph(&mut self) {
+        if let Some(reason) = self.history_revision_graph_reason() {
+            self.status = reason;
+            return;
+        }
+        if self.active_tab == MainTab::History && self.history_is_file() {
+            let depot = self.history_depot_path();
+            let revision = self.history_selected_revision();
+            self.open_revision_graph_for_path(&depot);
+            if let Some(revision) = revision {
+                self.revision_graph.selected_rev = Some(revision);
+            }
+        } else {
+            self.open_revision_graph();
+        }
+    }
+
     fn revision_graph_reason(&self) -> Option<String> {
         match self.selected_file_target() {
             Ok(target) if target.depot.is_empty() => {
@@ -31168,6 +33253,7 @@ impl App {
         self.tlv.head_rev = 0;
         self.tlv.min_rev = 0;
         self.tlv.max_rev = 0;
+        self.tlv.pending_high = None;
         self.tlv.selected_rev = 0;
         self.tlv.attribution_start = 0;
         self.tlv.selected_line = None;
@@ -31247,6 +33333,14 @@ impl App {
         };
         if low > high {
             std::mem::swap(&mut low, &mut high);
+        }
+        if let Some(target) = self.tlv.pending_high.take() {
+            high = target.clamp(self.tlv.min_rev, self.tlv.max_rev);
+            if low > high {
+                low = high
+                    .saturating_sub(TLV_DEFAULT_BOUNDS.saturating_sub(1))
+                    .max(self.tlv.min_rev);
+            }
         }
         self.tlv.bounds_low = low;
         self.tlv.bounds_high = high;
@@ -35772,7 +37866,15 @@ impl App {
         match menu.kind {
             CtxKind::TreeFolder => vec![
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
-                item("Get Revision...", Action::Noop),
+                item_sc_reason(
+                    "Get Revision...",
+                    "",
+                    Action::Noop,
+                    Some(
+                        "Select a file revision in the History tab to get that revision."
+                            .to_string(),
+                    ),
+                ),
                 item_disabled("Remove from Workspace", ""),
                 item_sc_state("Delete Local File", "", false, Action::CtxDeleteLocal),
                 separator(),
@@ -35807,6 +37909,16 @@ impl App {
                 item(MainTab::Files.label(), Action::SelectTab(MainTab::Files)),
                 item_sc("Folder History", "Ctrl+T", Action::SelectTab(MainTab::History)),
                 item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                item_sc_reason(
+                    "Diff Against Previous Revision",
+                    "",
+                    Action::DiffPrevious,
+                    if menu.paths.len() == 1 || !menu.depot_path.is_empty() {
+                        None
+                    } else {
+                        Some("Select a single file to diff against its previous revision.".to_string())
+                    },
+                ),
                 item_sc("Find File...", "Ctrl+Shift+F", Action::FindFile),
                 separator(),
                 item_sc("Lock", "Ctrl+L", Action::Lock),
@@ -36428,25 +38540,57 @@ impl App {
                 entries
             }
             CtxKind::RevisionCell => vec![
-                item("Open", Action::Noop),
+                item_sc_reason(
+                    "Open in Preview",
+                    "",
+                    Action::HistoryPreview,
+                    self.history_preview_reason(),
+                ),
                 submenu_disabled("Open With"),
-                item("Get This Revision", Action::Noop),
+                item_sc_reason(
+                    "Get This Revision",
+                    "",
+                    Action::HistoryGetRevision,
+                    self.history_get_revision_reason(),
+                ),
+                separator(),
+                item_sc_reason(
+                    "Diff Against Previous Revision",
+                    "Ctrl+D",
+                    Action::HistoryDiffPrevious,
+                    self.history_diff_previous_reason(),
+                ),
+                item_sc_reason(
+                    "Diff Selected Revisions",
+                    "",
+                    Action::HistoryDiffSelected,
+                    self.history_diff_selected_reason(),
+                ),
+                item_sc_reason(
+                    "Annotate Revision",
+                    "Ctrl+Shift+T",
+                    Action::HistoryAnnotate,
+                    self.history_annotate_reason(),
+                ),
                 separator(),
                 item_sc_reason(
                     "Revision Graph",
                     "Ctrl+Shift+R",
-                    Action::RevisionGraph,
-                    revgraph_context_reason.clone(),
+                    Action::HistoryRevisionGraph,
+                    self.history_revision_graph_reason(),
                 ),
                 item_sc_reason(
-                    "Time-lapse View",
-                    "Ctrl+Shift+T",
-                    Action::Timelapse,
-                    tlv_context_reason.clone(),
+                    "Copy Path",
+                    "",
+                    Action::HistoryCopyPath,
+                    self.history_copy_path_reason(),
                 ),
-                item_sc("Diff Against Previous Revision", "Ctrl+D", Action::DiffPrevious),
-                item("Diff Against Workspace File", Action::Diff),
-                item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
+                item_sc_reason(
+                    "Bookmark...",
+                    "",
+                    Action::AddBookmark,
+                    self.bookmark_add_reason(),
+                ),
                 item("View Changelist", Action::Noop),
                 submenu(
                     "Show In",
@@ -36783,6 +38927,31 @@ impl App {
                 ));
             }
         }
+        if self.active_tab == MainTab::History {
+            let target = if self.history_is_file() {
+                self.history_depot_path()
+            } else {
+                self.history_folder_path()
+            };
+            if !target.trim().is_empty() {
+                let is_file = self.history_is_file();
+                return Some((
+                    if target.starts_with("//") {
+                        if is_file {
+                            BookmarkKind::DepotFile
+                        } else {
+                            BookmarkKind::DepotFolder
+                        }
+                    } else if is_file {
+                        BookmarkKind::WorkspaceFile
+                    } else {
+                        BookmarkKind::WorkspaceFolder
+                    },
+                    target.clone(),
+                    basename(&target).to_string(),
+                ));
+            }
+        }
         if let Some(selection) = &self.selected_tree {
             let target = if self.left_tab == LeftTab::Depot {
                 selection.depot_path.clone()
@@ -36854,7 +39023,9 @@ impl App {
                 format!("Stream {}", name),
             ));
         }
-        let is_file = !matches!(menu.kind, CtxKind::TreeFolder);
+        let history_folder =
+            self.active_tab == MainTab::History && !self.history_is_file();
+        let is_file = !history_folder && !matches!(menu.kind, CtxKind::TreeFolder);
         let target = match menu.kind {
             CtxKind::TreeFolder | CtxKind::TreeFile => {
                 if !menu.target.trim().is_empty() {
