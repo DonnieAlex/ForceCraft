@@ -12,6 +12,14 @@
 
 Only one server process should own a given state directory.
 
+# Metadata migration tooling
+
+`metadata-sqlite.py` is an offline schema/migration/benchmark tool for the
+SQLite metadata transition. It exports a `state.json` into normalized tables
+(files/revisions/changes/opened/have/entities/meta), imports it back, verifies
+canonical equality, and benchmarks JSON versus SQLite. It does not touch a
+running server.
+
 # Backup and restore
 
 - `backup-server.sh` copies a checkpoint (or the current state) plus exactly the

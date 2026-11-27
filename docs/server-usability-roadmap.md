@@ -254,7 +254,8 @@ Targets (to be validated with a load harness):
 
 ### M2 — Storage v2
 - [x] Read-only commands no longer rewrite the full state snapshot.
-- [ ] `StateStore` trait; SQLite WAL metadata.
+- [x] Normalized SQLite schema + offline export/import/verify/benchmark tool (`scripts/metadata-sqlite.py`).
+- [ ] Rust server cutover to SQLite WAL with shadow verification.
 - [x] CAS blob store for revisions/shelves/archives; streaming transfers remain.
 - [x] Blob garbage collection (reference-aware, grace period) and checkpoint `blobs.manifest`.
 - [ ] Migration and shadow verification (SQLite).

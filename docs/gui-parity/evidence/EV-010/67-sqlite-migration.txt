@@ -1,0 +1,16 @@
+SQLite schema/migration phase — 2026-11-27
+
+`scripts/metadata-sqlite.py` normalized a real server state.json into SQLite
+and back; canonical JSON matched exactly.
+
+Synthetic benchmark (10,000 files, one revision each):
+  state.json:   5,488,141 bytes
+  metadata.db:  9,584,640 bytes
+  json dump:    0.071 s
+  sqlite export 0.082 s
+  json load:    0.020 s
+  sqlite import 0.054 s
+
+Schema: files, revisions, changes, opened, have, core entity tables, meta.
+This phase validates the schema and migration; the Rust server still uses the
+JSON/CAS backend until the cutover with shadow verification.
