@@ -23191,6 +23191,11 @@ impl App {
                 self.details_expanded[MainTab::Files.index()] = true;
                 self.detail_tab = 2;
             }
+            "resolve" => {
+                if !depot.is_empty() {
+                    self.open_resolve_dialog(vec![depot.clone()], false, false);
+                }
+            }
             _ => {}
         }
     }
