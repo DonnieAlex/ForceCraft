@@ -1925,6 +1925,7 @@ fn handle_client<S: ClientIo + Send>(
     let mut cwd = String::new();
     let mut prog = String::new();
 
+    let mut mutated = false;
     'session: loop {
         let msg = match deferred.pop() {
             Some(m) => m,
@@ -2067,6 +2068,9 @@ fn handle_client<S: ClientIo + Send>(
             configured_security(&st)
         };
         let fname = msg.func().unwrap_or("").to_string();
+        if !message_is_read_only(&msg) {
+            mutated = true;
+        }
         if !fname.is_empty()
             && fname != "protocol"
             && fname != "release2"
@@ -9451,9 +9455,55 @@ fn handle_client<S: ClientIo + Send>(
 
     stream.finish();
     monitors.lock().unwrap().retain(|m| m.id != conn_id);
-    save_state(root, state);
+    // Read-only commands must not rewrite the whole state snapshot. Unknown
+    // commands are treated as mutating so persistence is never silently
+    // skipped for a command this classifier does not know yet.
+    if mutated {
+        save_state(root, state);
+    }
 
     Ok(())
+}
+
+fn message_is_read_only(msg: &Message) -> bool {
+    let func = msg.func().unwrap_or("");
+    let args: Vec<String> = msg
+        .args()
+        .iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    command_is_read_only(func, &args)
+}
+
+fn command_is_read_only(func: &str, args: &[String]) -> bool {
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    match func {
+        "" | "protocol" | "client-Stats" | "release2" => true,
+        "user-info" | "user-files" | "user-fstat" | "user-filelog" | "user-print"
+        | "user-annotate" | "user-grep" | "user-opened" | "user-have" | "user-where"
+        | "user-dirs" | "user-sizes" | "user-cstat" | "user-changes"
+        | "user-changelists" | "user-describe" | "user-diff" | "user-diff2"
+        | "user-clients" | "user-depots" | "user-labels" | "user-branches"
+        | "user-streams" | "user-jobs" | "user-fixes" | "user-users" | "user-groups"
+        | "user-servers" | "user-repos" | "user-protects" | "user-counters"
+        | "user-spec" | "user-list" | "user-review" | "user-reviews"
+        | "user-logger" | "user-graph" | "user-unloaded" | "user-streamspec"
+        | "fc-dumpstate" => true,
+        // Spec commands are read-only without write/delete flags.
+        "user-client" | "user-user" | "user-group" | "user-label" | "user-branch"
+        | "user-stream" | "user-depot" | "user-server" | "user-repo" | "user-job"
+        | "user-change" | "user-typemap" | "user-protect" | "user-triggers" => {
+            !has("-i") && !has("-d") && !has("-u") && !has("-f")
+        }
+        "user-resolve" | "user-resolved" => {
+            has("-n") || !(has("-ay") || has("-at") || has("-am") || has("-as") || has("-af"))
+        }
+        "user-config" | "user-configure" => args.first().map(String::as_str) == Some("show"),
+        "user-monitor" => args.first().map(String::as_str) == Some("show"),
+        "user-key" => !has("-i") && !has("-d") && !has("-u") && !has("-f"),
+        "user-property" => has("-l"),
+        _ => false,
+    }
 }
 
 fn send(stream: &mut impl Write, msg: &Message) -> std::io::Result<()> {
@@ -13000,6 +13050,49 @@ mod type_lock_tests {
         let conflict = exclusive_open_conflict(&st, "w2", "//depot/a.bin");
         assert_eq!(conflict, Some(("u1".to_string(), "w1".to_string())));
         assert_eq!(exclusive_open_conflict(&st, "w1", "//depot/a.bin"), None);
+    }
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn common_reads_do_not_save_state() {
+        for func in [
+            "user-info",
+            "user-files",
+            "user-fstat",
+            "user-opened",
+            "user-changes",
+            "user-clients",
+            "user-typemap",
+            "user-resolve",
+        ] {
+            assert!(command_is_read_only(func, &[]), "{func}");
+        }
+        assert!(command_is_read_only("user-resolve", &args(&["-n"])));
+        assert!(command_is_read_only("user-typemap", &args(&["-o"])));
+        assert!(command_is_read_only("user-client", &args(&["-o", "w"])));
+    }
+
+    #[test]
+    fn writes_and_mutations_save_state() {
+        for (func, args) in [
+            ("user-edit", args(&["a.txt"])),
+            ("user-submit", args(&["-d", "x"])),
+            ("user-sync", args(&["//depot/..."])),
+            ("user-client", args(&["-i"])),
+            ("user-typemap", args(&["-i"])),
+            ("user-resolve", args(&["-at", "a.txt"])),
+            ("unknown-command", args(&[])),
+        ] {
+            assert!(!command_is_read_only(func, &args), "{func}");
+        }
     }
 }
 

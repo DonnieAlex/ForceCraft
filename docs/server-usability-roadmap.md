@@ -252,6 +252,7 @@ Targets (to be validated with a load harness):
       effective types verified.
 
 ### M2 — Storage v2
+- [x] Read-only commands no longer rewrite the full state snapshot.
 - [ ] `StateStore` trait; SQLite WAL metadata.
 - [ ] CAS blob store and streaming transfers.
 - [ ] Migration and shadow verification.
