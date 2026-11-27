@@ -80,6 +80,8 @@ inert in normal use.
 | `36-menu-help.png` | P2-11 | Help menu with System Info, Debugging Info, What’s New, local documentation, and disabled online help/support/MOTD with reasons. |
 | `37-open-with.png` | P2-12 | Open With: resolved local target, extension key, program/arguments, remember/default options, and explicit OS-association/single-instance limits. |
 | `38-manage-associations.png` | P2-12 | Manage Associations: per-extension program/args, default-on-open, save/remove/reset, and the in-app-only scope note. |
+| `39-thumbnails-120.png` | P2-4 | Files in Thumbnails 120: real PNG thumbnails for local images; text/depot-only cells show icons with "not an image"/format reasons. |
+| `40-thumbnails-160.png` | P2-4 | Thumbnails 160 mode. |
 
 ## Not covered by this run
 

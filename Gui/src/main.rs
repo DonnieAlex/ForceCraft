@@ -85,6 +85,27 @@ const IMAGE_DIFF_MIN_ZOOM: f32 = 0.1;
 const IMAGE_DIFF_MAX_ZOOM: f32 = 8.0;
 const IMAGE_DIFF_FORMATS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "webp"];
 
+// File-view thumbnails (P2-4). The installed loader in this build decodes PNG
+// only, so PNG is the one format that becomes a real thumbnail; every other
+// image format keeps a type icon with an explicit reason. Reads and the
+// validating decode run on a worker thread, and the cache is bounded by entry
+// count, compressed bytes and decoded pixels so scrolling a large folder can
+// never grow memory without limit. `ui.files.thumbs.max_mb` is the per-file
+// read cap (an additive, cache-affecting preference).
+const THUMB_CACHE_ENTRIES: usize = 256;
+const THUMB_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const THUMB_CACHE_PIXELS: u64 = 48_000_000;
+const THUMB_MAX_INFLIGHT: usize = 4;
+const THUMB_MAX_PIXELS: u64 = 16_000_000;
+const THUMB_MAX_SIDE: u32 = 8_192;
+const THUMB_DEFAULT_MAX_MB: u32 = 8;
+const THUMB_MIN_MAX_MB: u32 = 1;
+const THUMB_MAX_MAX_MB: u32 = 24;
+const THUMB_STAT_TTL: Duration = Duration::from_secs(2);
+const THUMB_MAX_STAMPS: usize = 2_048;
+const THUMB_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const THUMB_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 // Folder diff (P2-3). `user-files -m` bounds each side. The capture limit is
 // a second guard for `@label` queries, which the core does not bound with -m.
 const FOLDER_DIFF_DEFAULT_SIZE: (f32, f32) = (1080.0, 650.0);
@@ -1485,6 +1506,7 @@ enum Action {
     TreeSetVisibility(TreeToggle, bool),
     StreamViewList,
     StreamViewTree,
+    FileViewMode(FileViewMode),
     ClearFilter,
     RefreshFilter,
     SaveFilterDialog,
@@ -5638,6 +5660,200 @@ struct PreviewState {
     fetch_buf: Vec<u8>,
     fetch_oversize: bool,
     fetching_key: String,
+}
+
+// ---------------------------------------------------------------------------
+// File-view thumbnails (P2-4)
+//
+// The Files tab can present the same row model as a list or as a grid of
+// thumbnails. Only local PNGs are decoded: the installed egui image loader in
+// this build is compiled with the PNG decoder only (see the image-diff note),
+// so other formats are reported as unsupported instead of rendering a fake
+// tile. Decoding is asynchronous: the worker reads and validates the file, and
+// the UI thread only supplies the bytes to the loader with a unique
+// `bytes://` URI derived from path + revision + mtime.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileViewMode {
+    List,
+    Thumbnails80,
+    Thumbnails120,
+    Thumbnails160,
+}
+
+impl FileViewMode {
+    const ALL: [FileViewMode; 4] = [
+        FileViewMode::List,
+        FileViewMode::Thumbnails80,
+        FileViewMode::Thumbnails120,
+        FileViewMode::Thumbnails160,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            FileViewMode::List => "list",
+            FileViewMode::Thumbnails80 => "thumb80",
+            FileViewMode::Thumbnails120 => "thumb120",
+            FileViewMode::Thumbnails160 => "thumb160",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim() {
+            "list" => Some(FileViewMode::List),
+            "thumb80" => Some(FileViewMode::Thumbnails80),
+            "thumb120" => Some(FileViewMode::Thumbnails120),
+            "thumb160" => Some(FileViewMode::Thumbnails160),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            FileViewMode::List => "List",
+            FileViewMode::Thumbnails80 => "Small Thumbnail (80x80)",
+            FileViewMode::Thumbnails120 => "Medium Thumbnail (120x120)",
+            FileViewMode::Thumbnails160 => "Large Thumbnail (160x160)",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            FileViewMode::List => "List",
+            _ => "Thumbnails",
+        }
+    }
+
+    fn thumb_size(self) -> Option<f32> {
+        match self {
+            FileViewMode::List => None,
+            FileViewMode::Thumbnails80 => Some(80.0),
+            FileViewMode::Thumbnails120 => Some(120.0),
+            FileViewMode::Thumbnails160 => Some(160.0),
+        }
+    }
+
+    fn is_thumbnails(self) -> bool {
+        self.thumb_size().is_some()
+    }
+}
+
+enum ThumbState {
+    /// A worker request was queued or is running.
+    Pending,
+    Ready {
+        bytes: Arc<[u8]>,
+        dims: (u32, u32),
+    },
+    /// Read/decode failure with a short, user-facing reason.
+    Failed(String),
+}
+
+struct ThumbEntry {
+    /// Unique `bytes://` URI; also the handle passed to `forget_image` on
+    /// eviction so the decoded texture does not outlive the cache entry.
+    uri: String,
+    state: ThumbState,
+    /// Decoded pixel count, used for the cache cap.
+    pixels: u64,
+    /// Compressed byte count held for the loader.
+    byte_len: usize,
+    /// Monotonic access stamp for LRU eviction.
+    last_used: u64,
+    spawned: bool,
+    /// Request generation, so a late reply for an old request is ignored.
+    nonce: u64,
+    requested: Instant,
+    checked: Instant,
+}
+
+struct ThumbMessage {
+    key: String,
+    nonce: u64,
+    result: Result<(Arc<[u8]>, (u32, u32)), String>,
+}
+
+/// Cached `stat` used to build the cache identity: path + revision + mtime +
+/// size. The memo keeps one `metadata` call per path per couple of seconds so a
+/// grid redraw does not stat every visible file on every frame.
+struct ThumbStamp {
+    checked: Instant,
+    stamp: Option<(u64, u64, u64)>,
+}
+
+enum ThumbView {
+    Image {
+        uri: String,
+        bytes: Arc<[u8]>,
+        dims: (u32, u32),
+    },
+    Loading,
+    Icon {
+        icon: &'static str,
+        reason: Option<String>,
+    },
+}
+
+fn thumb_uri(key: &str) -> String {
+    // FNV-1a over the identity. The URI must be unique per path+rev+mtime so a
+    // stale texture is never reused after the file changes on disk.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("bytes://forcecraft-thumb/{hash:016x}.png")
+}
+
+/// Reads and validates one PNG on a worker thread. The installed loader
+/// decodes the bytes again for the texture, but doing a validating decode here
+/// means a broken PNG degrades to a type icon with a reason instead of an
+/// error glyph inside the cell.
+fn read_thumbnail_png(path: &str, max_bytes: u64) -> Result<(Vec<u8>, (u32, u32)), String> {
+    use std::io::Read;
+
+    let metadata = std::fs::metadata(path).map_err(|error| format!("cannot stat: {error}"))?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "image is {:.1} MiB; thumbnails stop at {} MiB",
+            metadata.len() as f64 / (1024.0 * 1024.0),
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|error| format!("cannot open: {error}"))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read: {error}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("the image grew while it was read; skipped".to_string());
+    }
+    let dims = image_dimensions(&bytes, "png")
+        .ok_or_else(|| "the PNG header could not be read".to_string())?;
+    if dims.0 == 0 || dims.1 == 0 {
+        return Err("the PNG has an empty size".to_string());
+    }
+    if dims.0 > THUMB_MAX_SIDE || dims.1 > THUMB_MAX_SIDE {
+        return Err(format!(
+            "image is {}×{}; thumbnails stop at {} px per side",
+            dims.0, dims.1, THUMB_MAX_SIDE
+        ));
+    }
+    if u64::from(dims.0) * u64::from(dims.1) > THUMB_MAX_PIXELS {
+        return Err(format!(
+            "image is {}×{}; thumbnails decode at most {} megapixels",
+            dims.0,
+            dims.1,
+            THUMB_MAX_PIXELS / 1_000_000
+        ));
+    }
+    egui_extras::image::load_image_bytes(&bytes)
+        .map_err(|error| format!("PNG decode failed: {error}"))?;
+    Ok((bytes, dims))
 }
 
 /// Per-file counts for the Diff Summary tab. The model is filled either from a
@@ -12697,6 +12913,21 @@ struct App {
     focus_address_requested: bool,
     log_filter: String,
     stream_view_tree: bool,
+    /// Files view presentation (P2-4): list or one of the thumbnail sizes.
+    file_view_mode: FileViewMode,
+    /// Last thumbnail-grid scroll offset; persisted so a restart reopens the
+    /// same place in the folder.
+    thumb_scroll: f32,
+    /// Consumed by the next grid draw (restore or a mode switch).
+    thumb_scroll_restore: Option<f32>,
+    thumb_cache: BTreeMap<String, ThumbEntry>,
+    thumb_stamps: BTreeMap<String, ThumbStamp>,
+    thumb_inflight: BTreeSet<u64>,
+    thumb_seq: u64,
+    thumb_tick: u64,
+    thumb_tx: Sender<ThumbMessage>,
+    thumb_rx: Receiver<ThumbMessage>,
+    thumb_max_mb: u32,
     workspace_choice: String,
     depot_type: usize,
     expanded_changes: BTreeSet<u32>,
@@ -14622,6 +14853,7 @@ impl App {
         if !open_tabs.contains(&initial) {
             open_tabs.push(initial);
         }
+        let (thumb_tx, thumb_rx) = channel();
         let mut app = Self {
             server: setting(
                 "server",
@@ -14684,6 +14916,17 @@ impl App {
             focus_address_requested: false,
             log_filter: String::new(),
             stream_view_tree: true,
+            file_view_mode: FileViewMode::List,
+            thumb_scroll: 0.0,
+            thumb_scroll_restore: None,
+            thumb_cache: BTreeMap::new(),
+            thumb_stamps: BTreeMap::new(),
+            thumb_inflight: BTreeSet::new(),
+            thumb_seq: 0,
+            thumb_tick: 0,
+            thumb_tx,
+            thumb_rx,
+            thumb_max_mb: THUMB_DEFAULT_MAX_MB,
             workspace_choice: String::new(),
             depot_type: 0,
             expanded_changes: BTreeSet::new(),
@@ -15182,6 +15425,31 @@ impl App {
         if let Some(value) = settings.get("ui.tree.filter") {
             self.tree_filter =
                 sanitize_graph_text(&unescape_filter_value(value), 512);
+        }
+        // Files presentation (P2-4) is additive so a UI schema mismatch keeps
+        // the last thumbnail mode, size and scroll position. Every value falls
+        // back independently when missing or malformed.
+        if let Some(mode) = settings
+            .get("ui.files.view")
+            .and_then(|value| FileViewMode::from_key(value))
+        {
+            self.file_view_mode = mode;
+        }
+        if let Some(offset) = settings
+            .get("ui.files.thumbs.scroll")
+            .and_then(|value| value.trim().parse::<f32>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+        {
+            self.thumb_scroll = offset.min(5_000_000.0);
+            if self.file_view_mode.is_thumbnails() {
+                self.thumb_scroll_restore = Some(self.thumb_scroll);
+            }
+        }
+        if let Some(mb) = settings
+            .get("ui.files.thumbs.max_mb")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            self.thumb_max_mb = mb.clamp(THUMB_MIN_MAX_MB, THUMB_MAX_MAX_MB);
         }
         // History filters/limit are additive, so a UI schema mismatch does not
         // silently discard them. Malformed values fall back independently.
@@ -16438,6 +16706,20 @@ impl App {
         values.insert(
             "ui.tree.filter".to_string(),
             escape_filter_value(&sanitize_graph_text(&self.tree_filter, 512)),
+        );
+        values.insert(
+            "ui.files.view".to_string(),
+            self.file_view_mode.key().to_string(),
+        );
+        values.insert(
+            "ui.files.thumbs.scroll".to_string(),
+            format!("{:.1}", self.thumb_scroll.clamp(0.0, 5_000_000.0)),
+        );
+        values.insert(
+            "ui.files.thumbs.max_mb".to_string(),
+            self.thumb_max_mb
+                .clamp(THUMB_MIN_MAX_MB, THUMB_MAX_MAX_MB)
+                .to_string(),
         );
         let find_rect = self.find.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
@@ -28054,6 +28336,7 @@ impl App {
             }
             Action::StreamViewList => self.stream_view_tree = false,
             Action::StreamViewTree => self.stream_view_tree = true,
+            Action::FileViewMode(mode) => self.set_file_view_mode(mode),
             Action::ClearFilter => {
                 let tab = self.active_tab;
                 let index = tab.index();
@@ -29030,9 +29313,19 @@ impl App {
             item("Log", Action::ToggleLog),
             separator(),
             sort_menu,
-            submenu_disabled_reason(
+            submenu_w(
                 "Show Files As",
-                "Thumbnail views are not implemented; List is the only file view.",
+                220.0,
+                FileViewMode::ALL
+                    .iter()
+                    .map(|mode| {
+                        item_check(
+                            mode.label(),
+                            self.file_view_mode == *mode,
+                            Action::FileViewMode(*mode),
+                        )
+                    })
+                    .collect(),
             ),
             submenu_w(
                 "Show Streams As",
@@ -31711,6 +32004,8 @@ impl App {
                 )
             } else if self.active_tab == MainTab::StreamGraph {
                 ("streamgraph", "Picker")
+            } else if self.active_tab == MainTab::Files {
+                ("view_list", self.file_view_mode.short_label())
             } else {
                 ("view_list", "List")
             };
@@ -31892,7 +32187,11 @@ impl App {
             ),
             rect.right_bottom(),
         );
-        self.draw_table(ui, tab, table_rect);
+        if tab == MainTab::Files && self.file_view_mode.is_thumbnails() {
+            self.draw_files_grid(ui, tab, table_rect);
+        } else {
+            self.draw_table(ui, tab, table_rect);
+        }
     }
 
     fn draw_stream_graph(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -35159,6 +35458,647 @@ impl App {
     // Tables
     // -----------------------------------------------------------------------
 
+    // -----------------------------------------------------------------------
+    // Files thumbnail grid (P2-4)
+    // -----------------------------------------------------------------------
+
+    fn set_file_view_mode(&mut self, mode: FileViewMode) {
+        if self.file_view_mode == mode {
+            return;
+        }
+        self.file_view_mode = mode;
+        // Keep the reader at roughly the same place when switching between
+        // list and the thumbnail sizes; the grid applies this saved pixel
+        // offset on its next draw.
+        self.thumb_scroll_restore = Some(self.thumb_scroll.max(0.0));
+        self.mark_ui_dirty();
+    }
+
+    /// Cached `stat` for a local thumbnail source. `None` means the path is
+    /// missing or not a regular file ("not local").
+    fn thumb_stat(&mut self, path: &str) -> Option<(u64, u64, u64)> {
+        if let Some(entry) = self.thumb_stamps.get(path) {
+            if entry.checked.elapsed() < THUMB_STAT_TTL {
+                return entry.stamp;
+            }
+        }
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .and_then(|metadata| {
+                let modified = metadata.modified().ok()?;
+                let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+                Some((
+                    since.as_secs(),
+                    u64::from(since.subsec_nanos()),
+                    metadata.len(),
+                ))
+            });
+        if self.thumb_stamps.len() >= THUMB_MAX_STAMPS {
+            self.thumb_stamps.clear();
+        }
+        self.thumb_stamps.insert(
+            path.to_string(),
+            ThumbStamp {
+                checked: Instant::now(),
+                stamp,
+            },
+        );
+        stamp
+    }
+
+    fn spawn_thumbnail(&mut self, key: &str, path: &str) {
+        self.thumb_seq = self.thumb_seq.wrapping_add(1);
+        let nonce = self.thumb_seq;
+        if let Some(entry) = self.thumb_cache.get_mut(key) {
+            entry.nonce = nonce;
+            entry.spawned = true;
+            entry.requested = Instant::now();
+        }
+        self.thumb_inflight.insert(nonce);
+        let tx = self.thumb_tx.clone();
+        let ctx = self.ctx.clone();
+        let key = key.to_string();
+        let path = path.to_string();
+        let max_bytes = u64::from(self.thumb_max_mb) * 1024 * 1024;
+        std::thread::spawn(move || {
+            let result = read_thumbnail_png(&path, max_bytes).map(|(bytes, dims)| {
+                let bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+                (bytes, dims)
+            });
+            let _ = tx.send(ThumbMessage { key, nonce, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Drain thumbnail worker replies and expire requests that never finished.
+    fn poll_thumbnails(&mut self) {
+        loop {
+            let message = match self.thumb_rx.try_recv() {
+                Ok(message) => message,
+                Err(_) => break,
+            };
+            self.thumb_inflight.remove(&message.nonce);
+            let Some(entry) = self.thumb_cache.get_mut(&message.key) else {
+                continue;
+            };
+            if entry.nonce != message.nonce {
+                continue;
+            }
+            entry.checked = Instant::now();
+            match message.result {
+                Ok((bytes, dims)) => {
+                    entry.pixels = u64::from(dims.0) * u64::from(dims.1);
+                    entry.byte_len = bytes.len();
+                    entry.state = ThumbState::Ready { bytes, dims };
+                }
+                Err(reason) => {
+                    entry.pixels = 0;
+                    entry.byte_len = 0;
+                    entry.state = ThumbState::Failed(reason);
+                }
+            }
+        }
+        let now = Instant::now();
+        let timed_out: Vec<(String, u64)> = self
+            .thumb_cache
+            .iter()
+            .filter(|(_, entry)| {
+                entry.spawned
+                    && matches!(&entry.state, ThumbState::Pending)
+                    && now.duration_since(entry.requested) > THUMB_REQUEST_TIMEOUT
+            })
+            .map(|(key, entry)| (key.clone(), entry.nonce))
+            .collect();
+        for (key, nonce) in timed_out {
+            self.thumb_inflight.remove(&nonce);
+            if let Some(entry) = self.thumb_cache.get_mut(&key) {
+                entry.spawned = false;
+                entry.checked = now;
+                entry.state =
+                    ThumbState::Failed("the thumbnail did not finish loading".to_string());
+            }
+        }
+        if self
+            .thumb_cache
+            .values()
+            .any(|entry| matches!(&entry.state, ThumbState::Pending))
+        {
+            // Keep waiting cells and request timeouts moving even if the
+            // window is otherwise idle.
+            self.ctx
+                .request_repaint_after(Duration::from_millis(250));
+        }
+        self.prune_thumbnail_cache();
+    }
+
+    /// Enforce the entry/byte/pixel caps with LRU eviction. Evicted textures
+    /// are forgotten so the decoded image does not stay resident in the loader.
+    fn prune_thumbnail_cache(&mut self) {
+        // While the grid is on screen, entries touched by the latest draw are
+        // never evicted: they are visible cells, and forgetting their textures
+        // would reload them every frame.
+        let protected = if self.active_tab == MainTab::Files
+            && self.file_view_mode.is_thumbnails()
+        {
+            Some(self.thumb_tick)
+        } else {
+            None
+        };
+        loop {
+            let entries = self.thumb_cache.len();
+            let mut bytes = 0usize;
+            let mut pixels = 0u64;
+            for entry in self.thumb_cache.values() {
+                bytes += entry.byte_len;
+                pixels += entry.pixels;
+            }
+            if entries <= THUMB_CACHE_ENTRIES
+                && bytes <= THUMB_CACHE_BYTES
+                && pixels <= THUMB_CACHE_PIXELS
+            {
+                break;
+            }
+            let Some(key) = self
+                .thumb_cache
+                .iter()
+                .filter(|(_, entry)| Some(entry.last_used) != protected)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                // Everything left was touched by the current frame (the grid
+                // is larger than the cache cap); defer eviction rather than
+                // thrash textures that are on screen.
+                break;
+            };
+            if let Some(entry) = self.thumb_cache.remove(&key) {
+                if matches!(&entry.state, ThumbState::Ready { .. }) {
+                    self.ctx.forget_image(&entry.uri);
+                }
+            }
+        }
+    }
+
+    /// Resolve one row to a thumbnail request/result. Only visible cells call
+    /// this, which keeps loading lazy: rows outside `show_rows` never ask for
+    /// bytes. Unsupported and missing sources become explicit icons.
+    fn thumbnail_for_row(&mut self, row: &TableRow) -> ThumbView {
+        let raw = row.path.clone().unwrap_or_default();
+        let name = if raw.is_empty() {
+            row.cells
+                .first()
+                .map(|cell| cell.text.clone())
+                .unwrap_or_default()
+        } else {
+            basename(&raw).to_string()
+        };
+        let icon = row.icon.unwrap_or_else(|| file_icon(&name));
+        let ext = extension(&name).to_ascii_lowercase();
+        if !is_image_ext(&ext) {
+            // A type icon is the truthful thumbnail for text/binary files.
+            return ThumbView::Icon {
+                icon,
+                reason: Some("not an image".to_string()),
+            };
+        }
+        if ext != "png" {
+            return ThumbView::Icon {
+                icon,
+                reason: Some(format!(
+                    "{} format unsupported (PNG only)",
+                    ext.to_ascii_uppercase()
+                )),
+            };
+        }
+        let local = if raw.starts_with("//") {
+            self.local_path_for_depot(&raw).unwrap_or_default()
+        } else {
+            raw.clone()
+        };
+        let stamp = if local.is_empty() {
+            None
+        } else {
+            self.thumb_stat(&local)
+        };
+        let Some(stamp) = stamp else {
+            return ThumbView::Icon {
+                icon,
+                reason: Some("not local".to_string()),
+            };
+        };
+        let rev = self
+            .have
+            .get(&raw)
+            .copied()
+            .or_else(|| {
+                self.files
+                    .iter()
+                    .find(|file| file.depot == raw)
+                    .map(|file| file.rev)
+            })
+            .unwrap_or(0);
+        let key = format!("{local}|{rev}|{}|{}|{}", stamp.0, stamp.1, stamp.2);
+        let tick = self.thumb_tick;
+        let spawn;
+        {
+            if let Some(entry) = self.thumb_cache.get_mut(&key) {
+                entry.last_used = tick;
+                if matches!(&entry.state, ThumbState::Failed(_)) {
+                    if entry.checked.elapsed() > THUMB_RETRY_AFTER {
+                        entry.state = ThumbState::Pending;
+                        entry.spawned = false;
+                        entry.byte_len = 0;
+                        entry.pixels = 0;
+                        spawn = true;
+                    } else {
+                        let reason = match &entry.state {
+                            ThumbState::Failed(reason) => reason.clone(),
+                            _ => String::new(),
+                        };
+                        return ThumbView::Icon {
+                            icon,
+                            reason: Some(reason),
+                        };
+                    }
+                } else if let ThumbState::Ready { bytes, dims } = &entry.state {
+                    return ThumbView::Image {
+                        uri: entry.uri.clone(),
+                        bytes: Arc::clone(bytes),
+                        dims: *dims,
+                    };
+                } else if entry.spawned {
+                    return ThumbView::Loading;
+                } else {
+                    spawn = true;
+                }
+            } else {
+                self.thumb_cache.insert(
+                    key.clone(),
+                    ThumbEntry {
+                        uri: thumb_uri(&key),
+                        state: ThumbState::Pending,
+                        pixels: 0,
+                        byte_len: 0,
+                        last_used: tick,
+                        spawned: false,
+                        nonce: 0,
+                        requested: Instant::now(),
+                        checked: Instant::now(),
+                    },
+                );
+                spawn = true;
+            }
+        }
+        if spawn && self.thumb_inflight.len() < THUMB_MAX_INFLIGHT {
+            self.spawn_thumbnail(&key, &local);
+        }
+        ThumbView::Loading
+    }
+
+    /// Thumbnail presentation for the Files tab. It draws the same
+    /// filtered/sorted row model as the table, so search, filters, sort and
+    /// refresh agree between the two presentations.
+    fn draw_files_grid(&mut self, ui: &mut egui::Ui, tab: MainTab, rect: Rect) {
+        let Some(size) = self.file_view_mode.thumb_size() else {
+            return;
+        };
+        let rows = self.visible_rows(tab);
+        self.prune_selection(tab, rows.len());
+        self.thumb_tick = self.thumb_tick.wrapping_add(1);
+        let body_focus_id = Id::new(("fc-thumb-body", tab.index()));
+        if rows.is_empty() {
+            let message = if self.busy == Some(Job::Files) {
+                "Loading folder contents…"
+            } else if self.filters[tab.index()]
+                .rows
+                .iter()
+                .any(|row| !row.value.trim().is_empty())
+            {
+                "No files match the current filter."
+            } else if !self.connected {
+                "Not connected to a server; connect to list this folder."
+            } else {
+                "No files in this folder."
+            };
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                message,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+            return;
+        }
+        let columns = self.columns_for(tab);
+        let visible = self.visible_columns(tab, &columns);
+        let name_column = columns
+            .iter()
+            .position(|column| column.id == "file")
+            .unwrap_or(0);
+        let revision_column = visible
+            .iter()
+            .find(|(_, column)| column.id == "revision")
+            .map(|(position, _)| *position);
+        let status_column = visible
+            .iter()
+            .find(|(_, column)| column.id == "revision_status")
+            .map(|(position, _)| *position);
+        let selected_row = self.selected_row[tab.index()];
+        let selected_set = self.selected_rows[tab.index()].clone();
+        let table_focused = !self.modal_open()
+            && ui.memory(|memory| memory.has_focus(body_focus_id));
+        let mut scroll_to = None;
+        let grid_pad = 6.0;
+        let cell_w = (size + 24.0).max(size);
+        let cell_h = size + 52.0;
+        let gap = 8.0;
+        let cols = (((rect.width() - gap) / (cell_w + gap)).floor() as usize).max(1);
+        let grid_width = cols as f32 * cell_w + cols.saturating_sub(1) as f32 * gap;
+        let left = rect.left() + ((rect.width() - grid_width).max(0.0)) * 0.5;
+        let grid_left = left - rect.left();
+        let row_count = (rows.len() + cols - 1) / cols;
+        let row_pitch = cell_h + gap;
+        if table_focused {
+            let visible_rows = (rect.height() / row_pitch).floor().max(1.0) as usize;
+            let page = (cols * visible_rows).max(1);
+            scroll_to = self.handle_table_keyboard(ui.ctx(), tab, &rows, page);
+        }
+        let spacing_y = ui.spacing().item_spacing.y;
+        let row_sans_spacing = (row_pitch - spacing_y).max(1.0);
+        let mode_key = self.file_view_mode.key();
+        let mut initial_offset = self.thumb_scroll_restore.take();
+        if let Some(index) = scroll_to {
+            // `show_rows` only draws the visible range, so a keyboard move that
+            // lands outside it has no response to scroll to. Center the target
+            // row explicitly instead.
+            let row = index / cols;
+            initial_offset = Some(
+                (row as f32 * row_pitch + row_pitch * 0.5 - rect.height() * 0.5).max(0.0),
+            );
+        }
+        let mut clicked = None;
+        let mut clicked_additive = false;
+        let mut clicked_shift = false;
+        let mut opened = None;
+        let mut secondary: Option<(usize, Rect)> = None;
+        let inner = ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(rect);
+                ui.set_width(rect.width());
+                let _ = ui.interact(rect, body_focus_id, Sense::hover());
+                let mut area = egui::ScrollArea::vertical()
+                    .id_salt(("fc-files-thumbs", tab.index(), mode_key))
+                    .auto_shrink([false, false]);
+                if let Some(offset) = initial_offset {
+                    area = area.vertical_scroll_offset(offset);
+                }
+                area.show_rows(ui, row_sans_spacing, row_count, |ui, row_range| {
+                    let origin = ui.max_rect().min;
+                    let start_row = row_range.start;
+                    for row_index in row_range {
+                        let top = origin.y + (row_index - start_row) as f32 * row_pitch;
+                        for column in 0..cols {
+                            let index = row_index * cols + column;
+                            let Some(row) = rows.get(index) else {
+                                continue;
+                            };
+                            let cell_rect = Rect::from_min_size(
+                                Pos2::new(
+                                    origin.x
+                                        + grid_left
+                                        + column as f32 * (cell_w + gap),
+                                    top,
+                                ),
+                                Vec2::new(cell_w, cell_h),
+                            );
+                            let response = ui.interact(
+                                cell_rect,
+                                Id::new(("fc-thumb-cell", tab.index(), index)),
+                                Sense::click(),
+                            );
+                            if scroll_to == Some(index) {
+                                response.scroll_to_me(Some(Align::Center));
+                            }
+                            let selected = selected_set.contains(&index)
+                                || (selected_set.is_empty() && selected_row == Some(index));
+                            if selected {
+                                ui.painter().rect_filled(
+                                    cell_rect,
+                                    3.0,
+                                    if table_focused || response.has_focus() {
+                                        SELECTION
+                                    } else {
+                                        SELECTION_UNFOCUSED
+                                    },
+                                );
+                            } else if response.hovered() {
+                                ui.painter().rect_filled(cell_rect, 3.0, HOVER);
+                            }
+                            let area_rect = Rect::from_min_size(
+                                Pos2::new(
+                                    cell_rect.center().x - size / 2.0,
+                                    cell_rect.top() + grid_pad,
+                                ),
+                                Vec2::splat(size),
+                            );
+                            ui.painter().rect_filled(
+                                area_rect.expand(1.0),
+                                2.0,
+                                FIELD_BG,
+                            );
+                            ui.painter().rect_stroke(
+                                area_rect.expand(1.0),
+                                2.0,
+                                Stroke::new(1.0_f32, HAIRLINE),
+                            );
+                            let mut reason_text: Option<String> = None;
+                            match self.thumbnail_for_row(row) {
+                                ThumbView::Image { uri, bytes, dims } => {
+                                    let scale = (size / dims.0.max(1) as f32)
+                                        .min(size / dims.1.max(1) as f32)
+                                        .min(1.0);
+                                    let draw_size = Vec2::new(
+                                        dims.0 as f32 * scale,
+                                        dims.1 as f32 * scale,
+                                    );
+                                    egui::Image::from_bytes(uri, bytes)
+                                        .show_loading_spinner(false)
+                                        .paint_at(
+                                            ui,
+                                            Rect::from_center_size(
+                                                area_rect.center(),
+                                                draw_size,
+                                            ),
+                                        );
+                                    paint_status_overlay(
+                                        ui,
+                                        area_rect.center()
+                                            + Vec2::new(size * 0.34, size * 0.34),
+                                        row.status,
+                                        row.stale,
+                                    );
+                                }
+                                ThumbView::Loading => {
+                                    ui.painter().text(
+                                        area_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "Loading…",
+                                        FontId::proportional(10.5),
+                                        TEXT_MUTED,
+                                    );
+                                }
+                                ThumbView::Icon { icon, reason } => {
+                                    let icon_size = (size * 0.42).clamp(18.0, 64.0);
+                                    icon_image(icon, icon_size).paint_at(
+                                        ui,
+                                        Rect::from_center_size(
+                                            area_rect.center(),
+                                            Vec2::splat(icon_size),
+                                        ),
+                                    );
+                                    paint_status_overlay(
+                                        ui,
+                                        area_rect.center()
+                                            + Vec2::new(
+                                                icon_size * 0.38,
+                                                icon_size * 0.38,
+                                            ),
+                                        row.status,
+                                        row.stale,
+                                    );
+                                    reason_text = reason;
+                                }
+                            }
+                            // Caption: name, then revision/status from the
+                            // visible columns, then an explicit reason when the
+                            // tile is an icon instead of an image.
+                            let name = row
+                                .cells
+                                .get(name_column)
+                                .map(|cell| cell.text.clone())
+                                .unwrap_or_default();
+                            let mut caption = Vec::new();
+                            for caption_column in [revision_column, status_column]
+                                .into_iter()
+                                .flatten()
+                            {
+                                if let Some(cell) = row.cells.get(caption_column) {
+                                    let text = cell.text.trim();
+                                    if !text.is_empty() {
+                                        caption.push(text.to_string());
+                                    }
+                                }
+                            }
+                            let caption = caption.join(" · ");
+                            let text_width = (cell_w - 8.0).max(10.0);
+                            let text_left = cell_rect.left() + 4.0;
+                            let name_y = area_rect.bottom() + 3.0;
+                            let painter = ui.painter().with_clip_rect(cell_rect);
+                            painter.text(
+                                Pos2::new(text_left, name_y),
+                                Align2::LEFT_TOP,
+                                truncate_text(ui.ctx(), &name, 12.0, text_width),
+                                FontId::proportional(12.0),
+                                if selected { TEXT } else { TEXT_SOFT },
+                            );
+                            if !caption.is_empty() {
+                                painter.text(
+                                    Pos2::new(text_left, name_y + 14.0),
+                                    Align2::LEFT_TOP,
+                                    truncate_text(
+                                        ui.ctx(),
+                                        &caption,
+                                        10.5,
+                                        text_width,
+                                    ),
+                                    FontId::proportional(10.5),
+                                    TEXT_DIM,
+                                );
+                            }
+                            if let Some(reason) = &reason_text {
+                                painter.text(
+                                    Pos2::new(text_left, name_y + 27.0),
+                                    Align2::LEFT_TOP,
+                                    truncate_text(ui.ctx(), reason, 10.0, text_width),
+                                    FontId::proportional(10.0),
+                                    TEXT_MUTED,
+                                );
+                            }
+                            if response.double_clicked() {
+                                ui.memory_mut(|memory| {
+                                    memory.request_focus(body_focus_id)
+                                });
+                                clicked = Some(index);
+                                opened = Some(index);
+                            } else if response.clicked() {
+                                ui.memory_mut(|memory| {
+                                    memory.request_focus(body_focus_id)
+                                });
+                                clicked = Some(index);
+                                let (ctrl, shift) = ui.input(|input| {
+                                    (
+                                        input.modifiers.command || input.modifiers.ctrl,
+                                        input.modifiers.shift,
+                                    )
+                                });
+                                clicked_additive = ctrl;
+                                clicked_shift = shift;
+                            }
+                            if response.secondary_clicked() {
+                                secondary = Some((index, cell_rect));
+                            }
+                            if response.hovered() {
+                                let mut tip = name;
+                                if !caption.is_empty() {
+                                    tip.push('\n');
+                                    tip.push_str(&caption);
+                                }
+                                if let Some(reason) = &reason_text {
+                                    tip.push('\n');
+                                    tip.push_str(reason);
+                                }
+                                if let Some(path) = &row.path {
+                                    tip.push('\n');
+                                    tip.push_str(path);
+                                }
+                                let _ = response.on_hover_text(tip);
+                            }
+                        }
+                    }
+                })
+            },
+        );
+        let offset = inner.inner.state.offset.y.max(0.0);
+        if (offset - self.thumb_scroll).abs() > 0.5 {
+            self.mark_ui_dirty();
+        }
+        self.thumb_scroll = offset;
+        if let Some(index) = clicked {
+            if let Some(row) = rows.get(index) {
+                self.on_row_selected(tab, index, row);
+            }
+            if clicked_shift {
+                self.extend_selection_to(tab, index);
+            } else if clicked_additive {
+                self.toggle_row(tab, index);
+            } else {
+                self.select_single(tab, index);
+            }
+        }
+        if let Some(index) = opened {
+            self.open_table_row(index, &rows);
+        }
+        if let Some((index, cell_rect)) = secondary {
+            let pointer = ui
+                .input(|input| input.pointer.interact_pos())
+                .unwrap_or(cell_rect.center());
+            self.open_row_context_menu(ui, tab, &rows, index, pointer, body_focus_id);
+        }
+    }
+
     fn draw_table(&mut self, ui: &mut egui::Ui, tab: MainTab, rect: Rect) {
         let columns = self.columns_for(tab);
         let visible = self.visible_columns(tab, &columns);
@@ -35397,13 +36337,29 @@ impl App {
             self.open_table_row(index, &rows);
         }
         if let Some((index, row_rect)) = secondary {
+            let pointer = ui
+                .input(|input| input.pointer.interact_pos())
+                .unwrap_or(row_rect.center());
+            self.open_row_context_menu(ui, tab, &rows, index, pointer, table_focus_id);
+        }
+    }
+
+    /// Build the row context menu used by both the table and the thumbnail
+    /// grid so right-clicking a tile targets the same row data as the list.
+    fn open_row_context_menu(
+        &mut self,
+        ui: &egui::Ui,
+        tab: MainTab,
+        rows: &[TableRow],
+        index: usize,
+        pointer: Pos2,
+        focus_id: Id,
+    ) {
+        {
             let row = rows.get(index).cloned();
             if let Some(row) = &row {
                 self.on_row_selected(tab, index, row);
             }
-            let pointer = ui
-                .input(|input| input.pointer.interact_pos())
-                .unwrap_or(row_rect.center());
             let name = if tab == MainTab::Workspaces {
                 row.as_ref()
                     .and_then(|row| row.path.clone())
@@ -35478,7 +36434,7 @@ impl App {
             if !self.selected_rows[tab.index()].contains(&index) {
                 self.select_single(tab, index);
             }
-            ui.memory_mut(|memory| memory.request_focus(table_focus_id));
+            ui.memory_mut(|memory| memory.request_focus(focus_id));
             let mut paths: Vec<String> = self.selected_rows[tab.index()]
                 .iter()
                 .filter_map(|selected| rows.get(*selected))
@@ -48393,29 +49349,23 @@ impl App {
                     true,
                     "The stream graph has one presentation mode.",
                 )]
+            } else if self.active_tab == MainTab::Files {
+                FileViewMode::ALL
+                    .iter()
+                    .map(|mode| {
+                        item_check(
+                            mode.label(),
+                            self.file_view_mode == *mode,
+                            Action::FileViewMode(*mode),
+                        )
+                    })
+                    .collect()
             } else {
-                vec![
-                    item_check_disabled(
-                        "List",
-                        true,
-                        "List is the only available file view.",
-                    ),
-                    item_disabled_reason(
-                        "Large Thumbnail (160x160)",
-                        "",
-                        "Thumbnail views are not implemented.",
-                    ),
-                    item_disabled_reason(
-                        "Medium Thumbnail (120x120)",
-                        "",
-                        "Thumbnail views are not implemented.",
-                    ),
-                    item_disabled_reason(
-                        "Small Thumbnail (80x80)",
-                        "",
-                        "Thumbnail views are not implemented.",
-                    ),
-                ]
+                vec![item_check_disabled(
+                    "List",
+                    true,
+                    "Thumbnail modes apply to the Files view.",
+                )]
             };
             let pos = Pos2::new(self.view_mode_rect.left(), self.view_mode_rect.bottom());
             let action = paint_menu_popup(
@@ -58310,6 +59260,7 @@ impl eframe::App for App {
         self.maybe_fill_openwith_target();
         self.maybe_auto_reconnect();
         self.poll_preview();
+        self.poll_thumbnails();
         self.poll_tool_run();
         self.maybe_auto_refresh();
         // Track the real inner size for a best-effort geometry restore. This
