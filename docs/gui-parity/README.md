@@ -52,6 +52,16 @@ All project text calls the vendor implementation “reference software/client/se
 
 Those strings are isolated (for example `Server/src/spec_help.rs`) and marked compatibility-only. They must never be used for ForceCraft branding, UI labels, marketing or docs prose.
 
+### Status snapshot (2026-11-27)
+
+| Area | Implemented | Deferred/blocked | Notes |
+|---|---:|---:|---|
+| P0 | 19 / 19 | 0 | Live screens recorded for the main views/dialogs; per-item multi-step checks remain. |
+| P1 | 16 / 17 | 1 | P1-8 docking deferred (multi-window refactor). |
+| P2 | 4 full + 2 partial | 7 | Blocked: unloaded surface, DVCS, admin, review/search service, theming (palette refactor), update/analytics. Partial: P2-9 dates (language/charset unavailable), P2-12 Open With (OS registration/single-instance). P2-13 not started. |
+
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (42 screens). Client parity: 69/69. Workspace tests: 124 passing. Server parity harness not runnable on this host (no reference `p4d`).
+
 ## 1. Purpose and rules of engagement
 
 1. **One row, one outcome.** Every row names a verifiable acceptance check. A
@@ -181,7 +191,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P1-5 | C | Generic spec editor for Label, Job, Branch, Stream, Depot, User, Group | Implemented (live verification pending) | unassigned (C) | Create/edit one spec of each type; validation errors appear inline; save round-trips. | EV-001 §10 P1-5; EV-001 §5 specs | `workflows/specs.rs` | P0-7 |
 | P1-6 | C | Stream actions: create/edit/delete, copy/merge spec, populate, sparse/task, unload/reload, resolve | Implemented (live verification pending) | unassigned (C) | Create a child stream, populate it, unload/reload it from the UI. | EV-001 §10 P1-6 | `workflows/specs.rs`, `workflows/streams.rs` | P1-5 |
 | P1-7 | C | Connection manager: recent/favourite connections, environment, charset, password change, reconnect, MFA | Implemented (live verification pending) | unassigned (C) | Reconnect after a dropped session; switch charset; open a favourite connection. | EV-001 §10 P1-7; EV-002 `connection_dialog` | `workflows/connection.rs`; now `main.rs:7930` | P0-1 |
-| P1-8 | A | Multi-window/docking: tear off tabs/views, dock/undock, Window-menu registry | Todo | unassigned (A) | Tear Pending into its own window, dock it back, see both in the Window menu. | EV-001 §10 P1-8; EV-002 `tear_off` | `state/windows.rs`, `shell/tabs_ui.rs` | P0-12 |
+| P1-8 | A | Multi-window/docking: tear off tabs/views, dock/undock, Window-menu registry | Deferred (needs multi-window refactor) | unassigned (A) | Tear Pending into its own window, dock it back, see both in the Window menu. | EV-001 §10 P1-8; EV-002 `tear_off` | `state/windows.rs`, `shell/tabs_ui.rs` | P0-12 |
 | P1-9 | A | Bookmarks and Go To: add/manage bookmarks, jump by form name | Implemented (live verification pending) | unassigned (A) | Add a bookmark, restart, navigate to it; Go To opens a named spec. | EV-001 §10 P1-9 | `state/bookmarks.rs`, `shell/address.rs` | P0-1 |
 | P1-10 | C | Custom tools and HTML surface: tools manager, context inclusion, HTML tabs/windows/actions/alerts, import/export | Implemented (live verification pending) | unassigned (C) | Add a terminal custom tool in the file context menu; add an HTML tab. | EV-001 §10 P1-10 | `workflows/custom_tools.rs` | P0-13 |
 | P1-11 | C | Print/export: preview and field options, save graph, export tools/HTML, diff export | Implemented (live verification pending) | unassigned (C) | Print a file list with empty fields hidden; export a graph; re-import a tool set. | EV-001 §10 P1-11 | `workflows/print_export.rs` | P1-1, P1-10 |
