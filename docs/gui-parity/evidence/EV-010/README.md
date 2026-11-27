@@ -78,6 +78,8 @@ inert in normal use.
 | `34-debugging-info.png` | P2-11 | Debugging Info: bounded log, redaction notice, connection summary, active job/tabs/notifications, recent commands/errors, Copy/Save. |
 | `35-whats-new.png` | P2-11 | Local What’s New notes, explicitly non-authoritative with no network feed. |
 | `36-menu-help.png` | P2-11 | Help menu with System Info, Debugging Info, What’s New, local documentation, and disabled online help/support/MOTD with reasons. |
+| `37-open-with.png` | P2-12 | Open With: resolved local target, extension key, program/arguments, remember/default options, and explicit OS-association/single-instance limits. |
+| `38-manage-associations.png` | P2-12 | Manage Associations: per-extension program/args, default-on-open, save/remove/reset, and the in-app-only scope note. |
 
 ## Not covered by this run
 

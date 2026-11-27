@@ -183,6 +183,33 @@ const TOOLS_DEFAULT_POS: (f32, f32) = (240.0, 120.0);
 const TOOL_EDITOR_DEFAULT_SIZE: (f32, f32) = (620.0, 520.0);
 const TOOL_EDITOR_DEFAULT_POS: (f32, f32) = (300.0, 150.0);
 
+// Open With / remembered associations (P2-12). Associations are additive
+// presentation state keyed by a conservative lower-case extension. The value
+// is the program and argument template escaped as `program|args`; every entry
+// is parsed independently so one bad line cannot discard the rest. Programs
+// always run as an explicit argv vector; no shell is involved.
+const OPENWITH_STORE_PREFIX: &str = "ui.openwith.v1.";
+const OPENWITH_LAST_PROGRAM: &str = "ui.openwith.program";
+const OPENWITH_LAST_ARGS: &str = "ui.openwith.args";
+const OPENWITH_DEFAULT_EXT: &str = "ui.openwith.default_ext";
+const OPENWITH_DEFAULT_ON_OPEN: &str = "ui.openwith.default_on_open";
+const OPENWITH_DEFAULT_SIZE: (f32, f32) = (620.0, 430.0);
+const OPENWITH_DEFAULT_POS: (f32, f32) = (300.0, 170.0);
+const OPENWITH_MAX_ASSOCIATIONS: usize = 64;
+const OPENWITH_EXT_MAX: usize = 24;
+const OPENWITH_PROGRAM_MAX: usize = 1_024;
+const OPENWITH_ARGS_MAX: usize = 2_048;
+const OPENWITH_PATH_MAX: usize = 4_096;
+const OPENWITH_MAX_ARGV: usize = 64;
+const OPENWITH_BROWSE_NOTE: &str =
+    "A native file picker is not available in this build; type the executable path directly.";
+const OPENWITH_OS_ASSOC_REASON: &str =
+    "OS file associations cannot be changed by the running app; use Manage Associations for the \
+     in-app mapping instead.";
+const OPENWITH_SINGLE_INSTANCE_REASON: &str =
+    "Single-instance reuse is not implemented: this app has no IPC listener, so a second launch \
+     starts a separate process and does not reuse this window.";
+
 const HTML_MAX_BYTES: usize = 256 * 1024;
 const HTML_MAX_LINES: usize = 5_000;
 const HTML_PATH_MAX: usize = 1_024;
@@ -1501,6 +1528,8 @@ enum Action {
     ShowUnloadedStreams,
     NewChange,
     OpenSelection,
+    OpenWith,
+    ManageAssociations,
     NewFolder,
     OpenTerminalHere,
     CancelOperation,
@@ -7161,6 +7190,13 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.tools.editor.x/y/w/h              tool editor geometry
 //   ui.tools.console.x/y/w/h             in-app tool console geometry
 //   ui.tools.import_path                 last import/export file path
+//   ui.openwith.v1.<ext>=<program>|<args>  remembered per-extension launcher
+//                                        (`<ext>` lower-case, bounded; each
+//                                        value is %-escaped independently)
+//   ui.openwith.program / .args          last Open With program / template
+//   ui.openwith.default_ext=<ext>        extension whose association is default
+//   ui.openwith.default_on_open=1        use the default for Open/double-click
+//   ui.openwith.x/y/w/h                  Open With dialog geometry
 //   ui.html.mode=inline|path             HTML tab source mode
 //   ui.html.path / ui.html.inline        local HTML path / bounded inline source
 //   ui.html.editing=1 / ui.html.scroll   inline editor flag / scroll offset
@@ -12387,6 +12423,64 @@ struct ToolEditor {
     error: Option<String>,
 }
 
+/// A local file or folder that Open With can launch. `local` is the path the
+/// argv template receives as `%f`; `folder` is its parent (files) or itself
+/// (folders) and is substituted for `%d`.
+#[derive(Clone, Default)]
+struct OpenWithTarget {
+    local: String,
+    is_file: bool,
+}
+
+impl OpenWithTarget {
+    fn folder(&self) -> String {
+        let path = std::path::Path::new(&self.local);
+        if self.is_file {
+            path.parent()
+                .map(|parent| parent.display().to_string())
+                .unwrap_or_else(|| ".".to_string())
+        } else {
+            self.local.clone()
+        }
+    }
+
+    fn extension(&self) -> Option<String> {
+        if self.is_file {
+            openwith_extension(&self.local)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct OpenWithAssociation {
+    program: String,
+    args: String,
+}
+
+#[derive(Clone, Default)]
+struct OpenWithDialog {
+    target: OpenWithTarget,
+    target_error: Option<String>,
+    program: String,
+    args: String,
+    remember: bool,
+    set_default: bool,
+    browse_note: bool,
+    error: Option<String>,
+    notice: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct ManageAssociationsDialog {
+    selected: Option<String>,
+    program: String,
+    args: String,
+    error: Option<String>,
+    notice: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum ToolsIoMode {
     #[default]
@@ -12707,6 +12801,16 @@ struct App {
     tool_confirm: Option<PendingToolRun>,
     tool_run: Option<ToolRun>,
     tool_geometry: Option<Rect>,
+    openwith: Option<OpenWithDialog>,
+    openwith_pending: Option<Result<String, String>>,
+    openwith_auto_target: bool,
+    openwith_assoc: BTreeMap<String, OpenWithAssociation>,
+    openwith_default_ext: Option<String>,
+    openwith_default_on_open: bool,
+    openwith_last_program: String,
+    openwith_last_args: String,
+    openwith_geometry: Option<Rect>,
+    manage_assoc: Option<ManageAssociationsDialog>,
     html: HtmlState,
     html_open: bool,
     html_open_path: String,
@@ -12965,6 +13069,181 @@ struct ColumnChooser {
 
 fn has_control_characters(value: &str) -> bool {
     value.chars().any(char::is_control)
+}
+
+/// Extension used as the association key. Only a conservative subset is
+/// accepted so the key is unambiguous in the flat `key=value` store and the
+/// lookup never depends on casing.
+fn openwith_extension(path: &str) -> Option<String> {
+    let name = std::path::Path::new(path).file_name()?.to_string_lossy();
+    let (_, extension) = name.rsplit_once('.')?;
+    let extension = extension.trim().to_ascii_lowercase();
+    if extension.is_empty()
+        || extension.len() > OPENWITH_EXT_MAX
+        || !extension
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+'))
+    {
+        return None;
+    }
+    Some(extension)
+}
+
+fn openwith_validate_program(program: &str) -> Result<(), String> {
+    let program = program.trim();
+    if program.is_empty() {
+        return Err("Enter the program path to launch.".to_string());
+    }
+    if program.len() > OPENWITH_PROGRAM_MAX {
+        return Err(format!(
+            "The program path is longer than {OPENWITH_PROGRAM_MAX} characters."
+        ));
+    }
+    if has_control_characters(program) {
+        return Err("The program path contains control characters.".to_string());
+    }
+    Ok(())
+}
+
+fn openwith_validate_args(template: &str) -> Result<(), String> {
+    if template.len() > OPENWITH_ARGS_MAX {
+        return Err(format!(
+            "The argument template is longer than {OPENWITH_ARGS_MAX} characters."
+        ));
+    }
+    if has_control_characters(template) {
+        return Err("The argument template contains control characters.".to_string());
+    }
+    let mut chars = template.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        match chars.next() {
+            Some('f') | Some('d') | Some('%') => {}
+            Some(other) => {
+                return Err(format!(
+                    "Unknown argument variable %{other}; use %f (target path) or %d (target folder)."
+                ));
+            }
+            None => {
+                return Err("The argument template ends with a bare '%'.".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Splits the argument template into tokens without a shell. Quotes group a
+/// token; backslashes are kept literally so Windows-style paths survive.
+/// `%f` and `%d` are substituted per token after tokenisation, which keeps a
+/// path that contains spaces inside the argument it belonged to.
+fn openwith_parse_args(
+    template: &str,
+    target: &OpenWithTarget,
+) -> Result<Vec<String>, String> {
+    let template = template.trim();
+    openwith_validate_args(template)?;
+    let folder = target.folder();
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut quoted = false;
+    for ch in template.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                token_started = true;
+            }
+            ch if ch.is_whitespace() && !quoted => {
+                if token_started {
+                    tokens.push(openwith_substitute(&current, &target.local, &folder)?);
+                    if tokens.len() > OPENWITH_MAX_ARGV {
+                        return Err(format!(
+                            "The argument template expands to more than {OPENWITH_MAX_ARGV} arguments."
+                        ));
+                    }
+                    current.clear();
+                    token_started = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                token_started = true;
+            }
+        }
+    }
+    if quoted {
+        return Err("The argument template has an unclosed double quote.".to_string());
+    }
+    if token_started {
+        tokens.push(openwith_substitute(&current, &target.local, &folder)?);
+        if tokens.len() > OPENWITH_MAX_ARGV {
+            return Err(format!(
+                "The argument template expands to more than {OPENWITH_MAX_ARGV} arguments."
+            ));
+        }
+    }
+    Ok(tokens)
+}
+
+fn openwith_substitute(token: &str, target: &str, folder: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('f') => out.push_str(target),
+            Some('d') => out.push_str(folder),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                return Err(format!(
+                    "Unknown argument variable %{other}; use %f (target path) or %d (target folder)."
+                ));
+            }
+            None => {
+                return Err("The argument template ends with a bare '%'.".to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn split_openwith_pair(raw: &str) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    for (index, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '|' => return Some((&raw[..index], &raw[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn openwith_normalize_association(raw: &str) -> Option<OpenWithAssociation> {
+    let (program, args) = split_openwith_pair(raw)?;
+    let program = unescape_filter_value(program);
+    let args = unescape_filter_value(args);
+    if openwith_validate_program(&program).is_err() || openwith_validate_args(&args).is_err() {
+        return None;
+    }
+    Some(OpenWithAssociation { program, args })
+}
+
+fn encode_openwith_association(association: &OpenWithAssociation) -> String {
+    format!(
+        "{}|{}",
+        escape_filter_value(association.program.trim()),
+        escape_filter_value(association.args.trim())
+    )
 }
 
 fn tool_known_variable(ch: char) -> bool {
@@ -14500,6 +14779,16 @@ impl App {
             tool_confirm: None,
             tool_run: None,
             tool_geometry: None,
+            openwith: None,
+            openwith_pending: None,
+            openwith_auto_target: false,
+            openwith_assoc: BTreeMap::new(),
+            openwith_default_ext: None,
+            openwith_default_on_open: false,
+            openwith_last_program: String::new(),
+            openwith_last_args: String::new(),
+            openwith_geometry: None,
+            manage_assoc: None,
             html: HtmlState::default(),
             html_open: false,
             html_open_path: String::new(),
@@ -15891,6 +16180,97 @@ impl App {
                 }
             }
         }
+        // Open With associations (P2-12) are additive and keyed by extension.
+        // Each entry is parsed on its own: a malformed program/args pair only
+        // drops that extension, never the rest of the map.
+        self.openwith_assoc.clear();
+        let mut openwith_keys: Vec<&String> = settings
+            .keys()
+            .filter(|key| key.starts_with(OPENWITH_STORE_PREFIX))
+            .collect();
+        openwith_keys.sort();
+        for key in openwith_keys {
+            let Some(extension) = key.strip_prefix(OPENWITH_STORE_PREFIX) else {
+                continue;
+            };
+            if extension.is_empty()
+                || extension.len() > OPENWITH_EXT_MAX
+                || !extension
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+'))
+            {
+                self.push(
+                    format!("fcc: ignoring Open With association with invalid extension '{extension}'"),
+                    true,
+                );
+                continue;
+            }
+            if self.openwith_assoc.len() >= OPENWITH_MAX_ASSOCIATIONS {
+                self.push(
+                    format!(
+                        "fcc: only the first {OPENWITH_MAX_ASSOCIATIONS} Open With associations are loaded"
+                    ),
+                    true,
+                );
+                break;
+            }
+            let Some(raw) = settings.get(key) else {
+                continue;
+            };
+            match openwith_normalize_association(raw) {
+                Some(association) => {
+                    self.openwith_assoc
+                        .insert(extension.to_string(), association);
+                }
+                None => self.push(
+                    format!("fcc: Open With association for .{extension} is malformed and was ignored"),
+                    true,
+                ),
+            }
+        }
+        self.openwith_last_program = settings
+            .get(OPENWITH_LAST_PROGRAM)
+            .map(|value| unescape_filter_value(value))
+            .filter(|value| openwith_validate_program(value).is_ok())
+            .unwrap_or_default();
+        self.openwith_last_args = settings
+            .get(OPENWITH_LAST_ARGS)
+            .map(|value| unescape_filter_value(value))
+            .filter(|value| value.len() <= OPENWITH_ARGS_MAX && !has_control_characters(value))
+            .unwrap_or_default();
+        self.openwith_default_ext = settings
+            .get(OPENWITH_DEFAULT_EXT)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|ext| {
+                !ext.is_empty()
+                    && ext.len() <= OPENWITH_EXT_MAX
+                    && ext
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+'))
+            });
+        self.openwith_default_on_open = settings
+            .get(OPENWITH_DEFAULT_ON_OPEN)
+            .and_then(|value| parse_bool(value))
+            .unwrap_or(false);
+        if self
+            .openwith_default_ext
+            .as_ref()
+            .is_some_and(|ext| !self.openwith_assoc.contains_key(ext))
+        {
+            self.openwith_default_ext = None;
+        }
+        let openwith_x = parse_setting_f32(settings, "ui.openwith.x", -10000.0, 10000.0)
+            .unwrap_or(OPENWITH_DEFAULT_POS.0);
+        let openwith_y = parse_setting_f32(settings, "ui.openwith.y", -10000.0, 10000.0)
+            .unwrap_or(OPENWITH_DEFAULT_POS.1);
+        let openwith_w = parse_setting_f32(settings, "ui.openwith.w", 480.0, 5000.0)
+            .unwrap_or(OPENWITH_DEFAULT_SIZE.0);
+        let openwith_h = parse_setting_f32(settings, "ui.openwith.h", 300.0, 4000.0)
+            .unwrap_or(OPENWITH_DEFAULT_SIZE.1);
+        self.openwith_geometry = Some(Rect::from_min_size(
+            Pos2::new(openwith_x, openwith_y),
+            Vec2::new(openwith_w, openwith_h),
+        ));
         // Notification dismissals/read ids are additive and scoped to the
         // server+user+workspace identity, so a different profile keeps its own.
         self.restore_notification_state(settings);
@@ -16266,6 +16646,63 @@ impl App {
         values.insert(
             TOOL_STORE_KEY.to_string(),
             escape_filter_value(&encode_custom_tools(&self.tools)),
+        );
+        // Open With associations: rewrite the namespace so a removed extension
+        // cannot survive in the merged settings map. Keys are the extension
+        // itself; unknown keys outside the namespace are untouched.
+        values.retain(|key, _| !key.starts_with(OPENWITH_STORE_PREFIX));
+        for (extension, association) in &self.openwith_assoc {
+            if extension.is_empty()
+                || extension.len() > OPENWITH_EXT_MAX
+                || !extension
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+'))
+            {
+                continue;
+            }
+            values.insert(
+                format!("{OPENWITH_STORE_PREFIX}{extension}"),
+                encode_openwith_association(association),
+            );
+        }
+        values.insert(
+            OPENWITH_LAST_PROGRAM.to_string(),
+            escape_filter_value(&self.openwith_last_program),
+        );
+        values.insert(
+            OPENWITH_LAST_ARGS.to_string(),
+            escape_filter_value(&self.openwith_last_args),
+        );
+        if let Some(extension) = &self.openwith_default_ext {
+            values.insert(OPENWITH_DEFAULT_EXT.to_string(), extension.clone());
+        } else {
+            values.remove(OPENWITH_DEFAULT_EXT);
+        }
+        values.insert(
+            OPENWITH_DEFAULT_ON_OPEN.to_string(),
+            (self.openwith_default_on_open as u8).to_string(),
+        );
+        let openwith_rect = self.openwith_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(OPENWITH_DEFAULT_POS.0, OPENWITH_DEFAULT_POS.1),
+                Vec2::new(OPENWITH_DEFAULT_SIZE.0, OPENWITH_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.openwith.x".to_string(),
+            format!("{:.1}", openwith_rect.min.x),
+        );
+        values.insert(
+            "ui.openwith.y".to_string(),
+            format!("{:.1}", openwith_rect.min.y),
+        );
+        values.insert(
+            "ui.openwith.w".to_string(),
+            format!("{:.1}", openwith_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.openwith.h".to_string(),
+            format!("{:.1}", openwith_rect.height().max(1.0)),
         );
         let tools_rect = self.tools_geometry.unwrap_or_else(|| {
             Rect::from_min_size(
@@ -27323,6 +27760,8 @@ impl App {
             || self.tools_manager_open
             || self.tools_editor.is_some()
             || self.tool_confirm.is_some()
+            || self.openwith.is_some()
+            || self.manage_assoc.is_some()
             || self.html_open
             || self.html_help_open
     }
@@ -27887,6 +28326,8 @@ impl App {
             Action::OpenHtmlFile => self.open_html_dialog(),
             Action::HtmlHelp => self.html_help_open = true,
             Action::OpenSelection | Action::CtxOpen => self.open_selection(),
+            Action::OpenWith => self.open_open_with_selection(),
+            Action::ManageAssociations => self.open_manage_associations(),
             Action::NewFolder => self.open_new_folder(None),
             Action::OpenTerminalHere => self.open_terminal_here(),
             Action::CancelOperation => {
@@ -28118,6 +28559,7 @@ impl App {
         };
         let help_docs_reason =
             help_contents_path().is_none().then(|| HELP_DOCS_UNAVAILABLE.to_string());
+        let openwith_reason = self.openwith_reason();
 
         let file = vec![
             submenu_w(
@@ -28184,9 +28626,17 @@ impl App {
             ),
             item("Open HTML File...", Action::OpenHtmlFile),
             item("Open", Action::OpenSelection),
-            submenu_disabled_reason(
-                "Open With",
-                "Open With is not implemented; use the file browser to choose an application.",
+            item_sc_reason(
+                "Open With…",
+                "",
+                Action::OpenWith,
+                openwith_reason.clone(),
+            ),
+            item("Manage Associations…", Action::ManageAssociations),
+            item_disabled_reason(
+                "Register File Associations with the OS…",
+                "",
+                OPENWITH_OS_ASSOC_REASON,
             ),
             separator(),
             submenu_w(
@@ -28934,6 +29384,7 @@ impl App {
                     entries
                 },
             ),
+            item("Manage Associations…", Action::ManageAssociations),
             submenu_w(
                 "HTML Tools",
                 280.0,
@@ -28976,6 +29427,11 @@ impl App {
             item("Close Tab", Action::CloseTab(self.active_tab)),
             item("Notifications...", Action::NotificationCenter),
             item("Errors...", Action::ErrorWindow),
+            item_disabled_reason(
+                "Reuse Existing Instance…",
+                "",
+                OPENWITH_SINGLE_INSTANCE_REASON,
+            ),
             separator(),
             item_check_disabled(
                 "Tear Off",
@@ -30569,9 +31025,332 @@ impl App {
         self.status = format!("Selected '{path}' in the stream graph");
     }
 
+    /// Resolve a path supplied by a context menu or the Open With dialog and
+    /// prove it exists locally. Depot-only paths are rejected with a reason;
+    /// the caller never guesses a local mapping into existence.
+    fn openwith_target_for_path(&self, path: &str) -> Result<OpenWithTarget, String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("Select a local workspace file or folder first.".to_string());
+        }
+        if path.len() > OPENWITH_PATH_MAX {
+            return Err(format!(
+                "The target path is longer than {OPENWITH_PATH_MAX} characters."
+            ));
+        }
+        if has_control_characters(path) {
+            return Err("The target path contains control characters.".to_string());
+        }
+        if path.starts_with("//") {
+            return Err(format!(
+                "'{path}' is a depot path; sync it to the workspace before opening it locally."
+            ));
+        }
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => Ok(OpenWithTarget {
+                local: path.to_string(),
+                is_file: true,
+            }),
+            Ok(metadata) if metadata.is_dir() => Ok(OpenWithTarget {
+                local: path.to_string(),
+                is_file: false,
+            }),
+            Ok(_) => Err(format!(
+                "'{path}' is not a regular file or folder; Open With supports only those."
+            )),
+            Err(error) => Err(format!(
+                "'{path}' is not available locally ({error}); depot-only or unsynced files must be synced first."
+            )),
+        }
+    }
+
+    fn openwith_target_from_menu(&self, menu: &CtxMenu) -> Result<OpenWithTarget, String> {
+        if self.busy.is_some() {
+            return Err("Another operation is running; wait for it to finish.".to_string());
+        }
+        if menu.paths.len() > 1 {
+            return Err(
+                "Select exactly one local file or folder; multi-selection is not supported by Open With."
+                    .to_string(),
+            );
+        }
+        let workspace = menu.workspace_path.trim();
+        if workspace.is_empty() {
+            let depot = menu.depot_path.trim();
+            if !depot.is_empty() {
+                if let Some(local) = self.local_path_for_depot(depot) {
+                    if std::path::Path::new(&local).exists() {
+                        return self.openwith_target_for_path(&local);
+                    }
+                }
+                return Err(format!(
+                    "'{depot}' is depot-only; sync it to the workspace before opening it locally."
+                ));
+            }
+            return Err("This item has no local workspace path.".to_string());
+        }
+        self.openwith_target_for_path(workspace)
+    }
+
+    fn openwith_target_from_selection(&self) -> Result<OpenWithTarget, String> {
+        if self.busy.is_some() {
+            return Err("Another operation is running; wait for it to finish.".to_string());
+        }
+        if let Some(selection) = &self.selected_tree {
+            let workspace = selection.workspace_path.trim();
+            if !workspace.is_empty() {
+                return self.openwith_target_for_path(workspace);
+            }
+            if !selection.depot_path.trim().is_empty() {
+                let depot = selection.depot_path.trim();
+                if let Some(local) = self.local_path_for_depot(depot) {
+                    if std::path::Path::new(&local).exists() {
+                        return self.openwith_target_for_path(&local);
+                    }
+                }
+                return Err(format!(
+                    "'{depot}' is depot-only; sync it to the workspace before opening it locally."
+                ));
+            }
+            return Err("The selected tree item has no local workspace path.".to_string());
+        }
+        let tab = self.active_tab;
+        let selected = &self.selected_rows[tab.index()];
+        if selected.len() > 1 {
+            return Err(
+                "Select exactly one local file or folder; multi-selection is not supported by Open With."
+                    .to_string(),
+            );
+        }
+        let Some(index) = self.selected_row[tab.index()] else {
+            return Err("Select a local workspace file or folder first.".to_string());
+        };
+        let rows = self.visible_rows(tab);
+        let Some(row) = rows.get(index) else {
+            return Err("The selected row is no longer available.".to_string());
+        };
+        let Some(raw) = row.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+            return Err("Select a local workspace file or folder first.".to_string());
+        };
+        let local = if raw.starts_with("//") {
+            match self.local_path_for_depot(raw) {
+                Some(local) => local,
+                None => {
+                    return Err(format!(
+                        "'{raw}' is depot-only; sync it to the workspace before opening it locally."
+                    ));
+                }
+            }
+        } else {
+            raw.to_string()
+        };
+        self.openwith_target_for_path(&local)
+    }
+
+    fn openwith_reason(&self) -> Option<String> {
+        self.openwith_target_from_selection().err()
+    }
+
+    fn openwith_reason_for_menu(&self, menu: &CtxMenu) -> Option<String> {
+        self.openwith_target_from_menu(menu).err()
+    }
+
+    fn open_open_with_selection(&mut self) {
+        let target = match self.openwith_pending.take() {
+            Some(Ok(path)) => self.openwith_target_for_path(&path),
+            Some(Err(reason)) => Err(reason),
+            None => self.openwith_target_from_selection(),
+        };
+        match target {
+            Ok(target) => self.open_open_with(target),
+            Err(reason) => {
+                // Keep the dialog usable for capture and association management;
+                // the validation error explains why Launch is disabled.
+                self.openwith = Some(OpenWithDialog {
+                    target: OpenWithTarget::default(),
+                    target_error: Some(reason.clone()),
+                    program: self.openwith_last_program.clone(),
+                    args: self.openwith_last_args.clone(),
+                    remember: false,
+                    set_default: false,
+                    browse_note: false,
+                    error: None,
+                    notice: None,
+                });
+                self.status = reason;
+            }
+        }
+    }
+
+    /// The `FORCECRAFT_GUI_DIALOG=openwith` capture hook opens before the
+    /// initial workspace load has a selection. Once a selection exists, adopt
+    /// it so the captured dialog is prefilled as requested.
+    fn maybe_fill_openwith_target(&mut self) {
+        if !self.openwith_auto_target {
+            return;
+        }
+        let Some(dialog) = self.openwith.as_ref() else {
+            self.openwith_auto_target = false;
+            return;
+        };
+        if !dialog.target.local.is_empty() {
+            self.openwith_auto_target = false;
+            return;
+        }
+        if let Ok(target) = self.openwith_target_from_selection() {
+            self.openwith_auto_target = false;
+            self.open_open_with(target);
+        }
+    }
+
+    fn open_open_with(&mut self, target: OpenWithTarget) {
+        let extension = target.extension();
+        let (program, args, remember) = extension
+            .as_ref()
+            .and_then(|extension| self.openwith_assoc.get(extension))
+            .map(|association| {
+                (
+                    association.program.clone(),
+                    association.args.clone(),
+                    true,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    self.openwith_last_program.clone(),
+                    self.openwith_last_args.clone(),
+                    false,
+                )
+            });
+        let set_default = extension.as_ref().is_some_and(|extension| {
+            self.openwith_default_on_open
+                && self.openwith_default_ext.as_deref() == Some(extension.as_str())
+        });
+        self.openwith = Some(OpenWithDialog {
+            target,
+            target_error: None,
+            program,
+            args,
+            remember,
+            set_default,
+            browse_note: false,
+            error: None,
+            notice: None,
+        });
+    }
+
+    /// Launch a validated program with a separately built argv vector. No
+    /// shell, `sh -c` or string interpolation is involved. The child is not
+    /// waited on, so the UI never blocks; exit status is therefore not tracked.
+    fn openwith_spawn(
+        &mut self,
+        target: &OpenWithTarget,
+        program: &str,
+        args_template: &str,
+        source: &str,
+    ) -> Result<String, String> {
+        openwith_validate_program(program)?;
+        let argv = openwith_parse_args(args_template, target)?;
+        let argv_display = if argv.is_empty() {
+            "(no arguments)".to_string()
+        } else {
+            argv.join(" ")
+        };
+        let folder = target.folder();
+        let mut command = std::process::Command::new(program.trim());
+        command
+            .args(&argv)
+            .current_dir(&folder)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match command.spawn() {
+            Ok(child) => {
+                let message = format!(
+                    "Launched '{}' {} for {} ({source}; pid {}; exit status is not tracked because the launch is non-blocking)",
+                    program.trim(),
+                    argv_display,
+                    target.local,
+                    child.id()
+                );
+                self.push(format!("openwith: {message}"), false);
+                self.status = message.clone();
+                Ok(message)
+            }
+            Err(error) => {
+                let message = format!(
+                    "Could not launch '{}' {} for {}: {error}",
+                    program.trim(),
+                    argv_display,
+                    target.local
+                );
+                self.push(format!("openwith: {message}"), true);
+                self.status = message.clone();
+                Err(message)
+            }
+        }
+    }
+
+    /// Normal Open/double-click path. When a default association is enabled and
+    /// the file's extension matches, launch it instead of the system opener.
+    /// Returns false (after logging) so the caller can fall back.
+    fn try_default_association(&mut self, path: &str) -> bool {
+        if !self.openwith_default_on_open {
+            return false;
+        }
+        let Some(default_ext) = self.openwith_default_ext.clone() else {
+            return false;
+        };
+        let Some(extension) = openwith_extension(path) else {
+            return false;
+        };
+        if extension != default_ext {
+            return false;
+        }
+        let Some(association) = self.openwith_assoc.get(&extension).cloned() else {
+            return false;
+        };
+        let target = match self.openwith_target_for_path(path) {
+            Ok(target) => target,
+            Err(reason) => {
+                self.push(format!("openwith: default association skipped: {reason}"), true);
+                return false;
+            }
+        };
+        // The association owns this launch attempt even when it fails: the
+        // error stays in the status/log instead of silently falling back to a
+        // different program after the user chose one.
+        let _ = self.openwith_spawn(
+            &target,
+            &association.program,
+            &association.args,
+            &format!("default .{extension} association"),
+        );
+        true
+    }
+
+    fn open_manage_associations(&mut self) {
+        let selected = self.openwith_assoc.keys().next().cloned();
+        let (program, args) = selected
+            .as_ref()
+            .and_then(|extension| self.openwith_assoc.get(extension))
+            .map(|association| (association.program.clone(), association.args.clone()))
+            .unwrap_or_default();
+        self.manage_assoc = Some(ManageAssociationsDialog {
+            selected,
+            program,
+            args,
+            error: None,
+            notice: None,
+        });
+    }
+
     fn open_external(&mut self, path: &str) {
         if path.is_empty() || !std::path::Path::new(path).is_file() {
             self.status = format!("File is not available locally: {path}");
+            return;
+        }
+        if self.try_default_association(path) {
             return;
         }
         #[cfg(target_os = "windows")]
@@ -45227,6 +46006,7 @@ impl App {
             CtxKind::PendingRow => Some(ToolApplicability::Change),
             _ => None,
         };
+        let openwith_context_reason = self.openwith_reason_for_menu(menu);
         let tool_entries =
             self.custom_tool_menu_children(&tool_context, true, required_applicability);
         let terminal_reason = detect_external_terminal()
@@ -45244,6 +46024,13 @@ impl App {
         match menu.kind {
             CtxKind::TreeFolder => vec![
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
+                item_sc_reason(
+                    "Open With…",
+                    "",
+                    Action::OpenWith,
+                    openwith_context_reason.clone(),
+                ),
+                separator(),
                 item_disabled_reason(
                     "Get Revision...",
                     "",
@@ -45388,10 +46175,13 @@ impl App {
             CtxKind::TreeFile => vec![
                 item("Open", Action::CtxOpen),
                 item("Open in Files", Action::SelectTab(MainTab::Files)),
-                submenu_disabled_reason(
-                    "Open With",
-                    "Open With is not implemented; use the system file browser.",
+                item_sc_reason(
+                    "Open With…",
+                    "",
+                    Action::OpenWith,
+                    openwith_context_reason.clone(),
                 ),
+                item("Manage Associations…", Action::ManageAssociations),
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
                 item_sc_reason(
                     "Check Out...",
@@ -45496,10 +46286,13 @@ impl App {
             ],
             CtxKind::FileRow => vec![
                 item("Open", Action::CtxOpen),
-                submenu_disabled_reason(
-                    "Open With",
-                    "Open With is not implemented; use the system file browser.",
+                item_sc_reason(
+                    "Open With…",
+                    "",
+                    Action::OpenWith,
+                    openwith_context_reason.clone(),
                 ),
+                item("Manage Associations…", Action::ManageAssociations),
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
                 item_sc_reason(
                     "Check Out...",
@@ -45719,6 +46512,12 @@ impl App {
                 };
                 vec![
                     item("Open", Action::CtxOpen),
+                    item_sc_reason(
+                        "Open With…",
+                        "",
+                        Action::OpenWith,
+                        openwith_context_reason.clone(),
+                    ),
                     separator(),
                     item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
                     item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
@@ -46087,9 +46886,11 @@ impl App {
                     Action::HistoryPreview,
                     self.history_preview_reason(),
                 ),
-                submenu_disabled_reason(
-                    "Open With",
-                    "Open With is not implemented; use the system file browser.",
+                item_sc_reason(
+                    "Open With…",
+                    "",
+                    Action::OpenWith,
+                    openwith_context_reason.clone(),
                 ),
                 item_sc_reason(
                     "Get This Revision",
@@ -46197,6 +46998,14 @@ impl App {
                 if menu.tracked || !menu.workspace_path.is_empty() {
                     self.open_external(&menu.workspace_path);
                 }
+            }
+            Action::OpenWith => {
+                self.openwith_pending =
+                    Some(match self.openwith_target_from_menu(menu) {
+                        Ok(target) => Ok(target.local),
+                        Err(reason) => Err(reason),
+                    });
+                self.handle_action(Action::OpenWith);
             }
             Action::ResolveDialog => {
                 let mut paths = menu.paths.clone();
@@ -53788,6 +54597,18 @@ impl App {
             settings_path().display().to_string(),
         ));
         rows.push((
+            "File associations".to_string(),
+            "In-app only: Open With stores program/argv per extension; the running app cannot \
+             register or change OS file associations. Use Manage Associations for the in-app map."
+                .to_string(),
+        ));
+        rows.push((
+            "Single instance".to_string(),
+            "Not implemented: no IPC listener exists, so a second launch starts a separate \
+             process and does not reuse this window."
+                .to_string(),
+        ));
+        rows.push((
             "Tickets file".to_string(),
             format!(
                 "{}  [path only; ticket contents are never read]",
@@ -56618,6 +57439,546 @@ impl App {
         self.html_open_error = None;
     }
 
+    fn openwith_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.openwith.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut launch = false;
+        let mut cancel = false;
+        let extension = dialog.target.extension();
+        let geometry = self.openwith_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(OPENWITH_DEFAULT_POS.0, OPENWITH_DEFAULT_POS.1),
+                Vec2::new(OPENWITH_DEFAULT_SIZE.0, OPENWITH_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new("Open With")
+            .id(Id::new("open-with-dialog"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([520.0, 340.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Target").strong());
+                if let Some(error) = &dialog.target_error {
+                    ui.label(RichText::new(error).color(RED));
+                } else {
+                    ui.label(RichText::new(&dialog.target.local).monospace().color(TEXT));
+                    let kind = if dialog.target.is_file { "file" } else { "folder" };
+                    let ext = extension
+                        .as_ref()
+                        .map(|ext| format!(".{ext}"))
+                        .unwrap_or_else(|| "no usable extension".to_string());
+                    ui.label(
+                        RichText::new(format!("{kind}; association key: {ext}"))
+                            .color(TEXT_DIM)
+                            .size(10.5),
+                    );
+                    ui.label(
+                        RichText::new(format!("Folder for %d: {}", dialog.target.folder()))
+                            .color(TEXT_DIM)
+                            .size(10.5),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Program path").strong());
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [400.0, 22.0],
+                        egui::TextEdit::singleline(&mut dialog.program)
+                            .hint_text("/usr/bin/editor"),
+                    );
+                    if ui
+                        .button("Browse…")
+                        .on_hover_text(OPENWITH_BROWSE_NOTE)
+                        .clicked()
+                    {
+                        dialog.browse_note = true;
+                    }
+                });
+                if dialog.browse_note {
+                    ui.label(RichText::new(OPENWITH_BROWSE_NOTE).color(TEXT_DIM).size(10.5));
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new("Arguments (optional)").strong());
+                ui.add_sized(
+                    [500.0, 22.0],
+                    egui::TextEdit::singleline(&mut dialog.args)
+                        .hint_text("\"%f\" --folder \"%d\""),
+                );
+                ui.label(
+                    RichText::new(
+                        "%f is the target path, %d is the target folder. Arguments are passed as \
+                         an argv vector; no shell or sh -c is used.",
+                    )
+                    .color(TEXT_DIM)
+                    .size(10.5),
+                );
+                ui.add_space(4.0);
+                let has_extension = extension.is_some();
+                ui.add_enabled(
+                    has_extension,
+                    egui::Checkbox::new(
+                        &mut dialog.remember,
+                        extension
+                            .as_ref()
+                            .map(|ext| format!("Remember this program for .{ext}"))
+                            .unwrap_or_else(|| "Remember for this extension".to_string()),
+                    ),
+                );
+                ui.add_enabled(
+                    has_extension,
+                    egui::Checkbox::new(
+                        &mut dialog.set_default,
+                        extension
+                            .as_ref()
+                            .map(|ext| format!("Set as default for .{ext}"))
+                            .unwrap_or_else(|| "Set as default for this extension".to_string()),
+                    ),
+                )
+                .on_hover_text(
+                    "A default association is used by Open and double-click when the \
+                     default-on-open preference is enabled.",
+                );
+                if !has_extension {
+                    ui.label(
+                        RichText::new(
+                            "The target has no usable extension; it can be launched but not remembered.",
+                        )
+                        .color(TEXT_DIM)
+                        .size(10.5),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(OPENWITH_OS_ASSOC_REASON)
+                        .color(TEXT_DIM)
+                        .size(10.5),
+                );
+                ui.label(
+                    RichText::new(OPENWITH_SINGLE_INSTANCE_REASON)
+                        .color(TEXT_DIM)
+                        .size(10.5),
+                );
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                if let Some(notice) = &dialog.notice {
+                    ui.label(RichText::new(notice).color(ACCENT));
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(dialog.target_error.is_none(), egui::Button::new("Launch"))
+                        .clicked()
+                    {
+                        launch = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if let Some(response) = &response {
+            let rect = response.response.rect;
+            let changed = self
+                .openwith_geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.openwith_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if !open || cancel {
+            self.openwith = None;
+            return;
+        }
+        if launch {
+            let fail = |dialog: &mut OpenWithDialog, message: String| {
+                dialog.error = Some(message);
+            };
+            if let Err(message) = openwith_validate_program(&dialog.program) {
+                fail(&mut dialog, message);
+                self.openwith = Some(dialog);
+                return;
+            }
+            if dialog.set_default && extension.is_none() {
+                fail(
+                    &mut dialog,
+                    "A target without a usable extension cannot be a default association."
+                        .to_string(),
+                );
+                self.openwith = Some(dialog);
+                return;
+            }
+            if dialog.remember && extension.is_none() {
+                fail(
+                    &mut dialog,
+                    "A target without a usable extension cannot be remembered.".to_string(),
+                );
+                self.openwith = Some(dialog);
+                return;
+            }
+            let target = match self.openwith_target_for_path(&dialog.target.local) {
+                Ok(target) if target.is_file == dialog.target.is_file => target,
+                Ok(_) => {
+                    fail(
+                        &mut dialog,
+                        "The target changed type on disk; close and select it again.".to_string(),
+                    );
+                    self.openwith = Some(dialog);
+                    return;
+                }
+                Err(message) => {
+                    fail(&mut dialog, message);
+                    self.openwith = Some(dialog);
+                    return;
+                }
+            };
+            let source = if dialog.remember || dialog.set_default {
+                "Open With, remembered".to_string()
+            } else {
+                "Open With".to_string()
+            };
+            match self.openwith_spawn(&target, &dialog.program, &dialog.args, &source) {
+                Ok(_) => {
+                    self.openwith_last_program = dialog.program.trim().to_string();
+                    self.openwith_last_args = dialog.args.trim().to_string();
+                    let mut remembered = false;
+                    if let Some(extension) = extension.as_ref() {
+                        if dialog.remember || dialog.set_default {
+                            self.openwith_assoc.insert(
+                                extension.clone(),
+                                OpenWithAssociation {
+                                    program: dialog.program.trim().to_string(),
+                                    args: dialog.args.trim().to_string(),
+                                },
+                            );
+                            remembered = true;
+                            self.push(
+                                format!(
+                                    "openwith: remembered '{}' for .{}",
+                                    dialog.program.trim(),
+                                    extension
+                                ),
+                                false,
+                            );
+                        }
+                        if dialog.set_default {
+                            self.openwith_default_ext = Some(extension.clone());
+                            self.openwith_default_on_open = true;
+                            self.status = format!(
+                                "Opened {} with '{}'; .{} is the default association",
+                                target.local,
+                                dialog.program.trim(),
+                                extension
+                            );
+                        }
+                    }
+                    if remembered && !dialog.set_default {
+                        self.status = format!(
+                            "Opened {} with '{}'; remembered for .{}",
+                            target.local,
+                            dialog.program.trim(),
+                            extension.unwrap_or_default()
+                        );
+                    }
+                    self.mark_ui_dirty();
+                    self.openwith = None;
+                    return;
+                }
+                Err(message) => {
+                    fail(&mut dialog, message);
+                    self.openwith = Some(dialog);
+                    return;
+                }
+            }
+        }
+        self.openwith = Some(dialog);
+    }
+
+    fn manage_associations_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.manage_assoc.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut remove = false;
+        let mut set_default = false;
+        let mut clear_default = false;
+        let mut reset_all = false;
+        let default_on_open_before = self.openwith_default_on_open;
+        let mut default_on_open = self.openwith_default_on_open;
+        let associations = self.openwith_assoc.clone();
+        let default_ext = self.openwith_default_ext.clone();
+        let mut keys: Vec<String> = associations.keys().cloned().collect();
+        keys.sort();
+        let mut close = false;
+        let response = egui::Window::new("Manage Associations")
+            .id(Id::new("manage-associations-dialog"))
+            .open(&mut open)
+            .default_pos(Pos2::new(
+                OPENWITH_DEFAULT_POS.0 + 30.0,
+                OPENWITH_DEFAULT_POS.1 + 40.0,
+            ))
+            .default_size([640.0, 430.0])
+            .min_size([520.0, 340.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Remembered in-app associations. The UI stores program and argument \
+                         template per extension; nothing is registered with the operating system.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(4.0);
+                if keys.is_empty() {
+                    ui.label(
+                        RichText::new("No associations are remembered.").color(TEXT_DIM),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("openwith-association-list")
+                        .max_height(160.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for extension in &keys {
+                                let Some(association) = associations.get(extension) else {
+                                    continue;
+                                };
+                                let default_marker = if default_ext.as_deref()
+                                    == Some(extension.as_str())
+                                {
+                                    "  [default]"
+                                } else {
+                                    ""
+                                };
+                                let label = format!(
+                                    ".{extension} → {}{default_marker}",
+                                    association.program
+                                );
+                                if ui
+                                    .selectable_label(
+                                        dialog.selected.as_deref()
+                                            == Some(extension.as_str()),
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    dialog.selected = Some(extension.clone());
+                                    dialog.program = association.program.clone();
+                                    dialog.args = association.args.clone();
+                                    dialog.error = None;
+                                    dialog.notice = None;
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "    args: {}",
+                                        if association.args.is_empty() {
+                                            "(none)"
+                                        } else {
+                                            association.args.as_str()
+                                        }
+                                    ))
+                                    .color(TEXT_DIM)
+                                    .size(10.5),
+                                );
+                            }
+                        });
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(match &dialog.selected {
+                        Some(extension) => format!("Edit .{extension}"),
+                        None => "Select an extension to edit".to_string(),
+                    })
+                    .strong(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Program:");
+                    ui.add_sized(
+                        [430.0, 22.0],
+                        egui::TextEdit::singleline(&mut dialog.program)
+                            .hint_text("/usr/bin/editor"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Arguments:");
+                    ui.add_sized(
+                        [420.0, 22.0],
+                        egui::TextEdit::singleline(&mut dialog.args)
+                            .hint_text("\"%f\""),
+                    );
+                });
+                ui.checkbox(
+                    &mut default_on_open,
+                    "Use the default association for Open and double-click",
+                )
+                .on_hover_text(
+                    "When enabled, a file whose extension matches the default association is \
+                     launched with it instead of the system opener.",
+                );
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                if let Some(notice) = &dialog.notice {
+                    ui.label(RichText::new(notice).color(ACCENT));
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(dialog.selected.is_some(), egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui
+                        .add_enabled(dialog.selected.is_some(), egui::Button::new("Remove"))
+                        .clicked()
+                    {
+                        remove = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            dialog.selected.is_some(),
+                            egui::Button::new("Set Default"),
+                        )
+                        .clicked()
+                    {
+                        set_default = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            default_ext.is_some(),
+                            egui::Button::new("Clear Default"),
+                        )
+                        .clicked()
+                    {
+                        clear_default = true;
+                    }
+                    if ui
+                        .add_enabled(!keys.is_empty(), egui::Button::new("Reset All"))
+                        .clicked()
+                    {
+                        reset_all = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(OPENWITH_OS_ASSOC_REASON)
+                        .color(TEXT_DIM)
+                        .size(10.5),
+                );
+                ui.label(
+                    RichText::new(OPENWITH_SINGLE_INSTANCE_REASON)
+                        .color(TEXT_DIM)
+                        .size(10.5),
+                );
+            });
+        let _ = response;
+        self.openwith_default_on_open = default_on_open;
+        if default_on_open != default_on_open_before {
+            self.mark_ui_dirty();
+        }
+        if reset_all {
+            self.openwith_assoc.clear();
+            self.openwith_default_ext = None;
+            self.openwith_default_on_open = false;
+            self.push("openwith: all remembered associations were reset".to_string(), false);
+            self.status = "All Open With associations were reset".to_string();
+            self.mark_ui_dirty();
+            self.manage_assoc = None;
+            return;
+        }
+        if let Some(extension) = dialog.selected.clone() {
+            if save {
+                if let Err(message) = openwith_validate_program(&dialog.program) {
+                    dialog.error = Some(message);
+                    dialog.notice = None;
+                } else if let Err(message) = openwith_validate_args(dialog.args.trim()) {
+                    dialog.error = Some(message);
+                    dialog.notice = None;
+                } else {
+                    self.openwith_assoc.insert(
+                        extension.clone(),
+                        OpenWithAssociation {
+                            program: dialog.program.trim().to_string(),
+                            args: dialog.args.trim().to_string(),
+                        },
+                    );
+                    self.mark_ui_dirty();
+                    dialog.error = None;
+                    dialog.notice = Some(format!("Saved .{extension}."));
+                    self.status = format!("Saved Open With program for .{extension}");
+                }
+            }
+            if remove {
+                self.openwith_assoc.remove(&extension);
+                if self.openwith_default_ext.as_deref() == Some(extension.as_str()) {
+                    self.openwith_default_ext = None;
+                }
+                let next = self.openwith_assoc.keys().next().cloned();
+                let (program, args) = next
+                    .as_ref()
+                    .and_then(|next| self.openwith_assoc.get(next))
+                    .map(|association| {
+                        (association.program.clone(), association.args.clone())
+                    })
+                    .unwrap_or_default();
+                dialog.selected = next;
+                dialog.program = program;
+                dialog.args = args;
+                dialog.error = None;
+                dialog.notice = Some(format!("Removed .{extension}."));
+                self.mark_ui_dirty();
+                self.status = format!("Removed Open With association for .{extension}");
+            }
+            if set_default {
+                if self.openwith_assoc.contains_key(&extension) {
+                    self.openwith_default_ext = Some(extension.clone());
+                    self.openwith_default_on_open = true;
+                    self.mark_ui_dirty();
+                    dialog.error = None;
+                    dialog.notice =
+                        Some(format!(".{extension} is the default association."));
+                    self.status = format!(".{extension} is the default Open With association");
+                } else {
+                    dialog.error =
+                        Some("Save the association before making it the default.".to_string());
+                }
+            }
+        }
+        if clear_default {
+            self.openwith_default_ext = None;
+            self.mark_ui_dirty();
+            dialog.error = None;
+            dialog.notice = Some("The default association was cleared.".to_string());
+        }
+        if close {
+            open = false;
+        }
+        if !open {
+            self.manage_assoc = None;
+            return;
+        }
+        self.manage_assoc = Some(dialog);
+    }
+
     fn html_open_dialog(&mut self, ctx: &egui::Context) {
         if !self.html_open {
             return;
@@ -56946,6 +58307,7 @@ impl eframe::App for App {
         }
         self.poll();
         self.run_acceptance_hooks();
+        self.maybe_fill_openwith_target();
         self.maybe_auto_reconnect();
         self.poll_preview();
         self.poll_tool_run();
@@ -57043,6 +58405,14 @@ impl eframe::App for App {
                         self.open_job_view_dialog(JobViewDialogMode::New)
                     }
                     "folderdiff" | "folder-diff" => self.open_folder_diff(),
+                    "openwith" | "open-with" => {
+                        self.open_open_with_selection();
+                        self.openwith_auto_target = self
+                            .openwith
+                            .as_ref()
+                            .is_some_and(|dialog| dialog.target.local.is_empty());
+                    }
+                    "associations" | "manage-associations" => self.open_manage_associations(),
                     _ => {}
                 }
             }
@@ -57203,6 +58573,8 @@ impl eframe::App for App {
         self.tool_editor_dialog(ctx);
         self.tool_confirm_dialog(ctx);
         self.tool_console_dialog(ctx);
+        self.openwith_dialog(ctx);
+        self.manage_associations_dialog(ctx);
         self.html_open_dialog(ctx);
         self.html_help_dialog(ctx);
 
