@@ -4001,16 +4001,44 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-move" | "user-rename" => {
                 let args = msg.args();
-                let from = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let to = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let from_depot = depot_for(&cwd, &from);
-                let to_depot = depot_for(&cwd, &to);
-                let from_local = local_for(&cwd, &from);
-                let to_local = local_for(&cwd, &to);
-                let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(&from, &cwd) && v.borrow().allows_local(&to, &cwd)) };
+                let Some(request) = parse_move_args(&args) else {
+                    send_message_line(
+                        &mut stream,
+                        "805379472",
+                        "Usage: move [ -c changelist# ] [ -f ] [ -n ] [ -k ] [ -t filetype ] from to",
+                        &[],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                };
+                let (from, to) = (&request.from, &request.to);
+                let change_number = request.change.unwrap_or(0);
+                if let Some(n) = request.change {
+                    let valid = {
+                        let st = state.lock().unwrap();
+                        st.changes.get(&n).map_or(false, |c| {
+                            c.user == user && (c.client.is_empty() || c.client == client)
+                        })
+                    };
+                    if !valid {
+                        send_message_line(
+                            &mut stream,
+                            "805379467",
+                            "Change %change% does not exist or is not owned by %user%.",
+                            &[("change", &n.to_string()), ("user", &user)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                }
+                let from_depot = depot_for(&cwd, from);
+                let to_depot = depot_for(&cwd, to);
+                let from_local = local_for(&cwd, from);
+                let to_local = local_for(&cwd, to);
+                let in_view = { VIEW_CTX.with(|v| v.borrow().allows_local(from, &cwd) && v.borrow().allows_local(to, &cwd)) };
                 if !in_view {
                     let root = VIEW_CTX.with(|v| v.borrow().root.clone());
-                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", &to), ("root", &root)])?;
+                    send_message_line(&mut stream, "839061543", "Path '%path%' is not under client's root '%root%'.", &[("path", to), ("root", &root)])?;
                     send_release(&mut stream)?;
                     continue 'session;
                 }
@@ -4024,24 +4052,6 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                {
-                    let mut st = state.lock().unwrap();
-                    if let Some(of) = st.opened.get_mut(&from_local) {
-                        of.action = "move/delete".to_string();
-                    }
-                    st.opened.insert(
-                        to_local.clone(),
-                        OpenedFile {
-                            depot_file: to_depot.clone(),
-                            action: "move/add".to_string(),
-                            local_file: to_local.clone(),
-                            change: 0,
-                            locked: false,
-                            client: client.clone(),
-                            file_type: String::new(),
-                        },
-                    );
-                }
                 send_message_line(
                     &mut stream,
                     "335550951",
@@ -4053,6 +4063,28 @@ fn handle_client<S: ClientIo + Send>(
                         ("fromRev", "#1"),
                     ],
                 )?;
+                if !request.preview {
+                    let file_type = request.filetype.clone().unwrap_or_default();
+                    let mut st = state.lock().unwrap();
+                    if let Some(of) = st.opened.get_mut(&from_local) {
+                        of.action = "move/delete".to_string();
+                        if request.change.is_some() {
+                            of.change = change_number;
+                        }
+                    }
+                    st.opened.insert(
+                        to_local.clone(),
+                        OpenedFile {
+                            depot_file: to_depot.clone(),
+                            action: "move/add".to_string(),
+                            local_file: to_local.clone(),
+                            change: change_number,
+                            locked: false,
+                            client: client.clone(),
+                            file_type,
+                        },
+                    );
+                }
                 send_release(&mut stream)?;
             }
 
@@ -9730,6 +9762,123 @@ fn send_files(
     send_release(stream)
 }
 
+/// The size and uppercase MD5 digest of a depot file's head revision content.
+/// `fstat` reports both from the stored bytes; it never guesses a type from
+/// the filetype or rewrites line endings.
+fn fstat_size_and_digest(rec: &FileRecord) -> (usize, String) {
+    (rec.content.len(), md5_hex(&rec.content))
+}
+
+/// The synced revision for one client/depot pair, when the workspace has it.
+/// `have` is consulted only for state written before `have_rev` existed; the
+/// revision table is authoritative.
+fn fstat_have_rev(
+    have: &HashMap<String, String>,
+    have_rev: &HashMap<String, u32>,
+    client: &str,
+    depot: &str,
+    head_rev: u32,
+) -> Option<u32> {
+    let key = have_key(client, depot);
+    have_rev
+        .get(&key)
+        .copied()
+        .or_else(|| have.contains_key(&key).then_some(head_rev))
+}
+
+/// A single-line field from a stored client specification.
+fn client_spec_field(spec: &str, field: &str) -> Option<String> {
+    let prefix = format!("{field}:");
+    spec.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .find_map(|line| {
+            let value = line.trim_start().strip_prefix(&prefix)?.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        })
+}
+
+/// Resolve a workspace file to a client name through the client spec's `Root`.
+/// Longest matching root wins so nested workspaces resolve deterministically.
+fn client_for_local(clients: &HashMap<String, String>, local: &str) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for (name, spec) in clients {
+        let Some(root) = client_spec_field(spec, "Root") else {
+            continue;
+        };
+        let root = root.trim_end_matches('/');
+        if root.is_empty() {
+            continue;
+        }
+        if local == root || local.starts_with(&format!("{root}/")) {
+            if best.as_ref().map_or(true, |(len, _)| root.len() > *len) {
+                best = Some((root.len(), name.clone()));
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// Which client owns an opened-file record. Records written before the
+/// `client` field existed are attributed through the workspace root, then by
+/// the client spec Owner when the table names exactly one client for this
+/// user. Without either hint the historical behaviour is kept: the record
+/// belongs to the connecting client.
+fn opened_client_name(
+    opened: &OpenedFile,
+    clients: &HashMap<String, String>,
+    client: &str,
+    user: &str,
+) -> String {
+    if !opened.client.is_empty() {
+        return opened.client.clone();
+    }
+    if let Some(name) = client_for_local(clients, &opened.local_file) {
+        return name;
+    }
+    let mut owned = clients
+        .iter()
+        .filter(|(_, spec)| client_spec_field(spec, "Owner").as_deref() == Some(user))
+        .map(|(name, _)| name);
+    match (owned.next(), owned.next()) {
+        (Some(only), None) => only.clone(),
+        _ => client.to_string(),
+    }
+}
+
+/// Lock and open counts for one depot file, from the point of view of the
+/// connecting client. `otherOpen` counts distinct other clients; repeated
+/// opens by the same client are not double-counted.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OpenedReport {
+    our_lock: bool,
+    other_lock: bool,
+    other_open: usize,
+}
+
+fn opened_report(
+    opened: &HashMap<String, OpenedFile>,
+    clients: &HashMap<String, String>,
+    client: &str,
+    user: &str,
+    depot: &str,
+) -> OpenedReport {
+    let mut report = OpenedReport::default();
+    let mut others = HashSet::new();
+    for entry in opened.values().filter(|entry| entry.depot_file == depot) {
+        let entry_client = opened_client_name(entry, clients, client, user);
+        if entry_client == client {
+            report.our_lock |= entry.locked;
+        } else {
+            report.other_lock |= entry.locked;
+            if !entry_client.is_empty() {
+                others.insert(entry_client);
+            }
+        }
+    }
+    report.other_open = others.len();
+    report
+}
+
 fn send_fstat(
     stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
@@ -9752,9 +9901,16 @@ fn send_fstat(
         .args()
         .iter()
         .any(|a| a.starts_with(b"-O") && a.contains(&b'a'));
-    let (files, opened, attributes, have) = {
+    let (files, opened, attributes, have, have_rev, clients) = {
         let st = state.lock().unwrap();
-        (st.files.clone(), st.opened.clone(), st.attributes.clone(), st.have.clone())
+        (
+            st.files.clone(),
+            st.opened.clone(),
+            st.attributes.clone(),
+            st.have.clone(),
+            st.have_rev.clone(),
+            st.clients.clone(),
+        )
     };
     let mut selected: Vec<(String, FileRecord)> = files
         .into_iter()
@@ -9770,9 +9926,10 @@ fn send_fstat(
         let local = VIEW_CTX
             .with(|v| v.borrow().depot_to_local(depot_path))
             .unwrap_or_else(|| format!("{}/{}", cwd, rel));
-        let opened_entry = opened
-            .values()
-            .find(|o| o.depot_file == *depot_path && (o.client.is_empty() || o.client == client));
+        let opened_entry = opened.values().find(|o| {
+            o.depot_file.as_str() == depot_path.as_str()
+                && opened_client_name(o, &clients, client, user) == client
+        });
         let client_file = opened_entry
             .map(|o| o.local_file.clone())
             .unwrap_or_else(|| local.clone());
@@ -9810,9 +9967,20 @@ fn send_fstat(
             ("headChange".to_string(), rec.head_change.to_string()),
             ("headModTime".to_string(), rec.head_mod_time.to_string()),
         ];
-        let hk = have_key(client, depot_path);
-        if have.contains_key(&hk) {
-            fields.push(("haveRev".to_string(), rec.head_rev.to_string()));
+        if let Some(have_rev) =
+            fstat_have_rev(&have, &have_rev, client, depot_path, rec.head_rev)
+        {
+            fields.push(("haveRev".to_string(), have_rev.to_string()));
+        }
+        let (file_size, digest) = fstat_size_and_digest(rec);
+        fields.push(("fileSize".to_string(), file_size.to_string()));
+        fields.push(("digest".to_string(), digest));
+        let open = opened_report(&opened, &clients, client, user, depot_path);
+        if open.other_open > 0 {
+            fields.push(("otherOpen".to_string(), open.other_open.to_string()));
+        }
+        if open.other_lock {
+            fields.push(("otherLock".to_string(), "1".to_string()));
         }
         if let Some(o) = opened_entry {
             fields.push(("action".to_string(), o.action.clone()));
@@ -9834,6 +10002,9 @@ fn send_fstat(
             ));
             fields.push(("actionOwner".to_string(), user.to_string()));
             fields.push(("workRev".to_string(), rec.head_rev.to_string()));
+        }
+        if open.our_lock {
+            fields.push(("ourLock".to_string(), "1".to_string()));
         }
         if show_attrs {
             if let Some(attrs) = attributes.get(depot_path) {
@@ -10877,6 +11048,68 @@ fn last_nonflag_arg(msg: &Message) -> Option<String> {
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .filter(|a| !a.starts_with('-'))
         .last()
+}
+
+/// The operands and options of `move`/`rename`. Options that consume a
+/// separate value (`-c`, `-t`) and the `--parallel=N` form are skipped so a
+/// changelist number or filetype is never mistaken for a path.
+struct MoveRequest {
+    from: String,
+    to: String,
+    preview: bool,
+    change: Option<u32>,
+    filetype: Option<String>,
+}
+
+fn parse_move_args(args: &[&[u8]]) -> Option<MoveRequest> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut request = MoveRequest {
+        from: String::new(),
+        to: String::new(),
+        preview: false,
+        change: None,
+        filetype: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = String::from_utf8_lossy(args[i]).into_owned();
+        if arg == "--" {
+            positional.extend(
+                args[i + 1..]
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned()),
+            );
+            break;
+        }
+        match arg.as_str() {
+            "-n" => request.preview = true,
+            "-f" | "-k" | "-r" | "-M" => {}
+            "-c" => {
+                i += 1;
+                let value = args.get(i)?;
+                match String::from_utf8_lossy(value).parse::<u32>() {
+                    Ok(number) if number > 0 => request.change = Some(number),
+                    _ => return None,
+                }
+            }
+            "-t" => {
+                i += 1;
+                request.filetype = args
+                    .get(i)
+                    .map(|value| String::from_utf8_lossy(value).into_owned());
+            }
+            value if value.starts_with("--parallel") => {}
+            value if value.starts_with('-') && value != "-" => {}
+            _ => positional.push(arg),
+        }
+        i += 1;
+    }
+    if positional.len() < 2 {
+        return None;
+    }
+    request.from = positional[positional.len() - 2].clone();
+    request.to = positional[positional.len() - 1].clone();
+    Some(request)
 }
 
 /// Convert a command file argument (client or depot path) to a depot path.
@@ -12198,4 +12431,157 @@ mod parity_tests {
         );
     }
 
+    fn fstat_record(content: &[u8]) -> FileRecord {
+        FileRecord {
+            head_rev: 3,
+            head_action: "edit".to_string(),
+            head_type: "text".to_string(),
+            head_time: 0,
+            head_change: 3,
+            head_mod_time: 0,
+            client_file: String::new(),
+            content: content.to_vec(),
+            revisions: Vec::new(),
+        }
+    }
+
+    fn opened_file(depot: &str, client: &str, local: &str, locked: bool) -> OpenedFile {
+        OpenedFile {
+            depot_file: depot.to_string(),
+            action: "edit".to_string(),
+            local_file: local.to_string(),
+            change: 0,
+            locked,
+            client: client.to_string(),
+            file_type: String::new(),
+        }
+    }
+
+    #[test]
+    fn move_arguments_skip_option_values_and_use_the_last_two_paths() {
+        let args: Vec<&[u8]> = vec![
+            b"-c", b"123", b"-t", b"text", b"-f", b"old.txt", b"new.txt",
+        ];
+        let request = parse_move_args(&args).unwrap();
+        assert_eq!(request.from, "old.txt");
+        assert_eq!(request.to, "new.txt");
+        assert!(!request.preview);
+        assert_eq!(request.change, Some(123));
+        assert_eq!(request.filetype.as_deref(), Some("text"));
+
+        let args: Vec<&[u8]> = vec![b"-n", b"src/a.c", b"src/b.c"];
+        let request = parse_move_args(&args).unwrap();
+        assert_eq!(request.from, "src/a.c");
+        assert_eq!(request.to, "src/b.c");
+        assert!(request.preview);
+
+        let args: Vec<&[u8]> = vec![b"--parallel=4", b"a", b"b", b"c"];
+        let request = parse_move_args(&args).unwrap();
+        assert_eq!(request.from, "b");
+        assert_eq!(request.to, "c");
+
+        let args: Vec<&[u8]> = vec![b"-n", b"only-one"];
+        assert!(parse_move_args(&args).is_none());
+    }
+
+    #[test]
+    fn fstat_size_and_digest_come_from_head_content() {
+        let rec = fstat_record(b"abc");
+        assert_eq!(fstat_size_and_digest(&rec), (3, "900150983CD24FB0D6963F7D28E17F72".to_string()));
+        let empty = fstat_record(b"");
+        assert_eq!(fstat_size_and_digest(&empty), (0, "D41D8CD98F00B204E9800998ECF8427E".to_string()));
+    }
+
+    #[test]
+    fn fstat_have_revision_is_per_client_and_uses_the_stored_revision() {
+        let mut have = HashMap::new();
+        let mut have_rev = HashMap::new();
+        have.insert(have_key("ws1", "//depot/a.txt"), "/ws1/a.txt".to_string());
+        have_rev.insert(have_key("ws1", "//depot/a.txt"), 2);
+        have_rev.insert(have_key("ws2", "//depot/a.txt"), 1);
+        assert_eq!(fstat_have_rev(&have, &have_rev, "ws1", "//depot/a.txt", 5), Some(2));
+        assert_eq!(fstat_have_rev(&have, &have_rev, "ws2", "//depot/a.txt", 5), Some(1));
+        assert_eq!(fstat_have_rev(&have, &have_rev, "ws3", "//depot/a.txt", 5), None);
+    }
+
+    #[test]
+    fn fstat_legacy_have_falls_back_to_head_revision() {
+        let mut have = HashMap::new();
+        have.insert(have_key("ws1", "//depot/a.txt"), "/ws1/a.txt".to_string());
+        assert_eq!(
+            fstat_have_rev(&have, &HashMap::new(), "ws1", "//depot/a.txt", 5),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn fstat_open_report_separates_our_lock_from_other_clients() {
+        let mut clients = HashMap::new();
+        clients.insert(
+            "ws1".to_string(),
+            "Client:\tws1\n\nOwner:\talice\n\nRoot:\t/ws1\n".to_string(),
+        );
+        clients.insert(
+            "ws2".to_string(),
+            "Client:\tws2\n\nOwner:\tbob\n\nRoot:\t/ws2\n".to_string(),
+        );
+        let mut opened = HashMap::new();
+        opened.insert(
+            "/ws1/a.txt".to_string(),
+            opened_file("//depot/a.txt", "ws1", "/ws1/a.txt", true),
+        );
+        opened.insert(
+            "/ws2/a.txt".to_string(),
+            opened_file("//depot/a.txt", "ws2", "/ws2/a.txt", true),
+        );
+        opened.insert(
+            "/ws2/b.txt".to_string(),
+            opened_file("//depot/a.txt", "ws2", "/ws2/b.txt", false),
+        );
+        let report = opened_report(&opened, &clients, "ws1", "alice", "//depot/a.txt");
+        assert!(report.our_lock);
+        assert!(report.other_lock);
+        assert_eq!(report.other_open, 1);
+
+        let report = opened_report(&opened, &clients, "ws2", "bob", "//depot/a.txt");
+        assert!(report.our_lock);
+        assert!(report.other_lock);
+        assert_eq!(report.other_open, 1);
+    }
+
+    #[test]
+    fn fstat_open_report_attributes_legacy_records_by_root_or_owner() {
+        let mut clients = HashMap::new();
+        clients.insert(
+            "ws1".to_string(),
+            "Client:\tws1\n\nOwner:\talice\n\nRoot:\t/ws1\n".to_string(),
+        );
+        clients.insert(
+            "ws2".to_string(),
+            "Client:\tws2\n\nOwner:\tbob\n\nRoot:\t/ws2\n".to_string(),
+        );
+        let mut opened = HashMap::new();
+        opened.insert(
+            "/ws1/a.txt".to_string(),
+            opened_file("//depot/a.txt", "", "/ws1/a.txt", false),
+        );
+        opened.insert(
+            "/ws2/a.txt".to_string(),
+            opened_file("//depot/a.txt", "", "/ws2/a.txt", false),
+        );
+        let report = opened_report(&opened, &clients, "ws1", "alice", "//depot/a.txt");
+        assert!(!report.our_lock);
+        assert!(!report.other_lock);
+        assert_eq!(report.other_open, 1);
+
+        // With no root match, a single client owned by the user is used.
+        let mut opened = HashMap::new();
+        opened.insert(
+            "/somewhere/a.txt".to_string(),
+            opened_file("//depot/a.txt", "", "/somewhere/a.txt", false),
+        );
+        let report = opened_report(&opened, &clients, "ws2", "bob", "//depot/a.txt");
+        assert!(!report.our_lock);
+        assert_eq!(report.other_open, 0);
+    }
 }

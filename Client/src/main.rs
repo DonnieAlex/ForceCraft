@@ -144,6 +144,46 @@ fn real_main() -> Result<u8, String> {
         ));
     };
 
+    // `move`/`rename` are the only commands where the CLI also has to change
+    // the workspace after the server accepts the command. Parse first so bad
+    // arguments fail before a connection is opened.
+    let move_command = if matches!(command.as_str(), "move" | "rename") {
+        Some(parse_move_command(&cmd_args)?)
+    } else {
+        None
+    };
+    // Send the operands plus the move options the server needs. Option values
+    // such as a changelist number or filetype are never mistaken for paths.
+    let server_args: Vec<String> = match &move_command {
+        Some(mv) => {
+            let mut args = Vec::new();
+            if mv.preview {
+                args.push("-n".to_string());
+            }
+            if mv.force {
+                args.push("-f".to_string());
+            }
+            if mv.keep_local {
+                args.push("-k".to_string());
+            }
+            if mv.strict {
+                args.push("-r".to_string());
+            }
+            if let Some(change) = &mv.change {
+                args.push("-c".to_string());
+                args.push(change.clone());
+            }
+            if let Some(filetype) = &mv.filetype {
+                args.push("-t".to_string());
+                args.push(filetype.clone());
+            }
+            args.push(mv.from.clone());
+            args.push(mv.to.clone());
+            args
+        }
+        None => cmd_args.clone(),
+    };
+
     let addr = ServerAddr::parse(&port)?;
 
     let needs_spec = is_spec_command(&command) && cmd_args.iter().any(|a| a == "-i");
@@ -171,7 +211,7 @@ fn real_main() -> Result<u8, String> {
         trust,
     };
 
-    let outcome = Session::open(&cfg, &mut CliUi)?.run(func, &cmd_args)?;
+    let outcome = Session::open(&cfg, &mut CliUi)?.run(func, &server_args)?;
     if let Some(spec) = outcome.spec {
         print!("{spec}");
         if !spec.ends_with('\n') {
@@ -181,7 +221,30 @@ fn real_main() -> Result<u8, String> {
         // This applies to spec output only, never to file content.
         println!();
     }
-    Ok(if outcome.error { 1 } else { 0 })
+    let mut exit = if outcome.error { 1 } else { 0 };
+    if let Some(mv) = &move_command {
+        // The server has created the move records. Mirror the reference CLI by
+        // renaming the workspace file, except for previews, `-k` (server-side
+        // rename only), server errors, and depot-only arguments.
+        if !outcome.error
+            && !mv.preview
+            && !mv.keep_local
+            && !mv.from.starts_with("//")
+            && !mv.to.starts_with("//")
+        {
+            if let Err(error) = move_workspace_file(&cfg.cwd, mv) {
+                eprintln!(
+                    "fcc: the depot move succeeded, but the workspace file was not moved: {error}"
+                );
+                eprintln!(
+                    "fcc: the move remains pending on the server and was not rolled back; move the \
+                     file manually or revert the move before submitting."
+                );
+                exit = 1;
+            }
+        }
+    }
+    Ok(exit)
 }
 
 #[derive(Default)]
@@ -253,6 +316,153 @@ fn take_value(argv: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
     argv.get(*i)
         .cloned()
         .ok_or_else(|| format!("option {flag} needs a value"))
+}
+
+/// Parsed `fcc move`/`fcc rename` arguments.
+#[derive(Debug, PartialEq, Eq)]
+struct MoveCommand {
+    from: String,
+    to: String,
+    preview: bool,
+    force: bool,
+    /// `-k`: rename on the server only; leave the workspace file in place.
+    keep_local: bool,
+    /// `-r`: strict rename without an existing open.
+    strict: bool,
+    change: Option<String>,
+    filetype: Option<String>,
+}
+
+/// Parse move arguments. Options that take a separate value are consumed, so a
+/// changelist number or filetype is never selected as a file operand. As with
+/// p4, the last two positional arguments are the source and destination.
+fn parse_move_command(args: &[String]) -> Result<MoveCommand, String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut command = MoveCommand {
+        from: String::new(),
+        to: String::new(),
+        preview: false,
+        force: false,
+        keep_local: false,
+        strict: false,
+        change: None,
+        filetype: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--" => {
+                positional.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            "-n" | "--preview" => command.preview = true,
+            "-f" | "--force" => command.force = true,
+            "-k" | "--keep" => command.keep_local = true,
+            "-r" => command.strict = true,
+            "-M" => {}
+            "-c" | "--change" => {
+                i += 1;
+                command.change = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| format!("option {arg} needs a value"))?,
+                );
+            }
+            "-t" | "--type" => {
+                i += 1;
+                command.filetype = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| format!("option {arg} needs a value"))?,
+                );
+            }
+            value if value.starts_with("--parallel") => {}
+            value if value.starts_with('-') && value != "-" => {
+                // Other move flags are boolean; keep scanning rather than
+                // treating the flag itself as a path.
+            }
+            _ => positional.push(arg.clone()),
+        }
+        i += 1;
+    }
+    if positional.len() < 2 {
+        return Err(
+            "move needs a source and destination: fcc move [options] from to".to_string(),
+        );
+    }
+    command.from = positional[positional.len() - 2].clone();
+    command.to = positional[positional.len() - 1].clone();
+    Ok(command)
+}
+
+/// Resolve a command-line path against the session working directory.
+fn session_local_path(cwd: &str, path: &str) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(cwd).join(path)
+    }
+}
+
+/// Rename the workspace file after the server accepted a move. Cross-device
+/// renames are completed with copy+remove; the source is removed only after
+/// the copy succeeds.
+fn move_workspace_file(cwd: &str, command: &MoveCommand) -> Result<(), String> {
+    let from = session_local_path(cwd, &command.from);
+    let to = session_local_path(cwd, &command.to);
+    if from == to {
+        return Ok(());
+    }
+    let metadata = std::fs::symlink_metadata(&from)
+        .map_err(|error| format!("source file not found: {} ({error})", from.display()))?;
+    if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
+        return Err(format!("source is not a file: {}", from.display()));
+    }
+    if to.exists() && !command.force {
+        return Err(format!(
+            "destination already exists: {} (use -f to replace it)",
+            to.display()
+        ));
+    }
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        }
+    }
+    match std::fs::rename(&from, &to) {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+            if to.exists() {
+                std::fs::remove_file(&to)
+                    .map_err(|error| format!("remove existing {}: {error}", to.display()))?;
+            }
+            let permissions = metadata.permissions();
+            std::fs::copy(&from, &to).map_err(|error| {
+                format!(
+                    "copy {} to {} across filesystems: {error}",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+            let _ = std::fs::set_permissions(&to, permissions);
+            std::fs::remove_file(&from).map_err(|error| {
+                format!(
+                    "copied {} to {} but could not remove the source: {error}",
+                    from.display(),
+                    to.display()
+                )
+            })?;
+            Ok(())
+        }
+        Err(error) => Err(format!(
+            "rename {} to {}: {error}",
+            from.display(),
+            to.display()
+        )),
+    }
 }
 
 fn default_user() -> String {
@@ -526,3 +736,112 @@ fn print_help(topic: Option<&str>) {
     println!("working directory. P4ENVIRO names a stored settings file. Explicit options");
     println!("and environment variables override both.");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    fn command(from: &str, to: &str) -> MoveCommand {
+        MoveCommand {
+            from: from.to_string(),
+            to: to.to_string(),
+            preview: false,
+            force: false,
+            keep_local: false,
+            strict: false,
+            change: None,
+            filetype: None,
+        }
+    }
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "fcc-move-{tag}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn move_arguments_skip_option_values_and_take_the_last_two_paths() {
+        let parsed = parse_move_command(&strings(&[
+            "-c", "42", "-t", "text", "-f", "old.txt", "new.txt",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.from, "old.txt");
+        assert_eq!(parsed.to, "new.txt");
+        assert!(parsed.force);
+        assert_eq!(parsed.change.as_deref(), Some("42"));
+        assert_eq!(parsed.filetype.as_deref(), Some("text"));
+
+        let parsed =
+            parse_move_command(&strings(&["-n", "-k", "src/a.c", "src/b.c"])).unwrap();
+        assert!(parsed.preview);
+        assert!(parsed.keep_local);
+
+        let parsed = parse_move_command(&strings(&["one", "two", "three"])).unwrap();
+        assert_eq!(parsed.from, "two");
+        assert_eq!(parsed.to, "three");
+    }
+
+    #[test]
+    fn move_arguments_after_double_dash_are_paths() {
+        let parsed =
+            parse_move_command(&strings(&["-f", "--", "-weird-name", "target"])).unwrap();
+        assert!(parsed.force);
+        assert_eq!(parsed.from, "-weird-name");
+        assert_eq!(parsed.to, "target");
+        assert!(parse_move_command(&strings(&["only-one"])).is_err());
+        assert!(parse_move_command(&strings(&["-c"])).is_err());
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_the_session_cwd() {
+        assert_eq!(
+            session_local_path("/work", "a/b.txt"),
+            PathBuf::from("/work/a/b.txt")
+        );
+        assert_eq!(
+            session_local_path("/work", "/tmp/b.txt"),
+            PathBuf::from("/tmp/b.txt")
+        );
+    }
+
+    #[test]
+    fn move_workspace_file_renames_and_handles_existing_destinations() {
+        let dir = unique_dir("rename");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"source").unwrap();
+
+        move_workspace_file(&dir.to_string_lossy(), &command("a.txt", "sub/b.txt")).unwrap();
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(std::fs::read(dir.join("sub/b.txt")).unwrap(), b"source".to_vec());
+
+        std::fs::write(dir.join("a.txt"), b"new source").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), b"old target").unwrap();
+        let error =
+            move_workspace_file(&dir.to_string_lossy(), &command("a.txt", "sub/b.txt")).unwrap_err();
+        assert!(error.contains("destination already exists"), "{error}");
+        assert!(dir.join("a.txt").exists());
+
+        let mut overwrite = command("a.txt", "sub/b.txt");
+        overwrite.force = true;
+        move_workspace_file(&dir.to_string_lossy(), &overwrite).unwrap();
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(std::fs::read(dir.join("sub/b.txt")).unwrap(), b"new source".to_vec());
+
+        let missing = move_workspace_file(&dir.to_string_lossy(), &command("missing", "x"))
+            .unwrap_err();
+        assert!(missing.contains("source file not found"), "{missing}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
