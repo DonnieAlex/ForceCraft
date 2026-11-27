@@ -267,7 +267,8 @@ Targets (to be validated with a load harness):
 - [x] Inbound transfer chunks append correctly; 300 MiB sync/print verified.
 - [x] Chunked outbound sync/print (64 KiB frames) with `fileSize`; 300 MiB verified after restart.
 - [x] Spooled uploads and lazy blob hydration/streaming; 300 MiB transfers at ~9 MiB RSS.
-- [ ] Resumable transfers, practical >4 GiB tests and 64-bit quota enforcement.
+- [x] Practical >4 GiB test: 4.5 GiB submit/sync/print at ~9 MiB RSS.
+- [ ] Resumable transfers and per-depot/user 64-bit quota enforcement.
 - [ ] Load harness and published benchmarks.
 - [ ] Replica-aware lock routing.
 

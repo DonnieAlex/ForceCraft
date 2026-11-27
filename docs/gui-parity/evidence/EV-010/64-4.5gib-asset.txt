@@ -1,0 +1,17 @@
+4.5 GiB asset acceptance — 2026-11-27
+
+Official p4 2025.2, ForceCraft server, sparse 4,608 MiB binary.
+
+Submit:
+  elapsed: ~1m33s
+  blob:    4,831,838,208 bytes
+  state:   4,630 bytes
+  tmp:     0 leftover
+  VmHWM:   8.38 MiB
+
+Restart, sync -f:  ~5.0s, SHA-256 matched
+print -q:          ~2.6s, SHA-256 matched
+peak RSS:          9.07 MiB
+
+This crosses the 4 GiB boundary and confirms 64 KiB chunking with spooled
+uploads/lazy blobs. Resumable transfers and quota enforcement remain.
