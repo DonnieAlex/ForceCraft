@@ -241,7 +241,8 @@ Targets (to be validated with a load harness):
 ### M0 — Immediate (partly done)
 - [x] `+l` enforced on add/edit/delete/reopen; `*exclusive*` reporting.
 - [x] Typemap comments preserved; lookup ignores comments.
-- [x] `+l` on move/integrate/merge; lock takeover/recovery still pending.
+- [x] `+l` on move/integrate/merge.
+- [x] Client delete/unload refuses open workspaces; forced delete clears opens/have/resolves and releases locks. Administrative lock takeover still pending.
 - [x] Typemap validation tests against reference field semantics.
 - [ ] Read-only typemap viewer + “test path”.
 

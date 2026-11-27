@@ -1579,6 +1579,12 @@ fn unload_object(
             if owner != user && !is_super_user(st, user) {
                 return Err("You don't have permission for this operation.".to_string());
             }
+            if client_has_open_files(st, name) {
+                return Err(format!(
+                    "Client '{}' has files open; revert them before unloading.",
+                    name
+                ));
+            }
             let description = spec_field(&spec, "Description").unwrap_or_default();
             let root = spec_field(&spec, "Root").unwrap_or_default();
             let entry = ArchivedClient {
@@ -9443,11 +9449,26 @@ fn handle_client<S: ClientIo + Send>(
                     if name != client && !require_super(&mut stream, state, &user)? {
                         continue;
                     }
+                    let force = args.iter().any(|a| *a == b"-f".as_slice());
+                    let has_open = {
+                        let st = state.lock().unwrap();
+                        client_has_open_files(&st, &name)
+                    };
+                    if has_open && !force {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "Client '%client%' has files open; revert them or use 'client -d -f'.",
+                            &[("client", &name)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     let existed = {
                         let mut st = state.lock().unwrap();
                         let existed = st.clients.remove(&name).is_some();
                         if existed {
-                            remove_resolves_for_client(&mut st, &name);
+                            purge_client_workspace_state(&mut st, &name);
                         }
                         existed
                     };
@@ -10133,6 +10154,19 @@ fn remove_resolves_for_opened(st: &mut State, client: &str, opened: &[OpenedFile
 /// Remove every resolve record belonging to one client (unload/delete).
 fn remove_resolves_for_client(st: &mut State, client: &str) {
     st.resolves.retain(|_, rec| rec.client != client);
+}
+
+/// Remove open/have/resolve state for a client that is being deleted.
+fn purge_client_workspace_state(st: &mut State, client: &str) {
+    st.opened.retain(|_, entry| entry.client != client);
+    let prefix = format!("{client}\u{1}");
+    st.have.retain(|key, _| !key.starts_with(&prefix));
+    st.have_rev.retain(|key, _| !key.starts_with(&prefix));
+    remove_resolves_for_client(st, client);
+}
+
+fn client_has_open_files(st: &State, client: &str) -> bool {
+    st.opened.values().any(|entry| entry.client == client)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13211,6 +13245,33 @@ mod type_lock_tests {
             typemap_lookup(table, "//depot/a.txt").as_deref(),
             None
         );
+    }
+
+    #[test]
+    fn deleting_a_client_clears_workspace_state() {
+        let mut st = default_state();
+        st.clients
+            .insert("w1".to_string(), "Client:\tw1\n\nOwner:\tu1\n".to_string());
+        st.opened.insert(
+            "/ws1/a.bin".to_string(),
+            OpenedFile {
+                depot_file: "//depot/a.bin".to_string(),
+                action: "edit".to_string(),
+                local_file: "/ws1/a.bin".to_string(),
+                change: 0,
+                locked: true,
+                client: "w1".to_string(),
+                file_type: "binary+l".to_string(),
+            },
+        );
+        st.have.insert(have_key("w1", "//depot/a.bin"), "/ws1/a.bin".to_string());
+        st.have_rev.insert(have_key("w1", "//depot/a.bin"), 1);
+        assert!(client_has_open_files(&st, "w1"));
+        st.clients.remove("w1");
+        purge_client_workspace_state(&mut st, "w1");
+        assert!(!client_has_open_files(&st, "w1"));
+        assert!(st.have.is_empty());
+        assert!(st.have_rev.is_empty());
     }
 
     #[test]
