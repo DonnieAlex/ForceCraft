@@ -10014,6 +10014,14 @@ fn handle_client<S: ClientIo + Send>(
                     let files = s.files.clone();
                     let mut spools = std::mem::take(&mut s.spools);
                     let reopen = s.reopen;
+                    // Publish spooled blobs before taking the state write lock:
+                    // final fsync/rename of a multi-GiB body must not block
+                    // unrelated readers or writers.
+                    let mut committed_spools: HashMap<String, ContentSnapshot> =
+                        HashMap::with_capacity(spools.len());
+                    for (depot, spool) in spools.drain() {
+                        committed_spools.insert(depot, spool.commit(root)?);
+                    }
                     {
                         let mut st = state.write().unwrap();
                         for (depot, local) in &files {
@@ -10041,8 +10049,8 @@ fn handle_client<S: ClientIo + Send>(
                                 ContentSnapshot::from_memory(root, data)?
                             } else if let Some(blob) = restored_blob {
                                 ContentSnapshot::from_blob(root, blob)
-                            } else if let Some(spool) = spools.remove(depot) {
-                                spool.commit(root)?
+                            } else if let Some(snapshot) = committed_spools.remove(depot) {
+                                snapshot
                             } else {
                                 ContentSnapshot::empty()
                             };

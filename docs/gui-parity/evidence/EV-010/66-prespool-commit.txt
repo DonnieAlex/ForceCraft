@@ -1,0 +1,6 @@
+Pre-lock spool commit — 2026-11-27
+
+Submits now finalize/fsync/publish all spooled blobs before taking the global
+state write lock. Metadata update and archive hardlink happen only after the
+bulk I/O. A 10 MiB binary submit + sync round-tripped with matching SHA-256;
+existing workspace tests and fcc parity remain green.
