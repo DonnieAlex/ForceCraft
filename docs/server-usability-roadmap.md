@@ -261,7 +261,8 @@ Targets (to be validated with a load harness):
 - [ ] Durability: commit-before-release; checkpoint/backup.
 
 ### M3 — Concurrency and large assets
-- [ ] Remove global state mutex from command hot paths.
+- [x] `Arc<RwLock<State>>` with shared read guards for query paths and exclusive write guards for mutations.
+- [ ] Further concurrency work: striped/row locks and connection pooling if benchmarks demand it.
 - [x] Inbound transfer chunks append correctly; 300 MiB sync/print verified.
 - [ ] Outbound >4 GiB / bounded-memory streaming and resumable transfers; 64-bit quotas.
 - [ ] Load harness and published benchmarks.

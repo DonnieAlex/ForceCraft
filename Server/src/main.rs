@@ -13,7 +13,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod spec_help;
@@ -445,13 +445,13 @@ impl ViewCtx {
 }
 
 /// Rebuild the per-connection view context from the client and stream specs.
-fn refresh_view_ctx(state: &Arc<Mutex<State>>, client: &str, cwd: &str) {
+fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
     if client.is_empty() {
         VIEW_CTX.with(|v| *v.borrow_mut() = ViewCtx::default());
         return;
     }
     let (spec, streams) = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         (st.clients.get(client).cloned(), st.streams.clone())
     };
     let root = spec
@@ -940,7 +940,7 @@ fn fcc_ticket_response(challenge: &str, ticket: &str) -> String {
 /// ticket, an expired ticket, an empty challenge, or an empty response never
 /// authenticates. A response captured under another challenge cannot match.
 fn validate_ticket_response(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     user: &str,
     response: &str,
     challenge: &str,
@@ -951,7 +951,7 @@ fn validate_ticket_response(
     }
     let now = unix_now();
     let ticket = {
-        let mut st = state.lock().unwrap();
+        let mut st = state.write().unwrap();
         if !st.tickets.contains_key(user) {
             return false;
         }
@@ -1152,7 +1152,7 @@ fn run_server() -> std::io::Result<()> {
     );
 
     // Shared state, loaded from disk if a previous run left one.
-    let state: Arc<Mutex<State>> = Arc::new(Mutex::new(load_state(&root)));
+    let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
     // Deployment warnings: both of these are reference-compatible defaults that
     // are unsafe on a reachable interface.
     let loopback = bind_addr == "127.0.0.1"
@@ -1170,11 +1170,11 @@ fn run_server() -> std::io::Result<()> {
             );
         }
         let security = {
-            let st = state.lock().unwrap();
+            let st = state.read().unwrap();
             configured_security(&st)
         };
         if security >= 1 {
-            let st = state.lock().unwrap();
+            let st = state.read().unwrap();
             let setinitial = !matches!(
                 st.config.get("dm.user.setinitialpasswd").map(|v| v.as_str()),
                 Some("0") | Some("false")
@@ -1613,15 +1613,15 @@ fn load_state(root: &str) -> State {
 }
 
 /// Persist state to `root/state.json` with fsync and a previous-generation copy.
-fn save_state(root: &str, state: &Arc<Mutex<State>>) {
+fn save_state(root: &str, state: &Arc<RwLock<State>>) {
     if let Err(error) = save_state_to(root, "state.json", state) {
         eprintln!("forcecraft: failed to persist state: {error}");
     }
 }
 
 /// Persist state durably to `root/<name>` (atomic replace + fsync).
-fn save_state_to(root: &str, name: &str, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
-    let mut state = state.lock().unwrap();
+fn save_state_to(root: &str, name: &str, state: &Arc<RwLock<State>>) -> std::io::Result<()> {
+    let mut state = state.write().unwrap();
     store_blobs(root, &mut state)?;
     let dir = std::path::Path::new(root);
     if name == "state.json" {
@@ -2156,8 +2156,8 @@ fn pull_remote_state(addr: &str) -> Result<State, String> {
 }
 
 /// Send this server's state snapshot to a peer.
-fn push_remote_state(addr: &str, state: &Arc<Mutex<State>>) -> Result<(), String> {
-    let json = serde_json::to_string(&*state.lock().unwrap()).map_err(|e| e.to_string())?;
+fn push_remote_state(addr: &str, state: &Arc<RwLock<State>>) -> Result<(), String> {
+    let json = serde_json::to_string(&*state.read().unwrap()).map_err(|e| e.to_string())?;
     let mut stream = peer_stream(addr)?;
     let mut hello = Message::new();
     hello.put("func", "protocol");
@@ -2192,7 +2192,7 @@ fn handle_client<S: ClientIo + Send>(
     peer: Option<std::net::SocketAddr>,
     local: Option<std::net::SocketAddr>,
     root: &str,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     monitors: &Arc<Mutex<Vec<MonProc>>>,
     conn_id: u32,
 ) -> std::io::Result<()> {
@@ -2307,23 +2307,10 @@ fn handle_client<S: ClientIo + Send>(
             }
         }
 
-        // Register the user and client the first time they speak.
+        // Register the user and client the first time they speak. The common
+        // case (already registered) needs only a read guard so concurrent
+        // read-only commands do not serialise here.
         if !user.is_empty() {
-            let mut st = state.lock().unwrap();
-            let env_super_name = std::env::var("FORCECRAFT_SUPERUSER").ok();
-            let security_now = configured_security(&st);
-            let known_user = st.users.contains_key(&user)
-                || st.user_specs.contains_key(&user)
-                || env_super_name.as_deref() == Some(user.as_str());
-            if security_now == 0 || known_user {
-                st.users
-                    .entry(user.clone())
-                    .or_insert_with(|| format!("{}@{}", user, client));
-            }
-            // A fresh server keeps an empty protections table (as the reference
-            // does). Access remains unrestricted at security level 0 and is
-            // locked down once a table is installed or security is enabled.
-            let _ = &st.protects_seeded;
             let workspace_func = matches!(
                 msg.func().unwrap_or(""),
                 "user-add"
@@ -2350,13 +2337,41 @@ fn handle_client<S: ClientIo + Send>(
                     | "user-shelve"
                     | "user-unshelve"
             );
-            if workspace_func && !client.is_empty() && !cwd.is_empty() {
-                st.clients.entry(client.clone()).or_insert_with(|| {
-                    let now = fmt_date_time(unix_now());
-                    format!(
-                        "# A ForceCraft Client Specification.\n#\n\nClient:\t{client}\n\nUpdate:\t{now}\n\nAccess:\t{now}\n\nOwner:\t{user}\n\nHost:\t{host}\n\nDescription:\n\t\n\nRoot:\t{cwd}\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //{client}/...\n"
-                    )
-                });
+            let (ensure_user, ensure_client) = {
+                let st = state.read().unwrap();
+                let env_super_name = std::env::var("FORCECRAFT_SUPERUSER").ok();
+                let security_now = configured_security(&st);
+                let known_user = st.users.contains_key(&user)
+                    || st.user_specs.contains_key(&user)
+                    || env_super_name.as_deref() == Some(user.as_str());
+                // A fresh server keeps an empty protections table (as the
+                // reference does). Access remains unrestricted at security
+                // level 0 and is locked down once a table is installed or
+                // security is enabled.
+                let _ = &st.protects_seeded;
+                (
+                    (security_now == 0 || known_user) && !st.users.contains_key(&user),
+                    workspace_func
+                        && !client.is_empty()
+                        && !cwd.is_empty()
+                        && !st.clients.contains_key(&client),
+                )
+            };
+            if ensure_user || ensure_client {
+                let mut st = state.write().unwrap();
+                if ensure_user {
+                    st.users
+                        .entry(user.clone())
+                        .or_insert_with(|| format!("{}@{}", user, client));
+                }
+                if ensure_client {
+                    st.clients.entry(client.clone()).or_insert_with(|| {
+                        let now = fmt_date_time(unix_now());
+                        format!(
+                            "# A ForceCraft Client Specification.\n#\n\nClient:\t{client}\n\nUpdate:\t{now}\n\nAccess:\t{now}\n\nOwner:\t{user}\n\nHost:\t{host}\n\nDescription:\n\t\n\nRoot:\t{cwd}\n\nOptions:\tnoallwrite noclobber nocompress unlocked nomodtime normdir noaltsync\n\nSubmitOptions:\tsubmitunchanged\n\nLineEnd:\tlocal\n\nView:\n\t//depot/... //{client}/...\n"
+                        )
+                    });
+                }
             }
         }
 
@@ -2370,7 +2385,7 @@ fn handle_client<S: ClientIo + Send>(
 
         // Security levels 2+ require a successful ticket challenge.
         let security: u32 = {
-            let st = state.lock().unwrap();
+            let st = state.read().unwrap();
             configured_security(&st)
         };
         let fname = msg.func().unwrap_or("").to_string();
@@ -2425,7 +2440,7 @@ fn handle_client<S: ClientIo + Send>(
             fname.as_str(),
             "user-passwd" | "dm-Passwd"
         ) && {
-            let st = state.lock().unwrap();
+            let st = state.read().unwrap();
             let setting = st
                 .config
                 .get("dm.user.setinitialpasswd")
@@ -2510,7 +2525,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let json = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     serde_json::to_string(&*st).unwrap_or_default()
                 };
                 let mut m = Message::new();
@@ -2534,8 +2549,8 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 if let Some(data) = msg.get_str("data") {
                     if let Ok(new_state) = serde_json::from_str::<State>(data) {
-                        *state.lock().unwrap() = new_state;
-                        let snapshot = state.lock().unwrap().files.clone();
+                        *state.write().unwrap() = new_state;
+                        let snapshot = state.write().unwrap().files.clone();
                         for (depot, rec) in snapshot {
                             let _ = write_archive(root, &depot, &rec.content);
                         }
@@ -2547,7 +2562,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "protocol" => {
                 let sec: u32 = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     configured_security(&st)
                 };
                 send_protocol_reply(&mut stream, &msg, sec)?;
@@ -2564,7 +2579,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-info" => {
                 let (client_root, client_known) = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     match st.clients.get(&client) {
                         Some(spec) => (spec_field(spec, "Root").unwrap_or_else(|| cwd.clone()), true),
                         None => (cwd.clone(), false),
@@ -2605,7 +2620,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     let has_repos = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         let prefix = format!("//{}/", name);
                         st.repos.keys().any(|r| r.starts_with(&prefix))
                     };
@@ -2621,7 +2636,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     let has_streams = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         let prefix = format!("//{}/", name);
                         st.streams.keys().any(|s| s.starts_with(&prefix))
                     };
@@ -2636,7 +2651,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     let non_empty = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         st.files.keys().any(|d| d.starts_with(&format!("//{}/", name)))
                             || st.archives.iter().any(|e| e.archive_path.starts_with(&format!("//{}/", name)))
                     };
@@ -2655,7 +2670,7 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue;
                     }
-                    let existed = state.lock().unwrap().depots.remove(&name).is_some();
+                    let existed = state.write().unwrap().depots.remove(&name).is_some();
                     let fmt = if existed {
                         "%domainType% %domainName% deleted."
                     } else {
@@ -2669,7 +2684,7 @@ fn handle_client<S: ClientIo + Send>(
                     )?;
                     send_release(&mut stream)?;
                 } else {
-                    let existing = { state.lock().unwrap().depots.get(&name).cloned() };
+                    let existing = { state.read().unwrap().depots.get(&name).cloned() };
                     let data = match existing {
                         Some(d) => format!(
                             "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n\nType:\t{}\n\nMap:\t{}\n{}",
@@ -2710,7 +2725,7 @@ fn handle_client<S: ClientIo + Send>(
                     let kind = spec_field(&spec, "Type").unwrap_or_else(|| "local".to_string());
                     let map = spec_field(&spec, "Map").unwrap_or_else(|| format!("{}/...", name));
                     let stream_depth = spec_field(&spec, "StreamDepth").unwrap_or_default();
-                    state.lock().unwrap().depots.insert(
+                    state.write().unwrap().depots.insert(
                         name.clone(),
                         DepotRecord { name: name.clone(), time: unix_now(), description: desc, kind, map, stream_depth },
                     );
@@ -2748,7 +2763,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-cstat" => {
                 let mut changes: Vec<u32> = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     st.changes
                         .iter()
                         .filter(|(_, c)| c.status.is_empty() || c.status == "submitted")
@@ -2796,7 +2811,7 @@ fn handle_client<S: ClientIo + Send>(
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let exists = {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         st.provisioned_users.remove(&name);
                         st.user_specs.remove(&name).is_some() | st.users.remove(&name).is_some()
                     };
@@ -2829,7 +2844,7 @@ fn handle_client<S: ClientIo + Send>(
                             &[("user", &requested)],
                         )?;
                     } else {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         let time = unix_now();
                         st.provisioned_users.insert(name.clone());
                         st.user_specs.insert(
@@ -2852,7 +2867,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-groups" => {
                 let member = last_nonflag_arg(&msg);
-                let records = { state.lock().unwrap().groups.clone() };
+                let records = { state.read().unwrap().groups.clone() };
                 let mut groups: Vec<String> = records
                     .into_iter()
                     .filter(|(_, g)| match &member {
@@ -2875,7 +2890,7 @@ fn handle_client<S: ClientIo + Send>(
                 let force = args.iter().any(|a| *a == b"-f".as_slice());
                 if force {
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.read().unwrap();
                         is_admin_user(&st, &user)
                     };
                     if !allowed {
@@ -2908,7 +2923,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let prefix = pattern.trim_end_matches('*');
-                let st = state.lock().unwrap();
+                let st = state.read().unwrap();
                 let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
                 for depot in st.files.keys() {
                     if !has_list_access(&st, &user, depot) {
@@ -2933,7 +2948,7 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         has_level_somewhere(&st, &user, 3)
                     };
                     if !allowed {
@@ -2961,7 +2976,7 @@ fn handle_client<S: ClientIo + Send>(
                     if args.iter().any(|a| *a == b"-d".as_slice()) {
                         if let Some(n) = name.as_ref() {
                             let allowed = {
-                                let st = state.lock().unwrap();
+                                let st = state.write().unwrap();
                                 match st.label_specs.get(n) {
                                     Some(l) => l.owner == user || is_super_user(&st, &user),
                                     None => true,
@@ -2976,7 +2991,7 @@ fn handle_client<S: ClientIo + Send>(
                         let deleted = name
                             .as_ref()
                             .map(|n| {
-                                let mut st = state.lock().unwrap();
+                                let mut st = state.write().unwrap();
                                 st.labels.remove(n);
                                 st.label_revs.remove(n);
                                 st.label_specs.remove(n).is_some()
@@ -3001,7 +3016,7 @@ fn handle_client<S: ClientIo + Send>(
                     } else {
                         let existing = name
                             .as_ref()
-                            .and_then(|n| state.lock().unwrap().label_specs.get(n).cloned());
+                            .and_then(|n| state.read().unwrap().label_specs.get(n).cloned());
                         let data = match existing {
                             Some(l) => format!(
                                 "# A ForceCraft Label Specification.\n#\n\nLabel:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nView:\n{}\n",
@@ -3027,7 +3042,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "dm-UpdateLabelSpec" => {
                 let allowed = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     has_level_somewhere(&st, &user, 3)
                 };
                 if !allowed {
@@ -3039,7 +3054,7 @@ fn handle_client<S: ClientIo + Send>(
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Label").unwrap_or_else(|| "newlabel".to_string());
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         match st.label_specs.get(&name) {
                             Some(l) => l.owner == user || is_super_user(&st, &user),
                             None => true,
@@ -3057,7 +3072,7 @@ fn handle_client<S: ClientIo + Send>(
                         options = format!("{} noautoreload", options.trim());
                     }
                     let view = spec_field(&spec, "View").unwrap_or_else(|| "//depot/...".to_string());
-                    state.lock().unwrap().label_specs.insert(
+                    state.write().unwrap().label_specs.insert(
                         name.clone(),
                         LabelRecord {
                             name: name.clone(),
@@ -3081,13 +3096,13 @@ fn handle_client<S: ClientIo + Send>(
             "user-labels" => {
                 let args = msg.args();
                 if wants_unloaded_list(&args) {
-                    let archived = state.lock().unwrap().archived_labels.clone();
+                    let archived = state.read().unwrap().archived_labels.clone();
                     send_archived_labels(&mut stream, &archived)?;
                     send_release(&mut stream)?;
                     continue;
                 }
                 let (mut specs, files, archived) = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     (
                         st.label_specs.clone(),
                         st.labels.clone(),
@@ -3138,7 +3153,7 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         has_level_somewhere(&st, &user, 3)
                     };
                     if !allowed {
@@ -3166,7 +3181,7 @@ fn handle_client<S: ClientIo + Send>(
                     if args.iter().any(|a| *a == b"-d".as_slice()) {
                         if let Some(n) = name.as_ref() {
                             let allowed = {
-                                let st = state.lock().unwrap();
+                                let st = state.write().unwrap();
                                 match st.branches.get(n) {
                                     Some(b) => b.owner == user || is_super_user(&st, &user),
                                     None => true,
@@ -3180,7 +3195,7 @@ fn handle_client<S: ClientIo + Send>(
                         }
                         let deleted = name
                             .as_ref()
-                            .map(|n| state.lock().unwrap().branches.remove(n).is_some())
+                            .map(|n| state.write().unwrap().branches.remove(n).is_some())
                             .unwrap_or(false);
                         if deleted {
                             send_message_line(
@@ -3201,7 +3216,7 @@ fn handle_client<S: ClientIo + Send>(
                     } else {
                         let existing = name
                             .as_ref()
-                            .and_then(|n| state.lock().unwrap().branches.get(n).cloned());
+                            .and_then(|n| state.read().unwrap().branches.get(n).cloned());
                         let data = match existing {
                             Some(b) => format!(
                                 "# A ForceCraft Branch Specification.\n#\n\nBranch:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nView:\n{}\n",
@@ -3227,7 +3242,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "dm-UpdateBranchSpec" => {
                 let allowed = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     has_level_somewhere(&st, &user, 3)
                 };
                 if !allowed {
@@ -3239,7 +3254,7 @@ fn handle_client<S: ClientIo + Send>(
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let name = spec_field(&spec, "Branch").unwrap_or_else(|| "newbranch".to_string());
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         match st.branches.get(&name) {
                             Some(b) => b.owner == user || is_super_user(&st, &user),
                             None => true,
@@ -3254,7 +3269,7 @@ fn handle_client<S: ClientIo + Send>(
                     let desc = spec_field(&spec, "Description").unwrap_or_default();
                     let options = spec_field(&spec, "Options").unwrap_or_else(|| "unlocked".to_string());
                     let view = spec_field(&spec, "View").unwrap_or_default();
-                    state.lock().unwrap().branches.insert(
+                    state.write().unwrap().branches.insert(
                         name.clone(),
                         BranchRecord {
                             name: name.clone(),
@@ -3277,7 +3292,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-branches" => {
                 let branches: Vec<BranchRecord> =
-                    { state.lock().unwrap().branches.values().cloned().collect() };
+                    { state.read().unwrap().branches.values().cloned().collect() };
                 let mut branches = branches;
                 branches.sort_by(|a, b| a.name.cmp(&b.name));
                 for b in branches {
@@ -3305,7 +3320,7 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         has_level_somewhere(&st, &user, 3)
                     };
                     if !allowed {
@@ -3330,7 +3345,7 @@ fn handle_client<S: ClientIo + Send>(
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         has_level_somewhere(&st, &user, 3)
                     };
                     if !allowed {
@@ -3339,7 +3354,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     let existed = st.jobs.remove(&name).is_some();
                     st.fixes.remove(&name);
                     drop(st);
@@ -3351,7 +3366,7 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                 } else {
                     let name = last_nonflag_arg(&msg);
-                    let existing = name.as_ref().and_then(|n| state.lock().unwrap().jobs.get(n).cloned());
+                    let existing = name.as_ref().and_then(|n| state.read().unwrap().jobs.get(n).cloned());
                     let data = match existing {
                         Some(j) => format!(
                             "# A ForceCraft Job Specification.\n#\n\nJob:\t{}\n\nStatus:\t{}\n\nUser:\t{}\n\nDate:\t{}\n\nDescription:\n\t{}\n",
@@ -3369,7 +3384,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "dm-UpdateJobSpec" => {
                 let allowed = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     has_level_somewhere(&st, &user, 3)
                 };
                 if !allowed {
@@ -3383,7 +3398,7 @@ fn handle_client<S: ClientIo + Send>(
                     let status = spec_field(&spec, "Status").unwrap_or_else(|| "open".to_string());
                     let job_user = spec_field(&spec, "User").unwrap_or_else(|| user.clone());
                     let desc = spec_field(&spec, "Description").unwrap_or_default();
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     let actual = if name == "new" || name.is_empty() {
                         let mut n = st.jobs.len() + 1;
                         loop {
@@ -3439,7 +3454,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     i += 1;
                 }
-                let jobs: Vec<JobRecord> = { state.lock().unwrap().jobs.values().cloned().collect() };
+                let jobs: Vec<JobRecord> = { state.read().unwrap().jobs.values().cloned().collect() };
                 let mut jobs: Vec<JobRecord> = jobs
                     .into_iter()
                     .filter(|j| {
@@ -3508,7 +3523,7 @@ fn handle_client<S: ClientIo + Send>(
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else {
-                    let stored = { state.lock().unwrap().protects.clone() };
+                    let stored = { state.read().unwrap().protects.clone() };
                     let table = stored;
                     let body = table
                         .lines()
@@ -3529,14 +3544,14 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let table = spec_field(&spec, "Protections").unwrap_or_default();
-                    state.lock().unwrap().protects = table;
+                    state.write().unwrap().protects = table;
                     send_message_line(&mut stream, "268441906", "Protections saved.", &[])?;
                 }
                 send_release(&mut stream)?;
             }
 
             "user-protects" => {
-                let stored = { state.lock().unwrap().protects.clone() };
+                let stored = { state.read().unwrap().protects.clone() };
                 if stored.trim().is_empty() {
                     send_message_line(
                         &mut stream,
@@ -3599,7 +3614,7 @@ fn handle_client<S: ClientIo + Send>(
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
-                    let existed = state.lock().unwrap().groups.remove(&name).is_some();
+                    let existed = state.write().unwrap().groups.remove(&name).is_some();
                     if existed {
                         send_message_line(&mut stream, "285219059", "Group %group% deleted.", &[("group", &name)])?;
                     } else {
@@ -3629,7 +3644,7 @@ fn handle_client<S: ClientIo + Send>(
                     let subgroups = spec_field(&spec, "Subgroups")
                         .map(|v| v.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
                         .unwrap_or_default();
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     let created = !st.groups.contains_key(&name);
                     st.groups.insert(
                         name.clone(),
@@ -3705,14 +3720,14 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let needle = if ignore_case { pattern.to_lowercase() } else { pattern.clone() };
-                let all_files = { state.lock().unwrap().files.clone() };
+                let all_files = { state.read().unwrap().files.clone() };
                 let mut paths: Vec<(String, FileRecord)> = all_files
                     .into_iter()
                     .filter(|(depot, _)| files.iter().any(|p| depot_matches(p, depot)))
                     .collect();
                 paths.sort_by(|a, b| a.0.cmp(&b.0));
                 paths.retain(|(depot, _)| {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     has_read_access(&st, &user, depot)
                 });
                 for (depot, rec) in paths {
@@ -3796,7 +3811,7 @@ fn handle_client<S: ClientIo + Send>(
                 let num = change_number_arg(&args);
                 if is_delete {
                     let n = num.unwrap_or(0);
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     let rec = st.changes.get(&n).cloned();
                     match rec {
                         Some(rec) if rec.status == "pending" || rec.status == "shelved" => {
@@ -3881,7 +3896,7 @@ fn handle_client<S: ClientIo + Send>(
                         HashMap<String, String>,
                         HashMap<String, u32>,
                     ) = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         (
                             st.label_revs.clone(),
                             st.labels.clone(),
@@ -3916,7 +3931,7 @@ fn handle_client<S: ClientIo + Send>(
                     let mut up_to_date = true;
                     for (depot, target_rev) in revs {
                         let readable = {
-                            let st = state.lock().unwrap();
+                            let st = state.write().unwrap();
                             has_read_access(&st, &user, &depot)
                         };
                         if !readable {
@@ -3986,7 +4001,7 @@ fn handle_client<S: ClientIo + Send>(
                             .put("handle", "sync")
                             .put("func", "client-Ack");
                         send(&mut stream, &ack)?;
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         st.have.insert(hk.clone(), local.clone());
                         st.have_rev.insert(hk, rv.rev);
                         drop(st);
@@ -4010,7 +4025,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let (files, have, have_rev) = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     (st.files.clone(), st.have.clone(), st.have_rev.clone())
                 };
                 let mut list: Vec<(String, FileRecord)> = files
@@ -4036,7 +4051,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 if keep {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     for (depot, rec) in &list {
                         if !has_read_access(&st, &user, depot) {
                             continue;
@@ -4068,7 +4083,7 @@ fn handle_client<S: ClientIo + Send>(
                 let mut denied_any = false;
                 for (depot, rec) in list {
                     let readable = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         has_read_access(&st, &user, &depot)
                     };
                     if !readable {
@@ -4143,7 +4158,7 @@ fn handle_client<S: ClientIo + Send>(
                         .put("handle", "sync")
                         .put("func", "client-Ack");
                     send(&mut stream, &ack)?;
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     let hk = have_key(&client, &depot);
                     st.have.insert(hk.clone(), local.clone());
                     st.have_rev.insert(hk, rec.head_rev);
@@ -4196,7 +4211,7 @@ fn handle_client<S: ClientIo + Send>(
                     let depot = depot_for(&cwd, &arg);
                     let local = local_for(&cwd, &arg);
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         has_open_access(&st, &user, &depot)
                     };
                     if !allowed {
@@ -4205,12 +4220,12 @@ fn handle_client<S: ClientIo + Send>(
                         continue 'session;
                     }
                     let filetype = explicit_type.clone().unwrap_or_else(|| {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         typemap_lookup(&st.typemap, &depot).unwrap_or_else(|| "text".to_string())
                     });
                     let exclusive = filetype_is_exclusive(&filetype);
                     let conflict = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         exclusive_open_conflict(&st, &client, &depot)
                     };
                     if let Some((owner, other_client)) = conflict {
@@ -4243,7 +4258,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         st.opened.insert(
                             local.clone(),
                             OpenedFile {
@@ -4310,7 +4325,7 @@ fn handle_client<S: ClientIo + Send>(
                 let depot = depot_for(&cwd, &arg);
                 let local = local_for(&cwd, &arg);
                 let allowed = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     has_open_access(&st, &user, &depot)
                 };
                 if !allowed {
@@ -4319,7 +4334,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue 'session;
                 }
                 let (head_rev, head_type) = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     (
                         st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1),
                         st.files
@@ -4335,7 +4350,7 @@ fn handle_client<S: ClientIo + Send>(
                 };
                 let exclusive = filetype_is_exclusive(&effective_type);
                 let conflict = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     exclusive_open_conflict(&st, &client, &depot)
                 };
                 if let Some((owner, other_client)) = conflict {
@@ -4367,7 +4382,7 @@ fn handle_client<S: ClientIo + Send>(
                 )?;
                 if !preview {
                     {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         st.opened.insert(
                             local.clone(),
                             OpenedFile {
@@ -4425,7 +4440,7 @@ fn handle_client<S: ClientIo + Send>(
                 let change_number = request.change.unwrap_or(0);
                 if let Some(n) = request.change {
                     let valid = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         st.changes.get(&n).map_or(false, |c| {
                             c.user == user && (c.client.is_empty() || c.client == client)
                         })
@@ -4453,7 +4468,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue 'session;
                 }
                 let allowed = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     has_open_access(&st, &user, &from_depot)
                         && has_open_access(&st, &user, &to_depot)
                 };
@@ -4463,14 +4478,14 @@ fn handle_client<S: ClientIo + Send>(
                     continue 'session;
                 }
                 let move_type = request.filetype.clone().or_else(|| {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     st.files
                         .get(&from_depot)
                         .map(|rec| rec.head_type.clone())
                 }).unwrap_or_else(|| "text".to_string());
                 let move_exclusive = filetype_is_exclusive(&move_type);
                 let open_conflict = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     exclusive_open_conflict(&st, &client, &to_depot)
                 };
                 if let Some((owner, other_client)) = open_conflict {
@@ -4506,7 +4521,7 @@ fn handle_client<S: ClientIo + Send>(
                 )?;
                 if !request.preview {
                     let file_type = move_type;
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     if let Some(of) = st.opened.get_mut(&from_local) {
                         of.action = "move/delete".to_string();
                         if request.change.is_some() {
@@ -4547,7 +4562,7 @@ fn handle_client<S: ClientIo + Send>(
                     || explicit.iter().any(|path| path.contains("..."));
                 let mut targets: Vec<String> = if revert_all {
                     state
-                        .lock()
+                        .write()
                         .unwrap()
                         .opened
                         .values()
@@ -4559,7 +4574,7 @@ fn handle_client<S: ClientIo + Send>(
                 };
                 if targets.is_empty() && !revert_all {
                     targets = state
-                        .lock()
+                        .write()
                         .unwrap()
                         .opened
                         .values()
@@ -4571,17 +4586,17 @@ fn handle_client<S: ClientIo + Send>(
                 for target in targets {
                     let local = local_for(&cwd, &target);
                     let depot = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         st.opened
                             .get(&local)
                             .map(|o| o.depot_file.clone())
                             .unwrap_or_else(|| depot_for(&cwd, &target))
                     };
                     let action = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         st.opened.get(&local).map(|o| o.action.clone()).unwrap_or_else(|| "edit".to_string())
                     };
-                    let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                    let rec = { state.write().unwrap().files.get(&depot).cloned() };
                     let rev = rec.as_ref().map(|r| format!("#{}", r.head_rev)).unwrap_or_else(|| "#none".to_string());
                     if unchanged_only {
                         // `revert -a` leaves files whose workspace content differs
@@ -4605,7 +4620,7 @@ fn handle_client<S: ClientIo + Send>(
                         }
                     }
                     if !preview {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         st.opened.remove(&local);
                         st.resolves.remove(&resolve_key(&client, &depot));
                     }
@@ -4693,7 +4708,7 @@ fn handle_client<S: ClientIo + Send>(
                     key.and_then(|k| revert_targets.remove(&k))
                 };
                 if let Some((depot, action)) = target {
-                    let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                    let rec = { state.write().unwrap().files.get(&depot).cloned() };
                     if let Some(rec) = rec {
                         let status = msg.get_str("status").unwrap_or_default().to_string();
                         let rev = rec.head_rev;
@@ -4742,7 +4757,7 @@ fn handle_client<S: ClientIo + Send>(
                         send(&mut stream, &ack)?;
                         revert_restored += 1;
                         let hk = have_key(&client, &depot);
-                        state.lock().unwrap().have.insert(hk.clone(), path.clone());
+                        state.write().unwrap().have.insert(hk.clone(), path.clone());
                     }
                     fseq += 1;
                     let mut fl = Message::new();
@@ -4756,7 +4771,7 @@ fn handle_client<S: ClientIo + Send>(
                 reconcile_mode = msg.func() == Some("user-reconcile") && !preview;
                 reconcile_seen.clear();
                 let have: Vec<(String, String)> = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     let prefix = format!("{}\u{1}", client);
                     st.have
                         .iter()
@@ -4774,7 +4789,7 @@ fn handle_client<S: ClientIo + Send>(
                     let count = have_sorted.len();
                     for (i, (depot, local)) in have_sorted.iter().enumerate() {
                         let digest = {
-                            let st = state.lock().unwrap();
+                            let st = state.write().unwrap();
                             st.files.get(depot).map(|r| md5_hex(&r.content)).unwrap_or_default()
                         };
                         let mut m = Message::new();
@@ -4820,7 +4835,7 @@ fn handle_client<S: ClientIo + Send>(
                     for path in &adds {
                         let depot = depot_for(&cwd, path);
                         let hk = have_key(&client, &depot);
-                        let tracked = { state.lock().unwrap().have.contains_key(&hk) };
+                        let tracked = { state.write().unwrap().have.contains_key(&hk) };
                         if tracked {
                             continue;
                         }
@@ -4842,7 +4857,7 @@ fn handle_client<S: ClientIo + Send>(
                 let mut flush = Message::new();
                 flush.put("func", "client-ReconcileFlush");
                 send(&mut stream, &flush)?;
-                let st = state.lock().unwrap();
+                let st = state.write().unwrap();
                 for (local, status) in &reconcile_seen {
                     let Some((depot, rec)) = st
                         .have
@@ -4908,7 +4923,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 drop(st);
                 if reconcile_mode {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     for (local, status) in &reconcile_seen {
                         if status == "same" {
                             continue;
@@ -4974,7 +4989,7 @@ fn handle_client<S: ClientIo + Send>(
                     .collect();
                 if preview || choice.is_none() {
                     let records = {
-                        let st = state.lock().unwrap();
+                        let st = state.read().unwrap();
                         resolve_records_for(&st, &client, Some(false), &patterns, &cwd)
                     };
                     if records.is_empty() {
@@ -4988,7 +5003,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                 } else {
                     let records = {
-                        let st = state.lock().unwrap();
+                        let st = state.read().unwrap();
                         // With explicit paths a previously resolved record can be
                         // re-resolved; a bare accept applies every unresolved one.
                         let resolved_filter = if patterns.is_empty() { Some(false) } else { None };
@@ -5007,7 +5022,7 @@ fn handle_client<S: ClientIo + Send>(
                     } else {
                         for rec in records {
                             let result = {
-                                let mut st = state.lock().unwrap();
+                                let mut st = state.write().unwrap();
                                 accept_resolve(
                                     &mut st,
                                     &client,
@@ -5038,7 +5053,7 @@ fn handle_client<S: ClientIo + Send>(
                 let to_depot = depot_for(&cwd, &to);
                 let local = local_for(&cwd, &to);
                 let merge_type = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     st.files
                         .get(&from_depot)
                         .map(|rec| rec.head_type.clone())
@@ -5046,7 +5061,7 @@ fn handle_client<S: ClientIo + Send>(
                 };
                 let merge_exclusive = filetype_is_exclusive(&merge_type);
                 let open_conflict = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     exclusive_open_conflict(&st, &client, &to_depot)
                 };
                 if let Some((owner, other_client)) = open_conflict {
@@ -5070,7 +5085,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue 'session;
                 }
                 {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     // `p4 merge` always has a base and target; when the target
                     // depot exists the server owns an unresolved conflict until
                     // the client accepts a side.
@@ -5139,7 +5154,7 @@ fn handle_client<S: ClientIo + Send>(
                 };
                 if delete {
                     let owner_ok = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         match st.changes.get(&n) {
                             Some(rec) => rec.user == user || is_super_user(&st, &user),
                             None => true,
@@ -5150,7 +5165,7 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue;
                     }
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     let removed = if let Some(rec) = st.changes.get_mut(&n) {
                         let had = !rec.shelved.is_empty();
                         rec.shelved.clear();
@@ -5181,7 +5196,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let (opened, exists) = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     let opened: Vec<OpenedFile> = st
                         .opened
                         .values()
@@ -5259,9 +5274,9 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 };
-                let rec = { state.lock().unwrap().changes.get(&n).cloned() };
+                let rec = { state.write().unwrap().changes.get(&n).cloned() };
                 let is_super = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     is_super_user(&st, &user)
                 };
                 if let Some(r) = &rec {
@@ -5277,7 +5292,7 @@ fn handle_client<S: ClientIo + Send>(
                         unshelve_pending = files.len();
                         for f in &files {
                             let local = format!("{}/{}", cwd, basename(&f.depot_file));
-                            state.lock().unwrap().opened.insert(
+                            state.write().unwrap().opened.insert(
                                 local.clone(),
                                 OpenedFile {
                                     depot_file: f.depot_file.clone(),
@@ -5290,7 +5305,7 @@ fn handle_client<S: ClientIo + Send>(
                                 },
                             );
                             let rev = {
-                                let st = state.lock().unwrap();
+                                let st = state.write().unwrap();
                                 st.files.get(&f.depot_file).map(|r| r.head_rev).unwrap_or(1)
                             };
                             send_message_line(
@@ -5378,11 +5393,11 @@ fn handle_client<S: ClientIo + Send>(
                 let arg = first_arg(&msg);
                 let depot = if arg.starts_with("//") { arg.clone() } else { format!("//depot/{}", basename(&arg)) };
                 let local = {
-                    state.lock().unwrap().files.get(&depot).map(|f| f.client_file.clone()).unwrap_or_default()
+                    state.write().unwrap().files.get(&depot).map(|f| f.client_file.clone()).unwrap_or_default()
                 };
                 if !local.is_empty() {
-                    let rev = { state.lock().unwrap().files.get(&depot).map(|f| f.head_rev).unwrap_or(1) };
-                    let mut st = state.lock().unwrap();
+                    let rev = { state.write().unwrap().files.get(&depot).map(|f| f.head_rev).unwrap_or(1) };
+                    let mut st = state.write().unwrap();
                     let hk = have_key(&client, &depot);
                     st.have.insert(hk.clone(), local);
                     st.have_rev.insert(hk, rev);
@@ -5406,7 +5421,7 @@ fn handle_client<S: ClientIo + Send>(
                         _ => {}
                     }
                 }
-                let opened = { state.lock().unwrap().opened.get(&local).cloned() };
+                let opened = { state.write().unwrap().opened.get(&local).cloned() };
                 let Some(of) = opened else {
                     send_message_line(
                         &mut stream,
@@ -5429,7 +5444,7 @@ fn handle_client<S: ClientIo + Send>(
                     if !type_arg.is_empty() {
                         let new_exclusive = filetype_is_exclusive(&type_arg);
                         let conflict = if new_exclusive {
-                            let st = state.lock().unwrap();
+                            let st = state.write().unwrap();
                             exclusive_open_conflict(&st, &client, &depot)
                         } else {
                             None
@@ -5461,7 +5476,7 @@ fn handle_client<S: ClientIo + Send>(
                                 of.file_type.as_str()
                             },
                         );
-                        if let Some(o) = state.lock().unwrap().opened.get_mut(&local) {
+                        if let Some(o) = state.write().unwrap().opened.get_mut(&local) {
                             o.file_type = type_arg.clone();
                             if new_exclusive {
                                 o.locked = true;
@@ -5471,7 +5486,7 @@ fn handle_client<S: ClientIo + Send>(
                             }
                         }
                     }
-                    if let Some(o) = state.lock().unwrap().opened.get_mut(&local) {
+                    if let Some(o) = state.write().unwrap().opened.get_mut(&local) {
                         o.change = new_change;
                     }
                     let change = if new_change > 0 { format!("change {}", new_change) } else { String::new() };
@@ -5494,7 +5509,7 @@ fn handle_client<S: ClientIo + Send>(
                 let unified = args.iter().any(|a| a == "-du" || a == "-u");
                 let patterns: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
                 let (files, opened) = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     (st.files.clone(), st.opened.clone())
                 };
                 // Default to opened files; otherwise match the arguments.
@@ -5521,7 +5536,7 @@ fn handle_client<S: ClientIo + Send>(
                     out
                 };
                 selected.retain(|(depot, _)| {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     has_read_access(&st, &user, depot)
                 });
                 for (depot, local) in selected {
@@ -5553,13 +5568,13 @@ fn handle_client<S: ClientIo + Send>(
             "server-DiffFile" => {
                 let path = msg.get_str("path").unwrap_or_default().to_string();
                 let unified = msg.get_str("diffFlags").map(|v| v.contains('u')).unwrap_or(false);
-                let opened = { state.lock().unwrap().opened.clone() };
+                let opened = { state.read().unwrap().opened.clone() };
                 let depot = opened
                     .values()
                     .find(|o| o.local_file == path)
                     .map(|o| o.depot_file.clone())
                     .unwrap_or_else(|| depot_for(&cwd, &path));
-                let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                let rec = { state.read().unwrap().files.get(&depot).cloned() };
                 let Some(rec) = rec else {
                     send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
                     send_release(&mut stream)?;
@@ -5612,11 +5627,11 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 let f1 = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let f2 = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let files = { state.lock().unwrap().files.clone() };
+                let files = { state.read().unwrap().files.clone() };
                 let (p1, want1) = split_rev(&f1);
                 let (p2, want2) = split_rev(&f2);
                 {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     if !has_read_access(&st, &user, p1) || !has_read_access(&st, &user, p2) {
                         send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &f1)])?;
                         send_release(&mut stream)?;
@@ -5676,7 +5691,7 @@ fn handle_client<S: ClientIo + Send>(
                     let depot = depot_for(&cwd, &arg);
                     if lock {
                         let allowed = {
-                            let st = state.lock().unwrap();
+                            let st = state.write().unwrap();
                             has_write_access(&st, &user, &depot)
                         };
                         if !allowed {
@@ -5686,7 +5701,7 @@ fn handle_client<S: ClientIo + Send>(
                         }
                     }
                     let opened = {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         match st.opened.get_mut(&local) {
                             Some(o) => {
                                 o.locked = lock;
@@ -5754,7 +5769,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue 'session;
                     };
                     let view = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         st.branches.get(&branch_name).map(|b| b.view.clone())
                     };
                     let Some(view) = view else {
@@ -5799,7 +5814,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue 'session;
                 }
                 let (allowed, branch_denied) = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     let target = has_open_access(&st, &user, &to_depot);
                     let source = has_read_access(&st, &user, &from_depot);
                     let branch = msg.func() == Some("user-integrate")
@@ -5811,7 +5826,7 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let source = { state.lock().unwrap().files.get(&from_depot).cloned() };
+                let source = { state.write().unwrap().files.get(&from_depot).cloned() };
                 match source {
                     Some(source) => {
                         let local = local_for(&cwd, &to);
@@ -5822,7 +5837,7 @@ fn handle_client<S: ClientIo + Send>(
                         };
                         let exclusive = filetype_is_exclusive(&source.head_type);
                         let open_conflict = {
-                            let st = state.lock().unwrap();
+                            let st = state.write().unwrap();
                             exclusive_open_conflict(&st, &client, &to_depot)
                         };
                         if let Some((owner, other_client)) = open_conflict {
@@ -5848,7 +5863,7 @@ fn handle_client<S: ClientIo + Send>(
                         // Never send source bytes over a workspace file that
                         // holds local work. Record the conflict instead.
                         let conflict = {
-                            let mut st = state.lock().unwrap();
+                            let mut st = state.write().unwrap();
                             create_resolve_if_conflict(
                                 &mut st,
                                 &client,
@@ -5860,7 +5875,7 @@ fn handle_client<S: ClientIo + Send>(
                         };
                         if conflict {
                             let target_rev = {
-                                let st = state.lock().unwrap();
+                                let st = state.write().unwrap();
                                 st.files
                                     .get(&to_depot)
                                     .map(|rec| rec.head_rev)
@@ -5926,7 +5941,7 @@ fn handle_client<S: ClientIo + Send>(
                             )?;
                         }
                         {
-                            let mut st = state.lock().unwrap();
+                            let mut st = state.write().unwrap();
                             st.opened.insert(
                                 local.clone(),
                                 OpenedFile {
@@ -6008,7 +6023,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let (label_exists, label_owned) = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     (
                         st.label_specs.contains_key(&label) || st.labels.contains_key(&label),
                         st.label_specs
@@ -6036,7 +6051,7 @@ fn handle_client<S: ClientIo + Send>(
                 for file in files {
                     let depot = depot_for(&cwd, &file);
                     if delete {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         if let Some(revs) = st.label_revs.get_mut(&label) {
                             revs.remove(&depot);
                         }
@@ -6057,7 +6072,7 @@ fn handle_client<S: ClientIo + Send>(
                         }
                     } else {
                         let added = {
-                            let mut st = state.lock().unwrap();
+                            let mut st = state.write().unwrap();
                             st.label_specs.entry(label.clone()).or_insert_with(|| LabelRecord {
                                 name: label.clone(),
                                 owner: user.clone(),
@@ -6113,7 +6128,7 @@ fn handle_client<S: ClientIo + Send>(
                     i += 1;
                 }
                 let (label_exists, label_owned) = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     (
                         st.label_specs.contains_key(&label) || st.labels.contains_key(&label),
                         st.label_specs
@@ -6140,7 +6155,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 for file in files {
                     let depot = depot_for(&cwd, &file);
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     if delete {
                         if let Some(revs) = st.label_revs.get_mut(&label) {
                             revs.remove(&depot);
@@ -6175,7 +6190,7 @@ fn handle_client<S: ClientIo + Send>(
                     HashMap<String, Vec<FixRecord>>,
                     HashMap<u32, ChangeRecord>,
                 ) = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     (st.jobs.clone(), st.fixes.clone(), st.changes.clone())
                 };
                 let mut rows: Vec<(String, FixRecord, JobRecord)> = Vec::new();
@@ -6224,7 +6239,7 @@ fn handle_client<S: ClientIo + Send>(
                 if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let change = change_num.unwrap_or(0);
                     let removed = {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         match st.fixes.get_mut(&job) {
                             Some(list) => {
                                 let before = list.len();
@@ -6251,13 +6266,13 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let job_exists = { state.lock().unwrap().jobs.contains_key(&job) };
+                let job_exists = { state.write().unwrap().jobs.contains_key(&job) };
                 if !job_exists {
                     send_message_line(&mut stream, "822220839", "Job '%job%' unknown - use 'job' to create it.", &[("job", &job)])?;
                     send_release(&mut stream)?;
                 } else {
                     let change_num = change_num.or_else(|| {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         st.changes.iter().find(|(_, c)| c.status == "pending").map(|(n, _)| *n)
                     });
                     let Some(change) = change_num else {
@@ -6266,14 +6281,14 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     };
                     let status = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         match st.changes.get(&change) {
                             Some(c) if c.status == "submitted" || c.status.is_empty() => "closed".to_string(),
                             _ => "open".to_string(),
                         }
                     };
                     {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         let entry = st.fixes.entry(job.clone()).or_insert_with(Vec::new);
                         if !entry.iter().any(|f| f.change == change) {
                             entry.push(FixRecord {
@@ -6321,7 +6336,7 @@ fn handle_client<S: ClientIo + Send>(
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else {
-                    let stored = { state.lock().unwrap().typemap.clone() };
+                    let stored = { state.read().unwrap().typemap.clone() };
                     let mut data = String::from(
                         // Compatibility-only: verbatim reference output for `p4 typemap -o`.
                         "# Perforce File Type Mapping Specifications.\n#\n#  TypeMap:\ta list of filetype mappings; one per line.\n#\t\tEach line has two elements:\n#\n#  \t\tFiletype: The filetype to use on 'p4 add'.\n#\n#  \t\tPath:     File pattern which will use this filetype.\n#\n# See 'p4 help typemap' for more information.\n\nTypeMap:\n",
@@ -6374,7 +6389,7 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
-                    state.lock().unwrap().typemap = table;
+                    state.write().unwrap().typemap = table;
                     send_message_line(&mut stream, "285219170", "%type% saved.", &[("type", "Typemap")])?;
                 }
                 send_release(&mut stream)?;
@@ -6401,7 +6416,7 @@ fn handle_client<S: ClientIo + Send>(
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
                 } else {
-                    let stored = { state.lock().unwrap().triggers.clone() };
+                    let stored = { state.read().unwrap().triggers.clone() };
                     let body = stored
                         .lines()
                         .filter(|l| !l.trim().is_empty())
@@ -6422,7 +6437,7 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let table = spec_field(&spec, "Triggers").unwrap_or_default();
-                    state.lock().unwrap().triggers = table;
+                    state.write().unwrap().triggers = table;
                     send_message_line(&mut stream, "268441952", "Triggers saved.", &[])?;
                 }
                 send_release(&mut stream)?;
@@ -6450,7 +6465,7 @@ fn handle_client<S: ClientIo + Send>(
                 };
                 let patterns: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
                 let depot_ok = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     st.depots.get(&archive_depot).map(|d| d.kind == "archive").unwrap_or(archive_depot == "depot")
                 };
                 if !depot_ok {
@@ -6459,7 +6474,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let mut any = false;
-                let mut st = state.lock().unwrap();
+                let mut st = state.write().unwrap();
                 let depots: Vec<String> = st.files.keys().cloned().collect();
                 for depot in depots {
                     if !patterns.iter().any(|p| depot_matches(p, &depot) || basename(p) == basename(&depot)) {
@@ -6529,7 +6544,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 };
                 let patterns: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
-                let mut st = state.lock().unwrap();
+                let mut st = state.write().unwrap();
                 let mut any = false;
                 let depots: Vec<String> = st.files.keys().cloned().collect();
                 for depot in depots {
@@ -6598,7 +6613,7 @@ fn handle_client<S: ClientIo + Send>(
                     let depot = depot_for(&cwd, &file);
                     let local = local_for(&cwd, &file);
                     let (opened, rev) = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         let opened = st.opened.get(&local).cloned().or_else(|| {
                             if force { None } else { None }
                         });
@@ -6628,7 +6643,7 @@ fn handle_client<S: ClientIo + Send>(
                             v.clone()
                         };
                         state
-                            .lock()
+                            .write()
                             .unwrap()
                             .attributes
                             .entry(depot.clone())
@@ -6642,7 +6657,7 @@ fn handle_client<S: ClientIo + Send>(
                         )?;
                     } else {
                         state
-                            .lock()
+                            .write()
                             .unwrap()
                             .attributes
                             .get_mut(&depot)
@@ -6698,13 +6713,13 @@ fn handle_client<S: ClientIo + Send>(
                     let (path, want) = split_rev(&spec);
                     let depot = depot_for(&cwd, path);
                     let local = local_for(&cwd, path);
-                    let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                    let rec = { state.write().unwrap().files.get(&depot).cloned() };
                     let Some(rec) = rec else {
                         send_message_line(&mut stream, "554768782", "[%argc% - no|No] file(s) at that revision.", &[("argc", &spec)])?;
                         continue;
                     };
                     let writable = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         has_open_access(&st, &user, &depot)
                     };
                     if !writable {
@@ -6716,7 +6731,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     };
                     {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         if rev > 1 {
                             if let Some(prev) = rec.revisions.iter().find(|r| r.rev + 1 == rev) {
                                 st.undo_content.insert(depot.clone(), prev.content.clone());
@@ -6763,13 +6778,13 @@ fn handle_client<S: ClientIo + Send>(
                     .unwrap_or(1);
                 if let Some(counter) = flag_value(&msg.args(), "-t") {
                     if msg.args().iter().any(|a| *a == b"-c".as_slice()) {
-                        state.lock().unwrap().counters.insert(counter, start.to_string());
+                        state.write().unwrap().counters.insert(counter, start.to_string());
                         send_release(&mut stream)?;
                         continue;
                     }
                 }
                 let (changes, specs, users) = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     (st.changes.clone(), st.user_specs.clone(), st.users.clone())
                 };
                 let mut list: Vec<u32> = changes
@@ -6837,7 +6852,7 @@ fn handle_client<S: ClientIo + Send>(
                 let (mut src_root, mut dst_root) = (String::new(), String::new());
                 if !target_stream.is_empty() {
                     let parent = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         match st.streams.get(&target_stream) {
                             Some(s) if s.parent.is_empty() || s.parent == "none" => None,
                             Some(s) => Some(s.parent.clone()),
@@ -6858,7 +6873,7 @@ fn handle_client<S: ClientIo + Send>(
                         dst_root = parent;
                     }
                 } else if !branch_name.is_empty() {
-                    let spec = { state.lock().unwrap().branches.get(&branch_name).cloned() };
+                    let spec = { state.write().unwrap().branches.get(&branch_name).cloned() };
                     let Some(spec) = spec else {
                         send_message_line(&mut stream, "855775267", "%type% '%name%' unknown - use '%command%' command to create it.", &[("type", "Branch"), ("name", &branch_name), ("command", "branch")])?;
                         send_release(&mut stream)?;
@@ -6884,7 +6899,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let src_prefix = format!("{}/", src_root);
                 let dst_prefix = format!("{}/", dst_root);
-                let files = { state.lock().unwrap().files.clone() };
+                let files = { state.write().unwrap().files.clone() };
                 let mut plan: Vec<(String, String, Vec<u8>, String)> = Vec::new();
                 for (depot, rec) in &files {
                     let Some(rel) = depot.strip_prefix(&src_prefix) else { continue };
@@ -6902,7 +6917,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let conflict = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     plan.iter().any(|(_, to, _, _)| st.files.contains_key(to))
                 };
                 if conflict {
@@ -6911,7 +6926,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     if !plan.iter().all(|(_, to, _, _)| has_open_access(&st, &user, to)) {
                         drop(st);
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -6926,7 +6941,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let now = unix_now();
                 let change = {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     let n = st.next_change;
                     st.next_change += 1;
                     let mut names = Vec::new();
@@ -6996,7 +7011,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let prefix = format!("{}/", stream_name.trim_end_matches('/'));
                 {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     if !has_write_access(&st, &user, prefix.trim_end_matches('/')) {
                         drop(st);
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -7005,7 +7020,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                 }
                 let mut victims: Vec<(String, u32)> = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     st.files
                         .iter()
                         .filter(|(d, r)| d.starts_with(&prefix) && r.head_action == "branch" && r.head_rev == 1)
@@ -7045,7 +7060,7 @@ fn handle_client<S: ClientIo + Send>(
                     )?;
                 }
                 if yes {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     for (depot, _) in &victims {
                         st.files.remove(depot);
                     }
@@ -7073,13 +7088,13 @@ fn handle_client<S: ClientIo + Send>(
                     .filter(|a| a.parse::<u32>().ok() != Some(source) && a.parse::<u32>().ok() != target_arg)
                     .cloned()
                     .collect();
-                let src = { state.lock().unwrap().changes.get(&source).cloned() };
+                let src = { state.write().unwrap().changes.get(&source).cloned() };
                 let Some(src) = src else {
                     send_message_line(&mut stream, "554768749", "[%argc% - no|No] such changelist.", &[("argc", &source.to_string())])?;
                     send_release(&mut stream)?;
                     continue;
                 };
-                let mut st = state.lock().unwrap();
+                let mut st = state.write().unwrap();
                 if src.user != user && !is_super_user(&st, &user) {
                     drop(st);
                     send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -7151,7 +7166,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-streamlog" => {
                 let name = last_nonflag_arg(&msg).unwrap_or_default();
-                let stream_rec = { state.lock().unwrap().streams.get(&name).cloned() };
+                let stream_rec = { state.read().unwrap().streams.get(&name).cloned() };
                 let Some(stream_rec) = stream_rec else {
                     send_message_line(&mut stream, "838998050", "%type% '%name%' doesn't exist.", &[("type", "Stream"), ("name", &name)])?;
                     send_release(&mut stream)?;
@@ -7174,7 +7189,7 @@ fn handle_client<S: ClientIo + Send>(
                     )?;
                 }
                 let (parent, parent_change) = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     let parent = if stream_rec.parent.is_empty() { "none".to_string() } else { stream_rec.parent.clone() };
                     let pc = st.streams.get(&parent).map(|p| p.change).unwrap_or(0);
                     (parent, pc)
@@ -7196,7 +7211,7 @@ fn handle_client<S: ClientIo + Send>(
             "user-istat" => {
                 let name = last_nonflag_arg(&msg).unwrap_or_default();
                 let (stream_rec, parent_rec) = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     let stream_rec = st.streams.get(&name).cloned();
                     let parent_rec = stream_rec
                         .as_ref()
@@ -7240,7 +7255,7 @@ fn handle_client<S: ClientIo + Send>(
                     .cloned()
                     .collect();
                 let records = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     resolve_records_for(&st, &client, Some(true), &patterns, &cwd)
                 };
                 if records.is_empty() {
@@ -7276,7 +7291,7 @@ fn handle_client<S: ClientIo + Send>(
                 };
                 if delete || positional.len() >= 2 {
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         is_admin_user(&st, &user)
                     };
                     if !allowed {
@@ -7286,15 +7301,15 @@ fn handle_client<S: ClientIo + Send>(
                     }
                 }
                 if delete {
-                    state.lock().unwrap().keys.remove(name);
+                    state.write().unwrap().keys.remove(name);
                     send_message_line(&mut stream, "285220466", "Key %counterName% deleted.", &[("counterName", name)])?;
                 } else if positional.len() >= 2 {
                     let value = positional[1].clone();
-                    state.lock().unwrap().keys.insert(name.clone(), value);
+                    state.write().unwrap().keys.insert(name.clone(), value);
                     send_message_line(&mut stream, "285220467", "Key %counterName% set.", &[("counterName", name)])?;
                 } else {
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.read().unwrap();
                         has_level_somewhere(&st, &user, 1)
                     };
                     if !allowed {
@@ -7302,7 +7317,7 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue;
                     }
-                    let value = { state.lock().unwrap().keys.get(name).cloned().unwrap_or_default() };
+                    let value = { state.read().unwrap().keys.get(name).cloned().unwrap_or_default() };
                     send_message_line(&mut stream, "285219942", "%counterValue%", &[("counterValue", &value)])?;
                 }
                 send_release(&mut stream)?;
@@ -7310,7 +7325,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-keys" => {
                 let allowed = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     has_level_somewhere(&st, &user, 1)
                 };
                 if !allowed {
@@ -7319,7 +7334,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let mut keys: Vec<(String, String)> = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     st.keys.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
                 };
                 keys.sort();
@@ -7357,7 +7372,7 @@ fn handle_client<S: ClientIo + Send>(
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(usize::MAX);
                 if add {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     let before = st.properties.len();
                     if let Some(p) = st.properties.iter_mut().find(|p| {
                         p.name == name && p.sequence == sequence && p.user == user_scope && p.group == group_scope
@@ -7376,7 +7391,7 @@ fn handle_client<S: ClientIo + Send>(
                     drop(st);
                     send_message_line(&mut stream, "301997690", "Property %settingName% %action%.", &[("settingName", &name), ("action", action)])?;
                 } else if delete {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     st.properties.retain(|p| {
                         !(p.name == name && p.sequence == sequence && p.user == user_scope && p.group == group_scope)
                     });
@@ -7384,7 +7399,7 @@ fn handle_client<S: ClientIo + Send>(
                     send_message_line(&mut stream, "285220475", "Property %settingName% deleted.", &[("settingName", &name)])?;
                 } else {
                     let mut props: Vec<PropRecord> = {
-                        let st = state.lock().unwrap();
+                        let st = state.read().unwrap();
                         st.properties
                             .iter()
                             .filter(|p| name.is_empty() || p.name == name)
@@ -7420,7 +7435,7 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 let branch = flag_value(&args, "-b").unwrap_or_default();
                 if !branch.is_empty() {
-                    let known = { state.lock().unwrap().branches.contains_key(&branch) };
+                    let known = { state.read().unwrap().branches.contains_key(&branch) };
                     if !known {
                         send_message_line(
                             &mut stream,
@@ -7446,7 +7461,7 @@ fn handle_client<S: ClientIo + Send>(
                                     .get("change")
                                     .cloned()
                                     .unwrap_or_else(|| "0".to_string());
-                                *state.lock().unwrap() = new_state;
+                                *state.write().unwrap() = new_state;
                                 save_state(root, state);
                                 send_message_line(&mut stream, "285219968", "Pulled change %change%.", &[("change", &change)])?;
                             }
@@ -7473,7 +7488,7 @@ fn handle_client<S: ClientIo + Send>(
                         match push_remote_state(&edge, state) {
                             Ok(()) => {
                                 let change = {
-                                    let st = state.lock().unwrap();
+                                    let st = state.write().unwrap();
                                     st.counters.get("change").cloned().unwrap_or_else(|| "0".to_string())
                                 };
                                 send_message_line(&mut stream, "285219968", "Pushed change %change%.", &[("change", &change)])?;
@@ -7514,7 +7529,7 @@ fn handle_client<S: ClientIo + Send>(
             "user-resubmit" => {
                 let list = msg.args().iter().any(|a| *a == b"-l".as_slice());
                 let mut changes: Vec<ChangeRecord> = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     st.changes.values().filter(|c| c.unsubmitted).cloned().collect()
                 };
                 changes.sort_by_key(|c| c.number);
@@ -7543,7 +7558,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 // Automatic mode: re-apply the shelf contents as new revisions.
-                let mut st = state.lock().unwrap();
+                let mut st = state.write().unwrap();
                 let now = unix_now();
                 for c in changes.drain(..) {
                     if c.user != user && !is_super_user(&st, &user) {
@@ -7616,7 +7631,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let enabled = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     st.config
                         .get("server.allowrewrite")
                         .map(|v| v == "1" || v == "true")
@@ -7646,7 +7661,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 for change in changes {
-                    let rec = { state.lock().unwrap().changes.get(&change).cloned() };
+                    let rec = { state.write().unwrap().changes.get(&change).cloned() };
                     let Some(rec) = rec else {
                         send_message_line(&mut stream, "554768749", "[%argc% - no|No] such changelist.", &[("argc", &change.to_string())])?;
                         continue;
@@ -7669,7 +7684,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     let mut shelved: Vec<ShelvedFile> = Vec::new();
                     {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         for depot in &rec.files {
                             let Some(file) = st.files.get(depot).cloned() else { continue };
                             let Some(rv) = file.revisions.iter().find(|r| r.change == change).cloned() else { continue };
@@ -7729,7 +7744,7 @@ fn handle_client<S: ClientIo + Send>(
                 let arg = first_arg(&msg);
                 let depot = depot_path(&arg);
                 let readable = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     has_read_access(&st, &user, &depot)
                 };
                 if !readable {
@@ -7737,7 +7752,7 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let rec = { state.lock().unwrap().files.get(&depot).cloned() };
+                let rec = { state.write().unwrap().files.get(&depot).cloned() };
                 if let Some(rec) = rec {
                     let rev = format!("#{}", rec.head_rev);
                     let change = format!("change {}", rec.head_change);
@@ -7783,7 +7798,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let counts: HashMap<String, usize> = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     let mut m = HashMap::new();
                     m.insert("config".to_string(), st.config.len());
                     m.insert("counters".to_string(), st.counters.len());
@@ -7842,7 +7857,7 @@ fn handle_client<S: ClientIo + Send>(
                         match var {
                             Some(v) => {
                                 let val = {
-                                    let st = state.lock().unwrap();
+                                    let st = state.read().unwrap();
                                     st.config.get(v).cloned()
                                 };
                                 if let Some(val) = val {
@@ -7882,7 +7897,7 @@ fn handle_client<S: ClientIo + Send>(
                                         }
                                     }
                                 }
-                                let cfg = { state.lock().unwrap().config.clone() };
+                                let cfg = { state.read().unwrap().config.clone() };
                                 let mut keys: Vec<_> = cfg.keys().cloned().collect();
                                 keys.sort();
                                 for k in keys {
@@ -7899,7 +7914,7 @@ fn handle_client<S: ClientIo + Send>(
                         }
                         let assignment = args.get(1).cloned().unwrap_or_default();
                         if let Some((name, value)) = assignment.split_once('=') {
-                            state.lock().unwrap().config.insert(name.to_string(), value.to_string());
+                            state.write().unwrap().config.insert(name.to_string(), value.to_string());
                             send_message_line(
                                 &mut stream,
                                 "335551925",
@@ -7916,7 +7931,7 @@ fn handle_client<S: ClientIo + Send>(
                             continue;
                         }
                         let name = args.get(1).cloned().unwrap_or_default();
-                        let existed = state.lock().unwrap().config.remove(&name).is_some();
+                        let existed = state.write().unwrap().config.remove(&name).is_some();
                         let fmt = if existed {
                             "For server '%serverName%', configuration variable '%variableName%' unset."
                         } else {
@@ -7965,7 +7980,7 @@ fn handle_client<S: ClientIo + Send>(
                         }
                         save_state_to(root, &format!("checkpoint.{}", n), state)?;
                         {
-                            let st = state.lock().unwrap();
+                            let st = state.write().unwrap();
                             write_blob_manifest(root, &st)?;
                         }
                         send_release(&mut stream)?;
@@ -7976,7 +7991,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     Some("gcblobs") => {
                         let removed = {
-                            let st = state.lock().unwrap();
+                            let st = state.write().unwrap();
                             gc_unreferenced_blobs(root, &st, 3600)?
                         };
                         send_message_line(
@@ -8002,7 +8017,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-monitor" => {
                 let enabled = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     matches!(st.config.get("monitor").map(|v| v.as_str()), Some("1") | Some("true"))
                 };
                 if !enabled {
@@ -8099,7 +8114,7 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let repo_exists = { state.lock().unwrap().repos.contains_key(&repo) };
+                let repo_exists = { state.read().unwrap().repos.contains_key(&repo) };
                 if !repo_exists {
                     send_message_line(&mut stream, "822231145", "Repo '%repo%' doesn't exist.", &[("repo", &repo)])?;
                     send_release(&mut stream)?;
@@ -8226,7 +8241,7 @@ fn handle_client<S: ClientIo + Send>(
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
                     if !valid_name(&name) {
                         send_message_line(&mut stream, "822165610", "Repo name '%repo%' invalid. Specify name as //depot/repo/name.", &[("repo", &name)])?;
-                    } else if state.lock().unwrap().repos.remove(&name).is_some() {
+                    } else if state.write().unwrap().repos.remove(&name).is_some() {
                         send_message_line(&mut stream, "285229160", "Repo %repoName% deleted.", &[("repoName", &name)])?;
                     } else {
                         send_message_line(&mut stream, "822231145", "Repo '%repo%' doesn't exist.", &[("repo", &name)])?;
@@ -8242,7 +8257,7 @@ fn handle_client<S: ClientIo + Send>(
                     let existing = if name.is_empty() {
                         None
                     } else {
-                        state.lock().unwrap().repos.get(&name).cloned()
+                        state.read().unwrap().repos.get(&name).cloned()
                     };
                     let data = match existing {
                         Some(r) => format!(
@@ -8286,7 +8301,7 @@ fn handle_client<S: ClientIo + Send>(
                         if options != "lfs" && options != "nolfs" {
                             send_message_line(&mut stream, "838930475", "Value for field '%field%' must be one of %text%.", &[("field", "Options"), ("text", "lfs/nolfs")])?;
                         } else {
-                            state.lock().unwrap().repos.insert(
+                            state.write().unwrap().repos.insert(
                                 name.clone(),
                                 RepoRecord {
                                     name: name.clone(),
@@ -8314,7 +8329,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-repos" => {
                 let filter = flag_value(&msg.args(), "-e");
-                let mut repos: Vec<RepoRecord> = { state.lock().unwrap().repos.values().cloned().collect() };
+                let mut repos: Vec<RepoRecord> = { state.read().unwrap().repos.values().cloned().collect() };
                 if let Some(pat) = &filter {
                     let base = pat.trim_end_matches('.').trim_end_matches('/');
                     repos.retain(|r| r.name.starts_with(base));
@@ -8367,7 +8382,7 @@ fn handle_client<S: ClientIo + Send>(
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
-                    let existed = state.lock().unwrap().servers.remove(&name).is_some();
+                    let existed = state.write().unwrap().servers.remove(&name).is_some();
                     if existed {
                         send_message_line(&mut stream, "285219479", "Server %serverName% deleted.", &[("serverName", &name)])?;
                     } else {
@@ -8378,7 +8393,7 @@ fn handle_client<S: ClientIo + Send>(
                     let name = last_nonflag_arg(&msg);
                     let existing = name
                         .as_ref()
-                        .and_then(|n| state.lock().unwrap().servers.get(n).cloned());
+                        .and_then(|n| state.read().unwrap().servers.get(n).cloned());
                     let data = match existing {
                         Some(srv) => format!(
                             "# A ForceCraft Server Specification.\n#\n\nServerID:\t{}\n\nType:\t{}\n\nServices:\t{}\n\nDescription:\n\t{}\n",
@@ -8407,7 +8422,7 @@ fn handle_client<S: ClientIo + Send>(
                     let kind = spec_field(&spec, "Type").unwrap_or_else(|| "server".to_string());
                     let services = spec_field(&spec, "Services").unwrap_or_else(|| "standard".to_string());
                     let desc = spec_field(&spec, "Description").unwrap_or_default();
-                    state.lock().unwrap().servers.insert(
+                    state.write().unwrap().servers.insert(
                         id.clone(),
                         ServerRecord { id: id.clone(), kind, services, description: desc },
                     );
@@ -8417,7 +8432,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-servers" => {
-                let servers = { state.lock().unwrap().servers.clone() };
+                let servers = { state.read().unwrap().servers.clone() };
                 let mut list: Vec<ServerRecord> = servers.into_values().collect();
                 list.sort_by(|a, b| a.id.cmp(&b.id));
                 for srv in list {
@@ -8446,13 +8461,13 @@ fn handle_client<S: ClientIo + Send>(
             "user-streams" => {
                 let args = msg.args();
                 if wants_unloaded_list(&args) {
-                    let archived = state.lock().unwrap().archived_streams.clone();
+                    let archived = state.read().unwrap().archived_streams.clone();
                     send_archived_streams(&mut stream, &archived)?;
                     send_release(&mut stream)?;
                     continue;
                 }
                 let pattern = last_nonflag_arg(&msg);
-                let streams = { state.lock().unwrap().streams.clone() };
+                let streams = { state.read().unwrap().streams.clone() };
                 let mut list: Vec<StreamRecord> = streams
                     .into_values()
                     .filter(|s| match &pattern {
@@ -8500,7 +8515,7 @@ fn handle_client<S: ClientIo + Send>(
                     if let Some(rest) = name.strip_prefix("//") {
                         let depot = rest.split('/').next().unwrap_or("");
                         let (exists, kind) = {
-                            let st = state.lock().unwrap();
+                            let st = state.read().unwrap();
                             match st.depots.get(depot) {
                                 Some(record) => (true, record.kind.clone()),
                                 None if depot == "depot" => (true, "local".to_string()),
@@ -8521,7 +8536,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         has_level_somewhere(&st, &user, 3)
                     };
                     if !allowed {
@@ -8554,7 +8569,7 @@ fn handle_client<S: ClientIo + Send>(
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let name = last_nonflag_arg(&msg).unwrap_or_default();
                     let removed = {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         let existed = st.streams.contains_key(&name);
                         if existed {
                             st.streams.remove(&name);
@@ -8597,7 +8612,7 @@ fn handle_client<S: ClientIo + Send>(
                     let name = last_nonflag_arg(&msg);
                     let existing = name
                         .as_ref()
-                        .and_then(|n| state.lock().unwrap().streams.get(n).cloned());
+                        .and_then(|n| state.read().unwrap().streams.get(n).cloned());
                     let data = match existing {
                         Some(s) => format!(
                             "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nParentView:\t{}\n\nPaths:\n{}\n",
@@ -8645,7 +8660,7 @@ fn handle_client<S: ClientIo + Send>(
                     let options = spec_field(&spec, "Options").unwrap_or_default();
                     let paths = spec_field(&spec, "Paths").unwrap_or_default();
                     {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         let n = st.next_change;
                         st.next_change += 1;
                         st.changes.insert(
@@ -8692,7 +8707,7 @@ fn handle_client<S: ClientIo + Send>(
             "user-switch" => {
                 if msg.args().iter().any(|a| *a == b"-l".as_slice() || *a == b"-L".as_slice()) {
                     let mut streams: Vec<StreamRecord> =
-                        { state.lock().unwrap().streams.values().cloned().collect() };
+                        { state.read().unwrap().streams.values().cloned().collect() };
                     streams.sort_by(|a, b| a.name.cmp(&b.name));
                     for s in streams {
                         let title = s.name.rsplit('/').next().unwrap_or("").to_string();
@@ -8714,7 +8729,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let stream_name = last_nonflag_arg(&msg).unwrap_or_default();
-                let spec = { state.lock().unwrap().clients.get(&client).cloned() };
+                let spec = { state.read().unwrap().clients.get(&client).cloned() };
                 let Some(spec) = spec else {
                     send_message_line(&mut stream, "805379831", "Switch requires a stream client or a client of type graph.", &[])?;
                     send_release(&mut stream)?;
@@ -8742,7 +8757,7 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let known = { state.lock().unwrap().streams.contains_key(&stream_name) };
+                let known = { state.read().unwrap().streams.contains_key(&stream_name) };
                 if !known {
                     send_message_line(
                         &mut stream,
@@ -8754,7 +8769,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let updated = set_spec_field(&spec, "Stream", &stream_name);
-                state.lock().unwrap().clients.insert(client.clone(), updated);
+                state.write().unwrap().clients.insert(client.clone(), updated);
                 send_release(&mut stream)?;
             }
 
@@ -8782,7 +8797,7 @@ fn handle_client<S: ClientIo + Send>(
                     let first = passwd_first.take().unwrap();
                     if data == first {
                         {
-                            let mut st = state.lock().unwrap();
+                            let mut st = state.write().unwrap();
                             st.passwords.insert(target.clone(), hash_password(&data));
                             st.tickets.remove(&target);
                             st.ticket_checks.remove(&target);
@@ -8802,7 +8817,7 @@ fn handle_client<S: ClientIo + Send>(
                 if status_only {
                     let now = unix_now();
                     let expiry = {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         match st.ticket_expiry.get(&user).copied() {
                             Some(expiry) if st.tickets.contains_key(&user) && expiry > now => {
                                 Some(expiry)
@@ -8841,7 +8856,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "dm-Login" => {
                 let data = msg.get_str("data").unwrap_or_default().to_string();
-                let stored = { state.lock().unwrap().passwords.get(&user).cloned() };
+                let stored = { state.write().unwrap().passwords.get(&user).cloned() };
                 match stored {
                     None => {
                         send_message_line(&mut stream, "805379379", "Password must be set before access can be granted.", &[])?;
@@ -8858,7 +8873,7 @@ fn handle_client<S: ClientIo + Send>(
                         // Fresh challenge for the post-login proof of possession.
                         let challenge = random_hex(16);
                         {
-                            let mut st = state.lock().unwrap();
+                            let mut st = state.write().unwrap();
                             if needs_upgrade {
                                 st.passwords.insert(user.clone(), hash_password(&data));
                             }
@@ -8935,7 +8950,7 @@ fn handle_client<S: ClientIo + Send>(
                     .put("func", "client-SetPassword");
                 send(&mut stream, &sp)?;
                 {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     st.tickets.remove(&user);
                     st.ticket_checks.remove(&user);
                     st.ticket_expiry.remove(&user);
@@ -8958,7 +8973,7 @@ fn handle_client<S: ClientIo + Send>(
                 let reopen = args.iter().any(|a| *a == b"-r".as_slice());
                 let file_args = submit_file_args(&args);
                 let opened: Vec<OpenedFile> = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     st.opened
                         .values()
                         .filter(|o| o.client.is_empty() || o.client == client)
@@ -8989,7 +9004,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 if let Some(n) = requested_change {
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         match st.changes.get(&n) {
                             Some(c) => c.user == user || is_super_user(&st, &user),
                             None => true,
@@ -9002,7 +9017,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                 }
                 let denied = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     opened.iter().find(|o| !has_write_access(&st, &user, &o.depot_file)).cloned()
                 };
                 if let Some(o) = denied {
@@ -9012,7 +9027,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue 'session;
                 }
                 let unresolved = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     unresolved_for_submit(&st, &client, &opened)
                 };
                 if !unresolved.is_empty() {
@@ -9036,7 +9051,7 @@ fn handle_client<S: ClientIo + Send>(
                 let change = match requested_change {
                     Some(n) => n,
                     None => {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         let c = st.next_change;
                         st.next_change += 1;
                         c
@@ -9059,7 +9074,7 @@ fn handle_client<S: ClientIo + Send>(
                     .and_then(|_| run_triggers(state, change, &user, &client, &submitted_files, "change-content"));
                 if let Err((trigger, result)) = trigger_result {
                     {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         let locals: Vec<String> = opened.iter().map(|o| o.local_file.clone()).collect();
                         for of in st.opened.values_mut() {
                             if locals.contains(&of.local_file) {
@@ -9101,7 +9116,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let mut files = Vec::new();
                 let next_revs: HashMap<String, u32> = {
-                    let st = state.lock().unwrap();
+                    let st = state.write().unwrap();
                     opened
                         .iter()
                         .map(|of| {
@@ -9209,7 +9224,7 @@ fn handle_client<S: ClientIo + Send>(
                     if let Some(s) = shelve.take() {
                         let mut shelved = Vec::new();
                         {
-                            let st = state.lock().unwrap();
+                            let st = state.write().unwrap();
                             for (depot, local) in &s.files {
                                 let action = st
                                     .opened
@@ -9225,7 +9240,7 @@ fn handle_client<S: ClientIo + Send>(
                             }
                         }
                         {
-                            let mut st = state.lock().unwrap();
+                            let mut st = state.write().unwrap();
                             if let Some(rec) = st.changes.get_mut(&s.change) {
                                 rec.shelved = shelved;
                                 rec.status = "shelved".to_string();
@@ -9296,7 +9311,7 @@ fn handle_client<S: ClientIo + Send>(
                     let files = s.files.clone();
                     let content = s.content.clone();
                     {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         let reopen = s.reopen;
                         for (depot, local) in &files {
                             let mut data = content.get(depot).cloned().unwrap_or_default();
@@ -9467,7 +9482,7 @@ fn handle_client<S: ClientIo + Send>(
             "user-clients" | "user-workspaces" => {
                 let args = msg.args();
                 if wants_unloaded_list(&args) {
-                    let archived = state.lock().unwrap().archived_clients.clone();
+                    let archived = state.read().unwrap().archived_clients.clone();
                     send_archived_clients(&mut stream, &archived)?;
                     send_release(&mut stream)?;
                     continue;
@@ -9475,7 +9490,7 @@ fn handle_client<S: ClientIo + Send>(
                 let user_filter = flag_value(&args, "-u");
                 let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
                 let (_, date) = utc_now();
-                let clients = { state.lock().unwrap().clients.clone() };
+                let clients = { state.read().unwrap().clients.clone() };
                 let mut names: Vec<String> = clients.keys().cloned().collect();
                 names.sort();
                 let mut shown = 0;
@@ -9522,7 +9537,7 @@ fn handle_client<S: ClientIo + Send>(
                     None
                 };
                 let (clients, labels, streams) = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     (
                         st.archived_clients.clone(),
                         st.archived_labels.clone(),
@@ -9544,7 +9559,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                 };
                 let result = {
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     if reload {
                         reload_object(&mut st, kind, &name, &user)
                     } else {
@@ -9609,7 +9624,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     let force = args.iter().any(|a| *a == b"-f".as_slice());
                     let has_open = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         client_has_open_files(&st, &name)
                     };
                     if has_open && !force {
@@ -9623,7 +9638,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue 'session;
                     }
                     let existed = {
-                        let mut st = state.lock().unwrap();
+                        let mut st = state.write().unwrap();
                         let existed = st.clients.remove(&name).is_some();
                         if existed {
                             purge_client_workspace_state(&mut st, &name);
@@ -9645,7 +9660,7 @@ fn handle_client<S: ClientIo + Send>(
                 } else {
                     // `-o` (or plain `client`): emit the spec.
                     let existing = {
-                        let store = state.lock().unwrap();
+                        let store = state.read().unwrap();
                         store.clients.get(&client).cloned()
                     };
                     send_client_spec(&mut stream, &host, &user, &client, &cwd, existing.as_deref())?;
@@ -9657,7 +9672,7 @@ fn handle_client<S: ClientIo + Send>(
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let change_field = spec_field(&spec, "Change").unwrap_or_default();
                     let desc = spec_field(&spec, "Description").unwrap_or_default();
-                    let mut st = state.lock().unwrap();
+                    let mut st = state.write().unwrap();
                     let num = if change_field == "new" || change_field.is_empty() {
                         let n = st.next_change;
                         st.next_change += 1;
@@ -9722,7 +9737,7 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let mut spec = String::from_utf8_lossy(data).into_owned();
                     let allowed = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         match st.clients.get(&client) {
                             Some(existing) => {
                                 spec_field(existing, "Owner")
@@ -9740,7 +9755,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     // Only a super user may hand a workspace to another owner.
                     let super_user = {
-                        let st = state.lock().unwrap();
+                        let st = state.write().unwrap();
                         is_super_user(&st, &user)
                     };
                     if !super_user {
@@ -9764,7 +9779,7 @@ fn handle_client<S: ClientIo + Send>(
                         };
                         spec = set_spec_field(&spec, "Options", &options);
                     }
-                    state.lock().unwrap().clients.insert(client.clone(), spec);
+                    state.write().unwrap().clients.insert(client.clone(), spec);
                 }
                 send_message_line(
                     &mut stream,
@@ -10776,11 +10791,11 @@ fn new_token() -> String {
 
 fn send_depots(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     user: &str,
 ) -> std::io::Result<()> {
     let (_, date) = utc_now();
-    let stored: Vec<DepotRecord> = { state.lock().unwrap().depots.values().cloned().collect() };
+    let stored: Vec<DepotRecord> = { state.read().unwrap().depots.values().cloned().collect() };
     let has_default = stored.iter().any(|d| d.name == "depot");
     let mut records = stored;
     if !has_default {
@@ -10795,7 +10810,7 @@ fn send_depots(
     }
     // Depots excluded by protections disappear from the inventory.
     records.retain(|d| {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         has_list_access(&st, user, &format!("//{}/...", d.name))
     });
     records.sort_by(|a, b| a.name.cmp(&b.name));
@@ -10835,7 +10850,7 @@ fn valid_depot_pattern(p: &str) -> bool {
 
 fn send_files(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     client: &str,
     user: &str,
     msg: &Message,
@@ -10855,7 +10870,7 @@ fn send_files(
             if let Some(name) = rest.split('/').next() {
                 if name != "depot" {
                     let is_archive = {
-                        let st = state.lock().unwrap();
+                        let st = state.read().unwrap();
                         st.depots.get(name).map(|d| d.kind == "archive").unwrap_or(false)
                     };
                     if is_archive {
@@ -10873,7 +10888,7 @@ fn send_files(
             HashMap<String, Vec<String>>,
             HashMap<String, FileRecord>,
         ) = {
-            let st = state.lock().unwrap();
+            let st = state.read().unwrap();
             (st.label_revs.clone(), st.labels.clone(), st.files.clone())
         };
         for pat in &patterns {
@@ -10899,7 +10914,7 @@ fn send_files(
             revs.sort();
             for (depot,rev) in revs {
                 let visible = {
-                    let st = state.lock().unwrap();
+                    let st = state.read().unwrap();
                     has_list_access(&st, user, &depot)
                 };
                 if !visible {
@@ -10925,7 +10940,7 @@ fn send_files(
         }
         return send_release(stream);
     }
-    let files = { state.lock().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone() };
     let mut selected: Vec<(String, FileRecord)> = files
         .into_iter()
         .filter(|(depot, _)| {
@@ -10936,7 +10951,7 @@ fn send_files(
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     let had_match = !selected.is_empty();
     selected.retain(|(depot, _)| {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         has_list_access(&st, user, depot)
     });
     selected.truncate(max);
@@ -11095,7 +11110,7 @@ fn opened_report(
 
 fn send_fstat(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     client: &str,
     cwd: &str,
     user: &str,
@@ -11116,7 +11131,7 @@ fn send_fstat(
         .iter()
         .any(|a| a.starts_with(b"-O") && a.contains(&b'a'));
     let (files, opened, attributes, have, have_rev, clients) = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         (
             st.files.clone(),
             st.opened.clone(),
@@ -11132,7 +11147,7 @@ fn send_fstat(
         .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     selected.retain(|(depot, _)| {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         has_list_access(&st, user, depot)
     });
     for (depot_path, rec) in &selected {
@@ -11282,7 +11297,7 @@ fn send_fstat(
     };
     for entry in extras {
         let depot_path = &entry.depot_file;
-        if has_list_access(&state.lock().unwrap(), user, depot_path) == false {
+        if has_list_access(&state.read().unwrap(), user, depot_path) == false {
             continue;
         }
         let local = entry.local_file.clone();
@@ -11343,7 +11358,7 @@ fn send_fstat(
 
 fn send_changes(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     msg: &Message,
 ) -> std::io::Result<()> {
     let mut status_filter: Option<String> = None;
@@ -11392,7 +11407,7 @@ fn send_changes(
         }
     }
 
-    let mut list: Vec<ChangeRecord> = { state.lock().unwrap().changes.values().cloned().collect() };
+    let mut list: Vec<ChangeRecord> = { state.read().unwrap().changes.values().cloned().collect() };
     list.retain(|c| {
         let status = if c.status.is_empty() { "submitted" } else { c.status.as_str() };
         let ok_status = match status_filter.as_deref() {
@@ -11464,7 +11479,7 @@ fn send_changes(
 
 fn send_change_form(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     num: Option<u32>,
     client: &str,
     user: &str,
@@ -11497,7 +11512,7 @@ fn send_change_form(
 
     let data = match num {
         Some(n) => {
-            let rec = { state.lock().unwrap().changes.get(&n).cloned() };
+            let rec = { state.read().unwrap().changes.get(&n).cloned() };
             match rec {
                 Some(rec) => {
                     let status = if rec.status.is_empty() { "submitted" } else { &rec.status };
@@ -11661,14 +11676,14 @@ fn spec_fields(name: &str) -> &'static str {
 
 /// Run configured change-submit triggers. Returns the failing trigger and result.
 fn run_triggers(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     change: u32,
     user: &str,
     client: &str,
     files: &[String],
     wanted: &str,
 ) -> Result<(), (String, String)> {
-    let table = { state.lock().unwrap().triggers.clone() };
+    let table = { state.read().unwrap().triggers.clone() };
     if table.trim().is_empty() {
         return Ok(());
     }
@@ -11729,7 +11744,7 @@ fn send_spec(stream: &mut impl Write, data: &str) -> std::io::Result<()> {
 
 fn send_describe(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     num: Option<u32>,
     msg: &Message,
     user: &str,
@@ -11737,7 +11752,7 @@ fn send_describe(
     let Some(num) = num else {
         return send_release(stream);
     };
-    let rec = { state.lock().unwrap().changes.get(&num).cloned() };
+    let rec = { state.read().unwrap().changes.get(&num).cloned() };
     let Some(rec) = rec else {
         send_message_line(
             stream,
@@ -11757,7 +11772,7 @@ fn send_describe(
     );
     send_output_text(stream, &header)?;
     let (jobs, fixes) = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         (st.jobs.clone(), st.fixes.clone())
     };
     let mut fixed_jobs: Vec<(String, String)> = Vec::new();
@@ -11788,12 +11803,12 @@ fn send_describe(
         }
     }
     send_output_text(stream, "Affected files ...\n\n")?;
-    let files = { state.lock().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone() };
     let mut affected = rec.files.clone();
     affected.sort();
     for depot in &affected {
         let listed = {
-            let st = state.lock().unwrap();
+            let st = state.read().unwrap();
             has_list_access(&st, &user, depot)
         };
         if !listed {
@@ -11826,13 +11841,13 @@ fn send_describe(
     if !short {
         send_output_text(stream, "\nDifferences ...\n")?;
     }
-    let files = { state.lock().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone() };
     for depot in &affected {
         if short {
             break;
         }
         let readable = {
-            let st = state.lock().unwrap();
+            let st = state.read().unwrap();
             has_read_access(&st, &user, depot)
         };
         if !readable {
@@ -11878,7 +11893,7 @@ fn split_rev(p: &str) -> (&str, Option<u32>) {
 
 fn send_print(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     user: &str,
     msg: &Message,
 ) -> std::io::Result<()> {
@@ -11891,7 +11906,7 @@ fn send_print(
     let all_revs = args.iter().any(|a| a == "-a");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     let (files, archives, attributes) = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         (st.files.clone(), st.archives.clone(), st.attributes.clone())
     };
     let trait_name = flag_value(&msg.args(), "-T").unwrap_or_default();
@@ -11899,7 +11914,7 @@ fn send_print(
     let mut label_error = false;
     if !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@')) {
         let (label_revs, labels): (HashMap<String, HashMap<String, u32>>, HashMap<String, Vec<String>>) = {
-            let st = state.lock().unwrap();
+            let st = state.read().unwrap();
             (st.label_revs.clone(), st.labels.clone())
         };
         for pat in &patterns {
@@ -11940,7 +11955,7 @@ fn send_print(
     let had_match = !selected.is_empty();
     let mut denied: Vec<String> = Vec::new();
     selected.retain(|(depot, _, _)| {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         if has_read_access(&st, user, depot) {
             true
         } else {
@@ -12049,7 +12064,7 @@ fn send_print(
 
 fn send_filelog(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     pattern: &str,
     msg: &Message,
     user: &str,
@@ -12057,15 +12072,15 @@ fn send_filelog(
     let limit = flag_value(&msg.args(), "-m")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
-    let files = { state.lock().unwrap().files.clone() };
-    let changes = { state.lock().unwrap().changes.clone() };
+    let files = { state.read().unwrap().files.clone() };
+    let changes = { state.read().unwrap().changes.clone() };
     let mut selected: Vec<(String, FileRecord)> = files
         .into_iter()
         .filter(|(depot, _)| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
         .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     selected.retain(|(depot, _)| {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         has_list_access(&st, user, depot)
     });
     if selected.is_empty() {
@@ -12104,17 +12119,17 @@ fn send_filelog(
 
 fn send_annotate(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     pattern: &str,
     user: &str,
 ) -> std::io::Result<()> {
-    let files = { state.lock().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone() };
     let Some(rec) = files.get(pattern).cloned() else {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
     };
     {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         if !has_read_access(&st, user, pattern) {
             send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
             return send_release(stream);
@@ -12240,7 +12255,7 @@ fn exclusive_open_conflict(st: &State, client: &str, depot: &str) -> Option<(Str
 
 fn send_opened(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     client: &str,
     msg: &Message,
 ) -> std::io::Result<()> {
@@ -12253,7 +12268,7 @@ fn send_opened(
         .and_then(|i| msg.args().get(i + 1).copied())
         .and_then(|v| String::from_utf8_lossy(v).parse::<u32>().ok());
     let (mut opened, files): (Vec<OpenedFile>, HashMap<String, FileRecord>) = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         (
             st.opened
                 .values()
@@ -12319,12 +12334,12 @@ fn send_opened(
 
 fn send_have(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     client: &str,
 ) -> std::io::Result<()> {
     let prefix = format!("{}\u{1}", client);
     let mut have: Vec<(String, String, u32)> = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         st.have
             .iter()
             .filter(|(k, _)| k.starts_with(&prefix))
@@ -12349,13 +12364,13 @@ fn send_have(
 
 fn send_where(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     client: &str,
     cwd: &str,
     pattern: &str,
 ) -> std::io::Result<()> {
     let depot_pat = depot_for(cwd, pattern);
-    let files = { state.lock().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone() };
     let mut selected: Vec<String> = files
         .keys()
         .filter(|d| depot_matches(&depot_pat, d) || basename(&depot_pat) == basename(d))
@@ -12703,11 +12718,11 @@ fn is_admin_user(st: &State, user: &str) -> bool {
 /// Emit a denial and release if `user` is not a server administrator.
 fn require_admin(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     user: &str,
 ) -> std::io::Result<bool> {
     let ok = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         is_admin_user(&st, user)
     };
     if !ok {
@@ -12720,11 +12735,11 @@ fn require_admin(
 /// Emit a denial and release if `user` is not a server super user.
 fn require_super(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     user: &str,
 ) -> std::io::Result<bool> {
     let ok = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         is_super_user(&st, user)
     };
     if !ok {
@@ -13016,7 +13031,7 @@ fn depot_matches(pattern: &str, path: &str) -> bool {
 
 fn send_users(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     msg: &Message,
 ) -> std::io::Result<()> {
     let args = msg.args();
@@ -13035,7 +13050,7 @@ fn send_users(
         i += 1;
     }
     let (specs, implicit): (HashMap<String, UserRecord>, HashMap<String, String>) = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         (st.user_specs.clone(), st.users.clone())
     };
     let mut names: Vec<String> = specs.keys().cloned().collect();
@@ -13069,9 +13084,9 @@ fn send_users(
     send_release(stream)
 }
 
-fn send_user_spec(stream: &mut impl Write, state: &Arc<Mutex<State>>, name: &str) -> std::io::Result<()> {
+fn send_user_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &str) -> std::io::Result<()> {
     let (spec, email) = {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         (
             st.user_specs.get(name).cloned(),
             st.users.get(name).cloned(),
@@ -13114,7 +13129,7 @@ fn send_user_spec(stream: &mut impl Write, state: &Arc<Mutex<State>>, name: &str
     send_spec(stream, &data)
 }
 
-fn send_group_spec(stream: &mut impl Write, state: &Arc<Mutex<State>>, name: &str) -> std::io::Result<()> {
+fn send_group_spec(stream: &mut impl Write, state: &Arc<RwLock<State>>, name: &str) -> std::io::Result<()> {
     if name.is_empty() {
         let mut m = Message::new();
         m.put("code0", "805372935")
@@ -13124,7 +13139,7 @@ fn send_group_spec(stream: &mut impl Write, state: &Arc<Mutex<State>>, name: &st
         send(stream, &m)?;
         return send_release(stream);
     }
-    let existing = { state.lock().unwrap().groups.get(name).cloned() };
+    let existing = { state.read().unwrap().groups.get(name).cloned() };
     let (desc, max_results, owners, users, subgroups) = match existing {
         Some(g) => (g.description, g.max_results, g.owners, g.users, g.subgroups),
         None => (String::new(), "unset".to_string(), Vec::new(), Vec::new(), Vec::new()),
@@ -13175,10 +13190,10 @@ fn send_group_spec(stream: &mut impl Write, state: &Arc<Mutex<State>>, name: &st
     send_spec(stream, &data)
 }
 
-fn send_counters(stream: &mut impl Write, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
+fn send_counters(stream: &mut impl Write, state: &Arc<RwLock<State>>) -> std::io::Result<()> {
     let mut counters: Vec<(String, String)> = {
         state
-            .lock()
+            .read()
             .unwrap()
             .counters
             .iter()
@@ -13199,13 +13214,13 @@ fn send_counters(stream: &mut impl Write, state: &Arc<Mutex<State>>) -> std::io:
 
 fn send_counter(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     user: &str,
     name: &str,
     value: Option<&str>,
 ) -> std::io::Result<()> {
     {
-        let st = state.lock().unwrap();
+        let st = state.write().unwrap();
         if value.is_some() {
             if matches!(name, "change" | "maxCommitChange") {
                 drop(st);
@@ -13230,7 +13245,7 @@ fn send_counter(
         }
     }
     let val = {
-        let mut st = state.lock().unwrap();
+        let mut st = state.write().unwrap();
         if let Some(v) = value {
             st.counters.insert(name.to_string(), v.to_string());
         }
@@ -13242,7 +13257,7 @@ fn send_counter(
 
 fn send_sizes(
     stream: &mut impl Write,
-    state: &Arc<Mutex<State>>,
+    state: &Arc<RwLock<State>>,
     msg: &Message,
     user: &str,
 ) -> std::io::Result<()> {
@@ -13253,7 +13268,7 @@ fn send_sizes(
         .collect();
     let summary = args.iter().any(|a| a == "-s");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let files = { state.lock().unwrap().files.clone() };
+    let files = { state.read().unwrap().files.clone() };
     let mut list: Vec<(String, FileRecord)> = files
         .into_iter()
         .filter(|(depot, _)| {
@@ -13263,7 +13278,7 @@ fn send_sizes(
         .collect();
     list.sort_by(|a, b| a.0.cmp(&b.0));
     list.retain(|(depot, _)| {
-        let st = state.lock().unwrap();
+        let st = state.read().unwrap();
         has_list_access(&st, user, depot)
     });
     if summary {
@@ -13593,6 +13608,47 @@ mod read_only_tests {
             ("unknown-command", args(&[])),
         ] {
             assert!(!command_is_read_only(func, &args), "{func}");
+        }
+    }
+
+    #[test]
+    fn two_read_guards_can_coexist_and_writers_still_exclude() {
+        let state = Arc::new(RwLock::new(default_state()));
+        // Read-only server work holds shared guards; more than one may be live
+        // at the same time instead of serialising behind a single mutex.
+        let first = state.read().unwrap();
+        let second = state.read().unwrap();
+        assert_eq!(first.files.len(), second.files.len());
+        let before = second.next_change;
+        drop(first);
+        drop(second);
+        // Mutating paths still get exclusive access once readers are gone.
+        {
+            let mut writer = state.write().unwrap();
+            writer.next_change = before + 1;
+        }
+        assert_eq!(state.read().unwrap().next_change, before + 1);
+    }
+
+    #[test]
+    fn read_only_commands_classify_concurrently() {
+        let cases: Vec<(&'static str, Vec<String>)> = vec![
+            ("user-files", vec![]),
+            ("user-fstat", vec![]),
+            ("user-opened", vec![]),
+            ("user-changes", vec![]),
+            ("user-clients", vec![]),
+            ("user-grep", vec![]),
+            ("user-diff", vec![]),
+            ("user-configure", vec!["show".to_string()]),
+            ("user-property", vec!["-l".to_string()]),
+        ];
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(func, args)| std::thread::spawn(move || command_is_read_only(func, &args)))
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap());
         }
     }
 }
@@ -14049,7 +14105,7 @@ mod security_tests {
         st.tickets.insert("bob".to_string(), "ABC123".to_string());
         st.ticket_expiry
             .insert("bob".to_string(), unix_now() + 60);
-        let state = Arc::new(Mutex::new(st));
+        let state = Arc::new(RwLock::new(st));
         let challenge = "0123456789abcdef0123456789abcdef";
         let daddr = "127.0.0.1:1666";
         let official = official_ticket_response(challenge, "ABC123", daddr);
@@ -14070,7 +14126,7 @@ mod security_tests {
         st.tickets.insert("bob".to_string(), "ABC123".to_string());
         st.ticket_expiry
             .insert("bob".to_string(), unix_now() + 60);
-        let state = Arc::new(Mutex::new(st));
+        let state = Arc::new(RwLock::new(st));
         let daddr = "127.0.0.1:1666";
         let captured = official_ticket_response("challenge-one", "ABC123", daddr);
         assert!(validate_ticket_response(&state, "bob", &captured, "challenge-one", daddr));
@@ -14099,7 +14155,7 @@ mod security_tests {
         let mut st = default_state();
         st.tickets.insert("bob".to_string(), "ABC123".to_string());
         st.ticket_expiry.insert("bob".to_string(), 1);
-        let state = Arc::new(Mutex::new(st));
+        let state = Arc::new(RwLock::new(st));
         let challenge = "0123456789abcdef0123456789abcdef";
         let daddr = "127.0.0.1:1666";
         let response = official_ticket_response(challenge, "ABC123", daddr);
