@@ -254,6 +254,29 @@ const ERROR_LIMIT: usize = 100;
 const ERROR_DEFAULT_SIZE: (f32, f32) = (760.0, 420.0);
 const ERROR_DEFAULT_POS: (f32, f32) = (250.0, 150.0);
 
+// Notification surface (P1-17). Notifications are session-scoped except for
+// the locally generated source notices whose dismissal/read state is remembered
+// per connection identity. Text is bounded so a long server line cannot grow
+// the list or the popup without limit.
+const NOTIFICATION_LIMIT: usize = 60;
+const NOTIFICATION_TITLE_MAX: usize = 120;
+const NOTIFICATION_BODY_MAX: usize = 700;
+const NOTIFICATION_STORE_LIMIT: usize = 80;
+const NOTIFICATION_STORE_PREFIX: &str = "ui.notifications.v1.";
+const NOTIFICATION_ID_MAX: usize = 96;
+const NOTIFICATION_UPDATE_ID: &str = "update-check-placeholder";
+const NOTIFICATION_UPDATE_TITLE: &str = "Update check is a local placeholder";
+const NOTIFICATION_UPDATE_BODY: &str =
+    "No update service is configured. This notice is generated locally: no server was \
+     contacted and no version information is authoritative. Use the action to open the \
+     dashboard notice.";
+const NOTIFICATION_MOTD_REASON: &str =
+    "Unavailable: the client core exposes no Message of the Day command, so there is no \
+     server message to show.";
+const NOTIFICATION_WHATS_NEW_REASON: &str =
+    "Unavailable: the client core exposes no release-notes or What's New feed, so there is \
+     no server message to show.";
+
 // Live dashboard (P1-12). The dashboard runs one bounded probe chain per
 // refresh instead of issuing a command per widget per frame, and keeps its own
 // counts so it cannot disturb the main tables' selection or filters.
@@ -1330,6 +1353,8 @@ enum Action {
     WorkspaceChoice(usize),
     DepotType(usize),
     ShowDashboard,
+    NotificationCenter,
+    UpdateCheckPlaceholder,
     ErrorWindow,
     NewWorkspace,
     NewSpec(SpecType),
@@ -1513,6 +1538,198 @@ struct ErrorState {
     selected: usize,
     unread: usize,
     geometry: Option<Rect>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NotificationSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl NotificationSeverity {
+    fn index(self) -> usize {
+        match self {
+            NotificationSeverity::Info => 0,
+            NotificationSeverity::Warning => 1,
+            NotificationSeverity::Error => 2,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            NotificationSeverity::Info => "Info",
+            NotificationSeverity::Warning => "Warning",
+            NotificationSeverity::Error => "Error",
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            NotificationSeverity::Info => ACCENT,
+            NotificationSeverity::Warning => Color32::from_rgb(0xE8, 0xC9, 0x5A),
+            NotificationSeverity::Error => RED,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotificationDismiss {
+    Session,
+    Persistent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotificationAction {
+    None,
+    UpdatePlaceholder,
+    Connection,
+    ErrorWindow,
+    HtmlTab,
+}
+
+impl NotificationAction {
+    fn label(self) -> &'static str {
+        match self {
+            NotificationAction::None => "",
+            NotificationAction::UpdatePlaceholder => "Open update notice",
+            NotificationAction::Connection => "Connection...",
+            NotificationAction::ErrorWindow => "Show Errors",
+            NotificationAction::HtmlTab => "Open HTML tab",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            NotificationAction::None => "No automatic action is attached to this notice.",
+            NotificationAction::UpdatePlaceholder => {
+                "Opens the dashboard's local update placeholder; no update server exists."
+            }
+            NotificationAction::Connection => "Opens the connection dialog.",
+            NotificationAction::ErrorWindow => "Opens the error window with the details.",
+            NotificationAction::HtmlTab => "Opens the HTML tab with the current source.",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Notification {
+    id: String,
+    severity: NotificationSeverity,
+    title: String,
+    body: String,
+    action: NotificationAction,
+    created: Instant,
+    dismiss: NotificationDismiss,
+    read: bool,
+    count: u32,
+}
+
+impl Notification {
+    fn new(
+        id: impl Into<String>,
+        severity: NotificationSeverity,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        action: NotificationAction,
+        dismiss: NotificationDismiss,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            severity,
+            title: title.into(),
+            body: body.into(),
+            action,
+            created: Instant::now(),
+            dismiss,
+            read: false,
+            count: 1,
+        }
+    }
+}
+
+#[derive(Default)]
+struct NotificationState {
+    profile: String,
+    dismissed: BTreeSet<String>,
+    read: BTreeSet<String>,
+}
+
+fn notification_hash(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn valid_notification_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= NOTIFICATION_ID_MAX
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.'))
+}
+
+fn notification_store_key(profile: &str) -> String {
+    format!(
+        "{NOTIFICATION_STORE_PREFIX}{}",
+        encode_connection_field(profile)
+    )
+}
+
+fn encode_notification_ids(ids: &BTreeSet<String>) -> String {
+    ids.iter()
+        .filter(|id| valid_notification_id(id.as_str()))
+        .take(NOTIFICATION_STORE_LIMIT)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_notification_ids(raw: &str) -> BTreeSet<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|id| valid_notification_id(id.trim()))
+        .take(NOTIFICATION_STORE_LIMIT)
+        .map(str::to_string)
+        .collect()
+}
+
+fn encode_notification_state(state: &NotificationState) -> String {
+    let dismissed = encode_notification_ids(&state.dismissed);
+    let read = encode_notification_ids(&state.read);
+    if dismissed.is_empty() && read.is_empty() {
+        return String::new();
+    }
+    format!("d={dismissed};r={read}")
+}
+
+fn decode_notification_state(raw: &str) -> NotificationState {
+    let mut state = NotificationState::default();
+    for part in raw.split(';') {
+        let Some((kind, value)) = part.split_once('=') else {
+            continue;
+        };
+        match kind.trim() {
+            "d" => state.dismissed = decode_notification_ids(value),
+            "r" => state.read = decode_notification_ids(value),
+            // Unknown fields are ignored so a newer writer cannot break the
+            // dismissal fallback in this build.
+            _ => {}
+        }
+    }
+    state
+}
+
+fn bound_notification_ids(ids: &mut BTreeSet<String>) {
+    while ids.len() > NOTIFICATION_STORE_LIMIT {
+        let Some(first) = ids.iter().next().cloned() else {
+            break;
+        };
+        ids.remove(&first);
+    }
 }
 
 #[derive(Clone)]
@@ -5592,6 +5809,9 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.tree.filter=<escaped text>         name/path filter (ancestors kept)
 //   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
 //   ui.error.x/y/w/h                     error-window geometry
+//   ui.notifications.v1.<profile>=d=...;r=...
+//                                        per-connection dismissed/read notification ids
+//                                        (`<profile>` is %-escaped server+user+client)
 //   ui.custom_tools                      encoded custom-tool list (additive)
 //   ui.tools.x/y/w/h                     Custom Tools manager geometry
 //   ui.tools.editor.x/y/w/h              tool editor geometry
@@ -10752,6 +10972,11 @@ struct App {
     queued: VecDeque<QueuedCommand>,
     in_finish: bool,
     errors: ErrorState,
+    notifications: Vec<Notification>,
+    notification_state: NotificationState,
+    notification_open: bool,
+    notification_filter: Option<NotificationSeverity>,
+    notification_banner_hidden: BTreeSet<String>,
     refresh_interval_secs: u64,
     next_refresh: Instant,
     last_refresh: Option<Instant>,
@@ -12501,6 +12726,11 @@ impl App {
             queued: VecDeque::new(),
             in_finish: false,
             errors: ErrorState::default(),
+            notifications: Vec::new(),
+            notification_state: NotificationState::default(),
+            notification_open: false,
+            notification_filter: None,
+            notification_banner_hidden: BTreeSet::new(),
             refresh_interval_secs,
             next_refresh: Instant::now() + Duration::from_secs(refresh_interval_secs),
             last_refresh: None,
@@ -13608,6 +13838,9 @@ impl App {
                 }
             }
         }
+        // Notification dismissals/read ids are additive and scoped to the
+        // server+user+workspace identity, so a different profile keeps its own.
+        self.restore_notification_state(settings);
     }
 
     fn mark_ui_dirty(&mut self) {
@@ -14690,6 +14923,7 @@ impl App {
         }
         self.connection_error = None;
         self.persist_settings();
+        self.sync_notification_profile();
         self.configured = true;
         self.live_data = true;
         self.connected = false;
@@ -15109,6 +15343,35 @@ impl App {
         } else {
             "Connection lost; use Connection > Reconnect".to_string()
         };
+        let body = if self.pref_autoreconnect {
+            format!(
+                "The link to {} as {} failed. Automatic reconnect is scheduled in {}s \
+                 (attempt {}).",
+                self.server.trim(),
+                self.user.trim(),
+                delay,
+                self.reconnect_attempts
+            )
+        } else {
+            format!(
+                "The link to {} as {} failed. Automatic reconnect is off; use Connection > \
+                 Reconnect.",
+                self.server.trim(),
+                self.user.trim()
+            )
+        };
+        self.add_notification(
+            Notification::new(
+                "connection-lost",
+                NotificationSeverity::Error,
+                "Connection lost",
+                body,
+                NotificationAction::Connection,
+                NotificationDismiss::Session,
+            ),
+            false,
+            false,
+        );
         self.refresh_dashboard();
     }
 
@@ -15138,6 +15401,18 @@ impl App {
             self.connection_lost = false;
             self.next_reconnect = None;
             self.push(format!("fcc: {error}"), true);
+            self.add_notification(
+                Notification::new(
+                    "reconnect-failure",
+                    NotificationSeverity::Warning,
+                    "Reconnect not started",
+                    format!("The connection fields are invalid: {error}"),
+                    NotificationAction::Connection,
+                    NotificationDismiss::Session,
+                ),
+                false,
+                false,
+            );
             return;
         }
         self.persist_settings();
@@ -15149,6 +15424,23 @@ impl App {
         self.reconnect_pending = true;
         self.pending_connection_record = true;
         self.status = "Reconnecting…".to_string();
+        self.add_notification(
+            Notification::new(
+                "reconnect-attempt",
+                NotificationSeverity::Info,
+                "Reconnect attempt",
+                format!(
+                    "Connecting to {} as {} (attempt {}).",
+                    self.server.trim(),
+                    self.user.trim(),
+                    self.reconnect_attempts.max(1)
+                ),
+                NotificationAction::Connection,
+                NotificationDismiss::Session,
+            ),
+            false,
+            false,
+        );
         self.start(Job::Info, "user-info", vec![]);
     }
 
@@ -15167,6 +15459,22 @@ impl App {
             self.log_off();
         } else {
             self.status = "Connection closed; settings kept".to_string();
+            self.add_notification(
+                Notification::new(
+                    "connection-closed",
+                    NotificationSeverity::Info,
+                    "Connection closed",
+                    format!(
+                        "The session with {} as {} was closed. Connection settings were kept.",
+                        self.server.trim(),
+                        self.user.trim()
+                    ),
+                    NotificationAction::Connection,
+                    NotificationDismiss::Session,
+                ),
+                false,
+                false,
+            );
             self.refresh_dashboard();
         }
     }
@@ -15872,6 +16180,39 @@ impl App {
         if message.trim().is_empty() {
             return;
         }
+        // Aggregate the error surface by command family instead of creating one
+        // notification per row. The Errors window keeps the full detail.
+        let family = command.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+        let family = if family.is_empty() {
+            command.trim().to_string()
+        } else {
+            family
+        };
+        let title = format!(
+            "{}: {}",
+            if warning { "Command warning" } else { "Command error" },
+            if family.is_empty() { "fcc" } else { family.as_str() }
+        );
+        self.add_notification(
+            Notification::new(
+                format!("error:{:016x}", notification_hash(&family)),
+                if warning {
+                    NotificationSeverity::Warning
+                } else {
+                    NotificationSeverity::Error
+                },
+                title,
+                format!(
+                    "Command: {}\n{}\n\nOpen the Errors window for the recorded messages.",
+                    command.trim(),
+                    message.trim()
+                ),
+                NotificationAction::ErrorWindow,
+                NotificationDismiss::Session,
+            ),
+            false,
+            false,
+        );
         let now = Instant::now();
         let at_end = self.errors.entries.is_empty()
             || self.errors.selected + 1 >= self.errors.entries.len();
@@ -15912,6 +16253,285 @@ impl App {
         self.errors.unread = 0;
         if !self.errors.entries.is_empty() {
             self.errors.selected = self.errors.entries.len() - 1;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Notification surface (P1-17)
+    // -----------------------------------------------------------------------
+
+    fn notification_profile(&self) -> String {
+        connection_profile_name(&self.server, &self.user, &self.client)
+    }
+
+    fn notification_unread(&self) -> (usize, NotificationSeverity) {
+        let mut unread = 0;
+        let mut severity = NotificationSeverity::Info;
+        for notification in &self.notifications {
+            if !notification.read {
+                unread += 1;
+                severity = severity.max(notification.severity);
+            }
+        }
+        (unread, severity)
+    }
+
+    /// Add or aggregate a notification. The id is stable per source so a
+    /// repeated condition updates one row instead of flooding the list.
+    fn add_notification(&mut self, mut notification: Notification, force: bool, initial_read: bool) {
+        if !valid_notification_id(&notification.id) {
+            return;
+        }
+        let id = notification.id.clone();
+        if self.notification_state.dismissed.contains(&id) && !force {
+            return;
+        }
+        if force {
+            self.notification_state.dismissed.remove(&id);
+            self.notification_state.read.remove(&id);
+        }
+        notification.title =
+            truncate_chars(notification.title.trim(), NOTIFICATION_TITLE_MAX);
+        notification.body =
+            truncate_chars(notification.body.trim(), NOTIFICATION_BODY_MAX);
+        if notification.title.is_empty() {
+            notification.title = notification.severity.label().to_string();
+        }
+        if notification.body.is_empty() {
+            notification.body = notification.severity.label().to_string();
+        }
+        if let Some(index) = self
+            .notifications
+            .iter()
+            .position(|existing| existing.id == notification.id)
+        {
+            let previous = self.notifications.remove(index);
+            notification.count = previous.count.saturating_add(1);
+            // A repeated condition is unread again; a seeded notice keeps its
+            // previous read state so startup does not manufacture unread items.
+            notification.read = if initial_read { previous.read } else { false };
+            // An aggregated error must not be downgraded by a later warning.
+            notification.severity = notification.severity.max(previous.severity);
+        } else {
+            notification.read =
+                initial_read || self.notification_state.read.contains(&notification.id);
+        }
+        self.notification_banner_hidden.remove(&id);
+        self.notifications.push(notification);
+        if self.notifications.len() > NOTIFICATION_LIMIT {
+            let excess = self.notifications.len() - NOTIFICATION_LIMIT;
+            self.notifications.drain(..excess);
+        }
+    }
+
+    fn mark_notification_read(&mut self, id: &str) -> bool {
+        let Some(index) = self
+            .notifications
+            .iter()
+            .position(|notification| notification.id == id)
+        else {
+            return false;
+        };
+        self.notification_banner_hidden.insert(id.to_string());
+        if self.notifications[index].read {
+            return true;
+        }
+        let persistent = self.notifications[index].dismiss == NotificationDismiss::Persistent;
+        self.notifications[index].read = true;
+        if persistent {
+            self.notification_state.read.insert(id.to_string());
+            bound_notification_ids(&mut self.notification_state.read);
+            self.persist_notification_state();
+        }
+        true
+    }
+
+    fn dismiss_notification(&mut self, id: &str) {
+        let Some(index) = self
+            .notifications
+            .iter()
+            .position(|notification| notification.id == id)
+        else {
+            return;
+        };
+        let notification = self.notifications.remove(index);
+        self.notification_banner_hidden.remove(id);
+        if notification.dismiss == NotificationDismiss::Persistent {
+            self.notification_state.dismissed.insert(id.to_string());
+            self.notification_state.read.remove(id);
+            bound_notification_ids(&mut self.notification_state.dismissed);
+            bound_notification_ids(&mut self.notification_state.read);
+            self.persist_notification_state();
+        }
+    }
+
+    fn dismiss_all_notifications(&mut self) {
+        let mut changed = false;
+        let entries: Vec<(String, NotificationDismiss)> = self
+            .notifications
+            .iter()
+            .map(|notification| (notification.id.clone(), notification.dismiss))
+            .collect();
+        for (id, dismiss) in entries {
+            if dismiss == NotificationDismiss::Persistent {
+                self.notification_state.dismissed.insert(id.clone());
+                self.notification_state.read.remove(&id);
+                changed = true;
+            }
+        }
+        self.notifications.clear();
+        self.notification_banner_hidden.clear();
+        if changed {
+            bound_notification_ids(&mut self.notification_state.dismissed);
+            bound_notification_ids(&mut self.notification_state.read);
+            self.persist_notification_state();
+        }
+    }
+
+    fn select_notification(&mut self, id: &str) {
+        let action = self
+            .notifications
+            .iter()
+            .find(|notification| notification.id == id)
+            .map(|notification| notification.action);
+        if !self.mark_notification_read(id) {
+            return;
+        }
+        match action {
+            Some(NotificationAction::None) | None => {
+                self.status = "Notification marked read; no automatic action is attached.".to_string();
+            }
+            Some(action) => {
+                self.notification_open = false;
+                self.open_notification_action(action);
+            }
+        }
+    }
+
+    fn open_notification_action(&mut self, action: NotificationAction) {
+        match action {
+            NotificationAction::None => {}
+            NotificationAction::UpdatePlaceholder => {
+                self.notification_open = false;
+                self.dashboard_open = true;
+                self.bottom_tab = BottomTab::Dashboard;
+                self.dashboard.update_note = Some(
+                    "Update check: local placeholder — no update service is configured, no \
+                     server was contacted and no version information was retrieved."
+                        .to_string(),
+                );
+                if self.connected && !self.dashboard.loading && self.dashboard.updated.is_none() {
+                    self.refresh_dashboard();
+                }
+            }
+            NotificationAction::Connection => {
+                self.notification_open = false;
+                self.connection_open = true;
+                self.connection_error = None;
+            }
+            NotificationAction::ErrorWindow => {
+                self.notification_open = false;
+                self.open_error_window();
+            }
+            NotificationAction::HtmlTab => {
+                self.notification_open = false;
+                self.select_tab(MainTab::Html);
+            }
+        }
+    }
+
+    fn note_update_placeholder(&mut self, force: bool) {
+        self.dashboard.update_note = Some(
+            "Update check: local placeholder — no update service is configured, no server was \
+             contacted and no version information was retrieved."
+                .to_string(),
+        );
+        self.push(
+            "fcc: update check is a local placeholder; no update service is configured."
+                .to_string(),
+            false,
+        );
+        self.add_notification(
+            Notification::new(
+                NOTIFICATION_UPDATE_ID,
+                NotificationSeverity::Info,
+                NOTIFICATION_UPDATE_TITLE,
+                NOTIFICATION_UPDATE_BODY,
+                NotificationAction::UpdatePlaceholder,
+                NotificationDismiss::Persistent,
+            ),
+            force,
+            false,
+        );
+        if force {
+            self.persist_notification_state();
+        }
+    }
+
+    fn restore_notification_state(&mut self, settings: &std::collections::HashMap<String, String>) {
+        let profile = self.notification_profile();
+        let key = notification_store_key(&profile);
+        let mut state = settings
+            .get(&key)
+            .map(|raw| decode_notification_state(raw))
+            .unwrap_or_default();
+        state.profile = profile;
+        self.notification_state = state;
+        self.seed_startup_notifications();
+    }
+
+    fn seed_startup_notifications(&mut self) {
+        // This is a local, non-authoritative notice, not a server claim. It is
+        // seeded read so startup does not manufacture an unread badge.
+        self.add_notification(
+            Notification::new(
+                NOTIFICATION_UPDATE_ID,
+                NotificationSeverity::Info,
+                NOTIFICATION_UPDATE_TITLE,
+                NOTIFICATION_UPDATE_BODY,
+                NotificationAction::UpdatePlaceholder,
+                NotificationDismiss::Persistent,
+            ),
+            false,
+            true,
+        );
+    }
+
+    fn sync_notification_profile(&mut self) {
+        let profile = self.notification_profile();
+        if profile == self.notification_state.profile {
+            return;
+        }
+        let settings = load_settings();
+        let key = notification_store_key(&profile);
+        let mut state = settings
+            .get(&key)
+            .map(|raw| decode_notification_state(raw))
+            .unwrap_or_default();
+        state.profile = profile;
+        self.notification_state = state;
+        self.notifications.clear();
+        self.notification_banner_hidden.clear();
+        self.notification_filter = None;
+        self.seed_startup_notifications();
+    }
+
+    fn persist_notification_state(&mut self) {
+        if self.notification_state.profile.is_empty() {
+            return;
+        }
+        let key = notification_store_key(&self.notification_state.profile);
+        let encoded = encode_notification_state(&self.notification_state);
+        // Merge into the existing store so unrelated keys survive a
+        // notification-only save.
+        let mut values = load_settings();
+        if encoded.is_empty() {
+            values.remove(&key);
+        } else {
+            values.insert(key, encoded);
+        }
+        if let Err(error) = save_settings(&values) {
+            self.push(format!("fcc: {error}"), true);
         }
     }
 
@@ -16813,6 +17433,19 @@ impl App {
                     self.next_reconnect = None;
                     self.reconnect_attempts = 0;
                     self.status = "Logged off".to_string();
+                    self.add_notification(
+                        Notification::new(
+                            "logged-off",
+                            NotificationSeverity::Info,
+                            "Logged off",
+                            "The client logged off from the server. Connection settings were \
+                             kept.",
+                            NotificationAction::Connection,
+                            NotificationDismiss::Session,
+                        ),
+                        false,
+                        false,
+                    );
                     self.refresh_dashboard();
                 } else if job != Job::Trust {
                     self.connected = true;
@@ -16853,7 +17486,44 @@ impl App {
                 if !error {
                     self.live_data = true;
                     self.status = "Reconnected".to_string();
+                    self.mark_notification_read("connection-lost");
+                    self.mark_notification_read("reconnect-failure");
+                    self.add_notification(
+                        Notification::new(
+                            "reconnect-success",
+                            NotificationSeverity::Info,
+                            "Reconnected",
+                            format!(
+                                "The session with {} as {} was re-established.",
+                                self.server.trim(),
+                                self.user.trim()
+                            ),
+                            NotificationAction::Connection,
+                            NotificationDismiss::Session,
+                        ),
+                        false,
+                        false,
+                    );
                     self.refresh_active();
+                } else {
+                    self.status = "Reconnect failed".to_string();
+                    self.add_notification(
+                        Notification::new(
+                            "reconnect-failure",
+                            NotificationSeverity::Warning,
+                            "Reconnect failed",
+                            format!(
+                                "The reconnect probe for {} as {} did not succeed. Use \
+                                 Connection > Reconnect or open the Errors window.",
+                                self.server.trim(),
+                                self.user.trim()
+                            ),
+                            NotificationAction::Connection,
+                            NotificationDismiss::Session,
+                        ),
+                        false,
+                        false,
+                    );
                 }
             }
             if job == Job::Info && self.refresh_after_info {
@@ -16865,12 +17535,38 @@ impl App {
             if job == Job::Passwd {
                 if error {
                     self.pending_password_new = None;
+                    self.add_notification(
+                        Notification::new(
+                            "password-change",
+                            NotificationSeverity::Error,
+                            "Password change failed",
+                            "The server did not accept the new password. Open the Errors window \
+                             for the recorded message.",
+                            NotificationAction::ErrorWindow,
+                            NotificationDismiss::Session,
+                        ),
+                        false,
+                        false,
+                    );
                 } else if let Some(new) = self.pending_password_new.take() {
                     // Keep the new secret only in memory for the rest of this
                     // session; never write it to the settings file.
                     self.password = new;
                     self.status =
                         "Password updated; log in again if the server asks".to_string();
+                    self.add_notification(
+                        Notification::new(
+                            "password-change",
+                            NotificationSeverity::Info,
+                            "Password updated",
+                            "The server accepted the new password. The new value is kept only \
+                             in memory for this session.",
+                            NotificationAction::None,
+                            NotificationDismiss::Session,
+                        ),
+                        false,
+                        false,
+                    );
                 }
             }
             if job == Job::Edit
@@ -22741,6 +23437,7 @@ impl App {
             || self.new_workspace_open
             || self.unloaded_open
             || self.errors.open
+            || self.notification_open
             || self.export_dialog.open
             || self.print_preview.open
             || self.tools_manager_open
@@ -23004,6 +23701,17 @@ impl App {
                 self.dashboard_open = true;
                 self.bottom_tab = BottomTab::Dashboard;
                 if self.connected && !self.dashboard.loading {
+                    self.refresh_dashboard();
+                }
+            }
+            Action::NotificationCenter => {
+                self.notification_open = true;
+            }
+            Action::UpdateCheckPlaceholder => {
+                self.dashboard_open = true;
+                self.bottom_tab = BottomTab::Dashboard;
+                self.note_update_placeholder(true);
+                if self.connected && !self.dashboard.loading && self.dashboard.updated.is_none() {
                     self.refresh_dashboard();
                 }
             }
@@ -23653,6 +24361,7 @@ impl App {
             ),
             separator(),
             item("Dashboard", Action::ShowDashboard),
+            item("Notifications...", Action::NotificationCenter),
             item("Log", Action::ToggleLog),
             separator(),
             sort_menu,
@@ -24022,6 +24731,7 @@ impl App {
             submenu_disabled("Dock Window"),
             item_disabled("Undock Tab", ""),
             item("Close Tab", Action::CloseTab(self.active_tab)),
+            item("Notifications...", Action::NotificationCenter),
             item("Errors...", Action::ErrorWindow),
             separator(),
             item_check("Tear Off", self.tear_off, Action::ToggleTearOff),
@@ -24031,10 +24741,24 @@ impl App {
         let help = vec![
             item_sc("ForceCraft Help", "F1", Action::Noop),
             item_sc("System Info", "Ctrl+I", Action::Info),
-            item("What's New", Action::Noop),
-            item("Show Message of the Day", Action::Noop),
+            item_sc_reason(
+                "What's New",
+                "",
+                Action::Noop,
+                Some(NOTIFICATION_WHATS_NEW_REASON.to_string()),
+            ),
+            item_sc_reason(
+                "Show Message of the Day",
+                "",
+                Action::Noop,
+                Some(NOTIFICATION_MOTD_REASON.to_string()),
+            ),
             separator(),
-            item("Check for Updates", Action::Noop),
+            item(
+                "Check for Updates (local placeholder)",
+                Action::UpdateCheckPlaceholder,
+            ),
+            item("Notifications...", Action::NotificationCenter),
             separator(),
             item("About ForceCraft", Action::About),
         ];
@@ -24616,12 +25340,77 @@ impl App {
                     refresh_text
                 };
                 painter.text(
-                    Pos2::new(rect.right() - 112.0, rect.center().y),
+                    Pos2::new(rect.right() - 148.0, rect.center().y),
                     Align2::RIGHT_CENTER,
-                    truncate_text(ctx, &refresh_text, 11.0, 190.0),
+                    truncate_text(ctx, &refresh_text, 11.0, 150.0),
                     FontId::proportional(11.0),
                     TEXT_MUTED,
                 );
+
+                // Notification badge: unread count, tinted by the highest
+                // unread severity. It shares the handler with View > Notifications.
+                let notification_rect = Rect::from_min_size(
+                    Pos2::new(rect.right() - 143.0, rect.top() + 2.5),
+                    Vec2::new(34.0, 19.0),
+                );
+                let notification = ui.interact(
+                    notification_rect,
+                    Id::new("status-notifications"),
+                    Sense::click(),
+                );
+                if notification.hovered() {
+                    painter.rect_filled(notification_rect, 1.0, HOVER);
+                }
+                let (notification_unread, notification_severity) = self.notification_unread();
+                let mut notification_counts = [0usize; 3];
+                for entry in &self.notifications {
+                    if !entry.read {
+                        notification_counts[entry.severity.index()] += 1;
+                    }
+                }
+                let notification_badge = Rect::from_center_size(
+                    notification_rect.center(),
+                    Vec2::new(26.0, 15.0),
+                );
+                painter.rect_filled(
+                    notification_badge,
+                    3.0,
+                    if notification_unread > 0 {
+                        notification_severity.color()
+                    } else {
+                        BG_RAISED
+                    },
+                );
+                painter.rect_stroke(
+                    notification_badge,
+                    3.0,
+                    Stroke::new(1.0_f32, HAIRLINE_DARK),
+                );
+                painter.text(
+                    notification_badge.center(),
+                    Align2::CENTER_CENTER,
+                    if notification_unread > 0 {
+                        notification_unread.min(99).to_string()
+                    } else {
+                        "0".to_string()
+                    },
+                    FontId::proportional(10.0),
+                    if notification_unread > 0 {
+                        Color32::WHITE
+                    } else {
+                        TEXT_DIM
+                    },
+                );
+                let notification = notification.on_hover_text(format!(
+                    "Notifications: {} unread ({} error(s), {} warning(s), {} info) — click to open the Notification Center",
+                    notification_unread,
+                    notification_counts[NotificationSeverity::Error.index()],
+                    notification_counts[NotificationSeverity::Warning.index()],
+                    notification_counts[NotificationSeverity::Info.index()],
+                ));
+                if notification.clicked() {
+                    self.handle_action(Action::NotificationCenter);
+                }
 
                 let error_rect = Rect::from_min_size(
                     Pos2::new(rect.right() - 105.0, rect.top() + 2.5),
@@ -24741,11 +25530,7 @@ impl App {
                 if update.clicked() {
                     self.dashboard_open = true;
                     self.bottom_tab = BottomTab::Dashboard;
-                    self.dashboard.update_note = Some(
-                        "Update check: local placeholder — no update service is configured, no \
-                         server was contacted and no version information was retrieved."
-                            .to_string(),
-                    );
+                    self.note_update_placeholder(true);
                     if self.connected
                         && !self.dashboard.loading
                         && self.dashboard.updated.is_none()
@@ -37973,16 +38758,7 @@ impl App {
         );
 
         if local_update_check {
-            self.dashboard.update_note = Some(
-                "Update check: local placeholder — no update service is configured, no server \
-                 was contacted and no version information was retrieved."
-                    .to_string(),
-            );
-            self.push(
-                "fcc: update check is a local placeholder; no update service is configured."
-                    .to_string(),
-                false,
-            );
+            self.note_update_placeholder(true);
         }
         if update_now {
             self.manual_refresh_dashboard();
@@ -38458,6 +39234,394 @@ impl App {
             self.errors.unread = 0;
         }
         self.errors.open = self.errors.open && open;
+    }
+
+    // -----------------------------------------------------------------------
+    // Notification Center (P1-17)
+    // -----------------------------------------------------------------------
+
+    fn draw_notification_center(&mut self, ctx: &egui::Context) {
+        if !self.notification_open {
+            return;
+        }
+        let mut open = true;
+        let mut filter = self.notification_filter;
+        let all = self.notifications.clone();
+        let total = all.len();
+        let unread = all.iter().filter(|notification| !notification.read).count();
+        let mut severity_counts = [0usize; 3];
+        for notification in &all {
+            severity_counts[notification.severity.index()] += 1;
+        }
+        let profile = self.notification_state.profile.clone();
+        let mut dismiss: Option<String> = None;
+        let mut dismiss_all = false;
+        let mut select: Option<String> = None;
+        let mut open_dashboard = false;
+        egui::Window::new("Notification Center")
+            .id(Id::new("notification-center"))
+            .open(&mut open)
+            .default_pos(Pos2::new(220.0, 140.0))
+            .default_size([760.0, 500.0])
+            .min_size([540.0, 300.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_min_width(520.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{total} notification(s) · {unread} unread"))
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(format!("profile: {profile}"))
+                            .color(TEXT_MUTED)
+                            .size(10.0),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(total > 0, egui::Button::new("Dismiss All"))
+                            .on_hover_text(
+                                "Dismiss every notification, including ones hidden by the current filter",
+                            )
+                            .clicked()
+                        {
+                            dismiss_all = true;
+                        }
+                        if ui
+                            .add_enabled(!all.is_empty(), egui::Button::new("Copy Details"))
+                            .on_hover_text(
+                                "Copy every notification with severity, age, body and action",
+                            )
+                            .clicked()
+                        {
+                            let mut text = format!("Notification Center — {profile}\n\n");
+                            for notification in &all {
+                                text.push_str(&format!(
+                                    "[{}] {} ({})\nId: {}\n{}\nAction: {}\nState: {}; dismissal: {}\n\n",
+                                    notification.severity.label(),
+                                    notification.title,
+                                    format_age(notification.created),
+                                    notification.id,
+                                    notification.body,
+                                    if notification.action == NotificationAction::None {
+                                        "none"
+                                    } else {
+                                        notification.action.label()
+                                    },
+                                    if notification.read { "read" } else { "unread" },
+                                    if notification.dismiss == NotificationDismiss::Persistent {
+                                        "persistent"
+                                    } else {
+                                        "session"
+                                    }
+                                ));
+                            }
+                            ui.ctx().copy_text(text);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Filter:").color(TEXT_DIM).size(10.5));
+                    if ui
+                        .selectable_label(filter.is_none(), format!("All ({total})"))
+                        .clicked()
+                    {
+                        filter = None;
+                    }
+                    for severity in [
+                        NotificationSeverity::Info,
+                        NotificationSeverity::Warning,
+                        NotificationSeverity::Error,
+                    ] {
+                        if ui
+                            .selectable_label(
+                                filter == Some(severity),
+                                format!(
+                                    "{} ({})",
+                                    severity.label(),
+                                    severity_counts[severity.index()]
+                                ),
+                            )
+                            .clicked()
+                        {
+                            filter = Some(severity);
+                        }
+                    }
+                });
+                ui.separator();
+                let filtered: Vec<&Notification> = all
+                    .iter()
+                    .filter(|notification| {
+                        filter.map_or(true, |severity| notification.severity == severity)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(if total == 0 {
+                            "No notifications. Connection events, command errors and local \
+                             notices appear here."
+                        } else {
+                            "No notifications match the selected severity filter."
+                        })
+                        .color(TEXT_DIM),
+                    );
+                    ui.add_space(10.0);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for notification in &filtered {
+                                egui::Frame::none()
+                                    .fill(if notification.read { BG } else { BG_ALT })
+                                    .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+                                    .inner_margin(egui::Margin::symmetric(6.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(notification.severity.label())
+                                                    .strong()
+                                                    .color(notification.severity.color())
+                                                    .size(10.5),
+                                            );
+                                            ui.label(
+                                                RichText::new(format_age(notification.created))
+                                                    .color(TEXT_MUTED)
+                                                    .size(10.0),
+                                            );
+                                            if !notification.read {
+                                                ui.label(
+                                                    RichText::new("unread")
+                                                        .color(ACCENT)
+                                                        .size(9.5),
+                                                );
+                                            }
+                                            if notification.count > 1 {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "×{}",
+                                                        notification.count
+                                                    ))
+                                                    .color(TEXT_MUTED)
+                                                    .size(9.5),
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .button("Dismiss")
+                                                        .on_hover_text(
+                                                            "Remove this notification and remember \
+                                                             the dismissal for this connection \
+                                                             if it is persistent",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        dismiss =
+                                                            Some(notification.id.clone());
+                                                    }
+                                                    if notification.action
+                                                        != NotificationAction::None
+                                                        && ui
+                                                            .button(notification.action.label())
+                                                            .on_hover_text(
+                                                                notification.action.detail(),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        select =
+                                                            Some(notification.id.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        let title = ui.selectable_label(
+                                            false,
+                                            RichText::new(&notification.title)
+                                                .strong()
+                                                .color(if notification.read {
+                                                    TEXT_SOFT
+                                                } else {
+                                                    TEXT
+                                                })
+                                                .size(12.0),
+                                        );
+                                        if title
+                                            .on_hover_text("Select this notification and open its action")
+                                            .clicked()
+                                        {
+                                            select = Some(notification.id.clone());
+                                        }
+                                        let flat = notification.body.replace('\n', " ");
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(truncate_chars(flat.trim(), 190))
+                                                    .color(TEXT_DIM)
+                                                    .size(10.5),
+                                            )
+                                            .wrap(),
+                                        )
+                                        .on_hover_text(&notification.body);
+                                        ui.label(
+                                            RichText::new(notification.action.detail())
+                                                .color(TEXT_MUTED)
+                                                .size(9.5),
+                                        );
+                                    });
+                                ui.add_space(2.0);
+                            }
+                        });
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new("Unavailable sources (not notifications)")
+                        .strong()
+                        .color(TEXT_SOFT)
+                        .size(10.5),
+                );
+                ui.label(
+                    RichText::new(
+                        "These entries are deliberately not fabricated as server messages. The \
+                         dashboard's Notices menu carries the same unavailable states.",
+                    )
+                    .color(TEXT_MUTED)
+                    .size(9.5),
+                );
+                ui.add_enabled(false, egui::Button::new("Message of the Day"))
+                    .on_hover_text(NOTIFICATION_MOTD_REASON);
+                ui.label(RichText::new(NOTIFICATION_MOTD_REASON).color(TEXT_MUTED).size(9.5));
+                ui.add_enabled(false, egui::Button::new("What's New"))
+                    .on_hover_text(NOTIFICATION_WHATS_NEW_REASON);
+                ui.label(
+                    RichText::new(NOTIFICATION_WHATS_NEW_REASON)
+                        .color(TEXT_MUTED)
+                        .size(9.5),
+                );
+                if ui.link("Open the dashboard").clicked() {
+                    open_dashboard = true;
+                }
+            });
+        self.notification_filter = filter;
+        if dismiss_all {
+            self.dismiss_all_notifications();
+        }
+        if let Some(id) = dismiss {
+            self.dismiss_notification(&id);
+        }
+        if let Some(id) = select {
+            self.select_notification(&id);
+        }
+        if open_dashboard {
+            self.notification_open = false;
+            self.dashboard_open = true;
+            self.bottom_tab = BottomTab::Dashboard;
+        }
+        self.notification_open = self.notification_open && open;
+    }
+
+    fn draw_notification_banner(&mut self, ctx: &egui::Context) {
+        if !self.started || self.modal_open() {
+            return;
+        }
+        let candidate = self
+            .notifications
+            .iter()
+            .filter(|notification| {
+                !notification.read
+                    && notification.severity >= NotificationSeverity::Warning
+                    && !self.notification_banner_hidden.contains(&notification.id)
+            })
+            .max_by_key(|notification| notification.created)
+            .cloned();
+        let Some(notification) = candidate else {
+            return;
+        };
+        let screen = ctx.screen_rect();
+        let width = 420.0;
+        let pos = Pos2::new(
+            (screen.right() - width - 16.0).max(screen.left() + 8.0),
+            screen.top() + 32.0,
+        );
+        let mut open_action = false;
+        let mut dismiss = false;
+        egui::Area::new(Id::new("notification-banner"))
+            .order(egui::Order::Middle)
+            .fixed_pos(pos)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(BG_RAISED)
+                    .stroke(Stroke::new(1.0_f32, notification.severity.color()))
+                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(notification.severity.label())
+                                    .strong()
+                                    .color(notification.severity.color())
+                                    .size(10.5),
+                            );
+                            ui.label(
+                                RichText::new(format_age(notification.created))
+                                    .color(TEXT_MUTED)
+                                    .size(10.0),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .button("Dismiss")
+                                    .on_hover_text(
+                                        "Hide this banner; the notification stays in the center",
+                                    )
+                                    .clicked()
+                                {
+                                    dismiss = true;
+                                }
+                                if ui
+                                    .button(if notification.action == NotificationAction::None {
+                                        "Mark read"
+                                    } else {
+                                        "Open"
+                                    })
+                                    .on_hover_text(notification.action.detail())
+                                    .clicked()
+                                {
+                                    open_action = true;
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new(truncate_chars(&notification.title, 100))
+                                .strong()
+                                .color(TEXT)
+                                .size(12.0),
+                        );
+                        let flat = notification.body.replace('\n', " ");
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(truncate_chars(flat.trim(), 170))
+                                    .color(TEXT_DIM)
+                                    .size(10.5),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+        if dismiss {
+            self.notification_banner_hidden
+                .insert(notification.id.clone());
+            if self.notification_banner_hidden.len() > NOTIFICATION_LIMIT {
+                self.notification_banner_hidden.clear();
+            }
+        }
+        if open_action {
+            self.select_notification(&notification.id);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -47737,6 +48901,23 @@ impl App {
         };
         self.push(format!("fcc: tool '{}': {error}", tool.name), true);
         self.status = format!("Tool '{}' could not start: {error}", tool.name);
+        self.add_notification(
+            Notification::new(
+                format!(
+                    "tool-error:{:016x}",
+                    notification_hash(tool.name.trim())
+                ),
+                NotificationSeverity::Error,
+                format!("Custom tool failed: {}", tool.name),
+                format!(
+                    "{error}\n\nThe tool console keeps the last error for this run."
+                ),
+                NotificationAction::None,
+                NotificationDismiss::Session,
+            ),
+            false,
+            false,
+        );
         self.tool_run = Some(ToolRun {
             name: tool.name.clone(),
             display,
@@ -48640,6 +49821,21 @@ impl App {
                 self.html.error = None;
             }
             Err(error) => {
+                self.add_notification(
+                    Notification::new(
+                        "html-error",
+                        NotificationSeverity::Warning,
+                        "HTML tab error",
+                        format!(
+                            "{error}\n\nThe HTML tab shows the last parse error; only the \
+                             sandboxed subset is supported."
+                        ),
+                        NotificationAction::HtmlTab,
+                        NotificationDismiss::Session,
+                    ),
+                    false,
+                    false,
+                );
                 self.html.doc = HtmlDoc::default();
                 self.html.error = Some(error);
             }
@@ -48733,6 +49929,21 @@ impl App {
                     self.status = format!("Opened HTML file '{}'", self.html.path);
                 }
                 Err(message) => {
+                    self.add_notification(
+                        Notification::new(
+                            "html-error",
+                            NotificationSeverity::Warning,
+                            "HTML file could not be opened",
+                            format!(
+                                "{message}\n\nThe Open HTML File dialog keeps the error; only \
+                                 local .html/.htm files are supported."
+                            ),
+                            NotificationAction::HtmlTab,
+                            NotificationDismiss::Session,
+                        ),
+                        false,
+                        false,
+                    );
                     self.html.doc = HtmlDoc::default();
                     self.html.error = Some(message.clone());
                     self.html_open_error = Some(message.clone());
@@ -49029,6 +50240,9 @@ impl eframe::App for App {
                     "add" => self.add_open = true,
                     "about" => self.about_open = true,
                     "unloaded" => self.unloaded_open = true,
+                    "notifications" | "notification-center" | "notifications-center" => {
+                        self.notification_open = true
+                    }
                     "find" | "findfile" | "find-file" => self.open_find(FindMode::File),
                     _ => {}
                 }
@@ -49166,6 +50380,7 @@ impl eframe::App for App {
         self.draw_tlv_window(ctx);
         self.draw_resolve_window(ctx);
         self.draw_error_window(ctx);
+        self.draw_notification_center(ctx);
         self.tools_manager_dialog(ctx);
         self.tool_editor_dialog(ctx);
         self.tool_confirm_dialog(ctx);
@@ -49180,6 +50395,7 @@ impl eframe::App for App {
         self.draw_nav_popup(ctx);
         self.draw_combo_popups(ctx);
         self.draw_activity_popup(ctx);
+        self.draw_notification_banner(ctx);
 
         if self.busy.is_some()
             || self.print_rx.is_some()
