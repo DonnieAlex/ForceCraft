@@ -82,6 +82,8 @@ inert in normal use.
 | `38-manage-associations.png` | P2-12 | Manage Associations: per-extension program/args, default-on-open, save/remove/reset, and the in-app-only scope note. |
 | `39-thumbnails-120.png` | P2-4 | Files in Thumbnails 120: real PNG thumbnails for local images; text/depot-only cells show icons with "not an image"/format reasons. |
 | `40-thumbnails-160.png` | P2-4 | Thumbnails 160 mode. |
+| `41-date-format-iso-submitted.png` | P2-9 | Submitted changes rendered with the ISO date format. |
+| `42-date-format-iso-history.png` | P2-9 | File history dates use the same formatter. |
 
 ## Not covered by this run
 

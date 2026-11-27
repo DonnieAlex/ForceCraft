@@ -1261,6 +1261,7 @@ impl MainTab {
             MainTab::Jobs => vec![
                 Column::new("job", "Job", 100.0),
                 Column::new("status", "Status", 100.0),
+                Column::new("date", "Date", 150.0),
                 Column::new("user", "User", 140.0),
                 Column::flex("description", "Description", 1559.0),
             ],
@@ -7397,6 +7398,12 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.tree.sort=name_asc|name_desc|status
 //   ui.tree.filter=<escaped text>         name/path filter (ancestors kept)
 //   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
+//   ui.display.date_format=os|iso|us|eu  date layout for every view/export
+//   ui.display.time_format=24h|12h       clock layout (optional seconds below)
+//   ui.display.seconds=1                 show seconds when the source has them
+//   ui.display.timezone=server|local     local only converts offset-qualified
+//                                        timestamps; otherwise values stay server
+//                                        time as reported
 //   ui.error.x/y/w/h                     error-window geometry
 //   ui.notifications.v1.<profile>=d=...;r=...
 //                                        per-connection dismissed/read notification ids
@@ -9906,9 +9913,11 @@ fn copy_workspace_file(from: &str, to: &str, overwrite: bool) -> Result<(), Stri
         .map_err(|error| format!("copy {from} to {to}: {error}"))
 }
 
-/// Format a Unix timestamp from fstat. The server stores whole seconds; dates
-/// are rendered in UTC so the dialog does not depend on a timezone crate.
-fn format_unix_timestamp(value: &str) -> String {
+/// Format a Unix timestamp from fstat. The server stores whole seconds; the
+/// instant is UTC, which is stated explicitly in the synthetic value handed to
+/// the shared display service (so Local mode can convert and Server mode cannot
+/// silently pretend the number was local).
+fn format_unix_timestamp(value: &str, display: DateTimeDisplay) -> String {
     let value = value.trim();
     if value.is_empty() {
         return "not available".to_string();
@@ -9919,12 +9928,20 @@ fn format_unix_timestamp(value: &str) -> String {
     let days = seconds.div_euclid(86_400);
     let time = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
-    format!(
-        "{day:02}/{month:02}/{year:04} {:02}:{:02}:{:02} UTC",
+    let raw = format!(
+        "{year:04}/{month:02}/{day:02} {:02}:{:02}:{:02} UTC",
         time / 3600,
         (time % 3600) / 60,
         time % 60
-    )
+    );
+    let text = display.format(&raw);
+    if display.zone == TimeZoneMode::Server {
+        // The source instant is UTC; keep that fact visible when no local
+        // conversion is requested (the shared formatter drops zone markers).
+        format!("{text} UTC")
+    } else {
+        text
+    }
 }
 
 /// Howard Hinnant's civil-from-days conversion (days since 1970-01-01).
@@ -10843,6 +10860,15 @@ fn paint_menu_popup(
 struct Cell {
     text: String,
     color: Color32,
+    /// Raw value for filtering/sorting when `text` is user-formatted (dates).
+    /// `None` means the visible text is also the comparison value.
+    raw: Option<String>,
+}
+
+impl Cell {
+    fn raw_text(&self) -> &str {
+        self.raw.as_deref().unwrap_or(&self.text)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10986,6 +11012,15 @@ fn cell(text: impl Into<String>) -> Cell {
     Cell {
         text: text.into(),
         color: TEXT_SOFT,
+        raw: None,
+    }
+}
+
+fn cell_with_raw(text: impl Into<String>, raw: impl Into<String>) -> Cell {
+    Cell {
+        text: text.into(),
+        color: TEXT_SOFT,
+        raw: Some(raw.into()),
     }
 }
 
@@ -10993,6 +11028,7 @@ fn cell_colored(text: impl Into<String>, color: Color32) -> Cell {
     Cell {
         text: text.into(),
         color,
+        raw: None,
     }
 }
 
@@ -13168,8 +13204,10 @@ struct App {
     pref_usage_data: bool,
     pref_autoreconnect: bool,
     pref_reconnect_secs: String,
-    pref_dates: usize,
-    pref_time: usize,
+    pref_dates: DateFormat,
+    pref_time: TimeFormat,
+    pref_seconds: bool,
+    pref_time_zone: TimeZoneMode,
     pref_icon_mode: u8,
     pref_icon_scale: f32,
     pref_scheme: usize,
@@ -15144,8 +15182,10 @@ impl App {
             pref_usage_data: false,
             pref_autoreconnect: true,
             pref_reconnect_secs: "30".to_string(),
-            pref_dates: 0,
-            pref_time: 0,
+            pref_dates: DateFormat::Os,
+            pref_time: TimeFormat::Hour24,
+            pref_seconds: false,
+            pref_time_zone: TimeZoneMode::Server,
             pref_icon_mode: 0,
             pref_icon_scale: 0.5,
             pref_scheme: 1,
@@ -15615,6 +15655,25 @@ impl App {
                 self.help_debug_path = path;
             }
         }
+        // Display formatting is additive and self-contained, so it applies even
+        // when an older UI snapshot is present. Malformed values fall back to the
+        // built-in defaults instead of failing the whole restore.
+        self.pref_dates = settings
+            .get("ui.display.date_format")
+            .and_then(|value| DateFormat::from_key(value))
+            .unwrap_or_default();
+        self.pref_time = settings
+            .get("ui.display.time_format")
+            .and_then(|value| TimeFormat::from_key(value))
+            .unwrap_or_default();
+        self.pref_seconds = settings
+            .get("ui.display.seconds")
+            .and_then(|value| parse_bool(value))
+            .unwrap_or(false);
+        self.pref_time_zone = settings
+            .get("ui.display.timezone")
+            .and_then(|value| TimeZoneMode::from_key(value))
+            .unwrap_or_default();
         if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
             return;
         }
@@ -16620,6 +16679,22 @@ impl App {
         values.insert(
             "ui.refresh.interval".to_string(),
             self.refresh_interval_secs.min(MAX_REFRESH_SECS).to_string(),
+        );
+        values.insert(
+            "ui.display.date_format".to_string(),
+            self.pref_dates.key().to_string(),
+        );
+        values.insert(
+            "ui.display.time_format".to_string(),
+            self.pref_time.key().to_string(),
+        );
+        values.insert(
+            "ui.display.seconds".to_string(),
+            (self.pref_seconds as u8).to_string(),
+        );
+        values.insert(
+            "ui.display.timezone".to_string(),
+            self.pref_time_zone.key().to_string(),
         );
         values.insert(
             RECENT_STORE_KEY.to_string(),
@@ -24802,7 +24877,7 @@ impl App {
                     modified
                         .duration_since(std::time::UNIX_EPOCH)
                         .ok()
-                        .map(|duration| format_unix_timestamp(&duration.as_secs().to_string()))
+                        .map(|duration| self.display_unix_timestamp(&duration.as_secs().to_string()))
                 })
                 .unwrap_or_else(|| "not available".to_string()),
         );
@@ -24895,11 +24970,11 @@ impl App {
         );
         add(
             "Head time",
-            format_unix_timestamp(&get("headTime")),
+            self.display_unix_timestamp(&get("headTime")),
         );
         add(
             "Head modified",
-            format_unix_timestamp(&get("headModTime")),
+            self.display_unix_timestamp(&get("headModTime")),
         );
         let metadata = std::fs::metadata(&local).ok();
         add(
@@ -24922,7 +24997,7 @@ impl App {
                     modified
                         .duration_since(std::time::UNIX_EPOCH)
                         .ok()
-                        .map(|duration| format_unix_timestamp(&duration.as_secs().to_string()))
+                        .map(|duration| self.display_unix_timestamp(&duration.as_secs().to_string()))
                 })
                 .unwrap_or_else(|| "not available".to_string()),
         );
@@ -36737,19 +36812,19 @@ impl App {
         if rows.iter().all(|row| row.cells.len() > column) {
             let numeric = rows
                 .iter()
-                .all(|row| row.cells[column].text.parse::<u64>().is_ok());
+                .all(|row| row.cells[column].raw_text().parse::<u64>().is_ok());
             if numeric {
                 rows.sort_by(|left, right| {
-                    let a = left.cells[column].text.parse::<u64>().unwrap_or(0);
-                    let b = right.cells[column].text.parse::<u64>().unwrap_or(0);
+                    let a = left.cells[column].raw_text().parse::<u64>().unwrap_or(0);
+                    let b = right.cells[column].raw_text().parse::<u64>().unwrap_or(0);
                     a.cmp(&b)
                 });
             } else {
                 rows.sort_by(|left, right| {
                     left.cells[column]
-                        .text
+                        .raw_text()
                         .to_lowercase()
-                        .cmp(&right.cells[column].text.to_lowercase())
+                        .cmp(&right.cells[column].raw_text().to_lowercase())
                 });
             }
             if !sort_ascending {
@@ -36876,7 +36951,7 @@ impl App {
                                     ("change", cell(change.number.to_string())),
                                     (
                                         "date_submitted",
-                                        cell(display_date(&change.date)),
+                                        self.date_cell(&change.date),
                                     ),
                                     ("submitted_by", cell(&change.user)),
                                     ("client", cell(&change.client)),
@@ -36900,7 +36975,7 @@ impl App {
                                     ("workspace", cell(&workspace.name)),
                                     (
                                         "date_accessed",
-                                        cell(display_date(&workspace.accessed)),
+                                        self.date_cell(&workspace.accessed),
                                     ),
                                     (
                                         "owner",
@@ -36952,7 +37027,7 @@ impl App {
                                 &columns,
                                 &[
                                     ("branch_mapping", cell(&entry.name)),
-                                    ("date_accessed", cell(display_date(&entry.date))),
+                                    ("date_accessed", self.date_cell(&entry.date)),
                                     ("owner", cell(&entry.owner)),
                                 ],
                             ),
@@ -36971,7 +37046,7 @@ impl App {
                                 &columns,
                                 &[
                                     ("label", cell(&entry.name)),
-                                    ("date_accessed", cell(display_date(&entry.date))),
+                                    ("date_accessed", self.date_cell(&entry.date)),
                                     ("owner", cell(&entry.owner)),
                                 ],
                             ),
@@ -36998,6 +37073,7 @@ impl App {
                                 &[
                                     ("job", cell(&entry.name)),
                                     ("status", cell(&entry.kind)),
+                                    ("date", self.date_cell(&entry.date)),
                                     ("user", cell(&entry.owner)),
                                     ("description", cell(&entry.description)),
                                 ],
@@ -37061,7 +37137,7 @@ impl App {
                                 &[
                                     ("repo", cell(&entry.name)),
                                     ("owner", cell(&entry.owner)),
-                                    ("created", cell(display_date(&entry.created))),
+                                    ("created", self.date_cell(&entry.created)),
                                     ("options", cell(&entry.options)),
                                     ("default_branch", cell(&entry.default_branch)),
                                 ],
@@ -37454,7 +37530,7 @@ impl App {
                         &[
                             ("revision", cell(format!("#{}", node.rev))),
                             ("changelist", cell(node.change.to_string())),
-                            ("date_submitted", cell(display_date(&node.date))),
+                            ("date_submitted", self.date_cell(&node.date)),
                             ("submitted_by", cell(&node.user)),
                             ("filetype", cell(&node.filetype)),
                             ("action", cell(&node.action)),
@@ -37547,7 +37623,7 @@ impl App {
                         &columns,
                         &[
                             ("change", cell(change.number.to_string())),
-                            ("date_submitted", cell(display_date(&change.date))),
+                            ("date_submitted", self.date_cell(&change.date)),
                             ("submitted_by", cell(&change.user)),
                             ("client", cell(&change.client)),
                             ("description", cell(description)),
@@ -37623,7 +37699,7 @@ impl App {
                     &[
                         ("file", cell(name)),
                         ("revision", cell(revision)),
-                        ("date_modified", cell(date)),
+                        ("date_modified", self.date_cell(date)),
                         ("size", cell(size)),
                         ("ext", cell(extension(name).to_uppercase())),
                         ("filetype", cell("text")),
@@ -37684,7 +37760,7 @@ impl App {
                         &columns,
                         &[
                             ("change", cell(number.to_string())),
-                            ("date_submitted", cell(date)),
+                            ("date_submitted", self.date_cell(date)),
                             ("submitted_by", cell(DEMO_USER)),
                             ("description", cell(description)),
                         ],
@@ -37714,7 +37790,7 @@ impl App {
                     &columns,
                     &[
                         ("workspace", cell(name)),
-                        ("date_accessed", cell(accessed)),
+                        ("date_accessed", self.date_cell(accessed)),
                         ("owner", cell(DEMO_USER)),
                         ("host", cell(DEMO_HOST)),
                     ],
@@ -38733,11 +38809,12 @@ impl App {
         } else {
             change.to_string()
         };
-        let (user, description, date, client) = self.pending_change_meta(change);
+        let (user, description, raw_date, client) = self.pending_change_meta(change);
         let description_color = if change == 0 { ACCENT } else { TEXT_SOFT };
         let changelist = label.as_str();
         let user = user.as_str();
         let description = description.as_str();
+        let date = self.display_date(&raw_date);
         let date = date.as_str();
         let client = client.as_str();
         let left_x = rect.left() + 20.0;
@@ -39025,43 +39102,63 @@ impl App {
     }
 
     fn draw_branch_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let values = self.selected_row_values(MainTab::Branches);
+        let name = values.first().cloned().unwrap_or_default();
+        let date = values.get(1).cloned().unwrap_or_default();
+        let owner = values.get(2).cloned().unwrap_or_default();
         Self::draw_blank_fields(
             ui,
             rect,
             &[
-                ("Branch Mapping:", ""),
-                ("Date accessed:", ""),
-                ("Owner:", ""),
-                ("Description:", ""),
+                ("Branch Mapping:", name.as_str()),
+                ("Date accessed:", date.as_str()),
+                ("Owner:", owner.as_str()),
+                (
+                    "Description:",
+                    "not available in this build",
+                ),
             ],
-            &[("Options:", "")],
+            &[("Options:", "not available in this build")],
         );
     }
 
     fn draw_label_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let values = self.selected_row_values(MainTab::Labels);
+        let name = values.first().cloned().unwrap_or_default();
+        let date = values.get(1).cloned().unwrap_or_default();
+        let owner = values.get(2).cloned().unwrap_or_default();
         Self::draw_blank_fields(
             ui,
             rect,
             &[
-                ("Label:", ""),
-                ("Date accessed:", ""),
-                ("Owner:", ""),
-                ("Description:", ""),
+                ("Label:", name.as_str()),
+                ("Date accessed:", date.as_str()),
+                ("Owner:", owner.as_str()),
+                (
+                    "Description:",
+                    "not available in this build",
+                ),
             ],
-            &[("Options:", "")],
+            &[("Options:", "not available in this build")],
         );
     }
 
     fn draw_job_details(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let values = self.selected_row_values(MainTab::Jobs);
+        let job = values.first().cloned().unwrap_or_default();
+        let status = values.get(1).cloned().unwrap_or_default();
+        let date = values.get(2).cloned().unwrap_or_default();
+        let user = values.get(3).cloned().unwrap_or_default();
+        let description = values.get(4).cloned().unwrap_or_default();
         Self::draw_blank_fields(
             ui,
             rect,
             &[
-                ("Job:", ""),
-                ("Status:", ""),
-                ("User:", self.demo_user()),
-                ("Date:", ""),
-                ("Description:", ""),
+                ("Job:", job.as_str()),
+                ("Status:", status.as_str()),
+                ("Date:", date.as_str()),
+                ("User:", user.as_str()),
+                ("Description:", description.as_str()),
             ],
             &[],
         );
@@ -39152,7 +39249,7 @@ impl App {
         let painter = ui.painter();
         let revision_text = format!("{depot}#{}", node.rev);
         let changelist = node.change.to_string();
-        let date = display_date(&node.date);
+        let date = self.display_date(&node.date);
         let submitted_by = node.user.clone();
         let client = if node.client.trim().is_empty() {
             "not reported".to_string()
@@ -39298,7 +39395,7 @@ impl App {
         let right_label_x = rect.left() + 880.0;
         let right_value_x = rect.left() + 1010.0;
         let number = change.number.to_string();
-        let date = display_date(&change.date);
+        let date = self.display_date(&change.date);
         let files = history_folder_files_label(&change.files);
         let left = [
             ("Change:", number.as_str()),
@@ -39908,7 +40005,7 @@ impl App {
         };
         let rows = table.rows.len();
         let columns = table.headers.len();
-        let generated = format_unix_timestamp(
+        let generated = self.display_unix_timestamp(
             &std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs().to_string())
@@ -42595,10 +42692,11 @@ impl App {
                 node.rev,
                 svg_escape(&format!("  {}", node.action))
             ));
+            let date = self.display_date(&node.date);
             let detail = short_svg_text(
                 &format!(
                     "change {} · {} · {}@{}",
-                    node.change, node.date, node.user, node.client
+                    node.change, date, node.user, node.client
                 ),
                 46,
             );
@@ -43133,6 +43231,7 @@ impl App {
             if !rect.intersects(canvas) {
                 continue;
             }
+            let node_date = self.display_date(&node.date);
             let id = Id::new(("revgraph-node", node.rev));
             let node_response = ui.interact(rect, id, Sense::click());
             if node_response.hovered() {
@@ -43186,7 +43285,7 @@ impl App {
                 let detail_size = (size * 0.82).max(6.5);
                 let detail = truncate_text(
                     ui.ctx(),
-                    &format!("change {} · {} · {}", node.change, node.date, node.user),
+                    &format!("change {} · {} · {}", node.change, node_date, node.user),
                     detail_size,
                     (rect.width() - (20.0 * zoom).clamp(10.0, 24.0)).max(20.0),
                 );
@@ -43221,7 +43320,7 @@ impl App {
             if node_response.hovered() {
                 node_response.on_hover_ui(|ui| {
                     ui.label(RichText::new(format!("#{} — {}", node.rev, node.action)).strong());
-                    ui.label(format!("Change {} · {}", node.change, node.date));
+                    ui.label(format!("Change {} · {}", node.change, node_date));
                     ui.label(format!("{}@{}", node.user, node.client));
                     if !node.filetype.is_empty() {
                         ui.label(format!("FileType: {}", node.filetype));
@@ -43279,7 +43378,7 @@ impl App {
         };
         graph_detail(ui, "Revision", &format!("#{}", node.rev));
         graph_detail(ui, "Changelist", &node.change.to_string());
-        graph_detail(ui, "Date", &node.date);
+        graph_detail(ui, "Date", &self.display_date(&node.date));
         graph_detail(ui, "User", &node.user);
         graph_detail(ui, "Client / workspace", &node.client);
         graph_detail(ui, "Action", &node.action);
@@ -44019,7 +44118,10 @@ impl App {
             ui.label(
                 RichText::new(format!(
                     "Revision #{selected_rev} · change {} · {} · {} · {}",
-                    node.change, node.user, node.date, node.action
+                    node.change,
+                    node.user,
+                    self.display_date(&node.date),
+                    node.action
                 ))
                 .monospace()
                 .size(11.0)
@@ -44082,7 +44184,10 @@ impl App {
                 ui.label(
                     RichText::new(format!(
                         "change {} · {} · {} · {}",
-                        node.change, node.user, node.date, node.action
+                        node.change,
+                        node.user,
+                        self.display_date(&node.date),
+                        node.action
                     ))
                     .monospace()
                     .size(11.5)
@@ -45789,11 +45894,12 @@ impl App {
                                 for (index, entry) in
                                     self.dashboard.recent.iter().enumerate()
                                 {
+                                    let date = self.display_date(&entry.date);
                                     paint_recent_row(
                                         index,
                                         &format!("#{}", entry.number),
                                         "—",
-                                        &entry.date,
+                                        &date,
                                         &entry.user,
                                         &entry.description,
                                         true,
@@ -50714,6 +50820,13 @@ impl App {
     }
 
     fn pref_display_page(&mut self, ui: &mut egui::Ui) {
+        let before = (
+            self.pref_show_item_count,
+            self.pref_dates,
+            self.pref_time,
+            self.pref_seconds,
+            self.pref_time_zone,
+        );
         ui.add_space(2.0);
         ui.label(RichText::new("Application:").strong());
         ui.add_space(8.0);
@@ -50722,25 +50835,67 @@ impl App {
             "Show item count on tabs for the detail sections",
         );
         ui.horizontal(|ui| {
-            ui.label("Dates:");
+            ui.label("Date format:");
+            let selected = self.pref_dates.label();
             egui::ComboBox::from_id_salt("pref_dates")
-                .selected_text(["OS format", "Server time", "Local time"][self.pref_dates.min(2)])
+                .selected_text(selected)
                 .show_ui(ui, |ui| {
-                    for (index, label) in ["OS format", "Server time", "Local time"].iter().enumerate() {
-                        ui.selectable_value(&mut self.pref_dates, index, *label);
+                    for format in DateFormat::ALL {
+                        ui.selectable_value(&mut self.pref_dates, format, format.label());
                     }
                 });
         });
         ui.horizontal(|ui| {
-            ui.label("Show date and time as:");
+            ui.label("Time format:");
+            let selected = self.pref_time.label();
             egui::ComboBox::from_id_salt("pref_time")
-                .selected_text(["Server time", "Local time"][self.pref_time.min(1)])
+                .selected_text(selected)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.pref_time, 0, "Server time");
-                    ui.selectable_value(&mut self.pref_time, 1, "Local time");
+                    ui.selectable_value(
+                        &mut self.pref_time,
+                        TimeFormat::Hour24,
+                        TimeFormat::Hour24.label(),
+                    );
+                    ui.selectable_value(
+                        &mut self.pref_time,
+                        TimeFormat::Hour12,
+                        TimeFormat::Hour12.label(),
+                    );
                 });
         });
-        ui.label(RichText::new("(requires refresh to see changes)").color(TEXT_DIM));
+        ui.checkbox(
+            &mut self.pref_seconds,
+            "Show seconds when the source timestamp includes them",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Time zone:");
+            let selected = self.pref_time_zone.label();
+            egui::ComboBox::from_id_salt("pref_time_zone")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.pref_time_zone,
+                        TimeZoneMode::Server,
+                        TimeZoneMode::Server.label(),
+                    );
+                    ui.selectable_value(
+                        &mut self.pref_time_zone,
+                        TimeZoneMode::Local,
+                        TimeZoneMode::Local.label(),
+                    );
+                });
+        });
+        let sample = self.display_date("17/09/2026 15:32:07");
+        ui.label(RichText::new(format!("Preview: {sample}")).color(TEXT_DIM));
+        ui.label(
+            RichText::new(
+                "Local time converts only timestamps that include a timezone offset. Server \
+                 timestamps without an offset are shown as server time as reported; the client \
+                 never guesses a timezone. Changes apply immediately to views, details panes, \
+                 tooltips and exports.",
+            )
+            .color(TEXT_DIM),
+        );
         ui.add_space(8.0);
         ui.label("Scale application icons based on (requires restart):");
         ui.radio_value(
@@ -50771,33 +50926,63 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new("Localization:").strong());
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("Language used for application menus, labels and dialogs (requires restart):");
-            egui::ComboBox::from_id_salt("pref_language")
-                .selected_text("English")
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.pref_language, 0, "English");
-                });
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.pref_encoding,
-                "Set encoding for all new connections to unicode servers to:",
-            );
-            egui::ComboBox::from_id_salt("pref_encoding")
-                .selected_text("Unicode (UTF-8)")
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.pref_encoding_value, 0, "Unicode (UTF-8)");
-                });
+        ui.add_enabled_ui(false, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Language used for application menus, labels and dialogs:");
+                egui::ComboBox::from_id_salt("pref_language")
+                    .selected_text("English")
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.pref_language, 0, "English");
+                    });
+            });
         });
         ui.label(
-            RichText::new("(will not affect connections for which the encoding was previously set)")
-                .color(TEXT_DIM),
+            RichText::new(
+                "Only English is bundled: this build ships no translation catalogues, so the \
+                 language selector is disabled and no other language is pretended.",
+            )
+            .color(TEXT_DIM),
         );
-        ui.checkbox(
-            &mut self.pref_merge_encoding,
-            "Use the system character encoding when connected to non-unicode servers",
+        ui.add_space(8.0);
+        ui.label("Set encoding for all new connections to unicode servers to:");
+        ui.add_enabled_ui(false, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.pref_encoding,
+                    "Use the following encoding for new connections:",
+                );
+                egui::ComboBox::from_id_salt("pref_encoding")
+                    .selected_text("Unicode (UTF-8)")
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.pref_encoding_value, 0, "Unicode (UTF-8)");
+                    });
+            });
+        });
+        ui.label(
+            RichText::new(
+                "The bundled client core is fixed to UTF-8. The GUI does not propagate a charset \
+                 override to commands or decode paths, so this value is shown read-only rather \
+                 than claiming a change that cannot take effect.",
+            )
+            .color(TEXT_DIM),
         );
+        ui.add_enabled_ui(false, |ui| {
+            ui.checkbox(
+                &mut self.pref_merge_encoding,
+                "Use the system character encoding when connected to non-unicode servers",
+            );
+        });
+        if before
+            != (
+                self.pref_show_item_count,
+                self.pref_dates,
+                self.pref_time,
+                self.pref_seconds,
+                self.pref_time_zone,
+            )
+        {
+            self.mark_ui_dirty();
+        }
     }
 
     fn pref_fonts_page(&mut self, ui: &mut egui::Ui) {
@@ -51809,7 +51994,7 @@ impl App {
                         let date = if spec.date.is_empty() {
                             "—".to_string()
                         } else {
-                            spec.date.clone()
+                            self.display_date(&spec.date)
                         };
                         let status = if spec.status.is_empty() {
                             if editor.target == 0 {
@@ -60279,21 +60464,481 @@ fn file_icon(name: &str) -> &'static str {
     }
 }
 
-fn display_date(value: &str) -> String {
-    // ForceCraft shows dates as dd/mm/yyyy hh:mm. The server may give ISO timestamps.
-    if let Some((date, time)) = value.split_once('T') {
-        let mut parts = date.split('-');
-        if let (Some(year), Some(month), Some(day)) =
-            (parts.next(), parts.next(), parts.next())
-        {
-            let hhmm = time.get(0..5).unwrap_or(time);
-            return format!("{day}/{month}/{year} {hhmm}");
-        }
-    }
-    value.to_string()
+/// User-selectable date layout. The keys are stable storage values; display
+/// labels can change without migrating settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum DateFormat {
+    /// The layout this client has always used (dd/mm/yyyy).
+    #[default]
+    Os,
+    Iso,
+    Us,
+    Eu,
 }
 
+impl DateFormat {
+    const ALL: [DateFormat; 4] = [
+        DateFormat::Os,
+        DateFormat::Iso,
+        DateFormat::Us,
+        DateFormat::Eu,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            DateFormat::Os => "os",
+            DateFormat::Iso => "iso",
+            DateFormat::Us => "us",
+            DateFormat::Eu => "eu",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "os" | "default" | "dmy" | "0" => Some(DateFormat::Os),
+            "iso" | "ymd" | "1" => Some(DateFormat::Iso),
+            "us" | "mdy" | "2" => Some(DateFormat::Us),
+            "eu" | "3" => Some(DateFormat::Eu),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            DateFormat::Os => "OS default (dd/mm/yyyy)",
+            DateFormat::Iso => "ISO (YYYY-MM-DD)",
+            DateFormat::Us => "US (MM/DD/YYYY)",
+            DateFormat::Eu => "EU (DD/MM/YYYY)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum TimeFormat {
+    #[default]
+    Hour24,
+    Hour12,
+}
+
+impl TimeFormat {
+    fn key(self) -> &'static str {
+        match self {
+            TimeFormat::Hour24 => "24h",
+            TimeFormat::Hour12 => "12h",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "24" | "24h" | "24-hour" | "0" => Some(TimeFormat::Hour24),
+            "12" | "12h" | "12-hour" | "1" => Some(TimeFormat::Hour12),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TimeFormat::Hour24 => "24-hour",
+            TimeFormat::Hour12 => "12-hour (AM/PM)",
+        }
+    }
+}
+
+/// Timezone handling is deliberately conservative. Server values are shown as
+/// the server wrote them. Local conversion is attempted only when the source
+/// timestamp contains an explicit offset; otherwise the value stays server time
+/// and is labelled so the UI never guesses a timezone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum TimeZoneMode {
+    #[default]
+    Server,
+    Local,
+}
+
+impl TimeZoneMode {
+    fn key(self) -> &'static str {
+        match self {
+            TimeZoneMode::Server => "server",
+            TimeZoneMode::Local => "local",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "server" | "server-time" | "0" => Some(TimeZoneMode::Server),
+            "local" | "local-time" | "1" => Some(TimeZoneMode::Local),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TimeZoneMode::Server => "Server time",
+            TimeZoneMode::Local => "Local time",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DateTimeDisplay {
+    date: DateFormat,
+    time: TimeFormat,
+    seconds: bool,
+    zone: TimeZoneMode,
+}
+
+impl DateTimeDisplay {
+    fn format(self, value: &str) -> String {
+        format_date_time(value, self)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ParsedTimestamp {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    has_time: bool,
+    has_seconds: bool,
+    offset_minutes: Option<i32>,
+}
+
+impl ParsedTimestamp {
+    fn utc_seconds(self) -> i64 {
+        let source_offset = self.offset_minutes.unwrap_or(0);
+        let days = days_from_civil(self.year, i64::from(self.month), i64::from(self.day));
+        let wall_seconds = days * 86_400
+            + i64::from(self.hour) * 3_600
+            + i64::from(self.minute) * 60
+            + i64::from(self.second);
+        wall_seconds - i64::from(source_offset) * 60
+    }
+
+    /// Convert the instant to this computer's local timezone. Returns `None`
+    /// when the platform cannot report the offset for that instant, so the
+    /// caller can keep the server value instead of assuming a zone or a DST
+    /// rule.
+    fn at_local(self) -> Option<Self> {
+        let offset_minutes = system_utc_offset_minutes_at(self.utc_seconds())?;
+        Some(self.at_offset(offset_minutes))
+    }
+
+    fn at_offset(self, offset_minutes: i32) -> Self {
+        let source_offset = self.offset_minutes.unwrap_or(0);
+        let days = days_from_civil(self.year, i64::from(self.month), i64::from(self.day));
+        let wall_seconds = days * 86_400
+            + i64::from(self.hour) * 3_600
+            + i64::from(self.minute) * 60
+            + i64::from(self.second);
+        let local_seconds =
+            wall_seconds - i64::from(source_offset) * 60 + i64::from(offset_minutes) * 60;
+        let local_days = local_seconds.div_euclid(86_400);
+        let local_time = local_seconds.rem_euclid(86_400);
+        let (year, month, day) = civil_from_days(local_days);
+        Self {
+            year,
+            month,
+            day,
+            hour: (local_time / 3_600) as u32,
+            minute: ((local_time % 3_600) / 60) as u32,
+            second: (local_time % 60) as u32,
+            offset_minutes: Some(offset_minutes),
+            ..self
+        }
+    }
+}
+
+/// The GUI's only date/time formatter. Raw server strings are parsed for
+/// display; they are never written back to the model, filters or commands.
+fn format_date_time(value: &str, display: DateTimeDisplay) -> String {
+    let Some(parsed) = parse_timestamp(value) else {
+        // Unknown or non-date values pass through unchanged.
+        return value.to_string();
+    };
+    let mut suffix = "";
+    let parsed = if display.zone == TimeZoneMode::Local {
+        match parsed.offset_minutes {
+            Some(_offset) => match parsed.at_local() {
+                Some(local) => local,
+                None => {
+                    suffix = " (server time as reported)";
+                    parsed
+                }
+            },
+            None => {
+                suffix = " (server time as reported)";
+                parsed
+            }
+        }
+    } else {
+        parsed
+    };
+    let date = format_date_component(&parsed, display.date);
+    let text = if parsed.has_time {
+        format!(
+            "{date} {}",
+            format_time_component(&parsed, display.time, display.seconds)
+        )
+    } else {
+        date
+    };
+    format!("{text}{suffix}")
+}
+
+fn format_date_component(parsed: &ParsedTimestamp, format: DateFormat) -> String {
+    match format {
+        DateFormat::Os | DateFormat::Eu => format!(
+            "{:02}/{:02}/{:04}",
+            parsed.day, parsed.month, parsed.year
+        ),
+        DateFormat::Iso => format!(
+            "{:04}-{:02}-{:02}",
+            parsed.year, parsed.month, parsed.day
+        ),
+        DateFormat::Us => format!(
+            "{:02}/{:02}/{:04}",
+            parsed.month, parsed.day, parsed.year
+        ),
+    }
+}
+
+fn format_time_component(
+    parsed: &ParsedTimestamp,
+    format: TimeFormat,
+    show_seconds: bool,
+) -> String {
+    let (hour, meridiem) = match format {
+        TimeFormat::Hour24 => (parsed.hour, ""),
+        TimeFormat::Hour12 => {
+            let hour = parsed.hour % 12;
+            let hour = if hour == 0 { 12 } else { hour };
+            (hour, if parsed.hour < 12 { " AM" } else { " PM" })
+        }
+    };
+    if show_seconds && parsed.has_seconds {
+        format!(
+            "{hour:02}:{:02}:{:02}{meridiem}",
+            parsed.minute, parsed.second
+        )
+    } else {
+        format!("{hour:02}:{:02}{meridiem}", parsed.minute)
+    }
+}
+
+fn parse_timestamp(value: &str) -> Option<ParsedTimestamp> {
+    let text = value.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (date_part, time_part) = if let Some((date, time)) = text.split_once('T') {
+        (date, Some(time))
+    } else if let Some((date, time)) = text.split_once(' ') {
+        (date, Some(time))
+    } else {
+        (text, None)
+    };
+    let (year, month, day) = parse_date_part(date_part)?;
+    let mut parsed = ParsedTimestamp {
+        year,
+        month,
+        day,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        has_time: false,
+        has_seconds: false,
+        offset_minutes: None,
+    };
+    if let Some(time_part) = time_part {
+        let time_part = time_part.trim();
+        if !time_part.is_empty() {
+            let (clock, offset) = split_timezone(time_part);
+            let (hour, minute, second, has_seconds) = parse_clock(clock)?;
+            parsed.hour = hour;
+            parsed.minute = minute;
+            parsed.second = second;
+            parsed.has_time = true;
+            parsed.has_seconds = has_seconds;
+            parsed.offset_minutes = offset;
+        }
+    }
+    Some(parsed)
+}
+
+fn parse_date_part(text: &str) -> Option<(i64, u32, u32)> {
+    let text = text.trim();
+    let separator = if text.contains('/') {
+        '/'
+    } else if text.contains('-') {
+        '-'
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = text.split(separator).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let numbers: Vec<u32> = parts
+        .iter()
+        .map(|part| part.trim().parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    // A four-digit leading component is ISO; a four-digit trailing component
+    // is the existing dd/mm/yyyy form. Anything else is left unchanged rather
+    // than guessed.
+    let (year, month, day, year_part) = if parts[0].trim().len() == 4 || numbers[0] > 31 {
+        (numbers[0], numbers[1], numbers[2], parts[0])
+    } else if parts[2].trim().len() == 4 || numbers[2] > 31 {
+        (numbers[2], numbers[1], numbers[0], parts[2])
+    } else {
+        return None;
+    };
+    if year_part.trim().len() != 4 {
+        return None;
+    }
+    if year == 0 || year > 9_999 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Reject impossible days such as 31/02.
+    let (check_year, check_month, check_day) =
+        civil_from_days(days_from_civil(i64::from(year), i64::from(month), i64::from(day)));
+    if check_year != i64::from(year) || check_month != month || check_day != day {
+        return None;
+    }
+    Some((i64::from(year), month, day))
+}
+
+fn parse_clock(text: &str) -> Option<(u32, u32, u32, bool)> {
+    let text = text.trim();
+    let mut parts = text.split(':');
+    let hour = parts.next()?.trim().parse::<u32>().ok()?;
+    let minute = parts.next()?.trim().parse::<u32>().ok()?;
+    let second_part = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let (second, has_seconds) = match second_part {
+        Some(second) => {
+            let second = second.split('.').next().unwrap_or(second).trim();
+            (second.parse::<u32>().ok()?, true)
+        }
+        None => (0, false),
+    };
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some((hour, minute, second, has_seconds))
+}
+
+fn split_timezone(text: &str) -> (&str, Option<i32>) {
+    let text = text.trim();
+    for suffix in ["UTC", "utc", "GMT", "gmt"] {
+        if let Some(prefix) = text.strip_suffix(suffix) {
+            return (prefix.trim_end(), Some(0));
+        }
+    }
+    if let Some(prefix) = text.strip_suffix('Z').or_else(|| text.strip_suffix('z')) {
+        return (prefix.trim_end(), Some(0));
+    }
+    if let Some(position) = text.rfind(|ch: char| ch == '+' || ch == '-') {
+        if position > 0 {
+            if let Some(offset) = parse_offset_token(&text[position..]) {
+                return (text[..position].trim_end(), Some(offset));
+            }
+        }
+    }
+    (text, None)
+}
+
+fn parse_offset_token(token: &str) -> Option<i32> {
+    let sign = match token.as_bytes().first().copied()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let rest = token.get(1..)?;
+    let (hours, minutes) = if let Some((hours, minutes)) = rest.split_once(':') {
+        (hours, minutes)
+    } else if rest.len() == 4 {
+        rest.split_at(2)
+    } else {
+        return None;
+    };
+    if hours.len() != 2 || minutes.len() != 2 {
+        return None;
+    }
+    let hours = hours.parse::<i32>().ok()?;
+    let minutes = minutes.parse::<i32>().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 60 + minutes))
+}
+
+/// Best-effort system offset for the specific instant being displayed. The
+/// result is cached because formatting runs per table cell. GNU `date` applies
+/// the platform's timezone database (including historical DST); when that is
+/// unavailable the offset is unknown and the caller keeps server time instead
+/// of guessing.
+fn system_utc_offset_minutes_at(seconds: i64) -> Option<i32> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<i64, Option<i32>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(value) = guard.get(&seconds) {
+            return *value;
+        }
+    }
+    let value = (|| {
+        let output = std::process::Command::new("date")
+            .arg("-d")
+            .arg(format!("@{seconds}"))
+            .arg("+%z")
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        parse_offset_token(text.trim())
+    })();
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.len() > 512 {
+        guard.clear();
+    }
+    guard.insert(seconds, value);
+    value
+}
+
+
 impl App {
+    fn date_display(&self) -> DateTimeDisplay {
+        DateTimeDisplay {
+            date: self.pref_dates,
+            time: self.pref_time,
+            seconds: self.pref_seconds,
+            zone: self.pref_time_zone,
+        }
+    }
+
+    fn display_date(&self, value: &str) -> String {
+        self.date_display().format(value)
+    }
+
+    fn display_unix_timestamp(&self, value: &str) -> String {
+        format_unix_timestamp(value, self.date_display())
+    }
+
+    /// A table cell keeps the raw server value for filtering and sorting while
+    /// rendering the user-selected format.
+    fn date_cell(&self, value: &str) -> Cell {
+        cell_with_raw(self.display_date(value), value)
+    }
+
     fn filter_column(tab: MainTab, field: usize) -> Option<usize> {
         match tab {
             MainTab::Pending => [Some(1), None, None].get(field).copied().flatten(),
@@ -60521,7 +61166,7 @@ impl App {
                     let cell = row
                         .cells
                         .get(column)
-                        .map(|cell| cell.text.as_str())
+                        .map(Cell::raw_text)
                         .unwrap_or("");
                     let value = self.filter_value(tab, condition.field, &condition.value);
                     let operator = operators_for(tab)
