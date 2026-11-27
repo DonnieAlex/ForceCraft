@@ -262,6 +262,7 @@ Targets (to be validated with a load harness):
 
 ### M3 — Concurrency and large assets
 - [x] `Arc<RwLock<State>>` with shared read guards for query paths and exclusive write guards for mutations.
+- [x] Bounded 1 MiB connection stacks; 4 concurrent 50 MiB uploads/downloads at ~10 MiB RSS.
 - [ ] Further concurrency work: striped/row locks and connection pooling if benchmarks demand it.
 - [x] Inbound transfer chunks append correctly; 300 MiB sync/print verified.
 - [x] Chunked outbound sync/print (64 KiB frames) with `fileSize`; 300 MiB verified after restart.

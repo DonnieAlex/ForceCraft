@@ -1495,25 +1495,32 @@ fn run_server() -> std::io::Result<()> {
                         Ok(conn) => {
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                             let tls_stream = rustls::StreamOwned::new(conn, stream);
-                            std::thread::spawn(move || {
-                                if let Err(e) = handle_client(
-                                    tls_stream, peer, local, &root, &state, &monitors, conn_id,
-                                ) {
-                                    eprintln!("forcecraft: connection error: {e}");
-                                }
-                            });
+                            let _ = std::thread::Builder::new()
+                                .name("forcecraft-conn".to_string())
+                                .stack_size(1024 * 1024)
+                                .spawn(move || {
+                                    if let Err(e) = handle_client(
+                                        tls_stream, peer, local, &root, &state, &monitors,
+                                        conn_id,
+                                    ) {
+                                        eprintln!("forcecraft: connection error: {e}");
+                                    }
+                                });
                         }
                         Err(e) => eprintln!("forcecraft: TLS setup error: {e}"),
                     },
                     None => {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                        std::thread::spawn(move || {
-                            if let Err(e) =
-                                handle_client(stream, peer, local, &root, &state, &monitors, conn_id)
-                            {
-                                eprintln!("forcecraft: connection error: {e}");
-                            }
-                        });
+                        let _ = std::thread::Builder::new()
+                            .name("forcecraft-conn".to_string())
+                            .stack_size(1024 * 1024)
+                            .spawn(move || {
+                                if let Err(e) = handle_client(
+                                    stream, peer, local, &root, &state, &monitors, conn_id,
+                                ) {
+                                    eprintln!("forcecraft: connection error: {e}");
+                                }
+                            });
                     }
                 }
             }
