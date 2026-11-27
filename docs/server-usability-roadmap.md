@@ -242,12 +242,12 @@ Targets (to be validated with a load harness):
 - [x] `+l` enforced on add/edit/delete/reopen; `*exclusive*` reporting.
 - [x] Typemap comments preserved; lookup ignores comments.
 - [x] `+l` on move/integrate/merge; lock takeover/recovery still pending.
-- [ ] Typemap validation tests against reference field semantics.
+- [x] Typemap validation tests against reference field semantics.
 - [ ] Read-only typemap viewer + “test path”.
 
 ### M1 — Typemap UI
 - [ ] Full editor, validation, preview, import/export, audit.
-- [ ] Server validation endpoint and diagnostics.
+- [x] Server validation on `user-typemap -i` with line-number diagnostics; previous table preserved on failure.
 - [ ] Acceptance: edit rows, test paths, save, reload, confirm `p4 typemap -o`
       parity and effective add types.
 

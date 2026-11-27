@@ -6053,8 +6053,18 @@ fn handle_client<S: ClientIo + Send>(
                         }
                         body.push(trimmed.to_string());
                     }
-                    state.lock().unwrap().typemap = body.join("
-");
+                    let table = body.join("\n");
+                    if let Err(reason) = validate_typemap_table(&table) {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "TypeMap not saved: %reason%",
+                            &[("reason", &reason)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                    state.lock().unwrap().typemap = table;
                     send_message_line(&mut stream, "285219170", "%type% saved.", &[("type", "Typemap")])?;
                 }
                 send_release(&mut stream)?;
@@ -7072,7 +7082,7 @@ fn handle_client<S: ClientIo + Send>(
                     };
                     // Show only the highest sequence for each name.
                     props.sort_by(|a, b| b.sequence.cmp(&a.sequence));
-                    let mut seen = std::collections::HashSet::new();
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                     let mut shown = 0;
                     for p in props {
                         if !seen.insert(p.name.clone()) {
@@ -12455,6 +12465,71 @@ fn has_read_access(st: &State, user: &str, path: &str) -> bool {
     )
 }
 
+/// Validate a TypeMap table before it replaces the server policy.
+fn validate_typemap_table(table: &str) -> Result<(), String> {
+    const BASE_TYPES: &[&str] = &[
+        "text", "binary", "symlink", "apple", "resource", "unicode", "utf8",
+        "utf16", "utf16be", "utf16le", "utf32", "utf32be", "utf32le",
+    ];
+    const MODIFIERS: &[char] = &['l', 'S', 'C', 'w', 'x', 'k', 'm', 'D', 'E', 'F', 'X'];
+    let mut patterns: Vec<(String, String)> = Vec::new();
+    for (index, line) in table.lines().enumerate() {
+        let line = line.trim();
+        let number = index + 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() != 2 {
+            return Err(format!("line {number}: expected '<filetype> <path pattern>'"));
+        }
+        let (kind, pattern) = (parts[0], parts[1]);
+        let (base, modifiers) = match kind.split_once('+') {
+            Some((base, modifiers)) => (base, modifiers),
+            None => (kind, ""),
+        };
+        if !BASE_TYPES.iter().any(|known| base.eq_ignore_ascii_case(known)) {
+            return Err(format!("line {number}: unknown base filetype '{base}'"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut chars = modifiers.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == 'k' && chars.peek() == Some(&'o') {
+                chars.next();
+                if !seen.insert("ko".to_string()) {
+                    return Err(format!("line {number}: duplicate +ko modifier"));
+                }
+                continue;
+            }
+            if !MODIFIERS.contains(&ch) {
+                return Err(format!("line {number}: unsupported modifier '+{ch}'"));
+            }
+            if !seen.insert(ch.to_string()) {
+                return Err(format!("line {number}: duplicate +{ch} modifier"));
+            }
+        }
+        if pattern.is_empty()
+            || pattern.chars().any(char::is_whitespace)
+            || !(pattern.starts_with("//")
+                || pattern.starts_with("....")
+                || pattern.contains("...")
+                || pattern.contains('*'))
+        {
+            return Err(format!("line {number}: path pattern '{pattern}' is not a depot pattern"));
+        }
+        if let Some((other_kind, _)) = patterns
+            .iter()
+            .find(|(_, existing)| existing.eq_ignore_ascii_case(pattern))
+        {
+            return Err(format!(
+                "line {number}: path pattern '{pattern}' duplicates '{other_kind} {pattern}'"
+            ));
+        }
+        patterns.push((kind.to_string(), pattern.to_string()));
+    }
+    Ok(())
+}
+
 /// Resolve a file type from a typemap table for a depot path.
 fn typemap_lookup(table: &str, depot: &str) -> Option<String> {
     for line in table.lines() {
@@ -12925,6 +13000,36 @@ mod type_lock_tests {
         let conflict = exclusive_open_conflict(&st, "w2", "//depot/a.bin");
         assert_eq!(conflict, Some(("u1".to_string(), "w1".to_string())));
         assert_eq!(exclusive_open_conflict(&st, "w1", "//depot/a.bin"), None);
+    }
+}
+
+#[cfg(test)]
+mod typemap_tests {
+    use super::*;
+
+    #[test]
+    fn valid_typemap_rows_pass() {
+        let table = "binary //depot/....png\nbinary+l //depot/....dll\ntext+C //depot/.../....txt";
+        assert!(validate_typemap_table(table).is_ok());
+    }
+
+    #[test]
+    fn comments_and_blank_lines_are_ignored() {
+        assert!(validate_typemap_table("# note\n\n\tbinary //depot/....png").is_ok());
+    }
+
+    #[test]
+    fn malformed_rows_are_rejected_with_line_numbers() {
+        assert!(validate_typemap_table("bogus //depot/....png")
+            .unwrap_err()
+            .contains("unknown base filetype"));
+        assert!(validate_typemap_table("binary").unwrap_err().contains("line 1"));
+        assert!(validate_typemap_table("binary+n //depot/....png")
+            .unwrap_err()
+            .contains("unsupported modifier"));
+        assert!(validate_typemap_table("binary //depot/....png\ntext //depot/....png")
+            .unwrap_err()
+            .contains("duplicates"));
     }
 }
 
