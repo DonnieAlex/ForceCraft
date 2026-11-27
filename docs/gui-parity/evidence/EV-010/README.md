@@ -84,6 +84,8 @@ inert in normal use.
 | `40-thumbnails-160.png` | P2-4 | Thumbnails 160 mode. |
 | `41-date-format-iso-submitted.png` | P2-9 | Submitted changes rendered with the ISO date format. |
 | `42-date-format-iso-history.png` | P2-9 | File history dates use the same formatter. |
+| `43-unloaded-surface.png` | P2-1 | Unloaded Workspaces tab shows the archived workspace with owner/root/date/description, filters, Reload and section tabs. |
+| `44-unloaded-reloaded.png` | P2-1 | After Reload, the workspace is gone from the archived list (0 archived workspaces) and the server confirms `Client w reloaded.` |
 
 ## Not covered by this run
 

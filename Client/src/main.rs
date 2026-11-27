@@ -407,6 +407,9 @@ fn command_func(cmd: &str) -> Option<&'static str> {
         "populate" => "user-populate",
         "prune" => "user-prune",
         "switch" => "user-switch",
+        "unload" => "user-unload",
+        "reload" => "user-reload",
+        "unloaded" => "user-unloaded",
         "undo" => "user-undo",
         "clean" => "user-clean",
         "archive" => "user-archive",
@@ -502,6 +505,7 @@ fn print_help(topic: Option<&str>) {
     println!("  revert [-a] [path...] revert open files");
     println!("  changes|describe      changelists");
     println!("  where|have|dirs       workspace mapping information");
+    println!("  unload|reload         archive/restore a workspace, label or stream");
     println!("  clients|users|depots  server inventory");
     println!("  protects              protection table");
     println!();

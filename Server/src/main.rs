@@ -577,6 +577,59 @@ struct StreamRecord {
     client: String,
 }
 
+/// A workspace/client spec moved out of the active client map by `unload`.
+/// The full server spec text is kept verbatim so `reload` can restore it
+/// without reconstructing fields from the listing metadata.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct ArchivedClient {
+    #[serde(default)]
+    spec: String,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    time: i64,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    root: String,
+}
+
+/// A label spec moved out of the active label map by `unload`.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct ArchivedLabel {
+    #[serde(default)]
+    spec: String,
+    #[serde(default)]
+    record: LabelRecord,
+}
+
+/// A stream spec moved out of the active stream map by `unload`.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct ArchivedStream {
+    #[serde(default)]
+    spec: String,
+    #[serde(default)]
+    record: StreamRecord,
+}
+
+/// Object kinds that support unload/reload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnloadKind {
+    Client,
+    Label,
+    Stream,
+}
+
+impl UnloadKind {
+    fn label(self) -> &'static str {
+        match self {
+            UnloadKind::Client => "Client",
+            UnloadKind::Label => "Label",
+            UnloadKind::Stream => "Stream",
+        }
+    }
+}
+
 /// Shared server state, persisted to `root/state.json`.
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -641,6 +694,12 @@ struct State {
     undo_delete: Vec<String>,
     #[serde(default)]
     label_revs: HashMap<String, HashMap<String, u32>>,
+    #[serde(default)]
+    archived_clients: HashMap<String, ArchivedClient>,
+    #[serde(default)]
+    archived_labels: HashMap<String, ArchivedLabel>,
+    #[serde(default)]
+    archived_streams: HashMap<String, ArchivedStream>,
     #[serde(default)]
     properties: Vec<PropRecord>,
     #[serde(default)]
@@ -1200,6 +1259,9 @@ fn default_state() -> State {
         undo_content: HashMap::new(),
         undo_delete: Vec::new(),
         label_revs: HashMap::new(),
+        archived_clients: HashMap::new(),
+        archived_labels: HashMap::new(),
+        archived_streams: HashMap::new(),
         properties: Vec::new(),
         attributes: HashMap::new(),
         archives: Vec::new(),
@@ -1231,6 +1293,427 @@ fn save_state_to(root: &str, name: &str, state: &Arc<Mutex<State>>) -> std::io::
     } else {
         store::save_named(dir, name, &*state)
     }
+}
+
+/// Render a label record in the same spec shape used by `p4 label -o`.
+fn label_spec_text(label: &LabelRecord) -> String {
+    format!(
+        "# A ForceCraft Label Specification.\n#\n\nLabel:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nView:\n{}\n",
+        label.name,
+        fmt_date_time(label.time),
+        fmt_date_time(label.time),
+        label.owner,
+        label.description,
+        if label.options.is_empty() {
+            "unlocked noautoreload"
+        } else {
+            &label.options
+        },
+        label
+            .view
+            .lines()
+            .map(|s| format!("\t{}", s.trim()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
+
+/// Render a stream record in the same spec shape used by `p4 stream -o`.
+fn stream_spec_text(stream: &StreamRecord) -> String {
+    format!(
+        "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nUpdate:\t{}\n\nAccess:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\t{}\n\nOptions:\t{}\n\nParentView:\t{}\n\nPaths:\n{}\n",
+        stream.name,
+        fmt_date_time(stream.time),
+        fmt_date_time(stream.time),
+        stream.owner,
+        stream.name.rsplit('/').next().unwrap_or(""),
+        if stream.parent.is_empty() {
+            "none"
+        } else {
+            &stream.parent
+        },
+        if stream.kind.is_empty() {
+            "mainline"
+        } else {
+            &stream.kind
+        },
+        stream.description,
+        stream.options,
+        if stream.parent_view.is_empty() {
+            "inherit"
+        } else {
+            &stream.parent_view
+        },
+        stream.paths
+    )
+}
+
+/// Move one loaded object into the archived maps. The active record is removed
+/// only after its archive entry has been prepared, so a failure leaves the
+/// server state unchanged. Depot files, label contents and revision maps are
+/// deliberately untouched.
+fn unload_object(
+    st: &mut State,
+    kind: UnloadKind,
+    name: &str,
+    user: &str,
+) -> Result<(), String> {
+    match kind {
+        UnloadKind::Client => {
+            let Some(spec) = st.clients.get(name).cloned() else {
+                if st.archived_clients.contains_key(name) {
+                    return Err(format!("Client '{}' is already unloaded.", name));
+                }
+                return Err(format!("Client '{}' doesn't exist.", name));
+            };
+            let owner = spec_field(&spec, "Owner")
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| user.to_string());
+            if owner != user && !is_super_user(st, user) {
+                return Err("You don't have permission for this operation.".to_string());
+            }
+            let description = spec_field(&spec, "Description").unwrap_or_default();
+            let root = spec_field(&spec, "Root").unwrap_or_default();
+            let entry = ArchivedClient {
+                spec,
+                owner,
+                time: unix_now(),
+                description,
+                root,
+            };
+            st.archived_clients.insert(name.to_string(), entry);
+            st.clients.remove(name);
+            Ok(())
+        }
+        UnloadKind::Label => {
+            let record = if let Some(label) = st.label_specs.get(name) {
+                label.clone()
+            } else if st.labels.contains_key(name) {
+                // labelsync/tag can create a label without a spec; mirror the
+                // implicit spec that `user-labels` shows.
+                LabelRecord {
+                    name: name.to_string(),
+                    owner: user.to_string(),
+                    time: unix_now(),
+                    description: format!("Created by {}.", user),
+                    options: "unlocked noautoreload".to_string(),
+                    view: "//depot/...".to_string(),
+                }
+            } else {
+                if st.archived_labels.contains_key(name) {
+                    return Err(format!("Label '{}' is already unloaded.", name));
+                }
+                return Err(format!("Label '{}' doesn't exist.", name));
+            };
+            if record.owner != user && !is_super_user(st, user) {
+                return Err("You don't have permission for this operation.".to_string());
+            }
+            let spec = label_spec_text(&record);
+            st.archived_labels.insert(
+                name.to_string(),
+                ArchivedLabel { spec, record },
+            );
+            // Keep `labels`/`label_revs`: those are the tagged depot content and
+            // revision map, not the active spec.
+            st.label_specs.remove(name);
+            Ok(())
+        }
+        UnloadKind::Stream => {
+            let Some(record) = st.streams.get(name).cloned() else {
+                if st.archived_streams.contains_key(name) {
+                    return Err(format!("Stream '{}' is already unloaded.", name));
+                }
+                return Err(format!("Stream '{}' doesn't exist.", name));
+            };
+            if record.owner != user && !is_super_user(st, user) {
+                return Err("You don't have permission for this operation.".to_string());
+            }
+            let spec = stream_spec_text(&record);
+            st.archived_streams
+                .insert(name.to_string(), ArchivedStream { spec, record });
+            st.streams.remove(name);
+            Ok(())
+        }
+    }
+}
+
+/// Restore one archived object into the active maps. Reload refuses to replace
+/// an already loaded object, and applies the same owner/super-user rule as
+/// unload.
+fn reload_object(
+    st: &mut State,
+    kind: UnloadKind,
+    name: &str,
+    user: &str,
+) -> Result<(), String> {
+    match kind {
+        UnloadKind::Client => {
+            if st.clients.contains_key(name) {
+                return Err(format!("Client '{}' is already loaded.", name));
+            }
+            let Some(archived) = st.archived_clients.get(name).cloned() else {
+                return Err(format!("Client '{}' is not unloaded.", name));
+            };
+            if archived.owner != user && !is_super_user(st, user) {
+                return Err("You don't have permission for this operation.".to_string());
+            }
+            st.clients.insert(name.to_string(), archived.spec);
+            st.archived_clients.remove(name);
+            Ok(())
+        }
+        UnloadKind::Label => {
+            if st.label_specs.contains_key(name) {
+                return Err(format!("Label '{}' is already loaded.", name));
+            }
+            let Some(archived) = st.archived_labels.get(name).cloned() else {
+                return Err(format!("Label '{}' is not unloaded.", name));
+            };
+            if archived.record.owner != user && !is_super_user(st, user) {
+                return Err("You don't have permission for this operation.".to_string());
+            }
+            let mut record = archived.record;
+            if record.name.is_empty() {
+                record.name = name.to_string();
+            }
+            st.label_specs.insert(name.to_string(), record);
+            st.archived_labels.remove(name);
+            Ok(())
+        }
+        UnloadKind::Stream => {
+            if st.streams.contains_key(name) {
+                return Err(format!("Stream '{}' is already loaded.", name));
+            }
+            let Some(archived) = st.archived_streams.get(name).cloned() else {
+                return Err(format!("Stream '{}' is not unloaded.", name));
+            };
+            if archived.record.owner != user && !is_super_user(st, user) {
+                return Err("You don't have permission for this operation.".to_string());
+            }
+            let mut record = archived.record;
+            if record.name.is_empty() {
+                record.name = name.to_string();
+            }
+            st.streams.insert(name.to_string(), record);
+            st.archived_streams.remove(name);
+            Ok(())
+        }
+    }
+}
+
+/// Parse `-c`/`-l`/`-s` for `user-unload` and `user-reload`. Exactly one target
+/// must be named.
+fn unload_target(msg: &Message) -> Result<(UnloadKind, String), String> {
+    let args = msg.args();
+    let mut targets = Vec::new();
+    for (kind, flag) in [
+        (UnloadKind::Client, "-c"),
+        (UnloadKind::Label, "-l"),
+        (UnloadKind::Stream, "-s"),
+    ] {
+        if let Some(value) = flag_value(&args, flag) {
+            if !value.trim().is_empty() {
+                targets.push((kind, value));
+            }
+        }
+    }
+    match targets.len() {
+        1 => Ok(targets.remove(0)),
+        _ => Err("Usage: unload|reload [-c client | -l label | -s stream]".to_string()),
+    }
+}
+
+/// `-U` (and a bare `-u`) requests archived objects from the list commands.
+/// `-u <user>` keeps its reference meaning as an owner filter.
+fn wants_unloaded_list(args: &[&[u8]]) -> bool {
+    if args.iter().any(|a| *a == b"-U".as_slice()) {
+        return true;
+    }
+    for (index, arg) in args.iter().enumerate() {
+        if *arg == b"-u".as_slice() {
+            return match args.get(index + 1) {
+                Some(next) if !next.starts_with(b"-") => false,
+                _ => true,
+            };
+        }
+    }
+    false
+}
+
+/// Print archived clients using the same row shape as `user-clients`, with an
+/// explicit `[unloaded]` suffix so CLI consumers can tell the two lists apart.
+fn send_archived_clients(
+    stream: &mut impl Write,
+    clients: &HashMap<String, ArchivedClient>,
+) -> std::io::Result<()> {
+    let mut names: Vec<&String> = clients.keys().collect();
+    names.sort();
+    for name in names {
+        let entry = &clients[name];
+        send_message_line(
+            stream,
+            "352327909",
+            "%domainType% %domainName% %updateDate% %'root'% %domainMount% '%description%' [unloaded]",
+            &[
+                ("domainType", "Client"),
+                ("domainName", name),
+                ("updateDate", &fmt_date(entry.time)),
+                ("root", "root"),
+                ("domainMount", &entry.root),
+                ("description", &entry.description),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Print archived labels using the `user-labels` row shape plus `[unloaded]`.
+fn send_archived_labels(
+    stream: &mut impl Write,
+    labels: &HashMap<String, ArchivedLabel>,
+) -> std::io::Result<()> {
+    let mut names: Vec<&String> = labels.keys().collect();
+    names.sort();
+    for name in names {
+        let entry = &labels[name];
+        send_message_line(
+            stream,
+            "335550694",
+            "%domainType% %domainName% %updateDate% '%description%' [unloaded]",
+            &[
+                ("domainType", "Label"),
+                ("domainName", name),
+                ("updateDate", &fmt_date(entry.record.time)),
+                ("description", &entry.record.description),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Print archived streams using the `user-streams` row shape and an `unloaded`
+/// status token.
+fn send_archived_streams(
+    stream: &mut impl Write,
+    streams: &HashMap<String, ArchivedStream>,
+) -> std::io::Result<()> {
+    let mut names: Vec<&String> = streams.keys().collect();
+    names.sort();
+    for name in names {
+        let entry = &streams[name];
+        let record = &entry.record;
+        let title = if name.contains('/') {
+            name.rsplit('/').next().unwrap_or("").to_string()
+        } else {
+            record.description.clone()
+        };
+        let parent = if record.parent.is_empty() {
+            "none".to_string()
+        } else {
+            record.parent.clone()
+        };
+        send_message_line(
+            stream,
+            "352328178",
+            "Stream %stream% %type% %parent% '%title%'[ %status%]",
+            &[
+                ("stream", name),
+                (
+                    "type",
+                    if record.kind.is_empty() {
+                        "mainline"
+                    } else {
+                        &record.kind
+                    },
+                ),
+                ("parent", &parent),
+                ("title", &title),
+                ("status", "unloaded"),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Print the machine-readable rows used by the GUI's unloaded surface. The
+/// format is intentionally explicit and stable:
+///   Unloaded <Client|Label|Stream> <name> owner=<o> date=<d>
+///     [type=<t>] [parent=<p>] [root='<r>'] description='<d>'
+fn send_unloaded_entries(
+    stream: &mut impl Write,
+    kind: Option<UnloadKind>,
+    clients: &HashMap<String, ArchivedClient>,
+    labels: &HashMap<String, ArchivedLabel>,
+    streams: &HashMap<String, ArchivedStream>,
+) -> std::io::Result<()> {
+    if matches!(kind, None | Some(UnloadKind::Client)) {
+        let mut names: Vec<&String> = clients.keys().collect();
+        names.sort();
+        for name in names {
+            let entry = &clients[name];
+            send_message_line(
+                stream,
+                "352327909",
+                "Unloaded Client %domainName% owner=%owner% date=%updateDate% root='%domainMount%' description='%description%'",
+                &[
+                    ("domainName", name),
+                    ("owner", &entry.owner),
+                    ("updateDate", &fmt_date(entry.time)),
+                    ("domainMount", &entry.root),
+                    ("description", &entry.description),
+                ],
+            )?;
+        }
+    }
+    if matches!(kind, None | Some(UnloadKind::Label)) {
+        let mut names: Vec<&String> = labels.keys().collect();
+        names.sort();
+        for name in names {
+            let entry = &labels[name];
+            send_message_line(
+                stream,
+                "335550694",
+                "Unloaded Label %domainName% owner=%owner% date=%updateDate% description='%description%'",
+                &[
+                    ("domainName", name),
+                    ("owner", &entry.record.owner),
+                    ("updateDate", &fmt_date(entry.record.time)),
+                    ("description", &entry.record.description),
+                ],
+            )?;
+        }
+    }
+    if matches!(kind, None | Some(UnloadKind::Stream)) {
+        let mut names: Vec<&String> = streams.keys().collect();
+        names.sort();
+        for name in names {
+            let entry = &streams[name];
+            let record = &entry.record;
+            let kind_name = if record.kind.is_empty() {
+                "mainline"
+            } else {
+                &record.kind
+            };
+            let parent = if record.parent.is_empty() {
+                "none".to_string()
+            } else {
+                record.parent.clone()
+            };
+            send_message_line(
+                stream,
+                "352328178",
+                "Unloaded Stream %domainName% owner=%owner% date=%updateDate% type=%type% parent=%parent% description='%description%'",
+                &[
+                    ("domainName", name),
+                    ("owner", &record.owner),
+                    ("updateDate", &fmt_date(record.time)),
+                    ("type", kind_name),
+                    ("parent", &parent),
+                    ("description", &record.description),
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// A stream to a replication peer (plain or TLS).
@@ -2247,12 +2730,26 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-labels" => {
-                let (mut specs, files) = {
+                let args = msg.args();
+                if wants_unloaded_list(&args) {
+                    let archived = state.lock().unwrap().archived_labels.clone();
+                    send_archived_labels(&mut stream, &archived)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let (mut specs, files, archived) = {
                     let st = state.lock().unwrap();
-                    (st.label_specs.clone(), st.labels.clone())
+                    (
+                        st.label_specs.clone(),
+                        st.labels.clone(),
+                        st.archived_labels.clone(),
+                    )
                 };
                 // Labels created implicitly by labelsync/tag get a default spec.
                 for name in files.keys() {
+                    if archived.contains_key(name) {
+                        continue;
+                    }
                     specs.entry(name.clone()).or_insert_with(|| LabelRecord {
                         name: name.clone(),
                         owner: user.clone(),
@@ -2262,7 +2759,10 @@ fn handle_client<S: ClientIo + Send>(
                         view: "//depot/...".to_string(),
                     });
                 }
-                let mut specs: Vec<LabelRecord> = specs.into_values().collect();
+                let mut specs: Vec<LabelRecord> = specs
+                    .into_values()
+                    .filter(|label| !archived.contains_key(&label.name))
+                    .collect();
                 specs.sort_by(|a, b| a.name.cmp(&b.name));
                 for l in specs {
                     let desc = if l.description.is_empty() {
@@ -7156,6 +7656,13 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-streams" => {
+                let args = msg.args();
+                if wants_unloaded_list(&args) {
+                    let archived = state.lock().unwrap().archived_streams.clone();
+                    send_archived_streams(&mut stream, &archived)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let pattern = last_nonflag_arg(&msg);
                 let streams = { state.lock().unwrap().streams.clone() };
                 let mut list: Vec<StreamRecord> = streams
@@ -8131,6 +8638,12 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-clients" | "user-workspaces" => {
                 let args = msg.args();
+                if wants_unloaded_list(&args) {
+                    let archived = state.lock().unwrap().archived_clients.clone();
+                    send_archived_clients(&mut stream, &archived)?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let user_filter = flag_value(&args, "-u");
                 let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
                 let (_, date) = utc_now();
@@ -8165,6 +8678,77 @@ fn handle_client<S: ClientIo + Send>(
                         ],
                     )?;
                     shown += 1;
+                }
+                send_release(&mut stream)?;
+            }
+
+            "user-unloaded" => {
+                let args = msg.args();
+                let kind = if args.iter().any(|a| *a == b"-c".as_slice()) {
+                    Some(UnloadKind::Client)
+                } else if args.iter().any(|a| *a == b"-l".as_slice()) {
+                    Some(UnloadKind::Label)
+                } else if args.iter().any(|a| *a == b"-s".as_slice()) {
+                    Some(UnloadKind::Stream)
+                } else {
+                    None
+                };
+                let (clients, labels, streams) = {
+                    let st = state.lock().unwrap();
+                    (
+                        st.archived_clients.clone(),
+                        st.archived_labels.clone(),
+                        st.archived_streams.clone(),
+                    )
+                };
+                send_unloaded_entries(&mut stream, kind, &clients, &labels, &streams)?;
+                send_release(&mut stream)?;
+            }
+
+            "user-unload" | "user-reload" => {
+                let reload = msg.func() == Some("user-reload");
+                let (kind, name) = match unload_target(&msg) {
+                    Ok(target) => target,
+                    Err(message) => {
+                        send_message_line(&mut stream, "805379416", &message, &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                };
+                let result = {
+                    let mut st = state.lock().unwrap();
+                    if reload {
+                        reload_object(&mut st, kind, &name, &user)
+                    } else {
+                        unload_object(&mut st, kind, &name, &user)
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        let action = if reload {
+                            "reloaded"
+                        } else {
+                            "unloaded"
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "301996258",
+                            &format!(
+                                "%domainType% %domainName% {}.",
+                                action
+                            ),
+                            &[
+                                ("domainType", kind.label()),
+                                ("domainName", &name),
+                            ],
+                        )?;
+                    }
+                    Err(message) if message.contains("permission") => {
+                        deny_permission(&mut stream)?;
+                    }
+                    Err(message) => {
+                        send_message_line(&mut stream, "822220069", &message, &[])?;
+                    }
                 }
                 send_release(&mut stream)?;
             }
@@ -11478,6 +12062,115 @@ mod security_tests {
         let st = protected("list user bob * //...\n");
         assert!(has_list_access(&st, "bob", "//depot/a.txt"));
         assert!(!has_read_access(&st, "bob", "//depot/a.txt"));
+    }
+
+    #[test]
+    fn unload_and_reload_client_roundtrips_the_spec() {
+        let mut st = default_state();
+        let spec = "# A ForceCraft Client Specification.\n\nClient:\tws1\n\nOwner:\talice\n\nRoot:\t/work\n";
+        st.clients.insert("ws1".to_string(), spec.to_string());
+        unload_object(&mut st, UnloadKind::Client, "ws1", "alice").unwrap();
+        assert!(!st.clients.contains_key("ws1"));
+        assert_eq!(st.archived_clients["ws1"].spec, spec);
+        assert_eq!(st.archived_clients["ws1"].owner, "alice");
+        reload_object(&mut st, UnloadKind::Client, "ws1", "alice").unwrap();
+        assert_eq!(st.clients["ws1"], spec);
+        assert!(st.archived_clients.is_empty());
+    }
+
+    #[test]
+    fn unloading_a_label_keeps_tagged_content_and_revisions() {
+        let mut st = default_state();
+        st.label_specs.insert(
+            "rel".to_string(),
+            LabelRecord {
+                name: "rel".to_string(),
+                owner: "alice".to_string(),
+                time: 1,
+                description: "release".to_string(),
+                options: "unlocked noautoreload".to_string(),
+                view: "//depot/...".to_string(),
+            },
+        );
+        st.labels
+            .insert("rel".to_string(), vec!["//depot/a.txt".to_string()]);
+        st.label_revs.insert(
+            "rel".to_string(),
+            HashMap::from([("//depot/a.txt".to_string(), 3u32)]),
+        );
+        unload_object(&mut st, UnloadKind::Label, "rel", "alice").unwrap();
+        assert!(!st.label_specs.contains_key("rel"));
+        assert!(st.labels.contains_key("rel"));
+        assert_eq!(st.label_revs["rel"]["//depot/a.txt"], 3);
+        assert_eq!(st.archived_labels["rel"].record.description, "release");
+        reload_object(&mut st, UnloadKind::Label, "rel", "alice").unwrap();
+        assert_eq!(st.label_specs["rel"].view, "//depot/...");
+        assert!(st.labels.contains_key("rel"));
+    }
+
+    #[test]
+    fn unload_and_reload_stream_roundtrips_the_record() {
+        let mut st = default_state();
+        st.streams.insert(
+            "//depot/dev".to_string(),
+            StreamRecord {
+                name: "//depot/dev".to_string(),
+                owner: "alice".to_string(),
+                time: 2,
+                description: "dev".to_string(),
+                kind: "development".to_string(),
+                parent: "//depot/main".to_string(),
+                ..StreamRecord::default()
+            },
+        );
+        unload_object(&mut st, UnloadKind::Stream, "//depot/dev", "alice").unwrap();
+        assert!(!st.streams.contains_key("//depot/dev"));
+        assert_eq!(st.archived_streams["//depot/dev"].record.kind, "development");
+        reload_object(&mut st, UnloadKind::Stream, "//depot/dev", "alice").unwrap();
+        assert_eq!(st.streams["//depot/dev"].parent, "//depot/main");
+        assert!(st.archived_streams.is_empty());
+    }
+
+    #[test]
+    fn only_the_owner_or_super_user_can_unload_or_reload() {
+        let mut st = protected("open user bob * //...\n");
+        st.label_specs.insert(
+            "rel".to_string(),
+            LabelRecord {
+                name: "rel".to_string(),
+                owner: "alice".to_string(),
+                ..LabelRecord::default()
+            },
+        );
+        assert!(unload_object(&mut st, UnloadKind::Label, "rel", "bob").is_err());
+        assert!(st.label_specs.contains_key("rel"));
+        unload_object(&mut st, UnloadKind::Label, "rel", "alice").unwrap();
+        assert!(reload_object(&mut st, UnloadKind::Label, "rel", "bob").is_err());
+        assert!(st.archived_labels.contains_key("rel"));
+        reload_object(&mut st, UnloadKind::Label, "rel", "alice").unwrap();
+
+        // A super user can act on another owner's object.
+        let mut st = protected("super user bob * //...\n");
+        st.streams.insert(
+            "//depot/dev".to_string(),
+            StreamRecord {
+                name: "//depot/dev".to_string(),
+                owner: "alice".to_string(),
+                ..StreamRecord::default()
+            },
+        );
+        unload_object(&mut st, UnloadKind::Stream, "//depot/dev", "bob").unwrap();
+        reload_object(&mut st, UnloadKind::Stream, "//depot/dev", "bob").unwrap();
+    }
+
+    #[test]
+    fn unload_and_reload_reject_duplicate_state() {
+        let mut st = default_state();
+        st.clients.insert("ws1".to_string(), "Client:\tws1\n\nOwner:\talice\n".to_string());
+        assert!(reload_object(&mut st, UnloadKind::Client, "ws1", "alice").is_err());
+        unload_object(&mut st, UnloadKind::Client, "ws1", "alice").unwrap();
+        assert!(unload_object(&mut st, UnloadKind::Client, "ws1", "alice").is_err());
+        assert!(reload_object(&mut st, UnloadKind::Label, "missing", "alice").is_err());
     }
 }
 

@@ -458,10 +458,10 @@ const STREAM_POPULATE_DEFAULT_SIZE: (f32, f32) = (620.0, 430.0);
 const STREAM_POPULATE_DEFAULT_POS: (f32, f32) = (260.0, 140.0);
 const STREAM_SPEC_DEFAULT_SIZE: (f32, f32) = (720.0, 560.0);
 const STREAM_SPEC_DEFAULT_POS: (f32, f32) = (230.0, 120.0);
-const STREAM_UNLOAD_REASON: &str =
-    "The client core has no unload-stream command; nothing would be sent.";
-const STREAM_RELOAD_REASON: &str =
-    "The client core has no reload-stream command; nothing would be sent.";
+const UNLOADED_DEFAULT_SIZE: (f32, f32) = (1060.0, 620.0);
+const UNLOADED_DEFAULT_POS: (f32, f32) = (170.0, 80.0);
+const UNLOADED_DELETED_NOTE: &str =
+    "The core's unloaded listing reports archived objects only; it has no deleted-object state.";
 const STREAM_RESOLVE_REASON: &str =
     "The client core has no stream-resolve command (p4 resolve -S); resolve files individually.";
 const CANCEL_UNAVAILABLE: &str =
@@ -894,6 +894,117 @@ struct SpecListEntry {
     kind: String,
 }
 
+/// The three object types that can be archived by `unload`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UnloadKind {
+    Workspace,
+    Label,
+    Stream,
+}
+
+impl UnloadKind {
+    const ALL: [UnloadKind; 3] = [
+        UnloadKind::Workspace,
+        UnloadKind::Label,
+        UnloadKind::Stream,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            UnloadKind::Workspace => "workspaces",
+            UnloadKind::Label => "labels",
+            UnloadKind::Stream => "streams",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            UnloadKind::Workspace => "Workspace",
+            UnloadKind::Label => "Label",
+            UnloadKind::Stream => "Stream",
+        }
+    }
+
+    fn plural(self) -> &'static str {
+        match self {
+            UnloadKind::Workspace => "Workspaces",
+            UnloadKind::Label => "Labels",
+            UnloadKind::Stream => "Streams",
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            UnloadKind::Workspace => "-c",
+            UnloadKind::Label => "-l",
+            UnloadKind::Stream => "-s",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<UnloadKind> {
+        UnloadKind::ALL
+            .iter()
+            .copied()
+            .find(|kind| kind.key().eq_ignore_ascii_case(value.trim()))
+    }
+}
+
+#[derive(Clone)]
+struct UnloadedEntry {
+    kind: UnloadKind,
+    name: String,
+    owner: String,
+    date: String,
+    parent: String,
+    object_type: String,
+    description: String,
+}
+
+#[derive(Clone)]
+struct UnloadedSurface {
+    section: UnloadKind,
+    entries: Vec<UnloadedEntry>,
+    name_filter: String,
+    owner_filter: String,
+    type_filter: String,
+    show_deleted: bool,
+    selected: Option<(UnloadKind, String)>,
+    /// Pending "Reload <object>?" confirmation inside the surface.
+    confirm: Option<(UnloadKind, String)>,
+    /// Pending "Unload <object>?" confirmation opened from an active view.
+    unload_confirm: Option<(UnloadKind, String)>,
+    error: Option<String>,
+    error_for: Option<(UnloadKind, String)>,
+    loading: bool,
+    /// The object the current unload/reload command is acting on, used to keep
+    /// the error and selection on the right row.
+    action_target: Option<(UnloadKind, String)>,
+    geometry: Option<Rect>,
+    refresh_pending: bool,
+}
+
+impl Default for UnloadedSurface {
+    fn default() -> Self {
+        Self {
+            section: UnloadKind::Workspace,
+            entries: Vec::new(),
+            name_filter: String::new(),
+            owner_filter: String::new(),
+            type_filter: "All".to_string(),
+            show_deleted: false,
+            selected: None,
+            confirm: None,
+            unload_confirm: None,
+            error: None,
+            error_for: None,
+            loading: false,
+            action_target: None,
+            geometry: None,
+            refresh_pending: false,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Commands / worker plumbing (unchanged architecture)
 // ---------------------------------------------------------------------------
@@ -946,6 +1057,10 @@ enum Job {
     RevertAll,
     Clients,
     Streams,
+    /// Archived-object listing for the unloaded surface (`user-unloaded`).
+    Unloaded,
+    UnloadObject,
+    ReloadObject,
     Add,
     Delete,
     Lock,
@@ -1545,10 +1660,11 @@ enum Action {
     MergeStreamSpec,
     PopulateStream,
     SwitchStream,
-    UnloadStream,
-    ReloadStream,
+    /// Unload an active workspace, label or stream after confirmation.
+    UnloadObject(UnloadKind),
+    /// Open the unloaded surface on one of its three sections.
+    ShowUnloaded(UnloadKind),
     ResolveStream,
-    ShowUnloadedStreams,
     NewChange,
     OpenSelection,
     OpenWith,
@@ -1961,6 +2077,7 @@ fn is_refresh_job(job: Job) -> bool {
             | Job::Changes
             | Job::Clients
             | Job::Streams
+            | Job::Unloaded
             | Job::ListSpec(_)
             | Job::ListGroups
             | Job::ListRepos
@@ -9048,6 +9165,95 @@ fn validate_spec_form(
     }
 }
 
+/// Extract one `key=value` field from an `Unloaded` row. Quoted values may
+/// contain spaces; unquoted values end at the next whitespace.
+fn unloaded_field(text: &str, key: &str) -> String {
+    let Some(position) = text.find(key) else {
+        return String::new();
+    };
+    let rest = &text[position + key.len()..];
+    if let Some(inner) = rest.strip_prefix('\'') {
+        return inner.split('\'').next().unwrap_or("").to_string();
+    }
+    rest.split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('\'')
+        .to_string()
+}
+
+/// Parse one row printed by the server's `user-unloaded` command:
+/// `Unloaded Client|Label|Stream <name> owner=... date=... [...]`.
+fn parse_unloaded_entry(line: &str) -> Option<UnloadedEntry> {
+    let rest = line.trim().strip_prefix("Unloaded ")?;
+    let mut head = rest.splitn(2, ' ');
+    let kind = match head.next()? {
+        "Client" => UnloadKind::Workspace,
+        "Label" => UnloadKind::Label,
+        "Stream" => UnloadKind::Stream,
+        _ => return None,
+    };
+    let mut name_and_tail = head.next().unwrap_or("").splitn(2, ' ');
+    let name = name_and_tail.next()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let tail = name_and_tail.next().unwrap_or("");
+    let owner = unloaded_field(tail, "owner=");
+    let date = unloaded_field(tail, "date=");
+    let parent = match kind {
+        UnloadKind::Workspace => unloaded_field(tail, "root="),
+        UnloadKind::Label => String::new(),
+        UnloadKind::Stream => unloaded_field(tail, "parent="),
+    };
+    let object_type = match kind {
+        UnloadKind::Workspace => "workspace".to_string(),
+        UnloadKind::Label => "label".to_string(),
+        UnloadKind::Stream => {
+            let value = unloaded_field(tail, "type=");
+            if value.is_empty() {
+                "stream".to_string()
+            } else {
+                value
+            }
+        }
+    };
+    let description = unloaded_field(tail, "description=");
+    Some(UnloadedEntry {
+        kind,
+        name,
+        owner,
+        date,
+        parent,
+        object_type,
+        description,
+    })
+}
+
+/// Match one archived row against the unloaded surface's current filters.
+fn unloaded_entry_matches(
+    entry: &UnloadedEntry,
+    section: UnloadKind,
+    name_filter: &str,
+    owner_filter: &str,
+    type_filter: &str,
+) -> bool {
+    if entry.kind != section {
+        return false;
+    }
+    let contains = |value: &str, needle: &str| {
+        needle.trim().is_empty()
+            || value
+                .to_ascii_lowercase()
+                .contains(&needle.trim().to_ascii_lowercase())
+    };
+    contains(&entry.name, name_filter)
+        && contains(&entry.owner, owner_filter)
+        && (type_filter.trim().is_empty()
+            || type_filter.eq_ignore_ascii_case("All")
+            || entry.object_type.eq_ignore_ascii_case(type_filter.trim()))
+}
+
 /// Parse the list rows printed by `user-branches`, `user-labels` and
 /// `user-jobs`. The first three share `Kind name date 'description'`.
 fn parse_spec_list_entry(line: &str, kind: &str) -> Option<SpecListEntry> {
@@ -13222,6 +13428,7 @@ struct App {
     nw_root: String,
     nw_switch: bool,
     unloaded_open: bool,
+    unloaded: UnloadedSurface,
 
     show_toolbar: bool,
     show_address: bool,
@@ -15200,6 +15407,7 @@ impl App {
             nw_root: String::new(),
             nw_switch: true,
             unloaded_open: false,
+            unloaded: UnloadedSurface::default(),
             show_toolbar: true,
             show_address: true,
             show_left: true,
@@ -15353,6 +15561,41 @@ impl App {
             Pos2::new(job_x, job_y),
             Vec2::new(job_w, job_h),
         ));
+        // Unloaded surface: geometry, active section and filters are
+        // presentation-only. A malformed value falls back to the defaults.
+        let unloaded_x = parse_setting_f32(settings, "ui.unloaded.x", -10_000.0, 10_000.0)
+            .unwrap_or(UNLOADED_DEFAULT_POS.0);
+        let unloaded_y = parse_setting_f32(settings, "ui.unloaded.y", -10_000.0, 10_000.0)
+            .unwrap_or(UNLOADED_DEFAULT_POS.1);
+        let unloaded_w = parse_setting_f32(settings, "ui.unloaded.w", 480.0, 5_000.0)
+            .unwrap_or(UNLOADED_DEFAULT_SIZE.0);
+        let unloaded_h = parse_setting_f32(settings, "ui.unloaded.h", 280.0, 4_000.0)
+            .unwrap_or(UNLOADED_DEFAULT_SIZE.1);
+        self.unloaded.geometry = Some(Rect::from_min_size(
+            Pos2::new(unloaded_x, unloaded_y),
+            Vec2::new(unloaded_w, unloaded_h),
+        ));
+        if let Some(kind) = settings
+            .get("ui.unloaded.section")
+            .and_then(|value| UnloadKind::from_key(value))
+        {
+            self.unloaded.section = kind;
+        }
+        if let Some(value) = settings.get("ui.unloaded.name") {
+            self.unloaded.name_filter = value.clone();
+        }
+        if let Some(value) = settings.get("ui.unloaded.owner") {
+            self.unloaded.owner_filter = value.clone();
+        }
+        if let Some(value) = settings.get("ui.unloaded.type") {
+            self.unloaded.type_filter = value.clone();
+        }
+        if let Some(value) = settings
+            .get("ui.unloaded.show_deleted")
+            .and_then(|value| parse_bool(value))
+        {
+            self.unloaded.show_deleted = value;
+        }
         // Connection recents/favourites have their own additive schema and are
         // restored even if the general UI snapshot is from an older version.
         if let Some(raw) = settings.get(RECENT_STORE_KEY) {
@@ -17802,6 +18045,48 @@ impl App {
             "ui.history.filters".to_string(),
             encode_history_filters(&self.history.filters),
         );
+        let unloaded_rect = self.unloaded.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(UNLOADED_DEFAULT_POS.0, UNLOADED_DEFAULT_POS.1),
+                Vec2::new(UNLOADED_DEFAULT_SIZE.0, UNLOADED_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert(
+            "ui.unloaded.x".to_string(),
+            format!("{:.1}", unloaded_rect.min.x),
+        );
+        values.insert(
+            "ui.unloaded.y".to_string(),
+            format!("{:.1}", unloaded_rect.min.y),
+        );
+        values.insert(
+            "ui.unloaded.w".to_string(),
+            format!("{:.1}", unloaded_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.unloaded.h".to_string(),
+            format!("{:.1}", unloaded_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.unloaded.section".to_string(),
+            self.unloaded.section.key().to_string(),
+        );
+        values.insert(
+            "ui.unloaded.name".to_string(),
+            self.unloaded.name_filter.clone(),
+        );
+        values.insert(
+            "ui.unloaded.owner".to_string(),
+            self.unloaded.owner_filter.clone(),
+        );
+        values.insert(
+            "ui.unloaded.type".to_string(),
+            self.unloaded.type_filter.clone(),
+        );
+        values.insert(
+            "ui.unloaded.show_deleted".to_string(),
+            (self.unloaded.show_deleted as u8).to_string(),
+        );
         if let Err(error) = save_settings(&values) {
             self.push(format!("fcc: {error}"), true);
         }
@@ -18727,6 +19012,9 @@ impl App {
             Job::RevertAll => "Reverting opened files…",
             Job::Clients => "Listing workspaces…",
             Job::Streams => "Listing streams…",
+            Job::Unloaded => "Listing unloaded objects…",
+            Job::UnloadObject => "Unloading object…",
+            Job::ReloadObject => "Reloading object…",
             Job::Add => "Marking for add…",
             Job::Delete => "Marking for delete…",
             Job::Lock => "Locking file…",
@@ -18839,6 +19127,15 @@ impl App {
             Job::Streams => {
                 self.streams.clear();
                 self.stream_graph.loading = true;
+            }
+            Job::Unloaded => {
+                self.unloaded.entries.clear();
+                self.unloaded.loading = true;
+                self.unloaded.error = None;
+            }
+            Job::UnloadObject | Job::ReloadObject => {
+                self.unloaded.error = None;
+                self.unloaded.error_for = None;
             }
             Job::ListSpec(spec) => match spec {
                 SpecType::Branch => self.branches.clear(),
@@ -19112,6 +19409,7 @@ impl App {
             Job::PendingChanges => Some(self.pending_changes.len()),
             Job::Clients => Some(self.workspaces.len()),
             Job::Streams => Some(self.streams.len()),
+            Job::Unloaded => Some(self.unloaded.entries.len()),
             Job::ListGroups => Some(self.groups.len()),
             Job::ListRepos => Some(self.repos.len()),
             Job::JobView => Some(self.jobs.len()),
@@ -20127,6 +20425,22 @@ impl App {
                                 self.streams.push(entry);
                             }
                         }
+                        Some(Job::Unloaded) => {
+                            if error {
+                                if self.unloaded.error.is_none() {
+                                    self.unloaded.error = Some(text.clone());
+                                }
+                            } else if let Some(entry) = parse_unloaded_entry(&text) {
+                                self.unloaded.entries.push(entry);
+                            }
+                        }
+                        Some(Job::UnloadObject) | Some(Job::ReloadObject) => {
+                            if error && self.unloaded.error.is_none() {
+                                self.unloaded.error = Some(text.clone());
+                                self.unloaded.error_for =
+                                    self.unloaded.action_target.clone();
+                            }
+                        }
                         Some(Job::JobView) => {
                             if error {
                                 if self.job_view_error.is_none() {
@@ -20520,6 +20834,7 @@ impl App {
                         | Job::Changes
                         | Job::Clients
                         | Job::Streams
+                        | Job::Unloaded
                         | Job::PendingChanges
                         | Job::Shelves
                         | Job::ListSpec(_)
@@ -21033,6 +21348,59 @@ impl App {
                     self.start(Job::Clients, "user-clients", vec![]);
                 }
             }
+            if job == Job::Unloaded {
+                self.unloaded.loading = false;
+                if error && self.unloaded.error.is_none() {
+                    self.unloaded.error = Some(
+                        "Could not list unloaded objects; the server error is shown in the Log."
+                            .to_string(),
+                    );
+                }
+                if let Some(selected) = self.unloaded.selected.clone() {
+                    if !self
+                        .unloaded
+                        .entries
+                        .iter()
+                        .any(|entry| entry.kind == selected.0 && entry.name == selected.1)
+                    {
+                        self.unloaded.selected = None;
+                    }
+                }
+            }
+            if matches!(job, Job::UnloadObject | Job::ReloadObject) {
+                let target = self.unloaded.action_target.take();
+                self.unloaded.loading = false;
+                if error {
+                    if self.unloaded.error.is_none() {
+                        self.unloaded.error = Some(format!(
+                            "{job:?} failed; the server error is shown in the Log."
+                        ));
+                    }
+                } else {
+                    self.unloaded.error = None;
+                    self.unloaded.error_for = None;
+                    if let Some((kind, name)) = target.clone() {
+                        let done = if job == Job::ReloadObject {
+                            "reloaded"
+                        } else {
+                            "unloaded"
+                        };
+                        self.status = format!("{} '{}' {}", kind.label(), name, done);
+                        if job == Job::ReloadObject {
+                            self.unloaded.selected = None;
+                        } else {
+                            self.unloaded.section = kind;
+                            self.unloaded.selected = Some((kind, name));
+                        }
+                    }
+                    if let Some((kind, _)) = target {
+                        self.refresh_object_list(kind);
+                    }
+                    if self.unloaded_open {
+                        self.refresh_unloaded();
+                    }
+                }
+            }
             if job == Job::StreamSpecRead {
                 let raw = self
                     .stream_spec_dialog
@@ -21341,6 +21709,146 @@ impl App {
         self.stream_reselect = select;
         self.refresh_workspaces_after_streams = true;
         self.start(Job::Streams, "user-streams", vec![]);
+    }
+
+    /// Refresh the active list that owns an unloaded/reloaded object so the
+    /// view reflects the server immediately, even when another tab is active.
+    fn refresh_object_list(&mut self, kind: UnloadKind) {
+        match kind {
+            UnloadKind::Workspace => {
+                self.start_or_queue(Job::Clients, "user-clients", vec![])
+            }
+            UnloadKind::Label => self.start_or_queue(
+                Job::ListSpec(SpecType::Label),
+                "user-labels",
+                vec![],
+            ),
+            UnloadKind::Stream => {
+                self.start_or_queue(Job::Streams, "user-streams", vec![])
+            }
+        }
+    }
+
+    /// Start a command now, or queue it behind the single worker. This is used
+    /// by finish chains where `in_finish` would otherwise drop a second start.
+    fn start_or_queue(&mut self, job: Job, func: &str, args: Vec<String>) {
+        if self.busy.is_some() {
+            self.enqueue_command(QueuedCommand {
+                job,
+                func: func.to_string(),
+                args,
+                input_spec: None,
+                client: None,
+                cwd: None,
+                batch: None,
+            });
+        } else {
+            self.start(job, func, args);
+        }
+    }
+
+    fn open_unloaded(&mut self, section: UnloadKind) {
+        self.unloaded_open = true;
+        self.unloaded.section = section;
+        self.refresh_unloaded();
+    }
+
+    fn refresh_unloaded(&mut self) {
+        self.unloaded.loading = true;
+        self.unloaded.error = None;
+        self.start_or_queue(Job::Unloaded, "user-unloaded", vec![]);
+    }
+
+    fn begin_unloaded_reload(&mut self, kind: UnloadKind, name: String) {
+        if self.busy.is_some() {
+            self.status = "A command is already running; wait for it to finish.".to_string();
+            return;
+        }
+        self.unloaded.confirm = None;
+        self.unloaded.error = None;
+        self.unloaded.error_for = None;
+        self.unloaded.action_target = Some((kind, name.clone()));
+        self.start(
+            Job::ReloadObject,
+            "user-reload",
+            vec![kind.flag().to_string(), name],
+        );
+    }
+
+    fn begin_unloaded_unload(&mut self, kind: UnloadKind, name: String) {
+        if self.busy.is_some() {
+            self.status = "A command is already running; wait for it to finish.".to_string();
+            return;
+        }
+        self.unloaded.error = None;
+        self.unloaded.error_for = None;
+        self.unloaded.action_target = Some((kind, name.clone()));
+        self.start(
+            Job::UnloadObject,
+            "user-unload",
+            vec![kind.flag().to_string(), name],
+        );
+    }
+
+    fn unload_blocker(&self, kind: UnloadKind, name: &str) -> Option<String> {
+        if !self.connected {
+            return Some("Not connected to a server.".to_string());
+        }
+        if self.busy.is_some() {
+            return Some("A command is already running; wait for it to finish.".to_string());
+        }
+        if self
+            .unloaded
+            .entries
+            .iter()
+            .any(|entry| entry.kind == kind && entry.name == name)
+        {
+            return Some(format!(
+                "{} '{}' is already unloaded.",
+                kind.label(),
+                name
+            ));
+        }
+        let owner = match kind {
+            UnloadKind::Workspace => self
+                .workspaces
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.owner.clone()),
+            UnloadKind::Label => self
+                .labels
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.owner.clone()),
+            UnloadKind::Stream => None,
+        };
+        if let Some(owner) = owner.filter(|owner| !owner.trim().is_empty()) {
+            if !owner.eq_ignore_ascii_case(self.user.trim()) {
+                return Some(format!(
+                    "Only the owner ({owner}) or a super user can unload this object."
+                ));
+            }
+        }
+        // Ownership and super-user rights are enforced by the server; the
+        // client cannot prove a super-user grant from the listing data.
+        None
+    }
+
+    fn request_unload(&mut self, kind: UnloadKind, name: String) {
+        match self.unload_blocker(kind, &name) {
+            Some(reason) => self.status = reason,
+            None => self.unloaded.unload_confirm = Some((kind, name)),
+        }
+    }
+
+    fn selected_workspace_name(&self) -> Option<String> {
+        if self.active_tab != MainTab::Workspaces {
+            return None;
+        }
+        let row = self.selected_row[MainTab::Workspaces.index()]?;
+        let rows = self.table_rows(MainTab::Workspaces);
+        let entry = rows.get(row).filter(|entry| !entry.span_all)?;
+        entry.cells.first().map(|cell| cell.text.clone())
     }
 
     fn selected_stream_entry(&self) -> Option<&StreamEntry> {
@@ -21972,6 +22480,34 @@ impl App {
     fn run_acceptance_hooks(&mut self) {
         static APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
+        static UNLOADED_RELOAD_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(target) = std::env::var("FORCECRAFT_GUI_UNLOADED_RELOAD") {
+            if !UNLOADED_RELOAD_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.connected
+                && self.busy.is_none()
+                && !self.unloaded.loading
+            {
+                let kind = match std::env::var("FORCECRAFT_GUI_UNLOADED_KIND")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "label" => Some(UnloadKind::Label),
+                    "stream" => Some(UnloadKind::Stream),
+                    _ => Some(UnloadKind::Workspace),
+                };
+                if let Some(kind) = kind {
+                    if self.unloaded.entries.iter().any(|entry| {
+                        entry.kind == kind && entry.name.eq_ignore_ascii_case(target.trim())
+                    }) {
+                        UNLOADED_RELOAD_APPLIED
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.begin_unloaded_reload(kind, target.trim().to_string());
+                    }
+                }
+            }
+        }
         static FOLDER_DIFF_APPLIED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if let Ok(left) = std::env::var("FORCECRAFT_GUI_FOLDERDIFF_LEFT") {
@@ -22077,6 +22613,10 @@ impl App {
         self.workspace_check = true;
         self.active_tab = MainTab::Files;
         self.start(Job::Clients, "user-clients", vec![]);
+        if self.unloaded_open && self.unloaded.refresh_pending {
+            self.unloaded.refresh_pending = false;
+            self.refresh_unloaded();
+        }
     }
 
     fn pending_change_args(&self) -> Vec<String> {
@@ -28110,6 +28650,7 @@ impl App {
             || self.job_view_dialog.is_some()
             || self.new_workspace_open
             || self.unloaded_open
+            || self.unloaded.unload_confirm.is_some()
             || self.errors.open
             || self.notification_open
             || self.export_dialog.open
@@ -28779,10 +29320,25 @@ impl App {
                     self.status = "Select a stream row first".to_string();
                 }
             }
-            Action::UnloadStream => self.status = STREAM_UNLOAD_REASON.to_string(),
-            Action::ReloadStream => self.status = STREAM_RELOAD_REASON.to_string(),
+            Action::UnloadObject(kind) => {
+                let name = match kind {
+                    UnloadKind::Workspace => self.selected_workspace_name(),
+                    UnloadKind::Label => self
+                        .selected_spec_row()
+                        .filter(|(spec, _)| *spec == SpecType::Label)
+                        .map(|(_, name)| name),
+                    UnloadKind::Stream => self.selected_stream_name(),
+                };
+                match name {
+                    Some(name) => self.request_unload(kind, name),
+                    None => {
+                        self.status =
+                            format!("Select a {} row first.", kind.label().to_lowercase())
+                    }
+                }
+            }
+            Action::ShowUnloaded(section) => self.open_unloaded(section),
             Action::ResolveStream => self.status = STREAM_RESOLVE_REASON.to_string(),
-            Action::ShowUnloadedStreams => self.unloaded_open = true,
             Action::Checkout | Action::CtxCheckout => {
                 self.start_selected_paths(Job::Edit, "user-edit", &[]);
             }
@@ -29369,16 +29925,17 @@ impl App {
             submenu(
                 "Unloaded",
                 vec![
-                    item("Task Streams", Action::ShowUnloadedStreams),
-                    item_disabled_reason(
-                        "Labels",
-                        "",
-                        "Unloaded labels are not implemented; only task streams are listed.",
+                    item(
+                        UnloadKind::Workspace.plural(),
+                        Action::ShowUnloaded(UnloadKind::Workspace),
                     ),
-                    item_disabled_reason(
-                        "Workspaces",
-                        "",
-                        "Unloaded workspaces are not implemented; only task streams are listed.",
+                    item(
+                        UnloadKind::Label.plural(),
+                        Action::ShowUnloaded(UnloadKind::Label),
+                    ),
+                    item(
+                        UnloadKind::Stream.plural(),
+                        Action::ShowUnloaded(UnloadKind::Stream),
                     ),
                 ],
             ),
@@ -33867,7 +34424,7 @@ impl App {
                 filter_action = Some(match slot {
                     0 => Action::ClearFilter,
                     1 => Action::ManageFilters,
-                    2 => Action::ShowUnloadedStreams,
+                    2 => Action::ShowUnloaded(UnloadKind::Stream),
                     3 => Action::RefreshFilter,
                     _ => Action::RefreshFilter,
                 });
@@ -47681,6 +48238,7 @@ impl App {
                 });
                 let populate_reason = self.populate_stream_blocker(&path);
                 let delete_reason = self.stream_delete_reason(&path);
+                let unload_reason = self.unload_blocker(UnloadKind::Stream, &path);
                 let edit_reason = select_reason;
                 vec![
                     item(
@@ -47756,14 +48314,12 @@ impl App {
                     item_sc_reason(
                         "Unload Stream...",
                         "",
-                        Action::UnloadStream,
-                        Some(STREAM_UNLOAD_REASON.to_string()),
+                        Action::UnloadObject(UnloadKind::Stream),
+                        unload_reason,
                     ),
-                    item_sc_reason(
-                        "Reload Stream...",
-                        "",
-                        Action::ReloadStream,
-                        Some(STREAM_RELOAD_REASON.to_string()),
+                    item(
+                        "Open Unloaded Streams...",
+                        Action::ShowUnloaded(UnloadKind::Stream),
                     ),
                     item_sc_reason(
                         "Resolve Stream...",
@@ -47809,6 +48365,16 @@ impl App {
                     Action::EditWorkspace,
                 ),
                 item("New Workspace...", Action::NewWorkspace),
+                item_sc_reason(
+                    format!("Unload Workspace '{}'...", menu.name),
+                    "",
+                    Action::UnloadObject(UnloadKind::Workspace),
+                    self.unload_blocker(UnloadKind::Workspace, &menu.name),
+                ),
+                item(
+                    "Open Unloaded Workspaces...",
+                    Action::ShowUnloaded(UnloadKind::Workspace),
+                ),
                 separator(),
                 item("Refresh", Action::Refresh),
             ],
@@ -47831,6 +48397,17 @@ impl App {
                     separator(),
                     item("Refresh", Action::Refresh),
                 ];
+                if spec == SpecType::Label {
+                    entries.insert(
+                        2,
+                        item_sc_reason(
+                            format!("Unload Label '{}'...", menu.name),
+                            "",
+                            Action::UnloadObject(UnloadKind::Label),
+                            self.unload_blocker(UnloadKind::Label, &menu.name),
+                        ),
+                    );
+                }
                 if spec == SpecType::Job {
                     entries.push(separator());
                     entries.push(submenu("Job Views", self.job_view_menu_children()));
@@ -48231,8 +48808,17 @@ impl App {
                     self.switch_stream(menu.name.clone());
                 }
             }
-            Action::UnloadStream => self.status = STREAM_UNLOAD_REASON.to_string(),
-            Action::ReloadStream => self.status = STREAM_RELOAD_REASON.to_string(),
+            Action::UnloadObject(kind) => {
+                if menu.name.trim().is_empty() {
+                    self.status = format!(
+                        "Select a {} row first.",
+                        kind.label().to_lowercase()
+                    );
+                } else {
+                    self.request_unload(kind, menu.name.clone());
+                }
+            }
+            Action::ShowUnloaded(section) => self.open_unloaded(section),
             Action::ResolveStream => self.status = STREAM_RESOLVE_REASON.to_string(),
             Action::Diff | Action::DiffPrevious => {
                 let path = if !menu.depot_path.is_empty() {
@@ -56452,129 +57038,375 @@ impl App {
         if !self.unloaded_open {
             return;
         }
+        let mut surface = std::mem::take(&mut self.unloaded);
+        let geometry = surface.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(UNLOADED_DEFAULT_POS.0, UNLOADED_DEFAULT_POS.1),
+                Vec2::new(UNLOADED_DEFAULT_SIZE.0, UNLOADED_DEFAULT_SIZE.1),
+            )
+        });
+        let busy = self.busy.is_some();
+        let connected = self.connected;
         let mut open = true;
-        egui::Window::new(format!("Unloaded Streams ({})", self.server))
+        let mut dirty = false;
+        let mut confirm_reload: Option<(UnloadKind, String)> = None;
+        let title = format!("Unloaded ({})", self.server);
+        let response = egui::Window::new(title)
+            .id(Id::new("unloaded-surface"))
             .open(&mut open)
-            .fixed_size([990.0, 568.0])
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([720.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for kind in UnloadKind::ALL {
+                        if ui
+                            .selectable_label(surface.section == kind, kind.plural())
+                            .clicked()
+                            && surface.section != kind
+                        {
+                            surface.section = kind;
+                            surface.selected = None;
+                            surface.confirm = None;
+                            surface.error_for = None;
+                            dirty = true;
+                        }
+                    }
+                    ui.separator();
+                    let count = surface
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.kind == surface.section)
+                        .count();
+                    ui.label(
+                        RichText::new(format!("{count} archived {}", surface.section.plural().to_lowercase()))
+                            .color(TEXT_DIM),
+                    );
+                    if surface.loading || busy {
+                        ui.spinner();
+                    }
+                    if ui
+                        .add_enabled(!busy && connected, egui::Button::new("Refresh"))
+                        .clicked()
+                    {
+                        surface.refresh_pending = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut surface.name_filter)
+                                .hint_text("Filter by name")
+                                .desired_width(160.0),
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    ui.label("Owner:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut surface.owner_filter)
+                                .hint_text("Filter by owner")
+                                .desired_width(140.0),
+                        )
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                    ui.label("Type:");
+                    let mut type_choice = surface.type_filter.clone();
+                    egui::ComboBox::from_id_salt("unloaded-type-filter")
+                        .width(120.0)
+                        .selected_text(if type_choice.eq_ignore_ascii_case("All") {
+                            "All types".to_string()
+                        } else {
+                            type_choice.clone()
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut type_choice,
+                                "All".to_string(),
+                                "All types",
+                            );
+                            let mut types: Vec<String> = surface
+                                .entries
+                                .iter()
+                                .filter(|entry| entry.kind == surface.section)
+                                .map(|entry| entry.object_type.clone())
+                                .collect();
+                            types.sort();
+                            types.dedup();
+                            for value in types {
+                                ui.selectable_value(
+                                    &mut type_choice,
+                                    value.clone(),
+                                    value,
+                                );
+                            }
+                        });
+                    if type_choice != surface.type_filter {
+                        surface.type_filter = type_choice;
+                        dirty = true;
+                    }
+                    let mut show_deleted = surface.show_deleted;
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(&mut show_deleted, "Show deleted"),
+                    )
+                    .on_hover_text(UNLOADED_DELETED_NOTE);
+                    if ui
+                        .add_enabled(!busy && connected, egui::Button::new("Clear filters"))
+                        .clicked()
+                    {
+                        surface.name_filter.clear();
+                        surface.owner_filter.clear();
+                        surface.type_filter = "All".to_string();
+                        dirty = true;
+                    }
+                });
+                if !connected {
+                    ui.label(
+                        RichText::new(
+                            "Not connected to a server; the last archived list is shown.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                }
+                if let Some(error) = &surface.error {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Error:").strong().color(RED));
+                        if let Some((kind, name)) = &surface.error_for {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} '{}':",
+                                    kind.label(),
+                                    name
+                                ))
+                                .color(RED),
+                            );
+                        }
+                        ui.label(RichText::new(error).color(RED));
+                    });
+                }
+                if let Some((kind, name)) = surface.confirm.clone() {
+                    ui.add_space(4.0);
+                    egui::Frame::none()
+                        .fill(BG_ALT)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_DARK))
+                        .inner_margin(egui::Margin::same(8.0))
+                        .show(ui, |ui| {
+                            ui.label(format!(
+                                "Reload {} '{}'? The archived specification is restored on the server.",
+                                kind.label(),
+                                name
+                            ));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !busy && connected,
+                                        egui::Button::new("Reload"),
+                                    )
+                                    .clicked()
+                                {
+                                    confirm_reload = Some((kind.clone(), name.clone()));
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    surface.confirm = None;
+                                }
+                            });
+                        });
+                }
+                ui.add_space(6.0);
+                let parent_header = if surface.section == UnloadKind::Workspace {
+                    "Root"
+                } else {
+                    "Parent"
+                };
+                let visible: Vec<UnloadedEntry> = surface
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        unloaded_entry_matches(
+                            entry,
+                            surface.section,
+                            &surface.name_filter,
+                            &surface.owner_filter,
+                            &surface.type_filter,
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                egui::ScrollArea::vertical()
+                    .id_salt("unloaded-scroll")
+                    .max_height(430.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("unloaded-grid")
+                            .num_columns(8)
+                            .spacing([12.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for header in [
+                                    "Name",
+                                    "Owner",
+                                    "Type",
+                                    parent_header,
+                                    "Date",
+                                    "Description",
+                                    "Status",
+                                    "",
+                                ] {
+                                    ui.label(RichText::new(header).strong());
+                                }
+                                ui.end_row();
+                                for entry in &visible {
+                                    let selected = surface
+                                        .selected
+                                        .as_ref()
+                                        .is_some_and(|(kind, name)| {
+                                            *kind == entry.kind && name == &entry.name
+                                        });
+                                    if ui
+                                        .selectable_label(selected, &entry.name)
+                                        .clicked()
+                                    {
+                                        surface.selected =
+                                            Some((entry.kind, entry.name.clone()));
+                                    }
+                                    ui.label(if entry.owner.is_empty() {
+                                        "—"
+                                    } else {
+                                        entry.owner.as_str()
+                                    });
+                                    ui.label(&entry.object_type);
+                                    ui.label(if entry.parent.is_empty() {
+                                        "—"
+                                    } else {
+                                        entry.parent.as_str()
+                                    });
+                                    ui.label(if entry.date.is_empty() {
+                                        "—"
+                                    } else {
+                                        entry.date.as_str()
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(&entry.description)
+                                            .color(TEXT_SOFT),
+                                    );
+                                    let failed = surface
+                                        .error_for
+                                        .as_ref()
+                                        .is_some_and(|(kind, name)| {
+                                            *kind == entry.kind && name == &entry.name
+                                        });
+                                    if failed {
+                                        ui.label(RichText::new("failed").color(RED))
+                                            .on_hover_text(
+                                                surface
+                                                    .error
+                                                    .clone()
+                                                    .unwrap_or_default(),
+                                            );
+                                    } else {
+                                        ui.label("");
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !busy && connected,
+                                            egui::Button::new("Reload…"),
+                                        )
+                                        .clicked()
+                                    {
+                                        surface.selected =
+                                            Some((entry.kind, entry.name.clone()));
+                                        surface.confirm =
+                                            Some((entry.kind, entry.name.clone()));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        if visible.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(if surface.loading {
+                                    "Loading archived objects…"
+                                } else {
+                                    "No archived objects match these filters."
+                                })
+                                .color(TEXT_SOFT),
+                            );
+                        }
+                    });
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            if surface.geometry.map(|saved| saved != rect).unwrap_or(true) {
+                surface.geometry = Some(rect);
+                dirty = true;
+            }
+        }
+        let wants_refresh = surface.refresh_pending;
+        surface.refresh_pending = false;
+        self.unloaded = surface;
+        self.unloaded_open = open;
+        if dirty {
+            self.mark_ui_dirty();
+        }
+        if let Some((kind, name)) = confirm_reload {
+            self.begin_unloaded_reload(kind, name);
+        } else if wants_refresh {
+            self.refresh_unloaded();
+        }
+    }
+
+    /// Confirmation for unload actions launched from Workspaces/Labels/Streams.
+    fn unload_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some((kind, name)) = self.unloaded.unload_confirm.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        egui::Window::new(format!("Unload {}", kind.label()))
+            .id(Id::new("unload-confirm"))
+            .open(&mut open)
+            .fixed_size([560.0, 190.0])
             .resizable(false)
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                let (area, _) = ui.allocate_exact_size(Vec2::new(970.0, 548.0), Sense::hover());
-                let painter = ui.painter().with_clip_rect(area);
-                let left = area.left();
-                let top = area.top();
-                let width = area.width();
-                // Filter header
-                draw_disclosure(ui, Pos2::new(left + 14.0, top + 12.0), true, TEXT_DIM);
-                painter.text(
-                    Pos2::new(left + 30.0, top + 12.0),
-                    Align2::LEFT_CENTER,
-                    "Filter:",
-                    FontId::proportional(13.0),
-                    TEXT_DIM,
+                ui.add_space(6.0);
+                ui.label(format!("Unload {} '{}'?", kind.label(), name));
+                ui.label(
+                    RichText::new(
+                        "The specification is archived on the server and can be restored from \
+                         the Unloaded surface. Depot files, label contents and revisions are not \
+                         deleted.",
+                    )
+                    .color(TEXT_DIM),
                 );
-                painter.text(
-                    Pos2::new(left + 76.0, top + 12.0),
-                    Align2::LEFT_CENTER,
-                    "Owner is ",
-                    FontId::proportional(13.0),
-                    TEXT_MUTED,
-                );
-                painter.text(
-                    Pos2::new(left + 135.0, top + 12.0),
-                    Align2::LEFT_CENTER,
-                    format!("\"{}\"", self.user),
-                    FontId::proportional(13.0),
-                    TEXT,
-                );
-                painter.text(
-                    Pos2::new(left + width - 128.0, top + 12.0),
-                    Align2::RIGHT_CENTER,
-                    "no matches",
-                    FontId::proportional(13.0),
-                    TEXT_DIM,
-                );
-                painter.text(
-                    Pos2::new(left + width - 70.0, top + 12.0),
-                    Align2::CENTER_CENTER,
-                    "×",
-                    FontId::proportional(14.0),
-                    TEXT_DIM,
-                );
-                painter.text(
-                    Pos2::new(left + width - 34.0, top + 12.0),
-                    Align2::CENTER_CENTER,
-                    "⚙",
-                    FontId::proportional(14.0),
-                    TEXT_DIM,
-                );
-                let row_y = top + 38.0;
-                self.draw_combo_box(
-                    ui,
-                    Rect::from_min_size(Pos2::new(left + 10.0, row_y), Vec2::new(75.0, 25.0)),
-                    "Owner",
-                    Id::new("unloaded-owner"),
-                );
-                self.draw_combo_box(
-                    ui,
-                    Rect::from_min_size(Pos2::new(left + 91.0, row_y), Vec2::new(97.0, 25.0)),
-                    "is",
-                    Id::new("unloaded-op"),
-                );
-                let value = Rect::from_min_size(
-                    Pos2::new(left + 194.0, row_y),
-                    Vec2::new(width - 194.0 - 130.0, 25.0),
-                );
-                painter.rect_filled(value, 0.0, FIELD_BG);
-                painter.rect_stroke(value, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
-                painter.text(
-                    Pos2::new(value.left() + 6.0, value.center().y),
-                    Align2::LEFT_CENTER,
-                    "Current User",
-                    FontId::proportional(13.0),
-                    TEXT_SOFT,
-                );
-                painter.text(
-                    Pos2::new(left + width - 104.0, row_y + 12.0),
-                    Align2::CENTER_CENTER,
-                    "⊗",
-                    FontId::proportional(13.0),
-                    TEXT_DIM,
-                );
-                painter.text(
-                    Pos2::new(left + width - 72.0, row_y + 12.0),
-                    Align2::CENTER_CENTER,
-                    "▼",
-                    FontId::proportional(12.0),
-                    TEXT_DIM,
-                );
-                paint_button(ui, Rect::from_min_size(Pos2::new(left + width - 62.0, row_y), Vec2::new(24.0, 25.0)), "−", true, false);
-                paint_button(ui, Rect::from_min_size(Pos2::new(left + width - 32.0, row_y), Vec2::new(24.0, 25.0)), "+", true, false);
-                if checkbox(ui, Rect::from_min_size(Pos2::new(left + 10.0, top + 84.0), Vec2::new(240.0, 20.0)), false, "Show deleted streams") {}
-                let header = Rect::from_min_size(Pos2::new(left, top + 118.0), Vec2::new(width, 23.0));
-                paint_table_header(&painter, header);
-                let cols = [("Stream", 203.0), ("Stream Root", 125.0), ("Parent", 100.0), ("Type", 100.0), ("Description", width - 528.0)];
-                let mut cx = header.left();
-                for (title, cw) in cols {
-                    painter.with_clip_rect(header).text(
-                        Pos2::new(cx + 6.0, header.center().y),
-                        Align2::LEFT_CENTER,
-                        title,
-                        FontId::new(12.0, bold_family()),
-                        HEADER_TEXT,
-                    );
-                    cx += cw;
-                }
-                painter.text(
-                    Pos2::new(left + 6.0, header.bottom() + 12.0),
-                    Align2::LEFT_CENTER,
-                    "No Items Available",
-                    FontId::proportional(13.0),
-                    TEXT_SOFT,
-                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Unload").clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.unloaded.unload_confirm = None;
+                    }
+                });
             });
-        self.unloaded_open = open;
+        if confirmed {
+            self.unloaded.unload_confirm = None;
+            self.begin_unloaded_unload(kind, name);
+        } else if !open {
+            self.unloaded.unload_confirm = None;
+        }
     }
 
     fn filters_dialog(&mut self, ctx: &egui::Context) {
@@ -59532,7 +60364,10 @@ impl eframe::App for App {
                         self.open_help(HelpTab::DebuggingInfo)
                     }
                     "whatsnew" | "whats-new" => self.open_help(HelpTab::WhatsNew),
-                    "unloaded" => self.unloaded_open = true,
+                    "unloaded" => {
+                        self.unloaded_open = true;
+                        self.unloaded.refresh_pending = true;
+                    }
                     "notifications" | "notification-center" | "notifications-center" => {
                         self.notification_open = true
                     }
@@ -59693,6 +60528,7 @@ impl eframe::App for App {
         self.about_dialog(ctx);
         self.help_dialog(ctx);
         self.unloaded_dialog(ctx);
+        self.unload_confirm_dialog(ctx);
         self.log_filter_dialog(ctx);
         self.filters_dialog(ctx);
         self.job_view_dialog(ctx);
