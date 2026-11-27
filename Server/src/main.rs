@@ -921,9 +921,10 @@ impl<'de, K: Deserialize<'de> + Eq + std::hash::Hash, V: Deserialize<'de>> Deser
     }
 }
 
-/// Shared server state. File/revision, change and opened-file metadata live in
-/// `root/metadata.db`; the remaining fields are still persisted as one JSON row
-/// inside that database (and in JSON snapshots for named checkpoints/journals).
+/// Shared server state. File/revision, change, opened-file and per-client have
+/// metadata live in `root/metadata.db`; the remaining fields are still persisted
+/// as one JSON row inside that database (and in JSON snapshots for named
+/// checkpoints/journals).
 #[derive(Serialize, Deserialize)]
 struct State {
     clients: HashMap<String, String>,
@@ -933,9 +934,10 @@ struct State {
     changes: DirtyMap<u32, ChangeRecord>,
     #[serde(default)]
     opened: DirtyMap<String, OpenedFile>,
-    have: HashMap<String, String>, // depot path -> local path
     #[serde(default)]
-    have_rev: HashMap<String, u32>, // depot path -> synced revision
+    have: DirtyMap<String, String>, // have_key(client, depot) -> local path
+    #[serde(default)]
+    have_rev: DirtyMap<String, u32>, // have_key(client, depot) -> synced revision
     #[serde(default)]
     resolves: HashMap<String, ResolveRecord>, // have_key(client, depot) -> conflict
     users: HashMap<String, String>, // user name -> email
@@ -1759,8 +1761,8 @@ fn default_state() -> State {
         files: DirtyMap::new(),
         changes: DirtyMap::new(),
         opened: DirtyMap::new(),
-        have: HashMap::new(),
-        have_rev: HashMap::new(),
+        have: DirtyMap::new(),
+        have_rev: DirtyMap::new(),
         resolves: HashMap::new(),
         users: HashMap::new(),
         provisioned_users: HashSet::new(),
@@ -2355,6 +2357,8 @@ fn mark_metadata_dirty(state: &mut State) {
     state.files.mark_all_dirty();
     state.changes.mark_all_dirty();
     state.opened.mark_all_dirty();
+    state.have.mark_all_dirty();
+    state.have_rev.mark_all_dirty();
 }
 
 /// Load persisted state, or a fresh one. The SQLite metadata store is
@@ -4689,8 +4693,8 @@ fn handle_client<S: ClientIo + Send>(
                         HashMap<String, HashMap<String, u32>>,
                         HashMap<String, Vec<String>>,
                         HashMap<String, FileRecord>,
-                        HashMap<String, String>,
-                        HashMap<String, u32>,
+                        DirtyMap<String, String>,
+                        DirtyMap<String, u32>,
                     ) = {
                         let st = state.write().unwrap();
                         (
@@ -11437,8 +11441,24 @@ fn purge_client_workspace_state(st: &mut State, client: &str) {
         st.opened.remove(&local);
     }
     let prefix = format!("{client}\u{1}");
-    st.have.retain(|key, _| !key.starts_with(&prefix));
-    st.have_rev.retain(|key, _| !key.starts_with(&prefix));
+    let have_keys: Vec<String> = st
+        .have
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for key in have_keys {
+        st.have.remove(&key);
+    }
+    let rev_keys: Vec<String> = st
+        .have_rev
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for key in rev_keys {
+        st.have_rev.remove(&key);
+    }
     remove_resolves_for_client(st, client);
 }
 
@@ -12242,8 +12262,8 @@ fn fstat_size_and_digest(rec: &FileRecord) -> (u64, String) {
 /// `have` is consulted only for state written before `have_rev` existed; the
 /// revision table is authoritative.
 fn fstat_have_rev(
-    have: &HashMap<String, String>,
-    have_rev: &HashMap<String, u32>,
+    have: &DirtyMap<String, String>,
+    have_rev: &DirtyMap<String, u32>,
     client: &str,
     depot: &str,
     head_rev: u32,
@@ -16130,8 +16150,8 @@ mod parity_tests {
 
     #[test]
     fn fstat_have_revision_is_per_client_and_uses_the_stored_revision() {
-        let mut have = HashMap::new();
-        let mut have_rev = HashMap::new();
+        let mut have = DirtyMap::new();
+        let mut have_rev = DirtyMap::new();
         have.insert(have_key("ws1", "//depot/a.txt"), "/ws1/a.txt".to_string());
         have_rev.insert(have_key("ws1", "//depot/a.txt"), 2);
         have_rev.insert(have_key("ws2", "//depot/a.txt"), 1);
@@ -16142,10 +16162,10 @@ mod parity_tests {
 
     #[test]
     fn fstat_legacy_have_falls_back_to_head_revision() {
-        let mut have = HashMap::new();
+        let mut have = DirtyMap::new();
         have.insert(have_key("ws1", "//depot/a.txt"), "/ws1/a.txt".to_string());
         assert_eq!(
-            fstat_have_rev(&have, &HashMap::new(), "ws1", "//depot/a.txt", 5),
+            fstat_have_rev(&have, &DirtyMap::new(), "ws1", "//depot/a.txt", 5),
             Some(5)
         );
     }

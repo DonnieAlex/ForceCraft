@@ -1,12 +1,12 @@
 //! Authoritative SQLite metadata store.
 //!
-//! File/revision, change and opened-file metadata live in normalized tables so
-//! a save writes only the entries a command touched. Everything else (clients,
-//! have/rev maps, specs, counters, ...) is still serialized as one JSON value in
-//! `meta('state')`; that row is deliberately temporary and keeps the remaining
-//! cutover small. Content remains in the content-addressed blob store; the
-//! database stores only ids/sizes/digests (and change/opened bodies never carry
-//! content bytes, since shelved bodies are lazy blob references).
+//! File/revision, change, opened-file and per-client have metadata live in
+//! normalized tables so a save writes only the entries a command touched.
+//! Everything else (clients, specs, counters, ...) is still serialized as one
+//! JSON value in `meta('state')`; that row is deliberately temporary and keeps
+//! the remaining cutover small. Content remains in the content-addressed blob
+//! store; the database stores only ids/sizes/digests (and change/opened bodies
+//! never carry content bytes, since shelved bodies are lazy blob references).
 //!
 //! `state.json`/`state.json.prev` are read-only migration inputs after the
 //! cutover. Named checkpoints/journals continue to use JSON snapshots.
@@ -60,6 +60,15 @@ CREATE TABLE IF NOT EXISTS opened (
 );
 CREATE INDEX IF NOT EXISTS opened_client ON opened(client);
 CREATE INDEX IF NOT EXISTS opened_depot ON opened(depot);
+CREATE TABLE IF NOT EXISTS have (
+    client TEXT NOT NULL,
+    depot  TEXT NOT NULL,
+    local  TEXT NOT NULL DEFAULT '',
+    rev    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (client, depot)
+);
+CREATE INDEX IF NOT EXISTS have_client ON have(client);
+CREATE INDEX IF NOT EXISTS have_depot ON have(depot);
 CREATE TABLE IF NOT EXISTS meta (
     key  TEXT PRIMARY KEY,
     body TEXT NOT NULL
@@ -147,8 +156,8 @@ pub fn load(root: &str) -> Option<State> {
 fn load_from(path: &Path) -> io::Result<Option<State>> {
     let conn = Connection::open(path).map_err(io_err)?;
     // Repair/upgrade the schema before reading: a pre-cutover database has no
-    // `changes`/`opened` tables yet, and those maps are recovered from the JSON
-    // meta row below.
+    // `changes`/`opened`/`have` tables yet, and those maps are recovered from
+    // the JSON meta row below.
     conn.execute_batch(SCHEMA).map_err(io_err)?;
     let meta: Option<String> = conn
         .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| {
@@ -159,13 +168,15 @@ fn load_from(path: &Path) -> io::Result<Option<State>> {
     let Some(meta) = meta else {
         return Ok(None);
     };
-    // The JSON row intentionally omits `files`, `changes` and `opened`; their
-    // `State` fields default empty. A pre-cutover database may still carry the
-    // last two maps inside this same JSON row, so keep them as migration input
-    // when the normalized tables are empty.
+    // The JSON row intentionally omits `files`, `changes`, `opened`, `have` and
+    // `have_rev`; their `State` fields default empty. A pre-cutover database may
+    // still carry those maps inside this same JSON row, so keep them as
+    // migration input when the normalized tables are empty.
     let mut state: State = serde_json::from_str(&meta).map_err(io_err)?;
     let legacy_changes = state.changes.clone_inner();
     let legacy_opened = state.opened.clone_inner();
+    let legacy_have = state.have.clone_inner();
+    let legacy_have_rev = state.have_rev.clone_inner();
 
     let mut files: HashMap<String, FileRecord> = HashMap::new();
     {
@@ -402,7 +413,51 @@ fn load_from(path: &Path) -> io::Result<Option<State>> {
         state.opened.mark_all_dirty();
     }
 
+    let mut have: HashMap<String, String> = HashMap::new();
+    let mut have_rev: HashMap<String, u32> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT client, depot, local, rev FROM have")
+            .map_err(io_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(io_err)?;
+        for row in rows {
+            let (client, depot, local, rev) = row.map_err(io_err)?;
+            let key = crate::have_key(&client, &depot);
+            have.insert(key.clone(), local);
+            // Revision zero means "no recorded revision"; keeping it out of the
+            // map preserves the legacy fallback to the file's head revision.
+            if rev > 0 {
+                have_rev.insert(key, rev as u32);
+            }
+        }
+    }
+    let have_migrated = have.is_empty() && (!legacy_have.is_empty() || !legacy_have_rev.is_empty());
+    if have_migrated {
+        have = legacy_have;
+        have_rev = legacy_have_rev;
+    }
+    state.have = DirtyMap::from_inner(have);
+    state.have_rev = DirtyMap::from_inner(have_rev);
+    if have_migrated {
+        state.have.mark_all_dirty();
+        state.have_rev.mark_all_dirty();
+    }
+
     Ok(Some(state))
+}
+
+/// Split a `have_key` (`client\x01depot`) into its table columns.
+fn split_have_key(key: &str) -> Option<(&str, &str)> {
+    key.split_once('\u{1}')
 }
 
 /// The JSON body of a file row: the full record without its revision list.
@@ -425,12 +480,13 @@ pub struct SaveReport {
     pub revisions: usize,
     pub changes: usize,
     pub opened: usize,
+    pub have: usize,
     /// Rows inserted/updated/deleted reported by SQLite for this transaction.
     pub sql_changes: usize,
 }
 
-/// Persist one transaction: the meta row, every dirty file/change/opened entry,
-/// and deletions for removed entities. Tracking is cleared only after the
+/// Persist one transaction: the meta row, every dirty file/change/opened/have
+/// entry, and deletions for removed entities. Tracking is cleared only after the
 /// transaction commits.
 pub fn save(root: &str, state: &mut State) -> io::Result<()> {
     save_reporting(root, state).map(|_| ())
@@ -446,6 +502,22 @@ pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
     let change_removed: Vec<u32> = state.changes.removed_keys().iter().copied().collect();
     let opened_dirty: Vec<String> = state.opened.dirty_keys().iter().cloned().collect();
     let opened_removed: Vec<String> = state.opened.removed_keys().iter().cloned().collect();
+    // The have row is the union of the two maps: a change to either the local
+    // path or the revision must rewrite the combined row.
+    let have_dirty: BTreeSet<String> = state
+        .have
+        .dirty_keys()
+        .iter()
+        .chain(state.have_rev.dirty_keys().iter())
+        .cloned()
+        .collect();
+    let have_removed: BTreeSet<String> = state
+        .have
+        .removed_keys()
+        .iter()
+        .chain(state.have_rev.removed_keys().iter())
+        .cloned()
+        .collect();
 
     let mut conn = open(root)?;
     let tx = conn.transaction().map_err(io_err)?;
@@ -456,18 +528,24 @@ pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
     let files = std::mem::take(&mut state.files);
     let changes = std::mem::take(&mut state.changes);
     let opened = std::mem::take(&mut state.opened);
+    let have = std::mem::take(&mut state.have);
+    let have_rev = std::mem::take(&mut state.have_rev);
     let meta = (|| -> io::Result<String> {
         let mut value = serde_json::to_value(&*state).map_err(io_err)?;
         if let Some(object) = value.as_object_mut() {
             object.remove("files");
             object.remove("changes");
             object.remove("opened");
+            object.remove("have");
+            object.remove("have_rev");
         }
         serde_json::to_string(&value).map_err(io_err)
     })();
     state.files = files;
     state.changes = changes;
     state.opened = opened;
+    state.have = have;
+    state.have_rev = have_rev;
     let meta_json = meta?;
     tx.execute(
         "INSERT OR REPLACE INTO meta(key, body) VALUES('state', ?1)",
@@ -587,12 +665,45 @@ pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
         report.opened += 1;
     }
 
+    // A have row combines the local path and the revision, so reconcile the
+    // union of both maps. Deletions win when the two halves disagree.
+    for key in &have_removed {
+        let Some((client, depot)) = split_have_key(key) else {
+            continue;
+        };
+        tx.execute(
+            "DELETE FROM have WHERE client = ?1 AND depot = ?2",
+            params![client, depot],
+        )
+        .map_err(io_err)?;
+    }
+
+    for key in &have_dirty {
+        if have_removed.contains(key) {
+            continue;
+        }
+        let Some((client, depot)) = split_have_key(key) else {
+            continue;
+        };
+        let local = state.have.get(key).map(String::as_str).unwrap_or("");
+        let rev = state.have_rev.get(key).copied().unwrap_or(0);
+        tx.execute(
+            "INSERT INTO have(client, depot, local, rev) VALUES(?1, ?2, ?3, ?4)\
+             ON CONFLICT(client, depot) DO UPDATE SET local = excluded.local, rev = excluded.rev",
+            params![client, depot, local, rev as i64],
+        )
+        .map_err(io_err)?;
+        report.have += 1;
+    }
+
     tx.commit().map_err(io_err)?;
     report.sql_changes = conn.total_changes() as usize;
     secure_db_files(root);
     state.files.clear_tracking();
     state.changes.clear_tracking();
     state.opened.clear_tracking();
+    state.have.clear_tracking();
+    state.have_rev.clear_tracking();
     Ok(report)
 }
 
@@ -601,6 +712,8 @@ pub fn migrate_from_json(root: &str, state: &mut State) -> io::Result<()> {
     state.files.mark_all_dirty();
     state.changes.mark_all_dirty();
     state.opened.mark_all_dirty();
+    state.have.mark_all_dirty();
+    state.have_rev.mark_all_dirty();
     save(root, state)
 }
 
@@ -858,6 +971,8 @@ mod tests {
         assert!(!meta_body.contains("\"files\""));
         assert!(!meta_body.contains("\"changes\""));
         assert!(!meta_body.contains("\"opened\""));
+        assert!(!meta_body.contains("\"have\""));
+        assert!(!meta_body.contains("\"have_rev\""));
         let file_body: String = conn
             .query_row(
                 "SELECT body FROM files WHERE depot = ?1",
@@ -1103,6 +1218,8 @@ mod tests {
         assert!(!meta_body.contains("\"files\""));
         assert!(!meta_body.contains("\"changes\""));
         assert!(!meta_body.contains("\"opened\""));
+        assert!(!meta_body.contains("\"have\""));
+        assert!(!meta_body.contains("\"have_rev\""));
 
         let reopened = load(&root_s).expect("migrated db");
         assert_eq!(reopened.changes.get(&3).unwrap().description, "legacy change");
@@ -1112,6 +1229,232 @@ mod tests {
         );
         assert!(reopened.changes.dirty_keys().is_empty());
         assert!(reopened.opened.dirty_keys().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn have_rows_roundtrip_updates_and_remove() {
+        let root = scratch("have-roundtrip");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        let key_a = crate::have_key("ws1", "//depot/a.txt");
+        let key_b = crate::have_key("ws1", "//depot/b.txt");
+        let key_other = crate::have_key("ws2", "//depot/a.txt");
+        state.have.insert(key_a.clone(), "/ws1/a.txt".to_string());
+        state.have_rev.insert(key_a.clone(), 2);
+        state.have.insert(key_b.clone(), "/ws1/b.txt".to_string());
+        state.have_rev.insert(key_b.clone(), 1);
+        state.have.insert(key_other.clone(), "/ws2/a.txt".to_string());
+        state.have_rev.insert(key_other, 4);
+
+        let report = save_reporting(&root_s, &mut state).unwrap();
+        assert_eq!(report.have, 3);
+        assert!(state.have.dirty_keys().is_empty());
+        assert!(state.have_rev.dirty_keys().is_empty());
+        assert!(state.have.removed_keys().is_empty());
+        assert!(state.have_rev.removed_keys().is_empty());
+
+        let loaded = load(&root_s).expect("metadata db");
+        assert_eq!(loaded.have.len(), 3);
+        assert!(loaded.have.dirty_keys().is_empty());
+        assert!(loaded.have_rev.dirty_keys().is_empty());
+        assert_eq!(loaded.have.get(&key_a).map(String::as_str), Some("/ws1/a.txt"));
+        assert_eq!(loaded.have_rev.get(&key_a), Some(&2));
+
+        let mut loaded = loaded;
+        // Only the local half is dirty: the combined row keeps the revision.
+        loaded.have.get_mut(&key_a).unwrap().push_str(".old");
+        let report = save_reporting(&root_s, &mut loaded).unwrap();
+        assert_eq!(report.have, 1, "one combined row for one dirty half");
+        let reopened = load(&root_s).expect("after local update");
+        assert_eq!(
+            reopened.have.get(&key_a).map(String::as_str),
+            Some("/ws1/a.txt.old")
+        );
+        assert_eq!(reopened.have_rev.get(&key_a), Some(&2));
+
+        // Only the revision half is dirty: the local path is preserved.
+        let mut reopened = reopened;
+        *reopened.have_rev.get_mut(&key_a).unwrap() = 9;
+        let report = save_reporting(&root_s, &mut reopened).unwrap();
+        assert_eq!(report.have, 1);
+        let reopened = load(&root_s).expect("after rev update");
+        assert_eq!(
+            reopened.have.get(&key_a).map(String::as_str),
+            Some("/ws1/a.txt.old")
+        );
+        assert_eq!(reopened.have_rev.get(&key_a), Some(&9));
+
+        // Removing the pair deletes the row and leaves unrelated clients alone.
+        let mut reopened = reopened;
+        reopened.have.remove(&key_b);
+        reopened.have_rev.remove(&key_b);
+        save(&root_s, &mut reopened).unwrap();
+        assert!(reopened.have.dirty_keys().is_empty());
+        assert!(reopened.have.removed_keys().is_empty());
+        let final_state = load(&root_s).expect("after removal");
+        assert_eq!(final_state.have.len(), 2);
+        assert!(!final_state.have.contains_key(&key_b));
+        assert!(final_state.have.contains_key(&key_a));
+        assert_eq!(final_state.have_rev.get(&key_a), Some(&9));
+
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM have", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        let (local, rev): (String, i64) = conn
+            .query_row(
+                "SELECT local, rev FROM have WHERE client = 'ws1' AND depot = '//depot/a.txt'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(local, "/ws1/a.txt.old");
+        assert_eq!(rev, 9);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removing_one_half_of_a_have_pair_deletes_the_row() {
+        let root = scratch("have-half-remove");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = crate::have_key("ws1", "//depot/a.txt");
+        let mut state = default_state();
+        state.have.insert(key.clone(), "/ws1/a.txt".to_string());
+        state.have_rev.insert(key.clone(), 4);
+        save(&root_s, &mut state).unwrap();
+
+        // Removing only the local half still retires the combined row; the
+        // revision map is consulted for the pair but a removal wins.
+        let mut loaded = load(&root_s).expect("metadata db");
+        loaded.have.remove(&key);
+        save(&root_s, &mut loaded).unwrap();
+
+        let reopened = load(&root_s).expect("after half removal");
+        assert!(!reopened.have.contains_key(&key));
+        assert!(!reopened.have_rev.contains_key(&key));
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM have", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_meta_row_have_maps_migrate_into_table() {
+        let root = scratch("legacy-have");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = crate::have_key("ws1", "//depot/legacy.txt");
+        let mut legacy = default_state();
+        legacy.have.insert(key.clone(), "/ws1/legacy.txt".to_string());
+        legacy.have_rev.insert(key.clone(), 3);
+
+        // Previous cutover: no normalized tables yet and the maps still live in
+        // the JSON meta row.
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, body TEXT NOT NULL);",
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&legacy).unwrap();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("files");
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, body) VALUES('state', ?1)",
+            params![serde_json::to_string(&value).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut loaded = load(&root_s).expect("legacy db");
+        assert_eq!(loaded.have.get(&key).map(String::as_str), Some("/ws1/legacy.txt"));
+        assert_eq!(loaded.have_rev.get(&key), Some(&3));
+        // Loaded-but-not-yet-persisted legacy rows are queued for the next save.
+        assert!(loaded.have.dirty_keys().contains(&key));
+        assert!(loaded.have_rev.dirty_keys().contains(&key));
+
+        let report = save_reporting(&root_s, &mut loaded).unwrap();
+        assert_eq!(report.have, 1);
+
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM have WHERE client = 'ws1' AND depot = '//depot/legacy.txt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        let meta_body: String = conn
+            .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!meta_body.contains("\"have\""));
+        assert!(!meta_body.contains("\"have_rev\""));
+        drop(conn);
+
+        let reopened = load(&root_s).expect("migrated db");
+        assert_eq!(reopened.have.get(&key).map(String::as_str), Some("/ws1/legacy.txt"));
+        assert_eq!(reopened.have_rev.get(&key), Some(&3));
+        assert!(reopened.have.dirty_keys().is_empty());
+        assert!(reopened.have_rev.dirty_keys().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_writes_only_dirty_have_rows() {
+        const HAVE: u32 = 500;
+
+        let root = scratch("dirty-have");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        for i in 0..HAVE {
+            let key = crate::have_key("ws1", &format!("//depot/file{i:04}.txt"));
+            state.have.insert(key.clone(), format!("/ws1/file{i:04}.txt"));
+            state.have_rev.insert(key, 1);
+        }
+        save(&root_s, &mut state).unwrap();
+        assert!(state.have.dirty_keys().is_empty());
+        assert!(state.have_rev.dirty_keys().is_empty());
+
+        let key_have = crate::have_key("ws1", "//depot/file0001.txt");
+        let key_rev = crate::have_key("ws1", "//depot/file0002.txt");
+        state
+            .have
+            .get_mut(&key_have)
+            .unwrap()
+            .push_str(".new");
+        *state.have_rev.get_mut(&key_rev).unwrap() = 5;
+
+        let report = save_reporting(&root_s, &mut state).unwrap();
+        assert_eq!(report.have, 2, "only the two touched combined rows");
+        assert!(
+            report.sql_changes <= 6,
+            "save touched {} rows for 2 dirty have halves",
+            report.sql_changes
+        );
+        assert!(state.have.dirty_keys().is_empty());
+        assert!(state.have_rev.dirty_keys().is_empty());
+
+        let loaded = load(&root_s).expect("have store");
+        assert_eq!(loaded.have.len() as u32, HAVE);
+        assert_eq!(
+            loaded.have.get(&key_have).map(String::as_str),
+            Some("/ws1/file0001.txt.new")
+        );
+        assert_eq!(loaded.have_rev.get(&key_have), Some(&1));
+        assert_eq!(loaded.have_rev.get(&key_rev), Some(&5));
+        assert!(loaded.have.dirty_keys().is_empty());
+        assert!(loaded.have_rev.dirty_keys().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1231,6 +1574,8 @@ mod tests {
         assert!(!meta_body.contains("\"files\""));
         assert!(!meta_body.contains("\"changes\""));
         assert!(!meta_body.contains("\"opened\""));
+        assert!(!meta_body.contains("\"have\""));
+        assert!(!meta_body.contains("\"have_rev\""));
 
         let _ = std::fs::remove_dir_all(&root);
     }
