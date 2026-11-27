@@ -264,7 +264,8 @@ Targets (to be validated with a load harness):
 - [x] `Arc<RwLock<State>>` with shared read guards for query paths and exclusive write guards for mutations.
 - [ ] Further concurrency work: striped/row locks and connection pooling if benchmarks demand it.
 - [x] Inbound transfer chunks append correctly; 300 MiB sync/print verified.
-- [ ] Outbound >4 GiB / bounded-memory streaming and resumable transfers; 64-bit quotas.
+- [x] Chunked outbound sync/print (64 KiB frames) with `fileSize`; 300 MiB verified after restart.
+- [ ] Bounded-memory/lazy blob streaming, resumable transfers and practical >4 GiB tests; 64-bit quotas.
 - [ ] Load harness and published benchmarks.
 - [ ] Replica-aware lock routing.
 

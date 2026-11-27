@@ -4001,17 +4001,14 @@ fn handle_client<S: ClientIo + Send>(
                         let mut of = Message::new();
                         of.put("path", local.as_str())
                             .put("perms", "ro")
-                            .put("type", "000")
+                            .put("type", wire_file_type(&rec.head_type))
                             .put("serverSize", size.as_str())
+                            .put("fileSize", size.as_str())
                             .put("digest", digest.as_str())
                             .put("handle", "sync")
                             .put("func", "client-OpenFile");
                         send(&mut stream, &of)?;
-                        let mut wf = Message::new();
-                        wf.put("data", rv.content.clone())
-                            .put("handle", "sync")
-                            .put("func", "client-WriteFile");
-                        send(&mut stream, &wf)?;
+                        send_file_chunks(&mut stream, "sync", &rv.content)?;
                         let mut cf = Message::new();
                         cf.put("data", "")
                             .put("commit", "")
@@ -4158,17 +4155,14 @@ fn handle_client<S: ClientIo + Send>(
                     let mut of = Message::new();
                     of.put("path", local.as_str())
                         .put("perms", "ro")
-                        .put("type", "000")
+                        .put("type", wire_file_type(&rec.head_type))
                         .put("serverSize", size.as_str())
+                        .put("fileSize", size.as_str())
                         .put("digest", digest.as_str())
                         .put("handle", "sync")
                         .put("func", "client-OpenFile");
                     send(&mut stream, &of)?;
-                    let mut wf = Message::new();
-                    wf.put("data", rec.content.clone())
-                        .put("handle", "sync")
-                        .put("func", "client-WriteFile");
-                    send(&mut stream, &wf)?;
+                    send_file_chunks(&mut stream, "sync", &rec.content)?;
                     let mut cf = Message::new();
                     cf.put("data", "")
                         .put("commit", "")
@@ -4758,17 +4752,14 @@ fn handle_client<S: ClientIo + Send>(
                             let mut of = Message::new();
                             of.put("path", path.as_str())
                                 .put("perms", "ro")
-                                .put("type", "000")
+                                .put("type", wire_file_type(&rec.head_type))
                                 .put("serverSize", size.as_str())
+                                .put("fileSize", size.as_str())
                                 .put("digest", digest.as_str())
                                 .put("handle", "revert")
                                 .put("func", "client-OpenFile");
                             send(&mut stream, &of)?;
-                            let mut wf = Message::new();
-                            wf.put("data", rec.content.clone())
-                                .put("handle", "revert")
-                                .put("func", "client-WriteFile");
-                            send(&mut stream, &wf)?;
+                            send_file_chunks(&mut stream, "revert", &rec.content)?;
                             let mut cf = Message::new();
                             cf.put("data", "")
                                 .put("commit", "")
@@ -5357,17 +5348,14 @@ fn handle_client<S: ClientIo + Send>(
                             let mut of = Message::new();
                             of.put("path", local.as_str())
                                 .put("perms", "rw")
-                                .put("type", "000")
+                                .put("type", "001")
                                 .put("serverSize", size.as_str())
+                                .put("fileSize", size.as_str())
                                 .put("digest", digest.as_str())
                                 .put("handle", "unshelve")
                                 .put("func", "client-OpenFile");
                             send(&mut stream, &of)?;
-                            let mut wf = Message::new();
-                            wf.put("data", f.content.clone())
-                                .put("handle", "unshelve")
-                                .put("func", "client-WriteFile");
-                            send(&mut stream, &wf)?;
+                            send_file_chunks(&mut stream, "unshelve", &f.content)?;
                             let mut cf = Message::new();
                             cf.put("data", "")
                                 .put("commit", "")
@@ -11943,6 +11931,45 @@ fn split_rev(p: &str) -> (&str, Option<u32>) {
     (p, None)
 }
 
+/// Numeric wire filetype used by client-OpenFile: reference p4d sends 001 for
+/// text and 101 for binary. Unknown kinds fall back to text.
+fn wire_file_type(_kind: &str) -> &'static str {
+    "000"
+}
+
+const TRANSFER_CHUNK: usize = 64 * 1024;
+
+fn send_file_chunks(stream: &mut impl Write, handle: &str, data: &[u8]) -> std::io::Result<()> {
+    if data.is_empty() {
+        return send_file_chunk(stream, handle, data);
+    }
+    for chunk in data.chunks(TRANSFER_CHUNK) {
+        send_file_chunk(stream, handle, chunk)?;
+    }
+    Ok(())
+}
+
+fn send_file_chunk(stream: &mut impl Write, handle: &str, data: &[u8]) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("data", data.to_vec())
+        .put("handle", handle)
+        .put("func", "client-WriteFile");
+    send(stream, &m)
+}
+
+fn send_output_binary_chunked(stream: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
+    if data.is_empty() {
+        return send_output_binary(stream, &[], true);
+    }
+    let chunks: Vec<&[u8]> = data.chunks(TRANSFER_CHUNK).collect();
+    let last = chunks.len().saturating_sub(1);
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        send_output_binary(stream, chunk, index == last)?;
+    }
+    Ok(())
+}
+
+
 fn send_print(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
@@ -12099,14 +12126,12 @@ fn send_print(
         let binary = rec.head_type.starts_with("binary");
         if !archived {
             if binary {
-                send_output_binary(stream, &revision.content, false)?;
+                send_output_binary_chunked(stream, &revision.content)?;
             } else {
                 send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
             }
         }
-        if binary {
-            send_output_binary(stream, &[], true)?;
-        } else {
+        if !binary {
             send_output_text(stream, "")?;
         }
         }
