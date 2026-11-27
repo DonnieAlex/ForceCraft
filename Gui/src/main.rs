@@ -364,6 +364,8 @@ const STREAM_RELOAD_REASON: &str =
     "The client core has no reload-stream command; nothing would be sent.";
 const STREAM_RESOLVE_REASON: &str =
     "The client core has no stream-resolve command (p4 resolve -S); resolve files individually.";
+const CANCEL_UNAVAILABLE: &str =
+    "Cancellation is not supported by the client core; wait for the command to finish.";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum SpecType {
@@ -1274,7 +1276,6 @@ enum BottomTab {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
-    Noop,
     Exit,
     OpenConnection,
     OpenRecent(usize),
@@ -1329,16 +1330,18 @@ enum Action {
     ToggleLog,
     ToggleToolbar,
     ToggleAddress,
+    FocusAddress,
+    UseWorkingDirectory,
+    CopyAddress,
     ToggleLeft,
     ToggleDetailsPane,
     ToggleTabs,
-    ToggleTearOff,
     ToggleShowShelved,
     ToggleShowStreamCheck,
     ToggleWorkspaceOnly,
     ToggleMatchCase,
     ToggleShowDeletedStreams,
-    FileViewList,
+    TreeSetVisibility(TreeToggle, bool),
     StreamViewList,
     StreamViewTree,
     ClearFilter,
@@ -1349,9 +1352,10 @@ enum Action {
     ApplyBuiltinFilter(MainTab, usize),
     ClearLog,
     CopyLog,
+    CopySelectedPaths,
+    SelectAllRows,
     LogFilterDialog,
     WorkspaceChoice(usize),
-    DepotType(usize),
     ShowDashboard,
     NotificationCenter,
     UpdateCheckPlaceholder,
@@ -1371,6 +1375,11 @@ enum Action {
     ResolveStream,
     ShowUnloadedStreams,
     NewChange,
+    OpenSelection,
+    NewFolder,
+    OpenTerminalHere,
+    CancelOperation,
+    DeleteLocalFile,
     CtxOpen,
     CtxMarkAdd,
     CtxMarkDelete,
@@ -1396,6 +1405,8 @@ enum Action {
     TreeToggle(TreeToggle),
     TreeType(TreeTypeFilter),
     TreeSort(TreeSortMode),
+    SortBy(usize),
+    ToggleColumn(MainTab, usize, bool),
     TreeRefresh,
     TreeCollapseAll,
     TreeExpandAll,
@@ -1410,6 +1421,11 @@ enum Action {
     NewHtmlTab,
     OpenHtmlFile,
     HtmlHelp,
+    EditCurrentUser,
+    CopyPendingChangeNumber,
+    CopyStreamLocation,
+    ShowInStreamGraph,
+    ViewChangelist,
 }
 
 enum UiEvent {
@@ -8646,7 +8662,10 @@ enum MenuNode {
         enabled: bool,
         checked: bool,
         icon: Option<&'static str>,
-        action: Action,
+        /// A disabled item has no action at all. Keeping this optional means a
+        /// place that cannot dispatch a command cannot accidentally send a
+        /// silent placeholder action.
+        action: Option<Action>,
         reason: Option<String>,
     },
     Submenu {
@@ -8654,6 +8673,7 @@ enum MenuNode {
         enabled: bool,
         children: Vec<MenuNode>,
         width: Option<f32>,
+        reason: Option<String>,
     },
     Separator,
 }
@@ -8665,7 +8685,7 @@ fn item(label: impl Into<String>, action: Action) -> MenuNode {
         enabled: true,
         checked: false,
         icon: None,
-        action,
+        action: Some(action),
         reason: None,
     }
 }
@@ -8677,7 +8697,7 @@ fn item_sc(label: impl Into<String>, shortcut: &'static str, action: Action) -> 
         enabled: true,
         checked: false,
         icon: None,
-        action,
+        action: Some(action),
         reason: None,
     }
 }
@@ -8694,7 +8714,7 @@ fn item_sc_state(
         enabled,
         checked: false,
         icon: None,
-        action,
+        action: Some(action),
         reason: None,
     }
 }
@@ -8711,7 +8731,7 @@ fn item_sc_reason(
         enabled: reason.is_none(),
         checked: false,
         icon: None,
-        action,
+        action: Some(action),
         reason,
     }
 }
@@ -8723,24 +8743,7 @@ fn item_icon(label: impl Into<String>, icon: &'static str, action: Action) -> Me
         enabled: true,
         checked: false,
         icon: Some(icon),
-        action,
-        reason: None,
-    }
-}
-
-fn item_icon_state(
-    label: impl Into<String>,
-    icon: &'static str,
-    enabled: bool,
-    action: Action,
-) -> MenuNode {
-    MenuNode::Item {
-        label: label.into(),
-        shortcut: "",
-        enabled,
-        checked: false,
-        icon: Some(icon),
-        action,
+        action: Some(action),
         reason: None,
     }
 }
@@ -8752,8 +8755,24 @@ fn item_disabled(label: impl Into<String>, shortcut: &'static str) -> MenuNode {
         enabled: false,
         checked: false,
         icon: None,
-        action: Action::Noop,
+        action: None,
         reason: None,
+    }
+}
+
+fn item_disabled_reason(
+    label: impl Into<String>,
+    shortcut: &'static str,
+    reason: impl Into<String>,
+) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut,
+        enabled: false,
+        checked: false,
+        icon: None,
+        action: None,
+        reason: Some(reason.into()),
     }
 }
 
@@ -8764,8 +8783,24 @@ fn item_check(label: impl Into<String>, checked: bool, action: Action) -> MenuNo
         enabled: true,
         checked,
         icon: None,
-        action,
+        action: Some(action),
         reason: None,
+    }
+}
+
+fn item_check_disabled(
+    label: impl Into<String>,
+    checked: bool,
+    reason: impl Into<String>,
+) -> MenuNode {
+    MenuNode::Item {
+        label: label.into(),
+        shortcut: "",
+        enabled: false,
+        checked,
+        icon: None,
+        action: None,
+        reason: Some(reason.into()),
     }
 }
 
@@ -8775,6 +8810,7 @@ fn submenu(label: impl Into<String>, children: Vec<MenuNode>) -> MenuNode {
         enabled: true,
         children,
         width: None,
+        reason: None,
     }
 }
 
@@ -8784,28 +8820,20 @@ fn submenu_w(label: impl Into<String>, width: f32, children: Vec<MenuNode>) -> M
         enabled: true,
         children,
         width: Some(width),
+        reason: None,
     }
 }
 
-fn submenu_disabled(label: impl Into<String>) -> MenuNode {
+fn submenu_disabled_reason(
+    label: impl Into<String>,
+    reason: impl Into<String>,
+) -> MenuNode {
     MenuNode::Submenu {
         label: label.into(),
         enabled: false,
         children: Vec::new(),
         width: None,
-    }
-}
-
-fn submenu_disabled_with(
-    label: impl Into<String>,
-    width: f32,
-    children: Vec<MenuNode>,
-) -> MenuNode {
-    MenuNode::Submenu {
-        label: label.into(),
-        enabled: false,
-        children,
-        width: Some(width),
+        reason: Some(reason.into()),
     }
 }
 
@@ -8997,7 +9025,9 @@ fn paint_menu_popup(
                             );
                         }
                         if response.clicked() && *enabled {
-                            action = Some(*node_action);
+                            if let Some(node_action) = node_action {
+                                action = Some(*node_action);
+                            }
                         }
                         y += 27.0;
                     }
@@ -9006,16 +9036,22 @@ fn paint_menu_popup(
                         enabled,
                         children,
                         width: _,
+                        reason,
                     } => {
                         let row = Rect::from_min_size(
                             Pos2::new(r.left() + 1.0, y),
                             Vec2::new(width - 2.0, 27.0),
                         );
-                        let response = ui.interact(
+                        let mut response = ui.interact(
                             row,
                             ui.make_persistent_id(("popup-submenu", key, depth, index)),
                             Sense::click(),
                         );
+                        if !*enabled {
+                            if let Some(reason) = reason {
+                                response = response.on_hover_text(reason.as_str());
+                            }
+                        }
                         if response.hovered() && *enabled {
                             painter.rect_filled(
                                 row.shrink2(Vec2::new(2.0, 1.0)),
@@ -10216,6 +10252,13 @@ fn validate_bookmark_label(label: &str) -> Result<String, String> {
 }
 
 #[derive(Clone)]
+struct NewFolderDialog {
+    parent: String,
+    name: String,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
 struct BookmarkDraft {
     label: String,
     kind: BookmarkKind,
@@ -10701,8 +10744,10 @@ struct App {
     details_expanded: [bool; MAIN_TAB_COUNT],
 
     address: String,
+    /// Set by `Action::FocusAddress`; consumed by the address bar on the next
+    /// frame because the text field only exists while it is being drawn.
+    focus_address_requested: bool,
     log_filter: String,
-    file_view_list: bool,
     stream_view_tree: bool,
     workspace_choice: String,
     depot_type: usize,
@@ -10873,6 +10918,7 @@ struct App {
     bookmark_error: Option<String>,
     bookmark_geometry: Option<Rect>,
     bookmark_add_geometry: Option<Rect>,
+    new_folder: Option<NewFolderDialog>,
     goto: Option<GotoDialog>,
     goto_geometry: Option<Rect>,
     pending_location: Option<PendingLocation>,
@@ -10942,7 +10988,7 @@ struct App {
     workspace_check: bool,
     live_data: bool,
     connected: bool,
-    tear_off: bool,
+
 
     open_menu: Option<usize>,
     menu_submenu: Vec<usize>,
@@ -12476,8 +12522,8 @@ impl App {
             detail_tab: 0,
             details_expanded: [false; MAIN_TAB_COUNT],
             address: String::new(),
+            focus_address_requested: false,
             log_filter: String::new(),
-            file_view_list: true,
             stream_view_tree: true,
             workspace_choice: String::new(),
             depot_type: 0,
@@ -12633,6 +12679,7 @@ impl App {
             bookmark_error: None,
             bookmark_geometry: None,
             bookmark_add_geometry: None,
+            new_folder: None,
             goto: None,
             goto_geometry: None,
             pending_location: None,
@@ -12698,7 +12745,6 @@ impl App {
             workspace_check: false,
             live_data: true,
             connected: false,
-            tear_off: true,
             open_menu: None,
             menu_submenu: Vec::new(),
             menu_title_rects: Vec::new(),
@@ -23497,6 +23543,7 @@ impl App {
             || self.find.open
             || self.bookmarks_open
             || self.bookmark_draft.is_some()
+            || self.new_folder.is_some()
             || self.goto.is_some()
             || self.submit.is_some()
             || self.pending_editor.is_some()
@@ -23536,7 +23583,6 @@ impl App {
 
     fn handle_action(&mut self, action: Action) {
         match action {
-            Action::Noop => {}
             Action::Exit => {
                 // Clean shutdown: write the latest UI snapshot immediately.
                 self.mark_ui_dirty();
@@ -23628,6 +23674,27 @@ impl App {
                     if enabled { "shown" } else { "hidden" }
                 );
             }
+            Action::TreeSetVisibility(toggle, visible) => {
+                let target = match toggle {
+                    TreeToggle::Local => &mut self.tree_show_local,
+                    TreeToggle::Hidden => &mut self.tree_show_hidden,
+                    TreeToggle::Ignored => &mut self.tree_show_ignored,
+                    TreeToggle::Deleted => &mut self.tree_show_deleted,
+                };
+                *target = visible;
+                self.tree_filter_changed_at = None;
+                self.mark_ui_dirty();
+                self.status = format!(
+                    "Workspace tree: {} {}",
+                    match toggle {
+                        TreeToggle::Local => "local/untracked files",
+                        TreeToggle::Hidden => "hidden files",
+                        TreeToggle::Ignored => "ignored files",
+                        TreeToggle::Deleted => "deleted files",
+                    },
+                    if visible { "shown" } else { "hidden" }
+                );
+            }
             Action::TreeType(filter) => {
                 self.tree_type_filter = filter;
                 self.tree_filter_changed_at = None;
@@ -23639,6 +23706,47 @@ impl App {
                 self.tree_filter_changed_at = None;
                 self.mark_ui_dirty();
                 self.status = format!("Workspace tree sort: {}", sort.label());
+            }
+            Action::SortBy(column) => {
+                let tab = self.active_tab;
+                let columns = self.columns_for(tab);
+                let Some(entry) = columns.get(column) else {
+                    self.status = "That column is not available in this view".to_string();
+                    return;
+                };
+                self.set_sort_state(tab, column, true);
+                self.mark_ui_dirty();
+                self.status = format!("Sorted by {}", entry.title);
+            }
+            Action::ToggleColumn(tab, column, history_file) => {
+                let columns = self.column_schema(tab, history_file);
+                let Some(entry) = columns.get(column) else {
+                    self.status = "That column is not available in this view".to_string();
+                    return;
+                };
+                let state = self.column_state_for_mut(tab, history_file);
+                let Some(stored) = state.iter_mut().find(|stored| stored.id == entry.id) else {
+                    self.status = "That column is not available in this view".to_string();
+                    return;
+                };
+                stored.visible = !stored.visible;
+                if !state.iter().any(|stored| stored.visible) {
+                    if let Some(first) = state.first_mut() {
+                        first.visible = true;
+                    }
+                }
+                let visible = self
+                    .column_state_for(tab, history_file)
+                    .iter()
+                    .find(|stored| stored.id == entry.id)
+                    .map(|stored| stored.visible)
+                    .unwrap_or(false);
+                self.mark_ui_dirty();
+                self.status = format!(
+                    "{} column {}",
+                    entry.title,
+                    if visible { "shown" } else { "hidden" }
+                );
             }
             Action::TreeRefresh => {
                 self.tree_dirty = true;
@@ -23709,10 +23817,28 @@ impl App {
                     self.bookmark_combo_open = false;
                 }
             }
+            Action::FocusAddress => {
+                if !self.show_address {
+                    self.show_address = true;
+                    self.mark_ui_dirty();
+                }
+                self.focus_address_requested = true;
+            }
+            Action::UseWorkingDirectory => {
+                self.address = self.cwd.clone();
+                self.status = format!("Address set to the working directory: {}", self.cwd);
+            }
+            Action::CopyAddress => {
+                if self.address.trim().is_empty() {
+                    self.status = "The address bar is empty".to_string();
+                } else {
+                    self.ctx.copy_text(self.address.clone());
+                    self.status = "Copied the address".to_string();
+                }
+            }
             Action::ToggleLeft => self.show_left = !self.show_left,
             Action::ToggleDetailsPane => self.show_details = !self.show_details,
             Action::ToggleTabs => self.show_tabs = !self.show_tabs,
-            Action::ToggleTearOff => self.tear_off = !self.tear_off,
             Action::ToggleShowShelved => {
                 self.filters[MainTab::Pending.index()].show_shelved =
                     !self.filters[MainTab::Pending.index()].show_shelved;
@@ -23738,7 +23864,6 @@ impl App {
                     !self.filters[MainTab::Streams.index()].show_deleted;
                 self.mark_ui_dirty();
             }
-            Action::FileViewList => self.file_view_list = true,
             Action::StreamViewList => self.stream_view_tree = false,
             Action::StreamViewTree => self.stream_view_tree = true,
             Action::ClearFilter => {
@@ -23760,6 +23885,18 @@ impl App {
             Action::ApplySavedFilter(tab, index) => self.apply_saved_filter_at(tab, index),
             Action::ApplyBuiltinFilter(tab, index) => self.apply_builtin_filter(tab, index),
             Action::ClearLog => self.log.clear(),
+            Action::CopySelectedPaths => self.copy_selected_paths(),
+            Action::SelectAllRows => {
+                let tab = self.active_tab;
+                let rows = self.visible_rows(tab);
+                if rows.is_empty() {
+                    self.status = "This view has no rows to select".to_string();
+                } else {
+                    let count = rows.len();
+                    self.select_all_visible(tab, count);
+                    self.status = format!("Selected {count} row(s)");
+                }
+            }
             Action::CopyLog => {
                 let text = self
                     .log
@@ -23783,7 +23920,6 @@ impl App {
                     self.refresh_active();
                 }
             }
-            Action::DepotType(index) => self.depot_type = index.min(5),
             Action::ShowDashboard => {
                 self.dashboard_open = true;
                 self.bottom_tab = BottomTab::Dashboard;
@@ -23828,16 +23964,25 @@ impl App {
                 self.open_resolve_dialog(Vec::new(), false, true);
             }
             Action::NewChange => self.open_pending_editor(None),
-            Action::CtxOpen
-            | Action::CtxMarkAdd
-            | Action::CtxMarkDelete
-            | Action::CtxCheckout
-            | Action::CtxDeleteLocal
-            | Action::CtxRevertSelected
-            | Action::CtxRevertUnchangedSelected
-            | Action::PendingMoveFiles
-            | Action::PendingRemoveFiles
-            | Action::PendingDeleteChange => {}
+            Action::PendingMoveFiles => {
+                let change = self.selected_change.unwrap_or(0);
+                self.open_move_dialog(self.selection_paths(MainTab::Pending), change, None);
+            }
+            Action::PendingRemoveFiles => {
+                let change = self.selected_change.unwrap_or(0);
+                self.open_move_dialog(
+                    self.selection_paths(MainTab::Pending),
+                    change,
+                    Some(0),
+                );
+            }
+            Action::PendingDeleteChange => {
+                if let Some(change) = self.selected_change {
+                    self.open_delete_change_dialog(change);
+                } else {
+                    self.status = "Select a pending changelist first".to_string();
+                }
+            }
             Action::ShowIn(tab) => {
                 if let Some(selection) = self.selected_tree.clone() {
                     let target = if tab == LeftTab::Depot {
@@ -23846,11 +23991,72 @@ impl App {
                         selection.workspace_path
                     };
                     self.show_in_tree(tab, &target);
+                } else {
+                    self.status = "Select a tree item to show in the tree".to_string();
                 }
             }
             Action::ShowInBrowser => {
                 if let Some(selection) = self.selected_tree.clone() {
                     self.open_file_browser(&selection.workspace_path);
+                } else {
+                    self.status = "Select a local file or folder first".to_string();
+                }
+            }
+            Action::ShowInStreamGraph => {
+                let path = self
+                    .selected_stream_name()
+                    .or_else(|| {
+                        self.selected_tree
+                            .as_ref()
+                            .map(|selection| selection.depot_path.clone())
+                    })
+                    .filter(|path| path.starts_with("//"))
+                    .unwrap_or_default();
+                if path.is_empty() {
+                    self.status = "Select a stream first".to_string();
+                } else {
+                    self.show_stream_in_graph(&path);
+                }
+            }
+            Action::CopyPendingChangeNumber => {
+                let number = self.selected_change.or_else(|| {
+                    self.selected_row[MainTab::Pending.index()]
+                        .and_then(|index| self.table_rows(MainTab::Pending).into_iter().nth(index))
+                        .and_then(|row| row.change)
+                });
+                match number {
+                    Some(number) => {
+                        self.ctx.copy_text(number.to_string());
+                        self.status = format!("Copied changelist {number}");
+                    }
+                    None => self.status = "Select a pending changelist first".to_string(),
+                }
+            }
+            Action::CopyStreamLocation => {
+                if let Some(path) = self.selected_stream_name() {
+                    self.ctx.copy_text(path.clone());
+                    self.status = format!("Copied {path}");
+                } else {
+                    self.status = "Select a stream first".to_string();
+                }
+            }
+            Action::ViewChangelist => {
+                if let Some(number) = self
+                    .selected_change
+                    .or_else(|| self.selected_row[MainTab::Submitted.index()]
+                        .and_then(|index| self.table_rows(MainTab::Submitted).into_iter().nth(index))
+                        .and_then(|row| row.change))
+                {
+                    let mut state = FilterState::new(MainTab::Submitted);
+                    state.rows = vec![FilterRow {
+                        field: 0,
+                        op: 0,
+                        value: number.to_string(),
+                    }];
+                    self.apply_filter_state(MainTab::Submitted, state, None);
+                    self.status = format!("Showing submitted changelist {number}");
+                } else {
+                    self.status = "Select a changelist first".to_string();
                 }
             }
             Action::ExportDialog => {
@@ -23878,6 +24084,34 @@ impl App {
             Action::NewHtmlTab => self.new_html_tab(),
             Action::OpenHtmlFile => self.open_html_dialog(),
             Action::HtmlHelp => self.html_help_open = true,
+            Action::OpenSelection | Action::CtxOpen => self.open_selection(),
+            Action::NewFolder => self.open_new_folder(None),
+            Action::OpenTerminalHere => self.open_terminal_here(),
+            Action::CancelOperation => {
+                if self.busy.is_some() {
+                    // The core exposes no cancellation hook. Say so instead of
+                    // pretending the command stopped.
+                    self.status = CANCEL_UNAVAILABLE.to_string();
+                    self.push(CANCEL_UNAVAILABLE.to_string(), false);
+                } else {
+                    self.status = "No operation is running".to_string();
+                }
+            }
+            Action::DeleteLocalFile | Action::CtxDeleteLocal => {
+                let path = self
+                    .selected_tree
+                    .as_ref()
+                    .filter(|selection| selection.is_file)
+                    .map(|selection| selection.workspace_path.clone())
+                    .filter(|path| !path.is_empty());
+                match path {
+                    Some(path) => self.confirm_delete = Some(path),
+                    None => self.status = "Select a local file to delete".to_string(),
+                }
+            }
+            Action::EditCurrentUser => {
+                self.open_spec_editor(SpecType::User, Some(self.user.clone()), false);
+            }
             Action::NewWorkspace => {
                 self.open_workspace_editor(None, true);
             }
@@ -23948,10 +24182,10 @@ impl App {
             Action::ReloadStream => self.status = STREAM_RELOAD_REASON.to_string(),
             Action::ResolveStream => self.status = STREAM_RESOLVE_REASON.to_string(),
             Action::ShowUnloadedStreams => self.unloaded_open = true,
-            Action::Checkout => {
+            Action::Checkout | Action::CtxCheckout => {
                 self.start_selected_paths(Job::Edit, "user-edit", &[]);
             }
-            Action::Add => {
+            Action::Add | Action::CtxMarkAdd => {
                 self.add_open = true;
                 self.add_path = self
                     .selected_tree
@@ -23960,7 +24194,7 @@ impl App {
                     .map(|selection| selection.workspace_path.clone())
                     .unwrap_or_default();
             }
-            Action::Delete => {
+            Action::Delete | Action::CtxMarkDelete => {
                 self.start_selected_paths(Job::Delete, "user-delete", &[]);
             }
             Action::EditPendingChange => {
@@ -23975,7 +24209,7 @@ impl App {
                     self.status = "Select a pending changelist first".to_string();
                 }
             }
-            Action::Revert => {
+            Action::Revert | Action::CtxRevertSelected => {
                 self.start_selected_paths(Job::Revert, "user-revert", &[]);
             }
             Action::Diff => {
@@ -24000,14 +24234,26 @@ impl App {
                 self.start_selected_paths(Job::Unlock, "user-unlock", &[]);
             }
             Action::ReconcileDialog => self.reconcile_open = true,
-            Action::RevertAll => self.start(Job::RevertAll, "user-revert", vec!["-a".into()]),
+            Action::RevertAll | Action::CtxRevertUnchangedSelected => {
+                self.start(Job::RevertAll, "user-revert", vec!["-a".into()])
+            }
             Action::Logout => self.log_off(),
             Action::EditClientSpec => {
                 self.open_workspace_editor(None, false);
             }
-            // Workspace-row context menus supply the target name, so this
-            // action is handled in `apply_context_action`.
-            Action::EditWorkspace => {}
+            Action::EditWorkspace => {
+                // Workspace-row context menus supply the target name through
+                // `apply_context_action`; this fallback covers a direct call.
+                let name = self
+                    .selected_row[MainTab::Workspaces.index()]
+                    .and_then(|index| self.visible_rows(MainTab::Workspaces).into_iter().nth(index))
+                    .and_then(|row| row.path)
+                    .filter(|name| !name.trim().is_empty());
+                match name {
+                    Some(name) => self.open_workspace_editor(Some(name), false),
+                    None => self.status = "Select a workspace row first".to_string(),
+                }
+            }
         }
     }
 
@@ -24042,6 +24288,16 @@ impl App {
         let revgraph_reason = self.revision_graph_reason();
         let tlv_reason = self.tlv_reason();
         let bookmark_add_reason = self.bookmark_add_reason();
+        let terminal_reason = detect_external_terminal()
+            .is_none()
+            .then(|| "No terminal emulator was detected in PATH.".to_string());
+        let pending_move_reason = if self.active_tab == MainTab::Pending
+            && !self.selection_paths(MainTab::Pending).is_empty()
+        {
+            None
+        } else {
+            Some("Select open files in the Pending view first.".to_string())
+        };
         let active_history_file = self.active_history_file();
         let has_export_rows = self.view_has_export_rows(self.active_tab, active_history_file);
         let export_reason =
@@ -24062,7 +24318,7 @@ impl App {
                 "New",
                 190.0,
                 vec![
-                    item("Folder...", Action::Noop),
+                    item("Folder...", Action::NewFolder),
                     separator(),
                     item_icon("Pending Changelist...", "pending", Action::NewChange),
                     item_icon(
@@ -24094,14 +24350,10 @@ impl App {
                         Action::NewSpec(SpecType::Repo),
                     ),
                     item_icon("HTML Tab...", "file_text", Action::NewHtmlTab),
-                    item_sc_reason(
+                    item_disabled_reason(
                         "Remote Mapping...",
                         "",
-                        Action::Noop,
-                        Some(
-                            "The client core exposes no remote mapping command or spec."
-                                .to_string(),
-                        ),
+                        "The client core exposes no remote mapping command or spec.",
                     ),
                 ],
             ),
@@ -24117,20 +24369,19 @@ impl App {
                     item("User...", Action::OpenSpec(SpecType::User)),
                     item("Group...", Action::OpenSpec(SpecType::Group)),
                     item("Repo...", Action::OpenSpec(SpecType::Repo)),
-                    item_sc_reason(
+                    item_disabled_reason(
                         "Remote Mapping...",
                         "",
-                        Action::Noop,
-                        Some(
-                            "The client core exposes no remote mapping command or spec."
-                                .to_string(),
-                        ),
+                        "The client core exposes no remote mapping command or spec.",
                     ),
                 ],
             ),
             item("Open HTML File...", Action::OpenHtmlFile),
-            item_disabled("Open", ""),
-            submenu_disabled("Open With"),
+            item("Open", Action::OpenSelection),
+            submenu_disabled_reason(
+                "Open With",
+                "Open With is not implemented; use the file browser to choose an application.",
+            ),
             separator(),
             submenu_w(
                 "Show In",
@@ -24147,7 +24398,12 @@ impl App {
                 Action::ExportDialog,
                 export_reason,
             ),
-            item("Open Terminal Window Here", Action::Noop),
+            item_sc_reason(
+                "Open Terminal Window Here",
+                "",
+                Action::OpenTerminalHere,
+                terminal_reason.clone(),
+            ),
             separator(),
             item_sc_reason(
                 "Print Preview...",
@@ -24157,20 +24413,45 @@ impl App {
             ),
             item_sc_reason("Print...", "Ctrl+P", Action::Print, print_reason),
             separator(),
-            item_icon_state("Cancel Operation", "cancel", false, Action::Noop),
+            item_sc_reason(
+                "Cancel Operation",
+                "",
+                Action::CancelOperation,
+                (!self.busy.is_some()).then(|| "No operation is running.".to_string()),
+            ),
             item("Exit", Action::Exit),
         ];
         let edit = vec![
-            item_disabled("Undo", "Ctrl+Z"),
-            item_disabled("Redo", "Ctrl+Y"),
+            item_disabled_reason(
+                "Undo",
+                "Ctrl+Z",
+                "The client keeps no local edit history; use the file's editor.",
+            ),
+            item_disabled_reason(
+                "Redo",
+                "Ctrl+Y",
+                "The client keeps no local edit history; use the file's editor.",
+            ),
             separator(),
-            item("Cut", Action::Noop),
-            item("Copy", Action::Noop),
-            item("Paste", Action::Noop),
+            item_disabled_reason(
+                "Cut",
+                "",
+                "File cut/paste is not implemented; use Rename/Move.",
+            ),
+            item("Copy", Action::CopySelectedPaths),
+            item_disabled_reason(
+                "Paste",
+                "",
+                "File paste is not implemented; use Rename/Move or Mark for Add.",
+            ),
             separator(),
-            item("Select All", Action::Noop),
+            item("Select All", Action::SelectAllRows),
             separator(),
-            item_disabled("Create from Template...", ""),
+            item_disabled_reason(
+                "Create from Template...",
+                "",
+                "No template source is available in this build.",
+            ),
             MenuNode::Item {
                 label: dynamic_edit,
                 shortcut: "",
@@ -24179,8 +24460,7 @@ impl App {
                 icon: None,
                 action: selected_spec
                     .as_ref()
-                    .map(|(spec, _)| Action::EditSpec(*spec))
-                    .unwrap_or(Action::Noop),
+                    .map(|(spec, _)| Action::EditSpec(*spec)),
                 reason: selected_spec
                     .is_none()
                     .then(|| "Select a stream, branch, label or job row first.".to_string()),
@@ -24193,8 +24473,7 @@ impl App {
                 icon: None,
                 action: selected_spec
                     .as_ref()
-                    .map(|(spec, _)| Action::DeleteSpec(*spec))
-                    .unwrap_or(Action::Noop),
+                    .map(|(spec, _)| Action::DeleteSpec(*spec)),
                 reason: selected_spec
                     .is_none()
                     .then(|| "Select a stream, branch, label or job row first.".to_string()),
@@ -24205,66 +24484,98 @@ impl App {
         let search = vec![
             item_sc("Find...", "Ctrl+F", Action::Search),
             item_sc("Find File...", "Ctrl+Shift+F", Action::FindFile),
-            item_sc("Find in Streams...", "Ctrl+Shift+X", Action::Noop),
+            item_disabled_reason(
+                "Find in Streams...",
+                "Ctrl+Shift+X",
+                "Stream-name search is not implemented; Find File searches depot paths.",
+            ),
             item_sc("Go To...", "Ctrl+G", Action::GoTo),
             separator(),
             submenu_w(
                 "Filter Depot",
                 369.0,
                 vec![
-                    item("Show Deleted Depot Files", Action::Noop),
-                    item_check("Hide Deleted Depot Files", true, Action::Noop),
+                    item_check(
+                        "Show Deleted Depot Files",
+                        self.tree_show_deleted,
+                        Action::TreeToggle(TreeToggle::Deleted),
+                    ),
+                    item_sc_reason(
+                        "Hide Deleted Depot Files",
+                        "",
+                        Action::TreeSetVisibility(TreeToggle::Deleted, false),
+                        (!self.tree_show_deleted)
+                            .then(|| "Deleted files are already hidden.".to_string()),
+                    ),
                     separator(),
-                    item("Tree Restricted to Workspace View", Action::Noop),
-                    submenu_w(
+                    item(
+                        "Tree Restricted to Workspace View",
+                        Action::SelectLeft(LeftTab::Workspace),
+                    ),
+                    submenu_disabled_reason(
                         format!(
                             "Tree Restricted to Depot Type ({})",
                             DEPOT_TYPES[self.depot_type.min(DEPOT_TYPES.len() - 1)]
                         ),
-                        159.0,
-                        DEPOT_TYPES
-                            .iter()
-                            .enumerate()
-                            .map(|(index, label)| {
-                                item_check(
-                                    *label,
-                                    index == self.depot_type,
-                                    Action::DepotType(index),
-                                )
-                            })
-                            .collect(),
+                        "Depot-type tree restriction is not implemented; the tree shows every loaded depot type.",
                     ),
-                    submenu_w(
+                    submenu_disabled_reason(
                         "Tree Restricted to Stream Type",
-                        133.0,
-                        vec![
-                            item_check("No Filter", true, Action::Noop),
-                            item("All Types", Action::Noop),
-                            item("Mainline", Action::Noop),
-                            item("Development", Action::Noop),
-                            item("Dev Sparse", Action::Noop),
-                            item("Release", Action::Noop),
-                            item("Rel Sparse", Action::Noop),
-                            item("Task", Action::Noop),
-                        ],
+                        "Stream-type tree restriction is not implemented; the workspace tree shows all file types.",
                     ),
                     separator(),
-                    item_check("No Bookmark Folder Filter", true, Action::Noop),
+                    item_check_disabled(
+                        "No Bookmark Folder Filter",
+                        true,
+                        "Bookmark folder filters are not implemented.",
+                    ),
                 ],
             ),
             submenu_w(
                 "Filter Workspace",
                 230.0,
                 vec![
-                    item_check("Show Files Not in Depot", true, Action::Noop),
-                    item("Hide Files Not in Depot", Action::Noop),
-                    item("Show Only Files Not in Depot", Action::Noop),
+                    item_check(
+                        "Show Files Not in Depot",
+                        self.tree_show_local,
+                        Action::TreeToggle(TreeToggle::Local),
+                    ),
+                    item_sc_reason(
+                        "Hide Files Not in Depot",
+                        "",
+                        Action::TreeSetVisibility(TreeToggle::Local, false),
+                        (!self.tree_show_local)
+                            .then(|| "Files not in depot are already hidden.".to_string()),
+                    ),
+                    item_disabled_reason(
+                        "Show Only Files Not in Depot",
+                        "",
+                        "The workspace tree cannot hide tracked files while showing local rows.",
+                    ),
                     separator(),
-                    item_check("Show Hidden Files", true, Action::Noop),
-                    item("Do Not Show Hidden Files", Action::Noop),
+                    item_check(
+                        "Show Hidden Files",
+                        self.tree_show_hidden,
+                        Action::TreeToggle(TreeToggle::Hidden),
+                    ),
+                    item_sc_reason(
+                        "Do Not Show Hidden Files",
+                        "",
+                        Action::TreeSetVisibility(TreeToggle::Hidden, false),
+                        (!self.tree_show_hidden)
+                            .then(|| "Hidden files are already hidden.".to_string()),
+                    ),
                     separator(),
-                    item("Entire Computer", Action::Noop),
-                    item_check("Workspace Root", true, Action::Noop),
+                    item_disabled_reason(
+                        "Entire Computer",
+                        "",
+                        "The tree is limited to the current workspace.",
+                    ),
+                    item_check_disabled(
+                        "Workspace Root",
+                        true,
+                        "The tree is rooted at the workspace; this is informational.",
+                    ),
                 ],
             ),
             item_sc_reason(
@@ -24290,7 +24601,10 @@ impl App {
                     .then(|| "This view has no filter bar".to_string()),
             ),
             separator(),
-            submenu("File Searches", Vec::new()),
+            submenu_disabled_reason(
+                "File Searches",
+                "Saved file searches are not implemented; use Find File.",
+            ),
             submenu(
                 "Pending Changelist Filters",
                 self.filter_menu_children(MainTab::Pending),
@@ -24331,29 +24645,24 @@ impl App {
                 self.filter_menu_children(MainTab::GitReferences),
             ),
         ];
-        let sort_by = if self.active_tab == MainTab::StreamGraph {
-            vec![
-                item_check("Stream", true, Action::Noop),
-                separator(),
-                item_check("Ascending Order", true, Action::Noop),
-                item("Descending Order", Action::Noop),
-            ]
-        } else {
-            let mut entries = Vec::new();
-            let (sort_column, _) = self.sort_state(self.active_tab);
-            for (index, column) in self.columns_for(self.active_tab).iter().enumerate() {
-                entries.push(item_check(
-                    column.title,
-                    sort_column == index,
-                    Action::Noop,
-                ));
-            }
-            entries
-        };
         let sort_menu = if self.active_tab == MainTab::StreamGraph {
-            submenu_w("Sort By", 200.0, sort_by)
+            submenu_disabled_reason(
+                "Sort By",
+                "The stream graph layout is derived from stream relationships; manual sorting is not available.",
+            )
         } else {
-            submenu_disabled_with("Sort By", 200.0, sort_by)
+            let (sort_column, _) = self.sort_state(self.active_tab);
+            submenu_w(
+                "Sort By",
+                200.0,
+                self.columns_for(self.active_tab)
+                    .iter()
+                    .enumerate()
+                    .map(|(index, column)| {
+                        item_check(column.title, sort_column == index, Action::SortBy(index))
+                    })
+                    .collect(),
+            )
         };
         let view = vec![
             item_sc("Depot Tree", "Ctrl+9", Action::SelectLeft(LeftTab::Depot)),
@@ -24442,8 +24751,16 @@ impl App {
                 "Unloaded",
                 vec![
                     item("Task Streams", Action::ShowUnloadedStreams),
-                    item("Labels", Action::Noop),
-                    item("Workspaces", Action::Noop),
+                    item_disabled_reason(
+                        "Labels",
+                        "",
+                        "Unloaded labels are not implemented; only task streams are listed.",
+                    ),
+                    item_disabled_reason(
+                        "Workspaces",
+                        "",
+                        "Unloaded workspaces are not implemented; only task streams are listed.",
+                    ),
                 ],
             ),
             separator(),
@@ -24452,15 +24769,9 @@ impl App {
             item("Log", Action::ToggleLog),
             separator(),
             sort_menu,
-            submenu_w(
+            submenu_disabled_reason(
                 "Show Files As",
-                233.0,
-                vec![
-                    item_check("List", self.file_view_list, Action::FileViewList),
-                    item("Large Thumbnail (160x160)", Action::Noop),
-                    item("Medium Thumbnail (120x120)", Action::Noop),
-                    item("Small Thumbnail (80x80)", Action::Noop),
-                ],
+                "Thumbnail views are not implemented; List is the only file view.",
             ),
             submenu_w(
                 "Show Streams As",
@@ -24470,13 +24781,9 @@ impl App {
                     item_check("Tree", self.stream_view_tree, Action::StreamViewTree),
                 ],
             ),
-            submenu_w(
+            submenu_disabled_reason(
                 "Show Stream Graph As",
-                120.0,
-                vec![
-                    item_check("Picker", true, Action::Noop),
-                    item("Filter", Action::Noop),
-                ],
+                "The stream graph has one presentation mode; use its filter field to narrow the graph.",
             ),
             submenu_w(
                 "Show/Hide",
@@ -24486,7 +24793,11 @@ impl App {
                     item_check("Address Bar", self.show_address, Action::ToggleAddress),
                     item_check("Details Pane", self.show_details, Action::ToggleDetailsPane),
                     item_check("Tab Bars", self.show_tabs, Action::ToggleTabs),
-                    item_check("Tooltips", true, Action::Noop),
+                    item_check_disabled(
+                        "Tooltips",
+                        true,
+                        "Tooltips are always enabled in this build.",
+                    ),
                     item_check(
                         "Files in Workspace/Depot Tree",
                         self.show_left,
@@ -24495,7 +24806,7 @@ impl App {
                 ],
             ),
             separator(),
-            item_sc("Jump to Address Bar", "Alt+L", Action::Noop),
+            item_sc("Jump to Address Bar", "Alt+L", Action::FocusAddress),
             item(
                 format!("Refresh '{refresh_name}'"),
                 Action::Refresh,
@@ -24560,18 +24871,31 @@ impl App {
                     ),
                 ],
             ),
-            item_disabled("Remove from Workspace", ""),
-            item_disabled("Delete Local File", ""),
+            item_disabled_reason(
+                "Remove from Workspace",
+                "",
+                "Removing an unopened file from a workspace is not exposed by the client core.",
+            ),
+            item("Delete Local File", Action::DeleteLocalFile),
             separator(),
             item_sc("Check Out...", "Ctrl+E", Action::Checkout),
-            item_disabled("Check Out and Open...", ""),
-            item_disabled("Mark for Add...", ""),
-            item_disabled("Mark for Delete...", ""),
+            item_disabled_reason(
+                "Check Out and Open...",
+                "",
+                "Checking out and opening in one step is not implemented; use Check Out, then Open.",
+            ),
+            item("Mark for Add...", Action::Add),
+            item("Mark for Delete...", Action::Delete),
             separator(),
             item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
             item("Revert Unchanged Files", Action::RevertAll),
             item_sc("Revert Files", "Ctrl+R", Action::Revert),
-            item_disabled("Move to Another Changelist...", ""),
+            item_sc_reason(
+                "Move to Another Changelist...",
+                "",
+                Action::PendingMoveFiles,
+                pending_move_reason,
+            ),
             submenu_w(
                 "Resolving",
                 310.0,
@@ -24639,12 +24963,21 @@ impl App {
             item_sc("Lock", "Ctrl+L", Action::Lock),
             item_sc("Unlock", "Ctrl+U", Action::Unlock),
             separator(),
-            item(
+            item_disabled_reason(
                 format!("Merge/Integrate Files to '{stream_name}'..."),
-                Action::Noop,
+                "",
+                "Cross-stream merge/integrate is not implemented; use the stream spec merge or resolve workflows.",
             ),
-            item(format!("Copy Files to '{stream_name}'..."), Action::Noop),
-            item_disabled("Branch Files...", ""),
+            item_disabled_reason(
+                format!("Copy Files to '{stream_name}'..."),
+                "",
+                "Cross-stream file copy is not implemented; use Branch or Populate.",
+            ),
+            item_disabled_reason(
+                "Branch Files...",
+                "",
+                "Branching files is not implemented in this client.",
+            ),
             separator(),
             item_sc_reason(
                 "Rename/Move...",
@@ -24652,10 +24985,22 @@ impl App {
                 Action::RenameMove,
                 rename_reason.clone(),
             ),
-            item_disabled("Undo Changes...", ""),
-            item("Clean...", Action::Noop),
+            item_disabled_reason(
+                "Undo Changes...",
+                "",
+                "Per-change undo is not implemented; use Revert or the editor.",
+            ),
+            item_disabled_reason(
+                "Clean...",
+                "",
+                "The clean command is not implemented; use Reconcile Offline Work.",
+            ),
             separator(),
-            item("Tag with Label...", Action::Noop),
+            item_disabled_reason(
+                "Tag with Label...",
+                "",
+                "Applying labels to files is not implemented; edit a label spec in the Labels view.",
+            ),
         ];
         let connection = vec![
             item_sc("Open Connection...", "Ctrl+O", Action::OpenConnection),
@@ -24669,34 +25014,31 @@ impl App {
                 "Environment...",
                 Action::ConnectionEnvironment,
             ),
-            item_sc_reason(
+            item_disabled_reason(
                 "Choose Character Encoding...",
                 "",
-                Action::Noop,
-                Some(CHARSET_UNAVAILABLE.to_string()),
+                CHARSET_UNAVAILABLE,
             ),
-            item_sc_reason(
-                "SSL Settings...",
-                "",
-                Action::Noop,
-                Some(SSL_UNAVAILABLE.to_string()),
-            ),
-            item_sc_reason(
+            item_disabled_reason("SSL Settings...", "", SSL_UNAVAILABLE),
+            item_disabled_reason(
                 "Multi-Factor Authentication...",
                 "",
-                Action::Noop,
-                Some(MFA_UNAVAILABLE.to_string()),
+                MFA_UNAVAILABLE,
             ),
             separator(),
             item("Switch to Workspace...", Action::EditClientSpec),
             item("Edit Current Workspace...", Action::EditClientSpec),
             item("New Workspace...", Action::NewWorkspace),
             separator(),
-            item("Edit Current User...", Action::Noop),
+            item("Edit Current User...", Action::EditCurrentUser),
             item("Change Password...", Action::ChangePassword),
         ];
         let tools = vec![
-            item_sc("Administration", "Ctrl+Shift+A", Action::Noop),
+            item_disabled_reason(
+                "Administration",
+                "Ctrl+Shift+A",
+                "Administration is not integrated; the reference admin tool is not launched by this client.",
+            ),
             separator(),
             item_sc(
                 "Diff Files Against...",
@@ -24783,62 +25125,65 @@ impl App {
                     item("Open HTML File...", Action::OpenHtmlFile),
                     item("HTML API Help", Action::HtmlHelp),
                     separator(),
-                    item_sc_reason(
+                    item_disabled_reason(
                         "Post-Submit URL Action",
                         "",
-                        Action::Noop,
-                        Some(HTML_POST_ACTION_REASON.to_string()),
+                        HTML_POST_ACTION_REASON,
                     ),
-                    item_sc_reason(
+                    item_disabled_reason(
                         "HTML Windows...",
                         "",
-                        Action::Noop,
-                        Some(
-                            "Floating HTML windows are not implemented; use an HTML tab."
-                                .to_string(),
-                        ),
+                        "Floating HTML windows are not implemented; use an HTML tab.",
                     ),
-                    item_sc_reason(
+                    item_disabled_reason(
                         "HTML Actions...",
                         "",
-                        Action::Noop,
-                        Some(
-                            "HTML actions and the scripting API are unavailable; only sandboxed tabs are implemented."
-                                .to_string(),
-                        ),
+                        "HTML actions and the scripting API are unavailable; only sandboxed tabs are implemented.",
                     ),
                 ],
             ),
-            item("SetEnvironment", Action::Noop),
         ];
         let window = vec![
             item("HTML Tab", Action::SelectTab(MainTab::Html)),
             item("HTML API Help", Action::HtmlHelp),
             separator(),
-            submenu_disabled("Dock Window"),
-            item_disabled("Undock Tab", ""),
+            submenu_disabled_reason(
+                "Dock Window",
+                "Multi-window docking is not implemented.",
+            ),
+            item_disabled_reason(
+                "Undock Tab",
+                "",
+                "Multi-window docking is not implemented.",
+            ),
             item("Close Tab", Action::CloseTab(self.active_tab)),
             item("Notifications...", Action::NotificationCenter),
             item("Errors...", Action::ErrorWindow),
             separator(),
-            item_check("Tear Off", self.tear_off, Action::ToggleTearOff),
+            item_check_disabled(
+                "Tear Off",
+                false,
+                "Tear-off and multi-window views are not implemented.",
+            ),
             separator(),
-            item_check(self.connection_title(), true, Action::Noop),
+            item_check_disabled(
+                self.connection_title(),
+                true,
+                "Active connection (information only).",
+            ),
         ];
         let help = vec![
-            item_sc("ForceCraft Help", "F1", Action::Noop),
-            item_sc("System Info", "Ctrl+I", Action::Info),
-            item_sc_reason(
-                "What's New",
-                "",
-                Action::Noop,
-                Some(NOTIFICATION_WHATS_NEW_REASON.to_string()),
+            item_disabled_reason(
+                "ForceCraft Help",
+                "F1",
+                "Offline help is not bundled; use About for build and connection details.",
             ),
-            item_sc_reason(
+            item_sc("System Info", "Ctrl+I", Action::Info),
+            item_disabled_reason("What's New", "", NOTIFICATION_WHATS_NEW_REASON),
+            item_disabled_reason(
                 "Show Message of the Day",
                 "",
-                Action::Noop,
-                Some(NOTIFICATION_MOTD_REASON.to_string()),
+                NOTIFICATION_MOTD_REASON,
             ),
             separator(),
             item(
@@ -25184,9 +25529,9 @@ impl App {
                         "Cancel",
                         "cancel",
                         55.0,
-                        "Cancellation is not supported by the client core; wait for the command to finish",
-                        false,
-                        Action::Noop,
+                        CANCEL_UNAVAILABLE,
+                        busy,
+                        Action::CancelOperation,
                     ),
                 ];
                 let mut x = rect.left() + 15.0;
@@ -25314,6 +25659,11 @@ impl App {
                     && ui.input(|input| input.key_pressed(egui::Key::Enter))
                 {
                     self.handle_action(Action::Refresh);
+                }
+                if self.focus_address_requested {
+                    response.request_focus();
+                    self.focus_address_requested = false;
+                    self.status = "Address bar focused".to_string();
                 }
                 painter.add(egui::Shape::convex_polygon(
                     vec![
@@ -26254,6 +26604,147 @@ impl App {
             details.push_str(&format!("\n{error}"));
         }
         response.on_hover_text(details);
+    }
+
+    fn open_selection(&mut self) {
+        let tree_file = self
+            .selected_tree
+            .as_ref()
+            .filter(|selection| selection.is_file)
+            .map(|selection| selection.workspace_path.clone());
+        if let Some(path) = tree_file {
+            self.open_external(&path);
+            return;
+        }
+        let tab = self.active_tab;
+        if let Some(index) = self.selected_row[tab.index()] {
+            let rows = self.visible_rows(tab);
+            if index < rows.len() {
+                self.open_table_row(index, &rows);
+                return;
+            }
+        }
+        self.status = "Select a file or row to open".to_string();
+    }
+
+    fn copy_selected_paths(&mut self) {
+        let paths = self.selection_paths(self.active_tab);
+        if paths.is_empty() {
+            self.status = "No paths selected to copy".to_string();
+            return;
+        }
+        self.ctx.copy_text(paths.join("\n"));
+        self.status = format!("Copied {} path(s)", paths.len());
+    }
+
+    /// Directory used by "Open Terminal Window Here": the selected folder,
+    /// the selected file's parent, or the workspace root.
+    fn terminal_directory(&self) -> String {
+        if let Some(selection) = &self.selected_tree {
+            if !selection.is_file && !selection.workspace_path.is_empty() {
+                return selection.workspace_path.clone();
+            }
+            if selection.is_file && !selection.workspace_path.is_empty() {
+                if let Some(parent) = std::path::Path::new(&selection.workspace_path).parent() {
+                    return parent.to_string_lossy().to_string();
+                }
+            }
+        }
+        let (root, _) = self.workspace_root();
+        if root.is_empty() {
+            self.cwd.clone()
+        } else {
+            root
+        }
+    }
+
+    fn open_terminal_at(&mut self, directory: &str) {
+        let Some(terminal) = detect_external_terminal() else {
+            self.status = "No terminal emulator was detected in PATH".to_string();
+            return;
+        };
+        let directory = if directory.trim().is_empty() {
+            self.cwd.clone()
+        } else {
+            directory.to_string()
+        };
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|shell| !shell.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let mut command = std::process::Command::new(&terminal.program);
+        command.args(&terminal.prefix);
+        command.arg(&shell);
+        command.current_dir(&directory);
+        match command.spawn() {
+            Ok(_) => {
+                self.status = format!("Opened a terminal in {directory}");
+                self.push(
+                    format!(
+                        "terminal: launched {} in {directory}",
+                        terminal.program
+                    ),
+                    false,
+                );
+            }
+            Err(error) => {
+                self.status = format!("Could not start a terminal: {error}");
+                self.push(
+                    format!("terminal: could not start {}: {error}", terminal.program),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn open_terminal_here(&mut self) {
+        let directory = self.terminal_directory();
+        self.open_terminal_at(&directory);
+    }
+
+    fn default_new_folder_parent(&self) -> String {
+        if let Some(selection) = &self.selected_tree {
+            if !selection.workspace_path.is_empty() {
+                if selection.is_file {
+                    if let Some(parent) = std::path::Path::new(&selection.workspace_path).parent() {
+                        return parent.to_string_lossy().to_string();
+                    }
+                } else {
+                    return selection.workspace_path.clone();
+                }
+            }
+        }
+        let (root, _) = self.workspace_root();
+        if root.is_empty() {
+            self.cwd.clone()
+        } else {
+            root
+        }
+    }
+
+    fn open_new_folder(&mut self, parent: Option<String>) {
+        let parent = parent
+            .map(|parent| parent.trim().to_string())
+            .filter(|parent| !parent.is_empty())
+            .unwrap_or_else(|| self.default_new_folder_parent());
+        self.new_folder = Some(NewFolderDialog {
+            parent,
+            name: String::new(),
+            error: None,
+        });
+    }
+
+    fn show_stream_in_graph(&mut self, path: &str) {
+        if !path.starts_with("//") {
+            self.status = format!("'{path}' is not a stream path");
+            return;
+        }
+        self.stream_graph.selected = Some(path.to_string());
+        self.stream_graph.filter.clear();
+        self.stream_graph.note = None;
+        self.stream_graph.fit_requested = true;
+        self.select_tab(MainTab::StreamGraph);
+        self.status = format!("Selected '{path}' in the stream graph");
     }
 
     fn open_external(&mut self, path: &str) {
@@ -28344,7 +28835,7 @@ impl App {
                 Vec2::new(24.0, 23.0),
             );
             let enabled = match slot {
-                0 | 3 => true,
+                0 | 2 | 3 => true,
                 1 => saved_available,
                 _ => false,
             };
@@ -28374,8 +28865,9 @@ impl App {
                 filter_action = Some(match slot {
                     0 => Action::ClearFilter,
                     1 => Action::ManageFilters,
+                    2 => Action::ShowUnloadedStreams,
                     3 => Action::RefreshFilter,
-                    _ => Action::Noop,
+                    _ => Action::RefreshFilter,
                 });
             }
         }
@@ -39940,6 +40432,9 @@ impl App {
         };
         let tool_entries =
             self.custom_tool_menu_children(&tool_context, true, required_applicability);
+        let terminal_reason = detect_external_terminal()
+            .is_none()
+            .then(|| "No terminal emulator was detected in PATH.".to_string());
         let tools_menu = submenu_w(
             "Custom Tools",
             220.0,
@@ -39952,21 +40447,41 @@ impl App {
         match menu.kind {
             CtxKind::TreeFolder => vec![
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
-                item_sc_reason(
+                item_disabled_reason(
                     "Get Revision...",
                     "",
-                    Action::Noop,
-                    Some(
-                        "Select a file revision in the History tab to get that revision."
-                            .to_string(),
-                    ),
+                    "Select a file revision in the History tab to get that revision.",
                 ),
-                item_disabled("Remove from Workspace", ""),
-                item_sc_state("Delete Local File", "", false, Action::CtxDeleteLocal),
+                item_disabled_reason(
+                    "Remove from Workspace",
+                    "",
+                    "Removing an unopened file from a workspace is not exposed by the client core.",
+                ),
+                item_disabled_reason(
+                    "Delete Local File",
+                    "",
+                    "Select a local file to delete; folders are not removed here.",
+                ),
                 separator(),
-                item_sc_state("Check Out...", "Ctrl+E", menu.tracked, Action::CtxCheckout),
-                item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
-                item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
+                item_sc_reason(
+                    "Check Out...",
+                    "Ctrl+E",
+                    Action::CtxCheckout,
+                    (!menu.tracked).then(|| "Only tracked files can be checked out.".to_string()),
+                ),
+                item_sc_reason(
+                    "Mark for Add...",
+                    "",
+                    Action::CtxMarkAdd,
+                    menu.tracked.then(|| "This file is already tracked.".to_string()),
+                ),
+                item_sc_reason(
+                    "Mark for Delete...",
+                    "",
+                    Action::CtxMarkDelete,
+                    (!menu.tracked)
+                        .then(|| "Only tracked files can be marked for delete.".to_string()),
+                ),
                 separator(),
                 item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
                 item("Revert Unchanged Files", Action::RevertAll),
@@ -40010,9 +40525,21 @@ impl App {
                 item_sc("Lock", "Ctrl+L", Action::Lock),
                 item_sc("Unlock", "Ctrl+U", Action::Unlock),
                 separator(),
-                item("Merge/Integrate Files...", Action::Noop),
-                item("Copy Files...", Action::Noop),
-                item_disabled("Branch File...", ""),
+                item_disabled_reason(
+                    "Merge/Integrate Files...",
+                    "",
+                    "Cross-stream merge/integrate is not implemented; use the resolve workflow.",
+                ),
+                item_disabled_reason(
+                    "Copy Files...",
+                    "",
+                    "Cross-stream file copy is not implemented; use Branch or Populate.",
+                ),
+                item_disabled_reason(
+                    "Branch File...",
+                    "",
+                    "Branching files is not implemented in this client.",
+                ),
                 separator(),
                 item_sc_reason(
                     "Rename/Move...",
@@ -40020,11 +40547,23 @@ impl App {
                     Action::RenameMove,
                     rename_context_reason.clone(),
                 ),
-                item("Undo Changes...", Action::Noop),
-                item("Clean...", Action::Noop),
+                item_disabled_reason(
+                    "Undo Changes...",
+                    "",
+                    "Per-change undo is not implemented; use Revert or the editor.",
+                ),
+                item_disabled_reason(
+                    "Clean...",
+                    "",
+                    "The clean command is not implemented; use Reconcile Offline Work.",
+                ),
                 separator(),
-                item("Tag with Label...", Action::Noop),
-                item("New Folder...", Action::Noop),
+                item_disabled_reason(
+                    "Tag with Label...",
+                    "",
+                    "Applying labels to files is not implemented; edit a label spec in the Labels view.",
+                ),
+                item("New Folder...", Action::NewFolder),
                 item("Bookmark...", Action::AddBookmark),
                 submenu_w(
                     "Show In",
@@ -40035,7 +40574,12 @@ impl App {
                         item("File Browser", Action::ShowInBrowser),
                     ],
                 ),
-                item("Open Terminal Window Here", Action::Noop),
+                item_sc_reason(
+                    "Open Terminal Window Here",
+                    "",
+                    Action::OpenTerminalHere,
+                    terminal_reason.clone(),
+                ),
                 tools_menu.clone(),
                 separator(),
                 item_sc(
@@ -40043,17 +40587,41 @@ impl App {
                     "",
                     Action::TreeRefresh,
                 ),
-                item("SetEnvironment", Action::Noop),
             ],
             CtxKind::TreeFile => vec![
                 item("Open", Action::CtxOpen),
                 item("Open in Files", Action::SelectTab(MainTab::Files)),
-                submenu_disabled("Open With"),
+                submenu_disabled_reason(
+                    "Open With",
+                    "Open With is not implemented; use the system file browser.",
+                ),
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
-                item_sc_state("Check Out...", "Ctrl+E", menu.tracked, Action::CtxCheckout),
-                item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
-                item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
-                item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
+                item_sc_reason(
+                    "Check Out...",
+                    "Ctrl+E",
+                    Action::CtxCheckout,
+                    (!menu.tracked).then(|| "Only tracked files can be checked out.".to_string()),
+                ),
+                item_sc_reason(
+                    "Mark for Add...",
+                    "",
+                    Action::CtxMarkAdd,
+                    menu.tracked.then(|| "This file is already tracked.".to_string()),
+                ),
+                item_sc_reason(
+                    "Mark for Delete...",
+                    "",
+                    Action::CtxMarkDelete,
+                    (!menu.tracked)
+                        .then(|| "Only tracked files can be marked for delete.".to_string()),
+                ),
+                item_sc_reason(
+                    "Delete Local File",
+                    "",
+                    Action::CtxDeleteLocal,
+                    menu.tracked
+                        .then(|| "Tracked files must be reverted, not removed locally.".to_string()),
+                ),
                 separator(),
                 item_sc_reason(
                     "Rename/Move...",
@@ -40115,7 +40683,12 @@ impl App {
                         item("File Browser", Action::ShowInBrowser),
                     ],
                 ),
-                item("Open Terminal Window Here", Action::Noop),
+                item_sc_reason(
+                    "Open Terminal Window Here",
+                    "",
+                    Action::OpenTerminalHere,
+                    terminal_reason.clone(),
+                ),
                 tools_menu.clone(),
                 separator(),
                 item_sc(
@@ -40123,16 +40696,40 @@ impl App {
                     "",
                     Action::TreeRefresh,
                 ),
-                item("SetEnvironment", Action::Noop),
             ],
             CtxKind::FileRow => vec![
                 item("Open", Action::CtxOpen),
-                submenu_disabled("Open With"),
+                submenu_disabled_reason(
+                    "Open With",
+                    "Open With is not implemented; use the system file browser.",
+                ),
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
-                item_sc_state("Check Out...", "Ctrl+E", menu.tracked, Action::CtxCheckout),
-                item_sc_state("Mark for Add...", "", !menu.tracked, Action::CtxMarkAdd),
-                item_sc_state("Mark for Delete...", "", menu.tracked, Action::CtxMarkDelete),
-                item_sc_state("Delete Local File", "", !menu.tracked, Action::CtxDeleteLocal),
+                item_sc_reason(
+                    "Check Out...",
+                    "Ctrl+E",
+                    Action::CtxCheckout,
+                    (!menu.tracked).then(|| "Only tracked files can be checked out.".to_string()),
+                ),
+                item_sc_reason(
+                    "Mark for Add...",
+                    "",
+                    Action::CtxMarkAdd,
+                    menu.tracked.then(|| "This file is already tracked.".to_string()),
+                ),
+                item_sc_reason(
+                    "Mark for Delete...",
+                    "",
+                    Action::CtxMarkDelete,
+                    (!menu.tracked)
+                        .then(|| "Only tracked files can be marked for delete.".to_string()),
+                ),
+                item_sc_reason(
+                    "Delete Local File",
+                    "",
+                    Action::CtxDeleteLocal,
+                    menu.tracked
+                        .then(|| "Tracked files must be reverted, not removed locally.".to_string()),
+                ),
                 item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
                 item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
                 separator(),
@@ -40196,7 +40793,12 @@ impl App {
                         item("File Browser", Action::ShowInBrowser),
                     ],
                 ),
-                item("Open Terminal Window Here", Action::Noop),
+                item_sc_reason(
+                    "Open Terminal Window Here",
+                    "",
+                    Action::OpenTerminalHere,
+                    terminal_reason.clone(),
+                ),
                 tools_menu.clone(),
                 separator(),
                 item_sc(
@@ -40204,7 +40806,6 @@ impl App {
                     "",
                     Action::TreeRefresh,
                 ),
-                item("SetEnvironment", Action::Noop),
             ],
             CtxKind::PendingRow => {
                 let number = menu.change.unwrap_or(0);
@@ -40224,8 +40825,14 @@ impl App {
                 };
                 vec![
                     item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
-                    item(format!("View Pending Changelist '{}'", menu.name), Action::Noop),
-                    item("Copy Pending Changelist Number", Action::Noop),
+                    item(
+                        format!("View Pending Changelist '{}'", menu.name),
+                        Action::EditPendingChange,
+                    ),
+                    item(
+                        "Copy Pending Changelist Number",
+                        Action::CopyPendingChangeNumber,
+                    ),
                     separator(),
                     item("Revert Unchanged Files", Action::CtxRevertUnchangedSelected),
                     item_sc("Revert Files", "Ctrl+R", Action::CtxRevertSelected),
@@ -40282,7 +40889,11 @@ impl App {
                         self.can_delete_pending_change(number),
                         Action::PendingDeleteChange,
                     ),
-                    item("Remove All Jobs", Action::Noop),
+                    item_disabled_reason(
+                        "Remove All Jobs",
+                        "",
+                        "Use Edit Pending Changelist to add or remove jobs for this changelist.",
+                    ),
                     separator(),
                     item("Refresh All Pending Changelists", Action::Refresh),
                     item(
@@ -40291,7 +40902,6 @@ impl App {
                     ),
                     tools_menu.clone(),
                     separator(),
-                    item("SetEnvironment", Action::Noop),
                 ]
             }
             CtxKind::PendingFile => {
@@ -40415,16 +41025,28 @@ impl App {
                 let delete_reason = self.stream_delete_reason(&path);
                 let edit_reason = select_reason;
                 vec![
-                    item(format!("View Stream '{}'", menu.name), Action::Noop),
-                    item("Show in Stream Graph", Action::Noop),
-                    item("Copy Stream Location", Action::Noop),
-                    separator(),
                     item(
-                        format!("Merge/Integrate Files to '{}'...", menu.name),
-                        Action::Noop,
+                        format!("View Stream '{}'", menu.name),
+                        Action::EditSpec(SpecType::Stream),
                     ),
-                    item(format!("Copy Files to '{}'...", menu.name), Action::Noop),
-                    item_disabled("Branch Files...", ""),
+                    item("Show in Stream Graph", Action::ShowInStreamGraph),
+                    item("Copy Stream Location", Action::CopyStreamLocation),
+                    separator(),
+                    item_disabled_reason(
+                        format!("Merge/Integrate Files to '{}'...", menu.name),
+                        "",
+                        "Cross-stream merge/integrate is not implemented; use the stream spec merge or resolve workflows.",
+                    ),
+                    item_disabled_reason(
+                        format!("Copy Files to '{}'...", menu.name),
+                        "",
+                        "Cross-stream file copy is not implemented; use Branch or Populate.",
+                    ),
+                    item_disabled_reason(
+                        "Branch Files...",
+                        "",
+                        "Branching files is not implemented in this client.",
+                    ),
                     separator(),
                     item_sc("Diff Files Against...", "Ctrl+Shift+D", Action::Diff),
                     separator(),
@@ -40492,25 +41114,35 @@ impl App {
                         Some(STREAM_RESOLVE_REASON.to_string()),
                     ),
                     separator(),
-                    item_sc(
+                    item_disabled_reason(
                         "Diff Stream Against Have Revision...",
                         "Ctrl+D",
-                        Action::Noop,
+                        "Stream-level diff is not implemented; open file history and diff revisions.",
                     ),
-                    item_sc("Stream History", "Ctrl+T", Action::Noop),
-                    item("Stream Revision Graph...", Action::Noop),
+                    item_disabled_reason(
+                        "Stream History",
+                        "Ctrl+T",
+                        "Stream spec history is not exposed by the client core.",
+                    ),
+                    item_disabled_reason(
+                        "Stream Revision Graph...",
+                        "",
+                        "A stream-level revision graph is not implemented; open a file's revision graph.",
+                    ),
                     separator(),
                     item("Bookmark...", Action::AddBookmark),
-                    item("Tag with Label...", Action::Noop),
-                    item("Show in Depot Tree", Action::Noop),
+                    item_disabled_reason(
+                        "Tag with Label...",
+                        "",
+                        "Applying labels to a stream is not implemented; edit the label spec instead.",
+                    ),
+                    item("Show in Depot Tree", Action::ShowIn(LeftTab::Depot)),
                     separator(),
                     item("Refresh All Streams", Action::Refresh),
                     item(
                         format!("Refresh Stream '{}'", menu.name),
                         Action::Refresh,
                     ),
-                    separator(),
-                    item("SetEnvironment", Action::Noop),
                 ]
             }
             CtxKind::WorkspaceRow => vec![
@@ -40546,13 +41178,22 @@ impl App {
                     .copied()
                     .find(|tab| tab.label() == menu.target);
                 let mut entries = vec![
-                    item_disabled("Undock Tab", ""),
-                    item_sc_state(
-                        "Close Tab",
+                    item_disabled_reason(
+                        "Undock Tab",
                         "",
-                        tab.is_some(),
-                        tab.map(Action::CloseTab).unwrap_or(Action::Noop),
+                        "Multi-window docking is not implemented.",
                     ),
+                    MenuNode::Item {
+                        label: "Close Tab".to_string(),
+                        shortcut: "",
+                        enabled: tab.is_some(),
+                        checked: false,
+                        icon: None,
+                        action: tab.map(Action::CloseTab),
+                        reason: tab
+                            .is_none()
+                            .then(|| "The tab is no longer open.".to_string()),
+                    },
                 ];
                 let spec = match tab {
                     Some(MainTab::Streams) => Some(SpecType::Stream),
@@ -40573,7 +41214,11 @@ impl App {
                 entries
             }
             CtxKind::LogTab => vec![
-                item_disabled("Undock Tab", ""),
+                item_disabled_reason(
+                    "Undock Tab",
+                    "",
+                    "Multi-window docking is not implemented.",
+                ),
                 item("Close Tab", Action::CloseLog),
             ],
             CtxKind::LogArea => vec![
@@ -40597,11 +41242,12 @@ impl App {
                 let mut entries: Vec<MenuNode> = self
                     .column_schema(tab, history_file)
                     .into_iter()
-                    .map(|column| {
+                    .enumerate()
+                    .map(|(index, column)| {
                         item_check(
                             column.title,
                             visible.contains(&column.id),
-                            Action::Noop,
+                            Action::ToggleColumn(tab, index, history_file),
                         )
                     })
                     .collect();
@@ -40633,7 +41279,10 @@ impl App {
                     Action::HistoryPreview,
                     self.history_preview_reason(),
                 ),
-                submenu_disabled("Open With"),
+                submenu_disabled_reason(
+                    "Open With",
+                    "Open With is not implemented; use the system file browser.",
+                ),
                 item_sc_reason(
                     "Get This Revision",
                     "",
@@ -40678,7 +41327,7 @@ impl App {
                     Action::AddBookmark,
                     self.bookmark_add_reason(),
                 ),
-                item("View Changelist", Action::Noop),
+                item("View Changelist", Action::ViewChangelist),
                 submenu(
                     "Show In",
                     vec![
@@ -40687,14 +41336,32 @@ impl App {
                     ],
                 ),
                 separator(),
-                item("Merge/Integrate Files...", Action::Noop),
-                item("Copy Files...", Action::Noop),
-                item("Branch File...", Action::Noop),
+                item_disabled_reason(
+                    "Merge/Integrate Files...",
+                    "",
+                    "Cross-stream merge/integrate is not implemented; use the resolve workflow.",
+                ),
+                item_disabled_reason(
+                    "Copy Files...",
+                    "",
+                    "Cross-stream file copy is not implemented; use Branch.",
+                ),
+                item_disabled_reason(
+                    "Branch File...",
+                    "",
+                    "Branching files is not implemented in this client.",
+                ),
                 separator(),
-                item("Undo Revision...", Action::Noop),
-                item("Tag with Label...", Action::Noop),
-                separator(),
-                item("SetEnvironment", Action::Noop),
+                item_disabled_reason(
+                    "Undo Revision...",
+                    "",
+                    "Revision undo is not implemented; submit a repairing revision instead.",
+                ),
+                item_disabled_reason(
+                    "Tag with Label...",
+                    "",
+                    "Applying labels to files is not implemented; edit a label spec in the Labels view.",
+                ),
             ],
         }
     }
@@ -40922,27 +41589,72 @@ impl App {
                 let context = self.tool_context_from_menu(menu);
                 self.request_custom_tool(index, context);
             }
-            _ => {
-                match menu.kind {
-                    CtxKind::Tab => {
-                if let Some(tab) = MainTab::ALL_TABS
-                    .iter()
-                    .copied()
-                    .find(|tab| tab.label() == menu.target)
-                {
-                    if matches!(action, Action::Noop) {
-                        self.handle_action(Action::CloseTab(tab));
-                    } else {
-                        self.handle_action(action);
-                    }
+            Action::NewFolder => {
+                let parent = if menu.workspace_path.is_empty() {
+                    None
+                } else {
+                    Some(menu.workspace_path.clone())
+                };
+                self.open_new_folder(parent);
+            }
+            Action::OpenTerminalHere => {
+                let directory = if menu.workspace_path.is_empty() {
+                    self.terminal_directory()
+                } else if std::path::Path::new(&menu.workspace_path).is_file() {
+                    std::path::Path::new(&menu.workspace_path)
+                        .parent()
+                        .map(|parent| parent.to_string_lossy().to_string())
+                        .unwrap_or_else(|| self.terminal_directory())
+                } else {
+                    menu.workspace_path.clone()
+                };
+                self.open_terminal_at(&directory);
+            }
+            Action::EditPendingChange => {
+                let change = menu.change.or(self.selected_change);
+                match change {
+                    Some(change) => self.open_pending_editor(Some(change)),
+                    None => self.status = "Select a pending changelist first".to_string(),
                 }
             }
-                    CtxKind::LogTab if matches!(action, Action::Noop) => {
-                        self.show_log = false;
-                    }
-                    _ => self.handle_action(action),
+            Action::CopyPendingChangeNumber => {
+                if let Some(number) = menu.change {
+                    self.ctx.copy_text(number.to_string());
+                    self.status = format!("Copied changelist {number}");
+                } else {
+                    self.status = "Select a pending changelist first".to_string();
                 }
             }
+            Action::CopyStreamLocation => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a stream first".to_string();
+                } else {
+                    self.ctx.copy_text(menu.name.clone());
+                    self.status = format!("Copied {}", menu.name);
+                }
+            }
+            Action::ShowInStreamGraph => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a stream first".to_string();
+                } else {
+                    self.show_stream_in_graph(&menu.name);
+                }
+            }
+            Action::ViewChangelist => {
+                if let Some(number) = menu.change {
+                    let mut state = FilterState::new(MainTab::Submitted);
+                    state.rows = vec![FilterRow {
+                        field: 0,
+                        op: 0,
+                        value: number.to_string(),
+                    }];
+                    self.apply_filter_state(MainTab::Submitted, state, None);
+                    self.status = format!("Showing submitted changelist {number}");
+                } else {
+                    self.status = "Select a changelist first".to_string();
+                }
+            }
+            _ => self.handle_action(action),
         }
     }
 
@@ -41933,17 +42645,9 @@ impl App {
         }
         if self.address_combo_open {
             let entries = vec![
-                MenuNode::Item {
-                    label: self.address.clone(),
-                    shortcut: "",
-                    enabled: true,
-                    checked: true,
-                    icon: None,
-                    action: Action::Noop,
-                    reason: None,
-                },
-                item(self.cwd.clone(), Action::Noop),
-                item(self.address.clone(), Action::Noop),
+                item_check(self.address.clone(), true, Action::FocusAddress),
+                item("Working Directory", Action::UseWorkingDirectory),
+                item("Copy Address", Action::CopyAddress),
             ];
             let pos = self.address_field_rect.left_bottom();
             let action = paint_menu_popup(
@@ -42030,7 +42734,7 @@ impl App {
                         enabled: true,
                         checked: false,
                         icon: Some(tab.icon()),
-                        action: Action::AddTab(*tab),
+                        action: Some(Action::AddTab(*tab)),
                         reason: None,
                     })
                     .collect();
@@ -42067,16 +42771,33 @@ impl App {
                     item("Tree", Action::StreamViewTree),
                 ]
             } else if self.active_tab == MainTab::StreamGraph {
-                vec![
-                    item_check("Picker", true, Action::Noop),
-                    item("Filter", Action::Noop),
-                ]
+                vec![item_check_disabled(
+                    "Picker",
+                    true,
+                    "The stream graph has one presentation mode.",
+                )]
             } else {
                 vec![
-                    item("List", Action::FileViewList),
-                    item("Large Thumbnail (160x160)", Action::Noop),
-                    item("Medium Thumbnail (120x120)", Action::Noop),
-                    item("Small Thumbnail (80x80)", Action::Noop),
+                    item_check_disabled(
+                        "List",
+                        true,
+                        "List is the only available file view.",
+                    ),
+                    item_disabled_reason(
+                        "Large Thumbnail (160x160)",
+                        "",
+                        "Thumbnail views are not implemented.",
+                    ),
+                    item_disabled_reason(
+                        "Medium Thumbnail (120x120)",
+                        "",
+                        "Thumbnail views are not implemented.",
+                    ),
+                    item_disabled_reason(
+                        "Small Thumbnail (80x80)",
+                        "",
+                        "Thumbnail views are not implemented.",
+                    ),
                 ]
             };
             let pos = Pos2::new(self.view_mode_rect.left(), self.view_mode_rect.bottom());
@@ -42827,6 +43548,95 @@ impl App {
             }
         }
         self.bookmark_draft = Some(draft);
+    }
+
+    fn new_folder_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.new_folder.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut close = false;
+        egui::Window::new("New Folder")
+            .id(Id::new("new-folder-dialog"))
+            .open(&mut open)
+            .default_pos(Pos2::new(300.0, 180.0))
+            .default_size([460.0, 170.0])
+            .min_size([380.0, 150.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label("Parent folder:");
+                ui.label(RichText::new(dialog.parent.as_str()).color(TEXT_DIM));
+                ui.add_space(4.0);
+                ui.label("Folder name:");
+                let response =
+                    ui.add_sized([420.0, 22.0], egui::TextEdit::singleline(&mut dialog.name));
+                if response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    create = true;
+                }
+                if let Some(error) = &dialog.error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Create").clicked() {
+                        create = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if !open || close {
+            return;
+        }
+        if create {
+            let name = dialog.name.trim();
+            if name.is_empty() {
+                dialog.error = Some("Enter a folder name.".to_string());
+            } else if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                dialog.error = Some("The name must be a single folder name.".to_string());
+            } else {
+                let parent = std::path::Path::new(&dialog.parent);
+                if !parent.is_dir() {
+                    dialog.error = Some(format!(
+                        "The parent folder is not available on this computer: {}",
+                        dialog.parent
+                    ));
+                } else {
+                    let target = parent.join(name);
+                    if target.exists() {
+                        dialog.error = Some(format!("'{}' already exists.", target.display()));
+                    } else {
+                        match std::fs::create_dir(&target) {
+                            Ok(()) => {
+                                self.tree_dirty = true;
+                                self.tree_filter_changed_at = None;
+                                self.mark_ui_dirty();
+                                self.status =
+                                    format!("Created folder {}", target.display());
+                                self.push(
+                                    format!("folder: created {}", target.display()),
+                                    false,
+                                );
+                                return;
+                            }
+                            Err(error) => {
+                                dialog.error = Some(format!(
+                                    "Could not create '{}': {error}",
+                                    target.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.new_folder = Some(dialog);
     }
 
     fn goto_dialog(&mut self, ctx: &egui::Context) {
@@ -48756,7 +49566,7 @@ impl App {
                 enabled: reason.is_none(),
                 checked: false,
                 icon: Some("settings"),
-                action: Action::RunCustomTool(index),
+                action: Some(Action::RunCustomTool(index)),
                 reason,
             });
         }
@@ -50472,6 +51282,7 @@ impl eframe::App for App {
         self.manage_favorites_dialog(ctx);
         self.manage_bookmarks_dialog(ctx);
         self.bookmark_add_dialog(ctx);
+        self.new_folder_dialog(ctx);
         self.goto_dialog(ctx);
         self.environment_dialog(ctx);
         self.change_password_dialog(ctx);
