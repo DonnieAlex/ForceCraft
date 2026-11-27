@@ -1,0 +1,81 @@
+# EV-010 — live GUI acceptance run (2026-11-27)
+
+Disposable server-backed run of the `forcecraft-gui` client against a fresh
+ForceCraft server and a real workspace. The run verifies that the views and
+dialogs render live server state rather than demo rows; it does not replace the
+per-task acceptance checks that need multi-step interaction (noted below).
+
+## Environment
+
+- Server: `target/release/forcecraft` with
+  `FORCECRAFT_PORT=17772`, `FORCECRAFT_ROOT=/tmp/opencode/fc-gui/root`
+- Client workspace: `accept-ws`, user `accept`, root `/tmp/opencode/fc-gui/ws`
+- View: `//depot/... //accept-ws/...`
+- GUI: `target/debug/forcecraft-gui` (build clean), settings file containing
+  only `server`, `user`, `client`, `cwd`, `insecure`, `ui.version`.
+
+## Seeded data
+
+- Initial submit: `src/hello.txt`, `src/util.rs`, `docs/readme.md`,
+  `assets/pixel.png`.
+- Second submit: `hello.txt` revision 2 (`Update hello text`).
+- Pending: `hello.txt` revision 3 edit in numbered changelist 3
+  (`Pending work for acceptance`), plus a `util.rs` edit.
+- Specs: label `LAB-1`, branch `BR-1`, job `JOB-001`, group `accept-group`,
+  user `tester`, stream depot `streams`, streams `//streams/main` (mainline)
+  and `//streams/dev` (development, parent `//streams/main`).
+
+Commands used are ordinary `fcc` client commands (`client -i`, `add`,
+`submit`, `edit`, `change -i`, `label -i`, `branch -i`, `job -i`, `group -i`,
+`user -i`, `depot -i`, `stream -i`). The server and workspace are disposable;
+no system services were created.
+
+## Capture mechanism
+
+The GUI has acceptance-only environment hooks (documented in
+`ORCHESTRATION.md`): `FORCECRAFT_GUI_SCREENSHOT` writes the rendered frame as a
+PPM and optionally exits, and `FORCECRAFT_GUI_SELECT`, `_OPEN` and `_FIND`
+select a path / open a selection-driven view / run a Find File query. These are
+inert in normal use.
+
+## Observed results
+
+| Screenshot | Task | Observation |
+|---|---|---|
+| `01-files-workspace.png` | P0-14, P1-16 | Files lists four depot files with head revision, have revision, type, status, pending action and changelist. The workspace tree is the live client root `/tmp/opencode/fc-gui/ws`, with `#2 <text> · edit` overlays. |
+| `02-pending.png` | P0-3, P0-9 | Pending view shows the default and numbered pending changelists, the edited file, filters and details tabs. |
+| `03-submitted.png` | P1-15 / P0-14 | Submitted changes list live history. |
+| `04-history.png` | P1-15 | File history shows revisions `#2` and `#1` with change, date, user, filetype, action and description; filters and Get Rev / Diff Prev / Diff 2 / Preview / Annotate / Copy actions are present. |
+| `05-streams.png` | P1-6 | Streams lists `//streams/dev` (development, parent `//streams/main`) and `//streams/main` (mainline). |
+| `06-workspaces.png` | P0-7, P1-16 | Workspaces lists `accept-ws` with owner, date and the real root `/tmp/opencode/fc-gui/ws`. |
+| `07-branches.png` | P1-5 | Branches lists `BR-1` from the live spec list. |
+| `08-labels.png` | P1-5 | Labels lists `LAB-1` with date and owner. |
+| `09-jobs.png` | P1-5 | Jobs lists `JOB-001`, status `open`, user and description. |
+| `10-groups.png` | P1-4 | Groups lists `accept-group` with users and description. |
+| `11-stream-graph.png` | P1-13 | Stream Graph renders the live `main → dev` hierarchy, type styling, picker/filters, hint note, zoom/width controls and legend. |
+| `12-dashboard.png` | P1-12 | Dashboard counts match the server: 1 pending changelist, 2 open files, 4 recent submitted changes, 4 have revisions, 1 job, 0 fixes, 0 out-of-sync; resolve-needed is explicitly unsupported, MOTD/What’s New are explicitly unavailable, update check is marked a local placeholder. |
+| `13-find-file.png` | P1-14 | Find File ran `*.txt` against `//depot/...` and returned one live row with path, revision, action, change and filetype. Date/size show `—` with the note that `files` does not report them. Find Text/Search Service are disabled with reasons. |
+| `14-revision-graph.png` | P1-1 | Revision Graph shows `#1 add` and `#2 edit` nodes/edges, filters, node details, SVG export enabled, PNG/PDF disabled with reasons. |
+| `15-time-lapse.png` | P1-2 | Time-lapse View loaded revisions `#1–#2`, rendered line numbers, per-line attribution, legend and revision/line details. |
+| `16-diff.png` | P0-4 | In-app diff of head vs workspace for `hello.txt` with combined/side-by-side, chunk navigation, whitespace control and export. |
+| `17-preview.png` | P1-3 | Preview pane renders the workspace text of `hello.txt` with line numbers. |
+| `18-connection.png` | P1-7 | Connection dialog shows the live profile, recent/favourite selectors, environment access and the saved-setting sources. |
+| `19-notifications.png` | P1-17 | Notification Center shows the local update-check placeholder, severity filters, dismiss controls and explicitly unavailable MOTD/What’s New sources. |
+
+## Not covered by this run
+
+These require input automation or multi-step interaction and remain open for a
+supervised acceptance run:
+
+- filtering/zooming/exporting from the revision graph and stream graph;
+- stepping TLV revisions and changing color modes;
+- activating a Find result, folder history, history filter and revision
+  actions (Get Rev/Diff/Annotate);
+- tree toggles (hidden/ignored/deleted/type) and expansion-survives-refresh;
+- stream create/edit/populate/unload, spec create/edit/delete round-trips;
+- submit/shelve/resolve workflows, bookmarks/Go To, custom tools and HTML,
+  print/export dialogs;
+- connection loss/reconnect and dismissal persistence across restarts.
+
+Statuses therefore remain `Implemented (live verification pending)` until each
+task’s own acceptance check is exercised and recorded.

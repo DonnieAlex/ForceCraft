@@ -18877,6 +18877,93 @@ impl App {
         }
     }
 
+    /// Development/acceptance hook: select a depot or workspace path and open
+    /// one of the selection-driven views once the initial load has settled.
+    /// Inert unless FORCECRAFT_GUI_SELECT is set.
+    fn run_acceptance_hooks(&mut self) {
+        static APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        static FIND_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(pattern) = std::env::var("FORCECRAFT_GUI_FIND") {
+            if !FIND_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.connected
+                && self.busy.is_none()
+            {
+                FIND_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.open_find(FindMode::File);
+                self.find.pattern = pattern.trim().to_string();
+                self.find.scope = std::env::var("FORCECRAFT_GUI_FIND_SCOPE")
+                    .unwrap_or_else(|_| "//depot/...".to_string());
+                self.find.scope_mode = FindScopeMode::Depot;
+                self.find.scope_is_file = false;
+                self.run_find();
+            }
+        }
+        if APPLIED.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Ok(select) = std::env::var("FORCECRAFT_GUI_SELECT") else {
+            return;
+        };
+        let select = select.trim().to_string();
+        if select.is_empty() || !self.connected || self.busy.is_some() || self.files.is_empty() {
+            return;
+        }
+        APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let target = self.file_target_for_raw(&select);
+        let depot = target.depot.clone();
+        let chosen_tab = if !depot.is_empty() {
+            self.address = depot
+                .rsplit_once('/')
+                .map(|(parent, _)| format!("{parent}/"))
+                .unwrap_or_else(|| depot.clone());
+            if self.show_in_tree(LeftTab::Depot, &depot) {
+                MainTab::Files
+            } else {
+                self.active_tab
+            }
+        } else if !target.local.is_empty() {
+            if self.show_in_tree(LeftTab::Workspace, &target.local) {
+                MainTab::Files
+            } else {
+                self.active_tab
+            }
+        } else {
+            self.active_tab
+        };
+        self.active_tab = chosen_tab;
+        let open = std::env::var("FORCECRAFT_GUI_OPEN")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match open.as_str() {
+            "history" => {
+                if !self.open_tabs.contains(&MainTab::History) {
+                    self.open_tabs.push(MainTab::History);
+                }
+                self.active_tab = MainTab::History;
+                self.refresh_history(true);
+            }
+            "revgraph" => {
+                if !depot.is_empty() {
+                    self.open_revision_graph_for_path(&depot);
+                }
+            }
+            "tlv" => self.open_tlv_for_target(&target),
+            "diff" => {
+                if !depot.is_empty() {
+                    self.open_diff_for_path(&depot, DiffSide::Head, DiffSide::Workspace);
+                }
+            }
+            "preview" => {
+                self.active_tab = MainTab::Files;
+                self.details_expanded[MainTab::Files.index()] = true;
+                self.detail_tab = 2;
+            }
+            _ => {}
+        }
+    }
+
     fn begin_initial_load(&mut self) {
         self.startup_tab = if self.active_tab != MainTab::Files {
             Some(self.active_tab)
@@ -42123,7 +42210,7 @@ impl App {
                     .inner_margin(egui::Margin::same(10.0))
                     .show(ui, |ui| {
                         ui.label(
-                            "Input your remote P4 Server and user information below. A workspace can optionally be created/chosen after you connect.",
+                            "Input your remote server and user information below. A workspace can optionally be created/chosen after you connect.",
                         );
                         ui.add_space(6.0);
                         egui::Grid::new("connection_fields")
@@ -50155,7 +50242,47 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Development/acceptance hook: capture the rendered frame to a PPM file
+        // so a headless-ish run can record what the UI actually shows. This is
+        // inert unless FORCECRAFT_GUI_SCREENSHOT names an output path.
+        static SCREENSHOT_FRAME: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        if let Ok(shot_path) = std::env::var("FORCECRAFT_GUI_SCREENSHOT") {
+            let frame = SCREENSHOT_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let events = ctx.input(|input| input.events.clone());
+            for event in events {
+                if let egui::Event::Screenshot { image, .. } = event {
+                    let [width, height] = image.size;
+                    let mut out = Vec::with_capacity(width * height * 3 + 32);
+                    out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+                    for pixel in &image.pixels {
+                        out.push(pixel.r());
+                        out.push(pixel.g());
+                        out.push(pixel.b());
+                    }
+                    if let Err(error) = std::fs::write(&shot_path, out) {
+                        eprintln!("screenshot write {shot_path}: {error}");
+                    }
+                    if std::env::var_os("FORCECRAFT_GUI_SCREENSHOT_EXIT").is_some() {
+                        self.exit_requested = true;
+                    }
+                }
+            }
+            // Keep repainting while a capture is pending even when the window
+            // is unfocused; otherwise egui throttles to a few frames per second.
+            ctx.request_repaint();
+            if self.started
+                && frame
+                    == std::env::var("FORCECRAFT_GUI_SCREENSHOT_DELAY")
+                        .ok()
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .unwrap_or(180)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+            }
+        }
         self.poll();
+        self.run_acceptance_hooks();
         self.maybe_auto_reconnect();
         self.poll_preview();
         self.poll_tool_run();

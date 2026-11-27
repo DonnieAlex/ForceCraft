@@ -13,6 +13,22 @@ Baseline: commit `fe8c38a`, `Gui/src/main.rs` 10,340 lines, SHA-256
 
 0. **Server-authoritative rule.** Each workstream must keep the server as the sole source of truth. No feature may add a local metadata store for depots/changelists/opens/protections/etc.; all mutations go through client-core commands and are followed by refetch/reconcile. Client-side caches are presentation-only and invalidated after mutations. Known workarounds (resolve local writes, move local copy) remain blockers to remove, not patterns to copy.
 
+### Acceptance hooks (test-only, inert by default)
+
+The GUI exposes environment hooks used by EV-010. They change nothing unless
+set, and must never be used as product features:
+
+- `FORCECRAFT_GUI_SCREENSHOT=<path>` captures the rendered frame as PPM;
+  `FORCECRAFT_GUI_SCREENSHOT_EXIT=1` closes afterwards;
+  `FORCECRAFT_GUI_SCREENSHOT_DELAY=<frames>` controls when to capture.
+- `FORCECRAFT_GUI_SELECT=<depot-or-workspace-path>` selects a path after load.
+- `FORCECRAFT_GUI_OPEN=history|revgraph|tlv|diff|preview` opens the matching
+  selection-driven view.
+- `FORCECRAFT_GUI_FIND=<pattern>` (and optional `FORCECRAFT_GUI_FIND_SCOPE`)
+  runs a Find File query for capture.
+- Existing `FORCECRAFT_GUI_TAB`, `_LEFT`, `_DIALOG`, `_MENU`, `_CONTEXT`,
+  `_DETAILS`, `_ACTIVITY`, `_PREF_PAGE` open views/dialogs for capture.
+
 ## 1. Non-negotiables
 
 1. **Exactly three feature workstreams** — A (Shell & state), B (Views & data),
