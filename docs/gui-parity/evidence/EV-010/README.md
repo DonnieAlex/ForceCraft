@@ -66,6 +66,8 @@ inert in normal use.
 | `22-menu-view.png` | P0-13 | View menu: tree/view actions are wired or disabled with reasons. |
 | `23-menu-tools.png` | P0-13 | Tools menu: custom tools, HTML tools and disabled administration entries. |
 | `24-context-header.png` | P0-13 | Table-header context menu: column toggles, Export, Print Preview and the disabled print backend. |
+| `25-jobs-views.png` | P2-2 | Jobs view selector, New/Save As/Edit/Rename/Delete/Use in Pending, query preview and note that file-path filtering is unavailable. |
+| `26-job-view-builder.png` | P2-2 | New Job View builder with field/operator/value rows, query preview, Copy and inline name validation. |
 
 ## Not covered by this run
 
