@@ -1,6 +1,6 @@
 # Server usability, storage and typemap roadmap
 
-Status: M0/M1 delivered (typemap UI + validation); storage v2 next
+Status: M0/M1 delivered; bounded-memory CAS transfers delivered; SQLite transport metadata remains
 Scope: ForceCraft server, client-facing behaviour, administration UI
 Non-goal: reproducing or linking vendor code or its on-disk database format.
 Compatibility target: `p4` wire protocol and command semantics only.
@@ -265,7 +265,8 @@ Targets (to be validated with a load harness):
 - [ ] Further concurrency work: striped/row locks and connection pooling if benchmarks demand it.
 - [x] Inbound transfer chunks append correctly; 300 MiB sync/print verified.
 - [x] Chunked outbound sync/print (64 KiB frames) with `fileSize`; 300 MiB verified after restart.
-- [ ] Bounded-memory/lazy blob streaming, resumable transfers and practical >4 GiB tests; 64-bit quotas.
+- [x] Spooled uploads and lazy blob hydration/streaming; 300 MiB transfers at ~9 MiB RSS.
+- [ ] Resumable transfers, practical >4 GiB tests and 64-bit quota enforcement.
 - [ ] Load harness and published benchmarks.
 - [ ] Replica-aware lock routing.
 

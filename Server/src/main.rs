@@ -13,7 +13,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod spec_help;
@@ -21,6 +21,11 @@ mod store;
 
 const SERVER_VERSION: &str = "ForceCraft/LINUX26X86_64/0.1.0";
 const SERVER_VERSION_DATE: &str = "2026/11/22";
+
+/// Revision bodies up to this size are kept in memory for the text/diff paths.
+/// Larger bodies live only in the content-addressed blob store; the server
+/// keeps their id, size and p4 MD5 digest and streams them when needed.
+const INLINE_CONTENT_LIMIT: u64 = 8 * 1024 * 1024;
 
 // A fixed challenge salt for password hashing. Keeping it constant means the
 // client's hashed password is deterministic, so we can store and compare it.
@@ -63,6 +68,10 @@ struct Revision {
     content: Vec<u8>,
     #[serde(default)]
     content_id: String,
+    #[serde(default)]
+    content_size: u64,
+    #[serde(default)]
+    content_digest: String,
 }
 
 /// A depot file's head revision (what `files`/`fstat` report) plus its history.
@@ -79,6 +88,10 @@ struct FileRecord {
     content: Vec<u8>,
     #[serde(default)]
     content_id: String,
+    #[serde(default)]
+    content_size: u64,
+    #[serde(default)]
+    content_digest: String,
     #[serde(default)]
     revisions: Vec<Revision>,
 }
@@ -109,6 +122,10 @@ struct ShelvedFile {
     content: Vec<u8>,
     #[serde(default)]
     content_id: String,
+    #[serde(default)]
+    content_size: u64,
+    #[serde(default)]
+    content_digest: String,
 }
 
 /// A job (issue) tracked by the server.
@@ -569,7 +586,24 @@ struct ArchiveEntry {
     content: Vec<u8>,
     #[serde(default)]
     content_id: String,
+    #[serde(default)]
+    content_size: u64,
+    #[serde(default)]
+    content_digest: String,
     archive_path: String,
+}
+
+/// A blob reference kept for state that does not need an in-memory body
+/// (currently the undo buffer). The p4 MD5 digest and size travel with it so
+/// later commits can rebuild a revision without reading the blob.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct BlobRef {
+    #[serde(default)]
+    content_id: String,
+    #[serde(default)]
+    content_size: u64,
+    #[serde(default)]
+    content_digest: String,
 }
 
 /// A server-side property (name/value/sequence, optionally user/group scoped).
@@ -738,6 +772,8 @@ struct State {
     #[serde(default)]
     undo_content: HashMap<String, Vec<u8>>,
     #[serde(default)]
+    undo_blobs: HashMap<String, BlobRef>,
+    #[serde(default)]
     undo_delete: Vec<String>,
     #[serde(default)]
     label_revs: HashMap<String, HashMap<String, u32>>,
@@ -762,7 +798,7 @@ struct Submit {
     desc: String,
     files: Vec<(String, String)>, // (depot path, local path)
     current: Option<String>,       // depot path currently receiving content
-    content: HashMap<String, Vec<u8>>,
+    spools: HashMap<String, Spool>, // depot path -> temp upload spool
     final_fseq: Option<u32>,
     submitted: usize, // number of files the client has finished sending
     committed: bool,  // whether dm-CommitSubmit has already been applied
@@ -774,8 +810,228 @@ struct ShelveState {
     change: u32,
     files: Vec<(String, String)>, // (depot path, local path)
     current: Option<String>,
-    content: HashMap<String, Vec<u8>>,
+    spools: HashMap<String, Spool>,
     submitted: usize,
+}
+
+/// A finalized content body: bytes (only when small), blob id, size and p4 MD5.
+/// Keeping this shape separate from `Vec<u8>` lets commit paths carry a lazy
+/// blob through without materializing it.
+#[derive(Clone)]
+struct ContentSnapshot {
+    content: Vec<u8>,
+    content_id: String,
+    content_size: u64,
+    content_digest: String,
+}
+
+impl ContentSnapshot {
+    fn empty() -> Self {
+        Self {
+            content: Vec::new(),
+            content_id: String::new(),
+            content_size: 0,
+            content_digest: md5_hex(b""),
+        }
+    }
+
+    fn from_parts(
+        content: Vec<u8>,
+        content_id: String,
+        content_size: u64,
+        content_digest: String,
+    ) -> Self {
+        let (content_size, content_digest) =
+            stored_size_digest(&content, content_size, &content_digest);
+        Self {
+            content,
+            content_id,
+            content_size,
+            content_digest,
+        }
+    }
+
+    fn from_memory(root: &str, mut content: Vec<u8>) -> std::io::Result<Self> {
+        let digest = md5_hex(&content);
+        let size = content.len() as u64;
+        let mut id = String::new();
+        if !content.is_empty() {
+            id = write_blob(root, &content)?;
+        }
+        if size > INLINE_CONTENT_LIMIT {
+            content = Vec::new();
+        }
+        Ok(Self {
+            content,
+            content_id: id,
+            content_size: size,
+            content_digest: digest,
+        })
+    }
+
+    fn from_blob(root: &str, blob: BlobRef) -> Self {
+        let mut size = blob.content_size;
+        let mut digest = blob.content_digest;
+        if !blob.content_id.is_empty() {
+            fill_blob_metadata(root, &blob.content_id, &mut size, &mut digest);
+        }
+        let content = if size <= INLINE_CONTENT_LIMIT && !blob.content_id.is_empty() {
+            read_blob(root, &blob.content_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Self::from_parts(content, blob.content_id, size, digest)
+    }
+}
+
+/// A per-file upload spool. Chunks are written straight to a temp file under
+/// `<root>/tmp/` while MD5 and SHA-256 are updated incrementally; the temp file
+/// is atomically renamed into the blob store at commit. Dropping an uncommitted
+/// spool removes the temp file, so aborts and dropped connections cannot leak.
+struct Spool {
+    path: std::path::PathBuf,
+    file: Option<File>,
+    size: u64,
+    md5: md5::Context,
+    sha: Sha256,
+    committed: bool,
+}
+
+impl Spool {
+    fn create(root: &str) -> std::io::Result<Self> {
+        let dir = std::path::Path::new(root).join("tmp");
+        std::fs::create_dir_all(&dir)?;
+        for _ in 0..8 {
+            let path = dir.join(format!("spool-{}", random_hex(16)));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file: Some(file),
+                        size: 0,
+                        md5: md5::Context::new(),
+                        sha: Sha256::new(),
+                        committed: false,
+                    })
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a unique spool file",
+        ))
+    }
+
+    fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let Some(file) = self.file.as_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "spool is already finalized",
+            ));
+        };
+        file.write_all(data)?;
+        self.size += data.len() as u64;
+        self.md5.consume(data);
+        self.sha.update(data);
+        Ok(())
+    }
+
+    fn digest_hex(&self) -> String {
+        format!("{:X}", self.md5.clone().compute())
+    }
+
+    fn sha_id(&self) -> String {
+        self.sha
+            .clone()
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn finalize(&mut self) -> std::io::Result<()> {
+        if let Some(mut file) = self.file.take() {
+            file.flush()?;
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn commit(mut self, root: &str) -> std::io::Result<ContentSnapshot> {
+        self.finalize()?;
+        let size = self.size;
+        if size == 0 {
+            std::fs::remove_file(&self.path)?;
+            self.committed = true;
+            return Ok(ContentSnapshot::empty());
+        }
+        let digest = self.digest_hex();
+        let id = self.sha_id();
+        let Some(target) = blob_path(root, &id) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid blob id",
+            ));
+        };
+        if target.is_file() {
+            std::fs::remove_file(&self.path)?;
+        } else {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match std::fs::rename(&self.path, &target) {
+                Ok(()) => sync_blob_dir(&target),
+                Err(error) => {
+                    // A concurrent writer may have published the same blob
+                    // between the existence check and the rename.
+                    if target.is_file() {
+                        std::fs::remove_file(&self.path)?;
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        self.committed = true;
+        let content = if size <= INLINE_CONTENT_LIMIT {
+            read_blob(root, &id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Ok(ContentSnapshot::from_parts(content, id, size, digest))
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        if !self.committed {
+            drop(self.file.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Get or create the spool for `depot` on this connection.
+fn spool_entry<'a>(
+    spools: &'a mut HashMap<String, Spool>,
+    root: &str,
+    depot: &str,
+) -> std::io::Result<&'a mut Spool> {
+    match spools.entry(depot.to_string()) {
+        std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            Ok(entry.insert(Spool::create(root)?))
+        }
+    }
 }
 
 /// Compare secrets without an early-exit timing side channel.
@@ -1143,6 +1399,8 @@ fn run_server() -> std::io::Result<()> {
     let bind_addr = std::env::var("FORCECRAFT_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
     let listener = TcpListener::bind((bind_addr.as_str(), port.parse::<u16>().unwrap_or(1666)))?;
     let tls_config = load_tls_config(&root)?;
+    set_blob_root(&root);
+    clean_stale_spools(&root);
     eprintln!(
         "forcecraft: listening on {}:{} (root {}{})",
         bind_addr,
@@ -1305,6 +1563,7 @@ fn default_state() -> State {
         repos: HashMap::new(),
         keys: HashMap::new(),
         undo_content: HashMap::new(),
+        undo_blobs: HashMap::new(),
         undo_delete: Vec::new(),
         label_revs: HashMap::new(),
         archived_clients: HashMap::new(),
@@ -1321,6 +1580,75 @@ fn sha256_hex(data: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(data);
     hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Blob root for helper functions that have no convenient state/root argument.
+/// Startup sets this once; tests use the explicit-root helpers instead.
+static BLOB_ROOT: OnceLock<String> = OnceLock::new();
+
+fn set_blob_root(root: &str) {
+    let _ = BLOB_ROOT.set(root.to_string());
+}
+
+fn global_blob_root() -> Option<&'static str> {
+    BLOB_ROOT.get().map(String::as_str)
+}
+
+/// Streaming MD5 of a file: never loads the whole body.
+fn md5_file_hex(path: &std::path::Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut context = md5::Context::new();
+    let mut buffer = vec![0u8; TRANSFER_CHUNK];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        context.consume(&buffer[..read]);
+    }
+    Ok(format!("{:X}", context.compute()))
+}
+
+/// Size/digest for a record, preferring stored metadata for lazy bodies and
+/// falling back to in-memory content for legacy records.
+fn stored_size_digest(content: &[u8], size: u64, digest: &str) -> (u64, String) {
+    if !content.is_empty() {
+        (content.len() as u64, md5_hex(content))
+    } else if size > 0 || !digest.is_empty() {
+        (size, digest.to_string())
+    } else {
+        (0, md5_hex(b""))
+    }
+}
+
+/// Fill missing size/digest metadata from the blob itself. The digest is
+/// streamed, so a lazy large blob is never materialized.
+fn fill_blob_metadata(root: &str, id: &str, size: &mut u64, digest: &mut String) {
+    if *size > 0 && !digest.is_empty() {
+        return;
+    }
+    let Some(path) = blob_path(root, id) else { return };
+    let Ok(metadata) = std::fs::metadata(&path) else { return };
+    if *size == 0 {
+        *size = metadata.len();
+    }
+    if digest.is_empty() {
+        if let Ok(value) = md5_file_hex(&path) {
+            *digest = value;
+        }
+    }
+}
+
+/// Remove spool files left behind by an unclean shutdown. Live connections
+/// clean their own spools through `Drop`.
+fn clean_stale_spools(root: &str) {
+    let dir = std::path::Path::new(root).join("tmp");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("spool-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn blob_path(root: &str, id: &str) -> Option<std::path::PathBuf> {
@@ -1387,90 +1715,234 @@ fn read_blob(root: &str, id: &str) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
-fn ensure_blob(
+/// Move an in-memory body into the blob store (when present) and keep the
+/// size/digest metadata current. Lazy bodies keep the metadata they already
+/// have; missing metadata for a lazy body is filled from the blob.
+fn store_content_blob(
     root: &str,
     content: &mut Vec<u8>,
     content_id: &mut String,
+    content_size: &mut u64,
+    content_digest: &mut String,
 ) -> std::io::Result<()> {
-    if content.is_empty() {
+    if !content.is_empty() {
+        if content_id.is_empty()
+            || !blob_path(root, content_id)
+                .map(|path| path.is_file())
+                .unwrap_or(false)
+        {
+            *content_id = write_blob(root, content)?;
+        }
+        *content_size = content.len() as u64;
+        *content_digest = md5_hex(content);
         return Ok(());
     }
     if !content_id.is_empty() {
-        if blob_path(root, content_id).map(|path| path.is_file()).unwrap_or(false) {
-            return Ok(());
-        }
+        fill_blob_metadata(root, content_id, content_size, content_digest);
     }
-    *content_id = write_blob(root, content)?;
     Ok(())
 }
 
 /// Move all in-memory revision/shelf/archive bodies into the blob store. The
-/// serialized state keeps only content ids, so snapshots no longer grow with
-/// depot bytes.
+/// serialized state keeps only content ids, sizes and digests, so snapshots no
+/// longer grow with depot bytes.
 fn store_blobs(root: &str, state: &mut State) -> std::io::Result<()> {
     for file in state.files.values_mut() {
         for revision in &mut file.revisions {
-            ensure_blob(root, &mut revision.content, &mut revision.content_id)?;
+            store_content_blob(
+                root,
+                &mut revision.content,
+                &mut revision.content_id,
+                &mut revision.content_size,
+                &mut revision.content_digest,
+            )?;
         }
-        ensure_blob(root, &mut file.content, &mut file.content_id)?;
+        store_content_blob(
+            root,
+            &mut file.content,
+            &mut file.content_id,
+            &mut file.content_size,
+            &mut file.content_digest,
+        )?;
     }
     for change in state.changes.values_mut() {
         for shelved in &mut change.shelved {
-            ensure_blob(root, &mut shelved.content, &mut shelved.content_id)?;
+            store_content_blob(
+                root,
+                &mut shelved.content,
+                &mut shelved.content_id,
+                &mut shelved.content_size,
+                &mut shelved.content_digest,
+            )?;
         }
     }
     for archive in &mut state.archives {
-        ensure_blob(root, &mut archive.content, &mut archive.content_id)?;
+        store_content_blob(
+            root,
+            &mut archive.content,
+            &mut archive.content_id,
+            &mut archive.content_size,
+            &mut archive.content_digest,
+        )?;
+    }
+    // Migrate the legacy in-memory undo buffer to blob references. This also
+    // keeps large undo bodies out of state.json on the next save.
+    let legacy = std::mem::take(&mut state.undo_content);
+    for (depot, mut content) in legacy {
+        if content.is_empty() {
+            continue;
+        }
+        let mut id = String::new();
+        let mut size = 0u64;
+        let mut digest = String::new();
+        store_content_blob(root, &mut content, &mut id, &mut size, &mut digest)?;
+        state.undo_blobs.entry(depot).or_insert(BlobRef {
+            content_id: id,
+            content_size: size,
+            content_digest: digest,
+        });
+    }
+    for blob in state.undo_blobs.values_mut() {
+        if !blob.content_id.is_empty() {
+            fill_blob_metadata(
+                root,
+                &blob.content_id,
+                &mut blob.content_size,
+                &mut blob.content_digest,
+            );
+        }
     }
     Ok(())
 }
 
-/// Reload revision/shelf/archive bodies from the blob store after a snapshot
-/// load. Legacy snapshots that still contain inline content keep working.
-fn hydrate_blobs(root: &str, state: &mut State) {
+/// Drop large in-memory bodies after a save. Ids, sizes and digests remain, and
+/// the lazy read paths reopen the blob on demand.
+fn trim_large_content(state: &mut State) {
+    let limit = INLINE_CONTENT_LIMIT;
     for file in state.files.values_mut() {
         for revision in &mut file.revisions {
-            if revision.content.is_empty() && !revision.content_id.is_empty() {
-                match read_blob(root, &revision.content_id) {
-                    Ok(data) => revision.content = data,
-                    Err(error) => eprintln!(
-                        "forcecraft: missing blob {} for {}#{}: {error}",
-                        revision.content_id, file.head_rev, revision.rev
-                    ),
+            if revision.content.len() as u64 > limit && !revision.content_id.is_empty() {
+                revision.content = Vec::new();
+            }
+        }
+        if file.content.len() as u64 > limit && !file.content_id.is_empty() {
+            file.content = Vec::new();
+        }
+    }
+    for change in state.changes.values_mut() {
+        for shelved in &mut change.shelved {
+            if shelved.content.len() as u64 > limit && !shelved.content_id.is_empty() {
+                shelved.content = Vec::new();
+            }
+        }
+    }
+    for archive in &mut state.archives {
+        if archive.content.len() as u64 > limit && !archive.content_id.is_empty() {
+            archive.content = Vec::new();
+        }
+    }
+}
+
+/// Load one body from its blob when it is small; otherwise keep it lazy and
+/// make sure size/digest metadata is present.
+fn hydrate_entry(
+    root: &str,
+    content: &mut Vec<u8>,
+    content_id: &str,
+    content_size: &mut u64,
+    content_digest: &mut String,
+    label: &str,
+) {
+    if content.is_empty() && !content_id.is_empty() {
+        let Some(path) = blob_path(root, content_id) else { return };
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            eprintln!("forcecraft: missing blob {content_id} for {label}");
+            return;
+        };
+        if *content_size == 0 {
+            *content_size = metadata.len();
+        }
+        if content_digest.is_empty() {
+            if let Ok(value) = md5_file_hex(&path) {
+                *content_digest = value;
+            }
+        }
+        if metadata.len() <= INLINE_CONTENT_LIMIT {
+            match read_blob(root, content_id) {
+                Ok(data) => *content = data,
+                Err(error) => {
+                    eprintln!("forcecraft: missing blob {content_id} for {label}: {error}")
                 }
             }
         }
-        if file.content.is_empty() && !file.content_id.is_empty() {
-            if let Ok(data) = read_blob(root, &file.content_id) {
-                file.content = data;
-            }
+    } else if !content.is_empty() {
+        *content_size = content.len() as u64;
+        if content_digest.is_empty() {
+            *content_digest = md5_hex(content);
         }
-        if file.content.is_empty() {
+    }
+}
+
+/// Reload small revision/shelf/archive bodies from the blob store after a
+/// snapshot load. Large bodies stay lazy; legacy snapshots that still contain
+/// inline content keep working.
+fn hydrate_blobs(root: &str, state: &mut State) {
+    for file in state.files.values_mut() {
+        for revision in &mut file.revisions {
+            hydrate_entry(
+                root,
+                &mut revision.content,
+                &revision.content_id,
+                &mut revision.content_size,
+                &mut revision.content_digest,
+                &format!("{}#{}", file.head_rev, revision.rev),
+            );
+        }
+        hydrate_entry(
+            root,
+            &mut file.content,
+            &file.content_id,
+            &mut file.content_size,
+            &mut file.content_digest,
+            &format!("client_file {}", file.client_file),
+        );
+        if file.content.is_empty() && file.content_id.is_empty() {
             if let Some(head) = file
                 .revisions
                 .iter()
                 .find(|revision| revision.rev == file.head_rev)
                 .or_else(|| file.revisions.last())
             {
-                file.content = head.content.clone();
+                if head.content.len() as u64 <= INLINE_CONTENT_LIMIT {
+                    file.content = head.content.clone();
+                }
+                file.content_id = head.content_id.clone();
+                file.content_size = head.content_size;
+                file.content_digest = head.content_digest.clone();
             }
         }
     }
     for change in state.changes.values_mut() {
         for shelved in &mut change.shelved {
-            if shelved.content.is_empty() && !shelved.content_id.is_empty() {
-                if let Ok(data) = read_blob(root, &shelved.content_id) {
-                    shelved.content = data;
-                }
-            }
+            hydrate_entry(
+                root,
+                &mut shelved.content,
+                &shelved.content_id,
+                &mut shelved.content_size,
+                &mut shelved.content_digest,
+                &shelved.depot_file,
+            );
         }
     }
     for archive in &mut state.archives {
-        if archive.content.is_empty() && !archive.content_id.is_empty() {
-            if let Ok(data) = read_blob(root, &archive.content_id) {
-                archive.content = data;
-            }
-        }
+        hydrate_entry(
+            root,
+            &mut archive.content,
+            &archive.content_id,
+            &mut archive.content_size,
+            &mut archive.content_digest,
+            &archive.archive_path,
+        );
     }
 }
 
@@ -1496,6 +1968,11 @@ fn blob_ids_in_state(state: &State) -> std::collections::BTreeSet<String> {
     for archive in &state.archives {
         if !archive.content_id.is_empty() {
             ids.insert(archive.content_id.clone());
+        }
+    }
+    for blob in state.undo_blobs.values() {
+        if !blob.content_id.is_empty() {
+            ids.insert(blob.content_id.clone());
         }
     }
     ids
@@ -1641,6 +2118,12 @@ fn gc_unreferenced_blobs(
 fn load_state(root: &str) -> State {
     if let Some(mut state) = store::load::<State>(std::path::Path::new(root)) {
         hydrate_blobs(root, &mut state);
+        // Migrate any legacy inline bodies to the blob store and release large
+        // ones before the server starts serving requests.
+        if let Err(error) = store_blobs(root, &mut state) {
+            eprintln!("forcecraft: failed to migrate startup state to blobs: {error}");
+        }
+        trim_large_content(&mut state);
         return state;
     }
     default_state()
@@ -1657,6 +2140,7 @@ fn save_state(root: &str, state: &Arc<RwLock<State>>) {
 fn save_state_to(root: &str, name: &str, state: &Arc<RwLock<State>>) -> std::io::Result<()> {
     let mut state = state.write().unwrap();
     store_blobs(root, &mut state)?;
+    trim_large_content(&mut state);
     let dir = std::path::Path::new(root);
     if name == "state.json" {
         store::save_primary(dir, &*state)
@@ -2582,11 +3066,17 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 if let Some(data) = msg.get_str("data") {
-                    if let Ok(new_state) = serde_json::from_str::<State>(data) {
+                    if let Ok(mut new_state) = serde_json::from_str::<State>(data) {
+                        hydrate_blobs(root, &mut new_state);
+                        let snapshot = new_state.files.clone();
                         *state.write().unwrap() = new_state;
-                        let snapshot = state.write().unwrap().files.clone();
                         for (depot, rec) in snapshot {
-                            let _ = write_archive(root, &depot, &rec.content);
+                            let _ = write_archive_record(
+                                root,
+                                &depot,
+                                &rec.content,
+                                &rec.content_id,
+                            );
                         }
                         save_state(root, state);
                     }
@@ -3710,7 +4200,7 @@ fn handle_client<S: ClientIo + Send>(
                     .filter(|a| !a.starts_with('-'))
                     .last()
                     .and_then(|a| a.parse::<u32>().ok());
-                send_describe(&mut stream, state, num, &msg, &user)?;
+                send_describe(&mut stream, state, root, num, &msg, &user)?;
             }
 
             "user-grep" => {
@@ -3765,7 +4255,15 @@ fn handle_client<S: ClientIo + Send>(
                     has_read_access(&st, &user, depot)
                 });
                 for (depot, rec) in paths {
-                    let text = String::from_utf8_lossy(&rec.content);
+                    let Some(text) = load_text_content(
+                        root,
+                        &rec.content,
+                        rec.content_size,
+                        &rec.content_id,
+                        rec.head_type.starts_with("binary"),
+                    ) else {
+                        continue;
+                    };
                     let mut matched_any = false;
                     for (n, line) in text.lines().enumerate() {
                         let hay = if ignore_case { line.to_lowercase() } else { line.to_string() };
@@ -3803,7 +4301,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-print" => {
-                send_print(&mut stream, state, &user, &msg)?;
+                send_print(&mut stream, state, root, &user, &msg)?;
             }
 
             "user-filelog" => {
@@ -3826,7 +4324,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-annotate" => {
                 let pattern = first_arg(&msg);
-                send_annotate(&mut stream, state, &pattern, &user)?;
+                send_annotate(&mut stream, state, root, &pattern, &user)?;
             }
 
             "user-opened" => send_opened(&mut stream, state, &client, &msg)?,
@@ -3996,8 +4494,12 @@ fn handle_client<S: ClientIo + Send>(
                         if preview {
                             continue;
                         }
-                        let digest = md5_hex(&rv.content);
-                        let size = rv.content.len().to_string();
+                        let (size, digest) = stored_size_digest(
+                            &rv.content,
+                            rv.content_size,
+                            &rv.content_digest,
+                        );
+                        let size = size.to_string();
                         let mut of = Message::new();
                         of.put("path", local.as_str())
                             .put("perms", "ro")
@@ -4008,7 +4510,13 @@ fn handle_client<S: ClientIo + Send>(
                             .put("handle", "sync")
                             .put("func", "client-OpenFile");
                         send(&mut stream, &of)?;
-                        send_file_chunks(&mut stream, "sync", &rv.content)?;
+                        send_content_file_chunks(
+                            &mut stream,
+                            "sync",
+                            root,
+                            &rv.content,
+                            &rv.content_id,
+                        )?;
                         let mut cf = Message::new();
                         cf.put("data", "")
                             .put("commit", "")
@@ -4150,8 +4658,12 @@ fn handle_client<S: ClientIo + Send>(
                     if preview {
                         continue;
                     }
-                    let digest = md5_hex(&rec.content);
-                    let size = rec.content.len().to_string();
+                    let (size, digest) = stored_size_digest(
+                        &rec.content,
+                        rec.content_size,
+                        &rec.content_digest,
+                    );
+                    let size = size.to_string();
                     let mut of = Message::new();
                     of.put("path", local.as_str())
                         .put("perms", "ro")
@@ -4162,7 +4674,13 @@ fn handle_client<S: ClientIo + Send>(
                         .put("handle", "sync")
                         .put("func", "client-OpenFile");
                     send(&mut stream, &of)?;
-                    send_file_chunks(&mut stream, "sync", &rec.content)?;
+                    send_content_file_chunks(
+                        &mut stream,
+                        "sync",
+                        root,
+                        &rec.content,
+                        &rec.content_id,
+                    )?;
                     let mut cf = Message::new();
                     cf.put("data", "")
                         .put("commit", "")
@@ -4637,9 +5155,11 @@ fn handle_client<S: ClientIo + Send>(
                         } else {
                             rec.as_ref()
                                 .map(|revision| {
-                                    std::fs::read(local_path)
-                                        .map(|data| data != revision.content)
-                                        .unwrap_or(true)
+                                    !local_matches_content(
+                                        local_path,
+                                        &revision.content,
+                                        &revision.content_digest,
+                                    )
                                 })
                                 .unwrap_or(true)
                         };
@@ -4685,7 +5205,12 @@ fn handle_client<S: ClientIo + Send>(
                         // Preflight: ask the client to release the file to us.
                         if let Some(rec) = &rec {
                             let token = new_token();
-                            let digest = md5_hex(&rec.content);
+                            let digest = stored_size_digest(
+                                &rec.content,
+                                rec.content_size,
+                                &rec.content_digest,
+                            )
+                            .1;
                             let mut ck = Message::new();
                             ck.put("func2", token.as_str())
                                 .put("path", local.as_str())
@@ -4747,8 +5272,12 @@ fn handle_client<S: ClientIo + Send>(
                             &[("depotFile", &depot), ("haveRev", &format!("#{}", rev)), ("action", &action)],
                         )?;
                         if status != "same" {
-                            let digest = md5_hex(&rec.content);
-                            let size = rec.content.len().to_string();
+                            let (size, digest) = stored_size_digest(
+                                &rec.content,
+                                rec.content_size,
+                                &rec.content_digest,
+                            );
+                            let size = size.to_string();
                             let mut of = Message::new();
                             of.put("path", path.as_str())
                                 .put("perms", "ro")
@@ -4759,7 +5288,13 @@ fn handle_client<S: ClientIo + Send>(
                                 .put("handle", "revert")
                                 .put("func", "client-OpenFile");
                             send(&mut stream, &of)?;
-                            send_file_chunks(&mut stream, "revert", &rec.content)?;
+                            send_content_file_chunks(
+                                &mut stream,
+                                "revert",
+                                root,
+                                &rec.content,
+                                &rec.content_id,
+                            )?;
                             let mut cf = Message::new();
                             cf.put("data", "")
                                 .put("commit", "")
@@ -4815,7 +5350,17 @@ fn handle_client<S: ClientIo + Send>(
                     for (i, (depot, local)) in have_sorted.iter().enumerate() {
                         let digest = {
                             let st = state.write().unwrap();
-                            st.files.get(depot).map(|r| md5_hex(&r.content)).unwrap_or_default()
+                            st.files
+                                .get(depot)
+                                .map(|r| {
+                                    stored_size_digest(
+                                        &r.content,
+                                        r.content_size,
+                                        &r.content_digest,
+                                    )
+                                    .1
+                                })
+                                .unwrap_or_default()
                         };
                         let mut m = Message::new();
                         m.put("digest", digest)
@@ -5053,6 +5598,7 @@ fn handle_client<S: ClientIo + Send>(
                                     &client,
                                     &rec.depot,
                                     choice.unwrap_or(ResolveChoice::Safe),
+                                    root,
                                 )
                             };
                             match result {
@@ -5281,7 +5827,7 @@ fn handle_client<S: ClientIo + Send>(
                     change: n,
                     files,
                     current: None,
-                    content: HashMap::new(),
+                    spools: HashMap::new(),
                     submitted: 0,
                 });
             }
@@ -5343,8 +5889,12 @@ fn handle_client<S: ClientIo + Send>(
                                     ("action", &f.action),
                                 ],
                             )?;
-                            let digest = md5_hex(&f.content);
-                            let size = f.content.len().to_string();
+                            let (size, digest) = stored_size_digest(
+                                &f.content,
+                                f.content_size,
+                                &f.content_digest,
+                            );
+                            let size = size.to_string();
                             let mut of = Message::new();
                             of.put("path", local.as_str())
                                 .put("perms", "rw")
@@ -5355,7 +5905,13 @@ fn handle_client<S: ClientIo + Send>(
                                 .put("handle", "unshelve")
                                 .put("func", "client-OpenFile");
                             send(&mut stream, &of)?;
-                            send_file_chunks(&mut stream, "unshelve", &f.content)?;
+                            send_content_file_chunks(
+                                &mut stream,
+                                "unshelve",
+                                root,
+                                &f.content,
+                                &f.content_id,
+                            )?;
                             let mut cf = Message::new();
                             cf.put("data", "")
                                 .put("commit", "")
@@ -5564,7 +6120,12 @@ fn handle_client<S: ClientIo + Send>(
                 for (depot, local) in selected {
                     let Some(rec) = files.get(&depot) else { continue };
                     let token = new_token();
-                    let digest = md5_hex(&rec.content);
+                    let digest = stored_size_digest(
+                        &rec.content,
+                        rec.content_size,
+                        &rec.content_digest,
+                    )
+                    .1;
                     let msg_blob = make_message(&format!(
                         "==== {}#{} - {} ====[ (%type%)]",
                         depot, rec.head_rev, local
@@ -5632,11 +6193,21 @@ fn handle_client<S: ClientIo + Send>(
                     .put("handle", "diff")
                     .put("func", "client-OpenDiff");
                 send(&mut stream, &of)?;
-                let mut wf = Message::new();
-                wf.put("data", rec.content.clone())
-                    .put("handle", "diff")
-                    .put("func", "client-WriteDiff");
-                send(&mut stream, &wf)?;
+                let large_binary = rec.head_type.starts_with("binary")
+                    && content_streams_from_blob(&rec.content, &rec.content_id)
+                    && rec.content_size > INLINE_CONTENT_LIMIT;
+                if !large_binary {
+                    let data = if rec.content.is_empty() && !rec.content_id.is_empty() {
+                        read_blob(root, &rec.content_id).unwrap_or_default()
+                    } else {
+                        rec.content.clone()
+                    };
+                    let mut wf = Message::new();
+                    wf.put("data", data)
+                        .put("handle", "diff")
+                        .put("func", "client-WriteDiff");
+                    send(&mut stream, &wf)?;
+                }
                 let mut cf = Message::new();
                 cf.put("data", "")
                     .put("handle", "diff")
@@ -5660,26 +6231,51 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                 }
-                let (c1, r1) = files
-                    .get(p1)
-                    .map(|r| {
-                        let rev = want1.and_then(|w| r.revisions.iter().find(|x| x.rev == w)).cloned();
-                        match rev {
-                            Some(x) => (String::from_utf8_lossy(&x.content).into_owned(), x.rev),
-                            None => (String::from_utf8_lossy(&r.content).into_owned(), r.head_rev),
-                        }
-                    })
-                    .unwrap_or_default();
-                let (c2, r2) = files
-                    .get(p2)
-                    .map(|r| {
-                        let rev = want2.and_then(|w| r.revisions.iter().find(|x| x.rev == w)).cloned();
-                        match rev {
-                            Some(x) => (String::from_utf8_lossy(&x.content).into_owned(), x.rev),
-                            None => (String::from_utf8_lossy(&r.content).into_owned(), r.head_rev),
-                        }
-                    })
-                    .unwrap_or_default();
+                let (c1, r1) = match files.get(p1) {
+                    Some(r) => {
+                        let (content, size, id, rev) =
+                            match want1.and_then(|w| r.revisions.iter().find(|x| x.rev == w)) {
+                                Some(x) => (&x.content, x.content_size, &x.content_id, x.rev),
+                                None => (&r.content, r.content_size, &r.content_id, r.head_rev),
+                            };
+                        (
+                            load_text_content(
+                                root,
+                                content,
+                                size,
+                                id,
+                                r.head_type.starts_with("binary"),
+                            ),
+                            rev,
+                        )
+                    }
+                    None => (Some(String::new()), 0),
+                };
+                let (c2, r2) = match files.get(p2) {
+                    Some(r) => {
+                        let (content, size, id, rev) =
+                            match want2.and_then(|w| r.revisions.iter().find(|x| x.rev == w)) {
+                                Some(x) => (&x.content, x.content_size, &x.content_id, x.rev),
+                                None => (&r.content, r.content_size, &r.content_id, r.head_rev),
+                            };
+                        (
+                            load_text_content(
+                                root,
+                                content,
+                                size,
+                                id,
+                                r.head_type.starts_with("binary"),
+                            ),
+                            rev,
+                        )
+                    }
+                    None => (Some(String::new()), 0),
+                };
+                let (Some(c1), Some(c2)) = (c1, c2) else {
+                    send_output_text(&mut stream, "Binary file - no diff.\n")?;
+                    send_release(&mut stream)?;
+                    continue;
+                };
                 let rev1 = format!("#{}", r1);
                 let rev2 = format!("#{}", r2);
                 send_message_line(
@@ -5917,22 +6513,29 @@ fn handle_client<S: ClientIo + Send>(
                                 ],
                             )?;
                         } else {
-                            let digest = md5_hex(&source.content);
-                            let size = source.content.len().to_string();
+                            let (size, digest) = stored_size_digest(
+                                &source.content,
+                                source.content_size,
+                                &source.content_digest,
+                            );
+                            let size = size.to_string();
                             let mut of = Message::new();
                             of.put("path", local.as_str())
                                 .put("perms", "ro")
                                 .put("type", "000")
                                 .put("serverSize", size.as_str())
+                                .put("fileSize", size.as_str())
                                 .put("digest", digest.as_str())
                                 .put("handle", "integ")
                                 .put("func", "client-OpenFile");
                             send(&mut stream, &of)?;
-                            let mut wf = Message::new();
-                            wf.put("data", source.content.clone())
-                                .put("handle", "integ")
-                                .put("func", "client-WriteFile");
-                            send(&mut stream, &wf)?;
+                            send_content_file_chunks(
+                                &mut stream,
+                                "integ",
+                                root,
+                                &source.content,
+                                &source.content_id,
+                            )?;
                             let mut cf = Message::new();
                             cf.put("data", "")
                                 .put("commit", "")
@@ -6525,7 +7128,9 @@ fn handle_client<S: ClientIo + Send>(
                             action: rv.action.clone(),
                             change: rv.change,
                             content: rv.content.clone(),
-                            content_id: String::new(),
+                            content_id: rv.content_id.clone(),
+                            content_size: rv.content_size,
+                            content_digest: rv.content_digest.clone(),
                             archive_path: archive_path.clone(),
                         });
                         send_message_line(
@@ -6756,11 +7361,27 @@ fn handle_client<S: ClientIo + Send>(
                         let mut st = state.write().unwrap();
                         if rev > 1 {
                             if let Some(prev) = rec.revisions.iter().find(|r| r.rev + 1 == rev) {
-                                st.undo_content.insert(depot.clone(), prev.content.clone());
+                                let reference = if !prev.content.is_empty() {
+                                    let id = write_blob(root, &prev.content)?;
+                                    BlobRef {
+                                        content_id: id,
+                                        content_size: prev.content.len() as u64,
+                                        content_digest: md5_hex(&prev.content),
+                                    }
+                                } else {
+                                    BlobRef {
+                                        content_id: prev.content_id.clone(),
+                                        content_size: prev.content_size,
+                                        content_digest: prev.content_digest.clone(),
+                                    }
+                                };
+                                st.undo_blobs.insert(depot.clone(), reference);
+                                st.undo_content.remove(&depot);
                             }
                             st.undo_delete.retain(|d| d != &depot);
                         } else {
                             st.undo_content.remove(&depot);
+                            st.undo_blobs.remove(&depot);
                             if !st.undo_delete.contains(&depot) {
                                 st.undo_delete.push(depot.clone());
                             }
@@ -6922,13 +7543,23 @@ fn handle_client<S: ClientIo + Send>(
                 let src_prefix = format!("{}/", src_root);
                 let dst_prefix = format!("{}/", dst_root);
                 let files = { state.write().unwrap().files.clone() };
-                let mut plan: Vec<(String, String, Vec<u8>, String)> = Vec::new();
+                let mut plan: Vec<(String, String, ContentSnapshot, String)> = Vec::new();
                 for (depot, rec) in &files {
                     let Some(rel) = depot.strip_prefix(&src_prefix) else { continue };
                     if rec.head_action == "delete" && !force {
                         continue;
                     }
-                    plan.push((depot.clone(), format!("{}{}", dst_prefix, rel), rec.content.clone(), rec.head_type.clone()));
+                    plan.push((
+                        depot.clone(),
+                        format!("{}{}", dst_prefix, rel),
+                        ContentSnapshot::from_parts(
+                            rec.content.clone(),
+                            rec.content_id.clone(),
+                            rec.content_size,
+                            rec.content_digest.clone(),
+                        ),
+                        rec.head_type.clone(),
+                    ));
                     if plan.len() >= max {
                         break;
                     }
@@ -6979,19 +7610,23 @@ fn handle_client<S: ClientIo + Send>(
                                 head_change: n,
                                 head_mod_time: now,
                                 client_file: String::new(),
-                                content: data.clone(),
-                                content_id: String::new(),
+                                content: data.content.clone(),
+                                content_id: data.content_id.clone(),
+                                content_size: data.content_size,
+                                content_digest: data.content_digest.clone(),
                                 revisions: vec![Revision {
                                     rev: 1,
                                     action: "branch".to_string(),
                                     change: n,
                                     time: now,
-                                    content: data.clone(),
-                                    content_id: String::new(),
+                                    content: data.content.clone(),
+                                    content_id: data.content_id.clone(),
+                                    content_size: data.content_size,
+                                    content_digest: data.content_digest.clone(),
                                 }],
                             },
                         );
-                        let _ = write_archive(root, to, data);
+                        let _ = write_archive_snapshot(root, to, data);
                     }
                     st.changes.insert(
                         n,
@@ -7602,14 +8237,18 @@ fn handle_client<S: ClientIo + Send>(
                                     head_mod_time: now,
                                     client_file: String::new(),
                                     content: sf.content.clone(),
-                                    content_id: String::new(),
+                                    content_id: sf.content_id.clone(),
+                                    content_size: sf.content_size,
+                                    content_digest: sf.content_digest.clone(),
                                     revisions: vec![Revision {
                                         rev: 1,
                                         action: "add".to_string(),
                                         change: c.number,
                                         time: now,
                                         content: sf.content.clone(),
-                                        content_id: String::new(),
+                                        content_id: sf.content_id.clone(),
+                                        content_size: sf.content_size,
+                                        content_digest: sf.content_digest.clone(),
                                     }],
                                 },
                             );
@@ -7621,14 +8260,18 @@ fn handle_client<S: ClientIo + Send>(
                             f.head_time = now;
                             f.head_mod_time = now;
                             f.content = sf.content.clone();
-                            f.content_id.clear();
+                            f.content_id = sf.content_id.clone();
+                            f.content_size = sf.content_size;
+                            f.content_digest = sf.content_digest.clone();
                             f.revisions.push(Revision {
                                 rev,
                                 action: sf.action.clone(),
                                 change: c.number,
                                 time: now,
                                 content: sf.content.clone(),
-                                content_id: String::new(),
+                                content_id: sf.content_id.clone(),
+                                content_size: sf.content_size,
+                                content_digest: sf.content_digest.clone(),
                             });
                         }
                     }
@@ -7718,7 +8361,9 @@ fn handle_client<S: ClientIo + Send>(
                                 depot_file: depot.clone(),
                                 action: rv.action.clone(),
                                 content: rv.content.clone(),
-                                content_id: String::new(),
+                                content_id: rv.content_id.clone(),
+                                content_size: rv.content_size,
+                                content_digest: rv.content_digest.clone(),
                             });
                             let prev = file.revisions.iter().filter(|r| r.rev < rv.rev).max_by_key(|r| r.rev).cloned();
                             match prev {
@@ -7730,7 +8375,9 @@ fn handle_client<S: ClientIo + Send>(
                                         f.head_time = p.time;
                                         f.head_mod_time = p.time;
                                         f.content = p.content.clone();
-                                        f.content_id.clear();
+                                        f.content_id = p.content_id.clone();
+                                        f.content_size = p.content_size;
+                                        f.content_digest = p.content_digest.clone();
                                         f.revisions.retain(|r| r.rev != rv.rev);
                                     }
                                 }
@@ -7778,7 +8425,12 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(rec) = rec {
                     let rev = format!("#{}", rec.head_rev);
                     let change = format!("change {}", rec.head_change);
-                    let digest = md5_hex(&rec.content);
+                    let digest = stored_size_digest(
+                        &rec.content,
+                        rec.content_size,
+                        &rec.content_digest,
+                    )
+                    .1;
                     send_message_line(
                         &mut stream,
                         "385882474",
@@ -9201,7 +9853,7 @@ fn handle_client<S: ClientIo + Send>(
                     desc,
                     files,
                     current: None,
-                    content: HashMap::new(),
+                    spools: HashMap::new(),
                     final_fseq: None,
                     submitted: 0,
                     committed: false,
@@ -9214,7 +9866,8 @@ fn handle_client<S: ClientIo + Send>(
                     if let Some(path) = msg.get_str("path") {
                         s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
                         if let Some(depot) = &s.current {
-                            s.content.remove(depot);
+                            s.spools.remove(depot);
+                            s.spools.insert(depot.clone(), Spool::create(root)?);
                         }
                     }
                 }
@@ -9225,7 +9878,8 @@ fn handle_client<S: ClientIo + Send>(
                     if let Some(path) = msg.get_str("path") {
                         s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
                         if let Some(depot) = &s.current {
-                            s.content.remove(depot);
+                            s.spools.remove(depot);
+                            s.spools.insert(depot.clone(), Spool::create(root)?);
                         }
                     }
                 }
@@ -9236,18 +9890,12 @@ fn handle_client<S: ClientIo + Send>(
                 if handle == "shelve" {
                     if let Some(s) = shelve.as_mut() {
                         if let (Some(depot), Some(data)) = (s.current.clone(), msg.get(b"data")) {
-                            s.content
-                                .entry(depot)
-                                .or_default()
-                                .extend_from_slice(data);
+                            spool_entry(&mut s.spools, root, &depot)?.append(data)?;
                         }
                     }
                 } else if let Some(s) = submit.as_mut() {
                     if let (Some(depot), Some(data)) = (s.current.clone(), msg.get(b"data")) {
-                        s.content
-                            .entry(depot)
-                            .or_default()
-                            .extend_from_slice(data);
+                        spool_entry(&mut s.spools, root, &depot)?.append(data)?;
                     }
                 }
             }
@@ -9261,21 +9909,28 @@ fn handle_client<S: ClientIo + Send>(
                     })
                     .unwrap_or(false);
                 if done {
-                    if let Some(s) = shelve.take() {
+                    if let Some(mut s) = shelve.take() {
+                        let mut spools = std::mem::take(&mut s.spools);
                         let mut shelved = Vec::new();
                         {
-                            let st = state.write().unwrap();
+                            let st = state.read().unwrap();
                             for (depot, local) in &s.files {
                                 let action = st
                                     .opened
                                     .get(local)
                                     .map(|o| o.action.clone())
                                     .unwrap_or_else(|| "edit".to_string());
+                                let snapshot = match spools.remove(depot) {
+                                    Some(spool) => spool.commit(root)?,
+                                    None => ContentSnapshot::empty(),
+                                };
                                 shelved.push(ShelvedFile {
                                     depot_file: depot.clone(),
                                     action,
-                                    content: s.content.get(depot).cloned().unwrap_or_default(),
-                                    content_id: String::new(),
+                                    content: snapshot.content,
+                                    content_id: snapshot.content_id,
+                                    content_size: snapshot.content_size,
+                                    content_digest: snapshot.content_digest,
                                 });
                             }
                         }
@@ -9311,8 +9966,9 @@ fn handle_client<S: ClientIo + Send>(
                         let checksum = s
                             .current
                             .as_ref()
-                            .and_then(|d| s.content.get(d))
-                            .map(|c| md5_hex(c))
+                            .and_then(|d| s.spools.get(d))
+                            .filter(|spool| spool.size > 0)
+                            .map(|spool| spool.digest_hex())
                             .unwrap_or_default();
                         commit = Some((s.change, checksum));
                     }
@@ -9349,25 +10005,40 @@ fn handle_client<S: ClientIo + Send>(
                     let change = s.change;
                     let desc = s.desc.clone();
                     let files = s.files.clone();
-                    let content = s.content.clone();
+                    let mut spools = std::mem::take(&mut s.spools);
+                    let reopen = s.reopen;
                     {
                         let mut st = state.write().unwrap();
-                        let reopen = s.reopen;
                         for (depot, local) in &files {
-                            let mut data = content.get(depot).cloned().unwrap_or_default();
                             let opened = st.opened.get(local).cloned();
                             let mut action = opened
                                 .as_ref()
                                 .map(|o| o.action.clone())
                                 .unwrap_or_else(|| "add".to_string());
-                            if st.undo_delete.contains(depot) {
-                                data = Vec::new();
+                            let undo_delete = st.undo_delete.contains(depot);
+                            let mut restored_memory = None;
+                            let mut restored_blob = None;
+                            if undo_delete {
                                 action = "delete".to_string();
                                 st.undo_delete.retain(|d| d != depot);
                             } else if let Some(restored) = st.undo_content.remove(depot) {
-                                data = restored;
+                                restored_memory = Some(restored);
+                                action = "edit".to_string();
+                            } else if let Some(restored) = st.undo_blobs.remove(depot) {
+                                restored_blob = Some(restored);
                                 action = "edit".to_string();
                             }
+                            let snapshot = if undo_delete {
+                                ContentSnapshot::empty()
+                            } else if let Some(data) = restored_memory {
+                                ContentSnapshot::from_memory(root, data)?
+                            } else if let Some(blob) = restored_blob {
+                                ContentSnapshot::from_blob(root, blob)
+                            } else if let Some(spool) = spools.remove(depot) {
+                                spool.commit(root)?
+                            } else {
+                                ContentSnapshot::empty()
+                            };
                             let ftype = opened
                                 .as_ref()
                                 .map(|o| o.file_type.clone())
@@ -9383,15 +10054,19 @@ fn handle_client<S: ClientIo + Send>(
                                 if !ftype.is_empty() {
                                     rec.head_type = ftype.clone();
                                 }
-                                rec.content = data.clone();
-                                rec.content_id.clear();
+                                rec.content = snapshot.content.clone();
+                                rec.content_id = snapshot.content_id.clone();
+                                rec.content_size = snapshot.content_size;
+                                rec.content_digest = snapshot.content_digest.clone();
                                 rec.revisions.push(Revision {
                                     rev,
                                     action,
                                     change,
                                     time: now,
-                                    content: data.clone(),
-                                    content_id: String::new(),
+                                    content: snapshot.content.clone(),
+                                    content_id: snapshot.content_id.clone(),
+                                    content_size: snapshot.content_size,
+                                    content_digest: snapshot.content_digest.clone(),
                                 });
                             } else {
                                 // A new file: revision 1.
@@ -9405,15 +10080,19 @@ fn handle_client<S: ClientIo + Send>(
                                         head_change: change,
                                         head_mod_time: now,
                                         client_file: local.clone(),
-                                        content: data.clone(),
-                                        content_id: String::new(),
+                                        content: snapshot.content.clone(),
+                                        content_id: snapshot.content_id.clone(),
+                                        content_size: snapshot.content_size,
+                                        content_digest: snapshot.content_digest.clone(),
                                         revisions: vec![Revision {
                                             rev: 1,
                                             action,
                                             change,
                                             time: now,
-                                            content: data.clone(),
-                                            content_id: String::new(),
+                                            content: snapshot.content.clone(),
+                                            content_id: snapshot.content_id.clone(),
+                                            content_size: snapshot.content_size,
+                                            content_digest: snapshot.content_digest.clone(),
                                         }],
                                     },
                                 );
@@ -9443,8 +10122,11 @@ fn handle_client<S: ClientIo + Send>(
                                     },
                                 );
                             }
-                            write_archive(root, depot, &data)?;
+                            write_archive_snapshot(root, depot, &snapshot)?;
                         }
+                        // Any spools not consumed by a file (defensive) are
+                        // dropped here, removing their temp files.
+                        drop(spools);
                         let desc = if desc.is_empty() {
                             st.changes.get(&change).map(|c| c.description.clone()).unwrap_or_default()
                         } else {
@@ -10147,18 +10829,90 @@ fn resolve_key(client: &str, depot: &str) -> String {
     have_key(client, depot)
 }
 
+/// A borrowed view of one revision body, including lazy metadata.
+struct ContentRef<'a> {
+    content: &'a [u8],
+    content_id: &'a str,
+}
+
 /// The content of `rev` from a depot file's immutable revision history.
 ///
 /// Records created before history tracking may have an empty `revisions`
 /// vector; in that case the head content is the only revision available.
-fn content_at_revision<'a>(rec: &'a FileRecord, rev: u32) -> Option<&'a [u8]> {
+fn content_ref_at_revision(rec: &FileRecord, rev: u32) -> Option<ContentRef<'_>> {
     if rec.head_rev == rev {
-        return Some(rec.content.as_slice());
+        return Some(ContentRef {
+            content: &rec.content,
+            content_id: &rec.content_id,
+        });
     }
     rec.revisions
         .iter()
         .find(|revision| revision.rev == rev)
-        .map(|revision| revision.content.as_slice())
+        .map(|revision| ContentRef {
+            content: &revision.content,
+            content_id: &revision.content_id,
+        })
+}
+
+/// True when a body must be reopened from its blob instead of read from RAM.
+fn content_streams_from_blob(content: &[u8], content_id: &str) -> bool {
+    content.is_empty() && !content_id.is_empty()
+}
+
+/// Does an in-memory workspace body match a record that may be lazy?
+fn bytes_match_content(data: &[u8], content: &[u8], digest: &str) -> bool {
+    if !content.is_empty() {
+        data == content
+    } else if !digest.is_empty() {
+        md5_hex(data) == digest
+    } else {
+        data.is_empty()
+    }
+}
+
+/// Compare a workspace file to a possibly-lazy depot body without loading the
+/// depot body when only its digest is available.
+fn local_matches_content(path: &std::path::Path, content: &[u8], digest: &str) -> bool {
+    if !content.is_empty() {
+        return std::fs::read(path)
+            .map(|data| data == content)
+            .unwrap_or(false);
+    }
+    if !digest.is_empty() {
+        return md5_file_hex(path)
+            .map(|value| value == digest)
+            .unwrap_or(false);
+    }
+    std::fs::metadata(path)
+        .map(|metadata| metadata.len() == 0)
+        .unwrap_or(false)
+}
+
+/// Load a body for text-oriented commands (grep/diff/describe/annotate).
+/// Large binary bodies are deliberately not loaded; callers report the
+/// existing "binary/unsupported" result instead. Large text bodies may be
+/// loaded because the text diff machinery needs the whole string.
+fn load_text_content(
+    root: &str,
+    content: &[u8],
+    content_size: u64,
+    content_id: &str,
+    binary: bool,
+) -> Option<String> {
+    if !content.is_empty() || content_id.is_empty() {
+        return Some(String::from_utf8_lossy(content).into_owned());
+    }
+    if binary && content_size > INLINE_CONTENT_LIMIT {
+        return None;
+    }
+    match read_blob(root, content_id) {
+        Ok(data) => Some(String::from_utf8_lossy(&data).into_owned()),
+        Err(error) => {
+            eprintln!("forcecraft: cannot read blob {content_id}: {error}");
+            None
+        }
+    }
 }
 
 /// Whether integrating into `target_depot` would clobber local work.
@@ -10172,7 +10926,7 @@ fn target_blocks_integrate(st: &State, local: &str, target_depot: &str) -> bool 
     };
     let local_data = std::fs::read(local).ok();
     let differs = match local_data.as_deref() {
-        Some(data) => data != target.content.as_slice(),
+        Some(data) => !bytes_match_content(data, &target.content, &target.content_digest),
         None => false,
     };
     if differs {
@@ -10184,7 +10938,7 @@ fn target_blocks_integrate(st: &State, local: &str, target_depot: &str) -> bool 
             opened.action == "edit"
                 && local_data
                     .as_deref()
-                    .map(|data| data != target.content.as_slice())
+                    .map(|data| !bytes_match_content(data, &target.content, &target.content_digest))
                     .unwrap_or(true)
         })
         .unwrap_or(false)
@@ -10411,6 +11165,56 @@ fn write_workspace_file(local: &str, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Copy a lazy blob into a workspace file without loading it into memory.
+fn write_workspace_from_blob(local: &str, root: &str, id: &str) -> std::io::Result<()> {
+    let Some(blob) = blob_path(root, id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid blob id",
+        ));
+    };
+    let path = std::path::Path::new(local);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    if let Some(mut perms) = permissions.clone() {
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    let mut source = File::open(blob)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.flush()?;
+    target.sync_all()?;
+    drop(target);
+    if let Some(perms) = permissions {
+        let _ = std::fs::set_permissions(path, perms);
+    }
+    Ok(())
+}
+
+fn write_workspace_content(
+    local: &str,
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+) -> std::io::Result<()> {
+    if !content.is_empty() || content_id.is_empty() {
+        write_workspace_file(local, content)
+    } else {
+        write_workspace_from_blob(local, root, content_id)
+    }
+}
+
 /// Apply one accept decision to a server-owned resolve record.
 ///
 /// Accept-source writes the immutable source revision into the workspace file;
@@ -10421,6 +11225,7 @@ fn accept_resolve(
     client: &str,
     depot: &str,
     choice: ResolveChoice,
+    root: &str,
 ) -> Result<ResolveRecord, String> {
     let key = resolve_key(client, depot);
     let Some(rec) = st.resolves.get(&key).cloned() else {
@@ -10431,8 +11236,7 @@ fn accept_resolve(
             let source = st
                 .files
                 .get(&rec.source_depot)
-                .and_then(|file| content_at_revision(file, rec.source_rev))
-                .map(|data| data.to_vec())
+                .and_then(|file| content_ref_at_revision(file, rec.source_rev))
                 .ok_or_else(|| {
                     format!(
                         "{}#{} - source revision is no longer available.",
@@ -10440,9 +11244,9 @@ fn accept_resolve(
                         rec.source_rev
                     )
                 })?;
-            write_workspace_file(&rec.local, &source).map_err(|error| {
-                format!("{} - cannot write workspace file: {}", rec.depot, error)
-            })?;
+            write_workspace_content(&rec.local, root, source.content, source.content_id).map_err(
+                |error| format!("{} - cannot write workspace file: {}", rec.depot, error),
+            )?;
             "source"
         }
         ResolveChoice::Target => "target",
@@ -10451,15 +11255,22 @@ fn accept_resolve(
             let target = st
                 .files
                 .get(&rec.depot)
-                .map(|file| file.content.clone())
+                .map(|file| (file.content.clone(), file.content_digest.clone()))
                 .ok_or_else(|| format!("{} - target file is no longer available.", rec.depot))?;
-            let workspace = std::fs::read(&rec.local).map_err(|error| {
-                format!(
-                    "{} - cannot read workspace file for safe resolve: {}",
-                    rec.depot, error
-                )
-            })?;
-            if workspace != target {
+            let matches = if target.0.is_empty() && !target.1.is_empty() {
+                md5_file_hex(std::path::Path::new(&rec.local))
+                    .map(|digest| digest == target.1)
+                    .unwrap_or(false)
+            } else {
+                let workspace = std::fs::read(&rec.local).map_err(|error| {
+                    format!(
+                        "{} - cannot read workspace file for safe resolve: {}",
+                        rec.depot, error
+                    )
+                })?;
+                bytes_match_content(&workspace, &target.0, &target.1)
+            };
+            if !matches {
                 return Err(format!(
                     "{} - workspace file differs from target head; resolve manually.",
                     rec.depot
@@ -10468,8 +11279,7 @@ fn accept_resolve(
             let source = st
                 .files
                 .get(&rec.source_depot)
-                .and_then(|file| content_at_revision(file, rec.source_rev))
-                .map(|data| data.to_vec())
+                .and_then(|file| content_ref_at_revision(file, rec.source_rev))
                 .ok_or_else(|| {
                     format!(
                         "{}#{} - source revision is no longer available.",
@@ -10477,9 +11287,9 @@ fn accept_resolve(
                         rec.source_rev
                     )
                 })?;
-            write_workspace_file(&rec.local, &source).map_err(|error| {
-                format!("{} - cannot write workspace file: {}", rec.depot, error)
-            })?;
+            write_workspace_content(&rec.local, root, source.content, source.content_id).map_err(
+                |error| format!("{} - cannot write workspace file: {}", rec.depot, error),
+            )?;
             "source"
         }
     };
@@ -10812,6 +11622,62 @@ fn write_archive(root: &str, depot: &str, content: &[u8]) -> std::io::Result<()>
     Ok(())
 }
 
+/// Copy a blob to the archive mirror without materializing the body.
+fn write_archive_from_blob(root: &str, depot: &str, content_id: &str) -> std::io::Result<()> {
+    let Some(blob) = blob_path(root, content_id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid blob id",
+        ));
+    };
+    let rel = safe_rel_path(depot).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe depot path for archive storage",
+        )
+    })?;
+    let path = format!("{}/archive/{}", root, rel);
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut source = File::open(blob)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.flush()?;
+    drop(target);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn write_archive_snapshot(root: &str, depot: &str, snapshot: &ContentSnapshot) -> std::io::Result<()> {
+    if !snapshot.content.is_empty() || snapshot.content_id.is_empty() {
+        write_archive(root, depot, &snapshot.content)
+    } else {
+        write_archive_from_blob(root, depot, &snapshot.content_id)
+    }
+}
+
+fn write_archive_record(
+    root: &str,
+    depot: &str,
+    content: &[u8],
+    content_id: &str,
+) -> std::io::Result<()> {
+    if !content.is_empty() || content_id.is_empty() {
+        write_archive(root, depot, content)
+    } else {
+        write_archive_from_blob(root, depot, content_id)
+    }
+}
+
 /// A 64-hex-char correlation token for `dm-*` round-trips.
 fn new_token() -> String {
     let nanos = SystemTime::now()
@@ -11032,10 +11898,29 @@ fn send_files(
 }
 
 /// The size and uppercase MD5 digest of a depot file's head revision content.
-/// `fstat` reports both from the stored bytes; it never guesses a type from
-/// the filetype or rewrites line endings.
-fn fstat_size_and_digest(rec: &FileRecord) -> (usize, String) {
-    (rec.content.len(), md5_hex(&rec.content))
+/// Stored metadata is authoritative for lazy bodies; legacy records fall back
+/// to in-memory content (or the blob when only an id survived).
+fn fstat_size_and_digest(rec: &FileRecord) -> (u64, String) {
+    if !rec.content.is_empty() {
+        return (rec.content.len() as u64, md5_hex(&rec.content));
+    }
+    if rec.content_size > 0 {
+        return (rec.content_size, rec.content_digest.clone());
+    }
+    if !rec.content_id.is_empty() {
+        if let Some(root) = global_blob_root() {
+            let mut size = 0u64;
+            let mut digest = rec.content_digest.clone();
+            fill_blob_metadata(root, &rec.content_id, &mut size, &mut digest);
+            if size > 0 || !digest.is_empty() {
+                return (size, digest);
+            }
+        }
+    }
+    if !rec.content_digest.is_empty() {
+        return (0, rec.content_digest.clone());
+    }
+    (0, md5_hex(b""))
 }
 
 /// The synced revision for one client/depot pair, when the workspace has it.
@@ -11785,6 +12670,7 @@ fn send_spec(stream: &mut impl Write, data: &str) -> std::io::Result<()> {
 fn send_describe(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    root: &str,
     num: Option<u32>,
     msg: &Message,
     user: &str,
@@ -11899,9 +12785,26 @@ fn send_describe(
             continue;
         }
         let prev = f.revisions.iter().find(|r| r.rev + 1 == cur.rev);
-        let old = prev.map(|r| String::from_utf8_lossy(&r.content).into_owned()).unwrap_or_default();
-        let new = String::from_utf8_lossy(&cur.content).into_owned();
+        let binary = f.head_type.starts_with("binary");
         send_output_text(stream, &format!("\n==== {}#{} ({}) ====\n\n", depot, cur.rev, f.head_type))?;
+        if !show_summary && !show_diff {
+            continue;
+        }
+        let old = match prev {
+            Some(r) => load_text_content(root, &r.content, r.content_size, &r.content_id, binary),
+            None => Some(String::new()),
+        };
+        let new = load_text_content(
+            root,
+            &cur.content,
+            cur.content_size,
+            &cur.content_id,
+            binary,
+        );
+        let (Some(old), Some(new)) = (old, new) else {
+            send_output_text(stream, "Binary file - no diff.\n")?;
+            continue;
+        };
         if show_summary {
             let (add_chunks, add_lines, del_chunks, del_lines, chg_chunks, chg_old, chg_new) =
                 diff_summary_counts(&old, &new);
@@ -11949,6 +12852,52 @@ fn send_file_chunks(stream: &mut impl Write, handle: &str, data: &[u8]) -> std::
     Ok(())
 }
 
+/// Stream a blob file in bounded chunks. No full-body allocation is made.
+fn send_file_chunks_from_blob(
+    stream: &mut impl Write,
+    handle: &str,
+    root: &str,
+    content_id: &str,
+) -> std::io::Result<()> {
+    let Some(path) = blob_path(root, content_id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid blob id",
+        ));
+    };
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0u8; TRANSFER_CHUNK];
+    let mut sent = false;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        send_file_chunk(stream, handle, &buffer[..read])?;
+        sent = true;
+    }
+    if !sent {
+        send_file_chunk(stream, handle, &[])?;
+    }
+    Ok(())
+}
+
+/// Send a body through `client-WriteFile`, reopening the blob when the body is
+/// lazy. Small/in-memory bodies keep the existing chunking behaviour.
+fn send_content_file_chunks(
+    stream: &mut impl Write,
+    handle: &str,
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+) -> std::io::Result<()> {
+    if content_streams_from_blob(content, content_id) {
+        send_file_chunks_from_blob(stream, handle, root, content_id)
+    } else {
+        send_file_chunks(stream, handle, content)
+    }
+}
+
 fn send_file_chunk(stream: &mut impl Write, handle: &str, data: &[u8]) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("data", data.to_vec())
@@ -11969,10 +12918,44 @@ fn send_output_binary_chunked(stream: &mut impl Write, data: &[u8]) -> std::io::
     Ok(())
 }
 
+/// Stream a binary revision from its blob in 64 KiB `client-OutputBinary`
+/// frames. Read-ahead marks exactly the final chunk with `commit`.
+fn send_output_binary_from_blob(
+    stream: &mut impl Write,
+    root: &str,
+    content_id: &str,
+) -> std::io::Result<()> {
+    let Some(path) = blob_path(root, content_id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid blob id",
+        ));
+    };
+    let mut file = File::open(path)?;
+    let mut current = vec![0u8; TRANSFER_CHUNK];
+    let mut next = vec![0u8; TRANSFER_CHUNK];
+    let mut read = file.read(&mut current)?;
+    if read == 0 {
+        return send_output_binary(stream, &[], true);
+    }
+    loop {
+        let following = file.read(&mut next)?;
+        if following == 0 {
+            send_output_binary(stream, &current[..read], true)?;
+            break;
+        }
+        send_output_binary(stream, &current[..read], false)?;
+        std::mem::swap(&mut current, &mut next);
+        read = following;
+    }
+    Ok(())
+}
+
 
 fn send_print(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    root: &str,
     user: &str,
     msg: &Message,
 ) -> std::io::Result<()> {
@@ -12126,9 +13109,27 @@ fn send_print(
         let binary = rec.head_type.starts_with("binary");
         if !archived {
             if binary {
-                send_output_binary_chunked(stream, &revision.content)?;
-            } else {
+                if content_streams_from_blob(&revision.content, &revision.content_id) {
+                    send_output_binary_from_blob(stream, root, &revision.content_id)?;
+                } else {
+                    send_output_binary_chunked(stream, &revision.content)?;
+                }
+            } else if !revision.content.is_empty() || revision.content_id.is_empty() {
                 send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
+            } else {
+                // Large text is rare and the text output path needs a string.
+                // Documented exception: this is the only print path that loads
+                // a lazy body into memory.
+                match read_blob(root, &revision.content_id) {
+                    Ok(data) => send_output_text(stream, &String::from_utf8_lossy(&data))?,
+                    Err(error) => {
+                        eprintln!(
+                            "forcecraft: cannot print blob {}: {error}",
+                            revision.content_id
+                        );
+                        send_output_text(stream, "")?;
+                    }
+                }
             }
         }
         if !binary {
@@ -12197,6 +13198,7 @@ fn send_filelog(
 fn send_annotate(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    root: &str,
     pattern: &str,
     user: &str,
 ) -> std::io::Result<()> {
@@ -12228,10 +13230,20 @@ fn send_annotate(
     )?;
     let mut revisions = rec.revisions.clone();
     revisions.sort_by_key(|revision| revision.rev);
+    let binary = rec.head_type.starts_with("binary");
     let mut attribution: Vec<u32> = Vec::new();
     let mut previous: Vec<String> = Vec::new();
     for revision in &revisions {
-        let text = String::from_utf8_lossy(&revision.content).into_owned();
+        let Some(text) = load_text_content(
+            root,
+            &revision.content,
+            revision.content_size,
+            &revision.content_id,
+            binary,
+        ) else {
+            send_output_text(stream, "Binary file - no annotate.\n")?;
+            return send_release(stream);
+        };
         let lines: Vec<String> = text.lines().map(str::to_string).collect();
         if attribution.is_empty() {
             attribution = vec![revision.rev; lines.len()];
@@ -12245,7 +13257,16 @@ fn send_annotate(
         }
         previous = lines;
     }
-    let content = String::from_utf8_lossy(&rec.content).into_owned();
+    let Some(content) = load_text_content(
+        root,
+        &rec.content,
+        rec.content_size,
+        &rec.content_id,
+        binary,
+    ) else {
+        send_output_text(stream, "Binary file - no annotate.\n")?;
+        return send_release(stream);
+    };
     let mut annotated = String::new();
     for (index, line) in content.lines().enumerate() {
         let rev = attribution.get(index).copied().unwrap_or(rec.head_rev);
@@ -13360,7 +14381,10 @@ fn send_sizes(
     });
     if summary {
         let count = list.len().to_string();
-        let total: usize = list.iter().map(|(_, r)| r.content.len()).sum();
+        let total: u64 = list
+            .iter()
+            .map(|(_, r)| stored_size_digest(&r.content, r.content_size, &r.content_digest).0)
+            .sum();
         let path = patterns.first().cloned().unwrap_or_default();
         send_message_line(
             stream,
@@ -13376,7 +14400,9 @@ fn send_sizes(
     } else {
         for (depot, rec) in list {
             let rev = format!("#{}", rec.head_rev);
-            let size = rec.content.len().to_string();
+            let size = stored_size_digest(&rec.content, rec.content_size, &rec.content_digest)
+                .0
+                .to_string();
             send_message_line(
                 stream,
                 "335550918",
@@ -13609,6 +14635,8 @@ mod storage_blob_tests {
                 client_file: String::new(),
                 content: Vec::new(),
                 content_id: kept.clone(),
+                content_size: 0,
+                content_digest: String::new(),
                 revisions: Vec::new(),
             },
         );
@@ -13639,6 +14667,8 @@ mod storage_blob_tests {
                 client_file: "/ws/a.txt".to_string(),
                 content: b"payload".to_vec(),
                 content_id: String::new(),
+                content_size: 0,
+                content_digest: String::new(),
                 revisions: vec![Revision {
                     rev: 1,
                     action: "add".to_string(),
@@ -13646,6 +14676,8 @@ mod storage_blob_tests {
                     time: 1,
                     content: b"payload".to_vec(),
                     content_id: String::new(),
+                    content_size: 0,
+                    content_digest: String::new(),
                 }],
             },
         );
@@ -13658,6 +14690,233 @@ mod storage_blob_tests {
         assert_eq!(file.content, b"payload");
         assert_eq!(file.revisions[0].content, b"payload");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spool_appends_hashes_and_publishes_a_blob() {
+        let root = scratch("spool");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut spool = Spool::create(&root_s).unwrap();
+        let temp_path = spool.path.clone();
+        assert!(temp_path.is_file());
+        spool.append(b"abc").unwrap();
+        spool.append(b"def").unwrap();
+        assert_eq!(spool.size, 6);
+        assert_eq!(spool.digest_hex(), md5_hex(b"abcdef"));
+        assert_eq!(spool.sha_id(), sha256_hex(b"abcdef"));
+
+        let snapshot = spool.commit(&root_s).unwrap();
+        assert_eq!(snapshot.content, b"abcdef");
+        assert_eq!(snapshot.content_size, 6);
+        assert_eq!(snapshot.content_digest, md5_hex(b"abcdef"));
+        assert_eq!(snapshot.content_id, sha256_hex(b"abcdef"));
+        assert!(blob_path(&root_s, &snapshot.content_id).unwrap().is_file());
+        assert!(!temp_path.exists());
+
+        // Publishing identical content again deduplicates the blob.
+        let mut duplicate = Spool::create(&root_s).unwrap();
+        duplicate.append(b"abcdef").unwrap();
+        let second = duplicate.commit(&root_s).unwrap();
+        assert_eq!(second.content_id, snapshot.content_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dropping_an_uncommitted_spool_removes_its_temp_file() {
+        let root = scratch("spool-drop");
+        let root_s = root.to_string_lossy().into_owned();
+        let temp_path = {
+            let mut spool = Spool::create(&root_s).unwrap();
+            spool.append(b"uncommitted").unwrap();
+            spool.path.clone()
+        };
+        assert!(!temp_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_spool_commits_as_zero_size_without_a_blob() {
+        let root = scratch("spool-empty");
+        let root_s = root.to_string_lossy().into_owned();
+        let temp_path = {
+            let spool = Spool::create(&root_s).unwrap();
+            let temp_path = spool.path.clone();
+            let snapshot = spool.commit(&root_s).unwrap();
+            assert!(snapshot.content_id.is_empty());
+            assert_eq!(snapshot.content_size, 0);
+            assert_eq!(snapshot.content_digest, md5_hex(b""));
+            temp_path
+        };
+        assert!(!temp_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hydration_keeps_large_blobs_lazy_and_loads_small_ones() {
+        let root = scratch("hydrate-limit");
+        let root_s = root.to_string_lossy().into_owned();
+        let large = vec![0x41u8; (INLINE_CONTENT_LIMIT as usize) + 1];
+        let large_id = write_blob(&root_s, &large).unwrap();
+        let small = b"small payload";
+        let small_id = write_blob(&root_s, small).unwrap();
+
+        let mut st = default_state();
+        st.files.insert(
+            "//depot/large.bin".to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: "add".to_string(),
+                head_type: "binary".to_string(),
+                head_time: 1,
+                head_change: 1,
+                head_mod_time: 1,
+                client_file: String::new(),
+                content: Vec::new(),
+                content_id: large_id.clone(),
+                content_size: 0,
+                content_digest: String::new(),
+                revisions: Vec::new(),
+            },
+        );
+        st.files.insert(
+            "//depot/small.txt".to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: "add".to_string(),
+                head_type: "text".to_string(),
+                head_time: 1,
+                head_change: 1,
+                head_mod_time: 1,
+                client_file: String::new(),
+                content: Vec::new(),
+                content_id: small_id.clone(),
+                content_size: 0,
+                content_digest: String::new(),
+                revisions: Vec::new(),
+            },
+        );
+        hydrate_blobs(&root_s, &mut st);
+
+        let large_rec = st.files.get("//depot/large.bin").unwrap();
+        assert!(large_rec.content.is_empty());
+        assert_eq!(large_rec.content_size, large.len() as u64);
+        assert_eq!(large_rec.content_digest, md5_hex(&large));
+        let small_rec = st.files.get("//depot/small.txt").unwrap();
+        assert_eq!(small_rec.content, small.as_slice());
+        assert_eq!(small_rec.content_size, small.len() as u64);
+        assert_eq!(small_rec.content_digest, md5_hex(small));
+
+        // Saving a lazy record preserves its metadata; content stays absent.
+        store_blobs(&root_s, &mut st).unwrap();
+        let large_rec = st.files.get("//depot/large.bin").unwrap();
+        assert!(large_rec.content.is_empty());
+        assert_eq!(large_rec.content_id, large_id);
+        assert_eq!(large_rec.content_size, large.len() as u64);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_blobs_fills_size_and_digest_from_content() {
+        let root = scratch("store-meta");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut st = default_state();
+        st.files.insert(
+            "//depot/a.txt".to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: "add".to_string(),
+                head_type: "text".to_string(),
+                head_time: 1,
+                head_change: 1,
+                head_mod_time: 1,
+                client_file: String::new(),
+                content: b"payload".to_vec(),
+                content_id: String::new(),
+                content_size: 0,
+                content_digest: String::new(),
+                revisions: vec![Revision {
+                    rev: 1,
+                    action: "add".to_string(),
+                    change: 1,
+                    time: 1,
+                    content: b"payload".to_vec(),
+                    content_id: String::new(),
+                    content_size: 0,
+                    content_digest: String::new(),
+                }],
+            },
+        );
+        store_blobs(&root_s, &mut st).unwrap();
+        let rec = st.files.get("//depot/a.txt").unwrap();
+        assert_eq!(rec.content_size, 7);
+        assert_eq!(rec.content_digest, md5_hex(b"payload"));
+        assert!(!rec.content_id.is_empty());
+        assert_eq!(rec.revisions[0].content_size, 7);
+        assert_eq!(rec.revisions[0].content_digest, md5_hex(b"payload"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stored_metadata_wins_for_lazy_bodies() {
+        let lazy = FileRecord {
+            head_rev: 1,
+            head_action: "add".to_string(),
+            head_type: "binary".to_string(),
+            head_time: 1,
+            head_change: 1,
+            head_mod_time: 1,
+            client_file: String::new(),
+            content: Vec::new(),
+            content_id: "a".repeat(64),
+            content_size: 12345,
+            content_digest: "ABCDEF0123456789".to_string(),
+            revisions: Vec::new(),
+        };
+        assert_eq!(
+            fstat_size_and_digest(&lazy),
+            (12345, "ABCDEF0123456789".to_string())
+        );
+        assert!(content_streams_from_blob(&lazy.content, &lazy.content_id));
+        assert!(!content_streams_from_blob(b"inline", ""));
+
+        let legacy = FileRecord {
+            content: b"abc".to_vec(),
+            content_id: String::new(),
+            content_size: 0,
+            content_digest: String::new(),
+            ..lazy.clone()
+        };
+        assert_eq!(
+            fstat_size_and_digest(&legacy),
+            (3, md5_hex(b"abc"))
+        );
+    }
+
+    #[test]
+    fn trim_releases_large_in_memory_bodies() {
+        let mut st = default_state();
+        let large = vec![0x42u8; (INLINE_CONTENT_LIMIT as usize) + 1];
+        st.files.insert(
+            "//depot/large.bin".to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: "add".to_string(),
+                head_type: "binary".to_string(),
+                head_time: 1,
+                head_change: 1,
+                head_mod_time: 1,
+                client_file: String::new(),
+                content: large.clone(),
+                content_id: "b".repeat(64),
+                content_size: large.len() as u64,
+                content_digest: md5_hex(&large),
+                revisions: Vec::new(),
+            },
+        );
+        trim_large_content(&mut st);
+        let rec = st.files.get("//depot/large.bin").unwrap();
+        assert!(rec.content.is_empty());
+        assert_eq!(rec.content_size, large.len() as u64);
     }
 }
 
@@ -13790,6 +15049,8 @@ mod resolve_tests {
             client_file: String::new(),
             content: content.to_vec(),
             content_id: String::new(),
+            content_size: 0,
+            content_digest: String::new(),
             revisions: vec![Revision {
                 rev,
                 action: "edit".to_string(),
@@ -13797,6 +15058,8 @@ mod resolve_tests {
                 time: 0,
                 content: content.to_vec(),
                 content_id: String::new(),
+                content_size: 0,
+                content_digest: String::new(),
             }],
         }
     }
@@ -13900,7 +15163,7 @@ mod resolve_tests {
     fn accept_source_writes_source_content_and_marks_resolved() {
         let (mut st, local) = conflicted_state("local edit");
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "").unwrap();
 
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert!(done.resolved);
@@ -13923,14 +15186,14 @@ mod resolve_tests {
     fn accept_target_and_merged_leave_the_workspace_alone() {
         let (mut st, local) = conflicted_state("local edit");
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Target).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Target, "").unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
         assert_eq!(done.accepted, "target");
 
         let (mut st, local) = conflicted_state("local edit");
         std::fs::write(&local, "merged by editor").unwrap();
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "").unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "merged by editor");
         assert_eq!(done.accepted, "merged");
     }
@@ -13938,7 +15201,7 @@ mod resolve_tests {
     #[test]
     fn safe_accept_writes_source_only_when_workspace_matches_target() {
         let (mut st, local) = conflicted_state("local edit");
-        let error = accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe)
+        let error = accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "")
             .unwrap_err();
         assert!(error.contains("resolve manually"));
         assert!(!st
@@ -13951,7 +15214,7 @@ mod resolve_tests {
         let (mut st, local) = conflicted_state("local edit");
         std::fs::write(&local, "target head").unwrap();
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "").unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert_eq!(done.accepted, "source");
     }
@@ -13970,7 +15233,7 @@ mod resolve_tests {
         }];
         assert_eq!(unresolved_for_submit(&st, "ws1", &opened).len(), 1);
 
-        accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source).unwrap();
+        accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "").unwrap();
         assert!(unresolved_for_submit(&st, "ws1", &opened).is_empty());
 
         // Unrelated records never block a submit.
@@ -14497,6 +15760,8 @@ mod parity_tests {
             client_file: String::new(),
             content: content.to_vec(),
             content_id: String::new(),
+            content_size: 0,
+            content_digest: String::new(),
             revisions: Vec::new(),
         }
     }
