@@ -292,8 +292,41 @@ const NOTIFICATION_MOTD_REASON: &str =
     "Unavailable: the client core exposes no Message of the Day command, so there is no \
      server message to show.";
 const NOTIFICATION_WHATS_NEW_REASON: &str =
-    "Unavailable: the client core exposes no release-notes or What's New feed, so there is \
-     no server message to show.";
+    "Opens locally maintained, non-authoritative release notes shipped with this build. \
+     No server release-notes or update feed exists, and no network request is made.";
+
+// Help surface (P2-11). The notes are local and deliberately non-authoritative;
+// every version shown comes from `CARGO_PKG_VERSION` so About, System Info and
+// What's New cannot disagree.
+const HELP_DEFAULT_POS: (f32, f32) = (260.0, 120.0);
+const HELP_DEFAULT_SIZE: (f32, f32) = (820.0, 580.0);
+const HELP_DEBUG_LINES_DEFAULT: usize = 80;
+const HELP_DEBUG_LINES_MIN: usize = 5;
+const HELP_DEBUG_LINES_MAX: usize = 500;
+const HELP_WHATS_NEW_UPDATED: &str = "2026-11-27";
+const HELP_DOCS_UNAVAILABLE: &str =
+    "Unavailable: no local documentation file could be resolved. The client does not open \
+     a URL or contact a help server.";
+const HELP_ONLINE_REASON: &str =
+    "Unavailable: this build has no online-help target and makes no network calls. Use \
+     Help Contents for the local documentation.";
+const HELP_SUPPORT_REASON: &str =
+    "Unavailable: no local support target is configured and no network request is made. \
+     Use Debugging Info and save a report when contacting support.";
+const HELP_WHATS_NEW_ENTRIES: &[&str] = &[
+    "System Info and Debugging Info provide copyable diagnostics. Debug reports can be \
+     saved to a local file after an overwrite confirmation.",
+    "Debugging Info redacts passwords, tickets, tokens, auth values, secrets and cookies \
+     before anything is shown or copied.",
+    "Help -> What's New shows these local notes. There is no update or release-notes feed; \
+     the dashboard update notice remains a local placeholder.",
+    "Notification Center keeps per-connection read/dismiss state. Message of the Day and \
+     online help stay explicitly unavailable rather than fabricated.",
+    "Live views include the dashboard, Find File, file/folder History, workspace tree, \
+     Stream Graph, job views, image/folder diff, custom tools and sandboxed HTML tabs.",
+    "Known gaps: online help/support and remote release notes are unavailable, and the \
+     client core does not expose its own version string.",
+];
 
 // Live dashboard (P1-12). The dashboard runs one bounded probe chain per
 // refresh instead of issuing a command per widget per frame, and keeps its own
@@ -311,7 +344,8 @@ const DASH_RESOLVE_NOTE: &str =
     "Not supported: the client core's user-resolve command is a stub and reports no unresolved files.";
 const DASH_MOTD_NOTE: &str = "Unavailable: this core exposes no Message of the Day command.";
 const DASH_WHATS_NEW_NOTE: &str =
-    "Unavailable: the core exposes no release-notes or What's New feed.";
+    "Local only: opens the non-authoritative notes shipped with this build. No release-notes or \
+     update feed is contacted.";
 
 // Demo/sample content used until a server reply populates the tables. The
 // strings mirror the observations recorded in docs/ui-spec so the shell can be
@@ -1306,6 +1340,50 @@ enum BottomTab {
     Dashboard,
 }
 
+/// Tabs in the single Help window. The last tab is persisted independently of
+/// the window geometry so a support workflow resumes where it stopped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HelpTab {
+    SystemInfo,
+    DebuggingInfo,
+    WhatsNew,
+}
+
+impl HelpTab {
+    const ALL: [HelpTab; 3] = [
+        HelpTab::SystemInfo,
+        HelpTab::DebuggingInfo,
+        HelpTab::WhatsNew,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            HelpTab::SystemInfo => "systeminfo",
+            HelpTab::DebuggingInfo => "debuginfo",
+            HelpTab::WhatsNew => "whatsnew",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            HelpTab::SystemInfo => "System Info",
+            HelpTab::DebuggingInfo => "Debugging Info",
+            HelpTab::WhatsNew => "What's New",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "systeminfo" | "system-info" | "system_info" => Some(HelpTab::SystemInfo),
+            "debuginfo" | "debug-info" | "debugginginfo" | "debugging-info" => {
+                Some(HelpTab::DebuggingInfo)
+            }
+            "whatsnew" | "whats-new" | "what's-new" => Some(HelpTab::WhatsNew),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
     Exit,
@@ -1327,7 +1405,10 @@ enum Action {
     Search,
     FindFile,
     About,
-    Info,
+    HelpSystemInfo,
+    HelpDebugInfo,
+    HelpWhatsNew,
+    HelpContents,
     Refresh,
     RefreshAll,
     GetLatest,
@@ -1855,6 +1936,390 @@ fn format_age(at: Instant) -> String {
     } else {
         format!("{} ago", format_span(span))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Help surface helpers (P2-11)
+// ---------------------------------------------------------------------------
+
+/// A settings/diagnostic key is sensitive when it names a credential. Matching
+/// is deliberately broad: a false positive only hides a value, while a missed
+/// match could leak one.
+fn diagnostic_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    ["pass", "ticket", "token", "auth", "secret", "cookie", "bearer"]
+        .iter()
+        .any(|needle| lower.contains(*needle))
+}
+
+fn trim_diagnostic_token(token: &str) -> &str {
+    token.trim_matches(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '`' | ',' | ';' | ':' | '=' | '(' | ')' | '[' | ']' | '{' | '}'
+                    | '<' | '>'
+            )
+    })
+}
+
+fn redact_url_credentials(text: &mut String) {
+    let mut search = 0;
+    while search < text.len() {
+        let Some(relative) = text[search..].find("://") else {
+            break;
+        };
+        let authority_start = search + relative + 3;
+        if authority_start >= text.len() {
+            break;
+        }
+        let authority_end = text[authority_start..]
+            .find(|ch: char| ch.is_whitespace())
+            .map(|offset| authority_start + offset)
+            .unwrap_or(text.len());
+        let at = match text[authority_start..authority_end].find('@') {
+            Some(offset) => authority_start + offset,
+            None => {
+                search = authority_end.max(authority_start + 1);
+                continue;
+            }
+        };
+        let colon = {
+            let authority = &text[authority_start..at];
+            if authority.starts_with('[') {
+                None
+            } else {
+                authority.rfind(':')
+            }
+        };
+        if let Some(relative_colon) = colon {
+            let value_start = authority_start + relative_colon + 1;
+            if value_start < at {
+                text.replace_range(value_start..at, "<redacted>");
+                search = value_start + "<redacted>".len();
+                continue;
+            }
+        }
+        search = at + 1;
+    }
+}
+
+/// Catches `user:password@host` even when no URL scheme is present.
+fn redact_bare_credentials(text: &mut String) {
+    let mut spans = Vec::new();
+    let mut token_start: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = token_start.take() {
+                spans.push((start, index));
+            }
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    if let Some(start) = token_start {
+        spans.push((start, text.len()));
+    }
+    let mut ranges = Vec::new();
+    for (start, end) in spans {
+        let token = &text[start..end];
+        if token.starts_with("mailto:") {
+            continue;
+        }
+        let Some(at) = token.find('@') else {
+            continue;
+        };
+        let Some(colon) = token[..at].rfind(':') else {
+            continue;
+        };
+        if colon > 0 && !token[..colon].contains('/') && colon + 1 < at {
+            ranges.push((start + colon + 1, start + at));
+        }
+    }
+    for (start, end) in ranges.into_iter().rev() {
+        text.replace_range(start..end, "<redacted>");
+    }
+}
+
+fn redact_key_values(text: &mut String) {
+    let mut position = 0;
+    while position < text.len() {
+        let rest = &text[position..];
+        let equals = rest.find('=').map(|offset| (offset, false));
+        let colon = rest.find(':').map(|offset| (offset, true));
+        let (relative, is_colon) = match (equals, colon) {
+            (Some(left), Some(right)) => {
+                if left.0 <= right.0 {
+                    left
+                } else {
+                    right
+                }
+            }
+            (Some(found), None) | (None, Some(found)) => found,
+            (None, None) => break,
+        };
+        let separator = position + relative;
+        let mut key_start = separator;
+        while key_start > 0 {
+            let ch = text[..key_start].chars().next_back().unwrap();
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ';' | ',' | '|' | '"' | '\'' | '(' | '[' | '{' | '<'
+                )
+            {
+                break;
+            }
+            key_start -= ch.len_utf8();
+        }
+        let sensitive = {
+            let key = trim_diagnostic_token(&text[key_start..separator]);
+            !key.is_empty() && diagnostic_sensitive_key(key)
+        };
+        if sensitive {
+            let mut value_start = separator + 1;
+            while value_start < text.len() {
+                let ch = text[value_start..].chars().next().unwrap();
+                if !ch.is_whitespace() {
+                    break;
+                }
+                value_start += ch.len_utf8();
+            }
+            if value_start < text.len() {
+                let value_end = if is_colon {
+                    text.len()
+                } else {
+                    let first = text[value_start..].chars().next().unwrap();
+                    if first == '"' || first == '\'' {
+                        let quoted_start = value_start + first.len_utf8();
+                        text[quoted_start..]
+                            .find(first)
+                            .map(|offset| quoted_start + offset + first.len_utf8())
+                            .unwrap_or(text.len())
+                    } else {
+                        text[value_start..]
+                            .find(|ch: char| ch.is_whitespace())
+                            .map(|offset| value_start + offset)
+                            .unwrap_or(text.len())
+                    }
+                };
+                if value_end > value_start {
+                    text.replace_range(value_start..value_end, "<redacted>");
+                    position = value_start + "<redacted>".len();
+                    continue;
+                }
+            }
+        }
+        position = separator + 1;
+    }
+}
+
+fn redact_marker_values(text: &mut String) {
+    let mut spans = Vec::new();
+    let mut token_start: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = token_start.take() {
+                spans.push((start, index));
+            }
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    if let Some(start) = token_start {
+        spans.push((start, text.len()));
+    }
+    let mut ranges = Vec::new();
+    for (index, (start, end)) in spans.iter().copied().enumerate() {
+        let token = trim_diagnostic_token(&text[start..end]);
+        let lower = token.to_ascii_lowercase();
+        let sensitive = matches!(
+            lower.as_str(),
+            "password"
+                | "passwd"
+                | "p4passwd"
+                | "ticket"
+                | "tokens"
+                | "token"
+                | "secret"
+                | "cookie"
+                | "authorization"
+                | "bearer"
+                | "--password"
+                | "--passwd"
+                | "--pass"
+                | "--ticket"
+                | "--token"
+                | "--auth"
+                | "--secret"
+                | "--cookie"
+        ) || token == "-P";
+        if sensitive {
+            if let Some(&(value_start, value_end)) = spans.get(index + 1) {
+                ranges.push((value_start, value_end));
+            }
+        }
+    }
+    ranges.sort_unstable();
+    ranges.dedup();
+    for (start, end) in ranges.into_iter().rev() {
+        text.replace_range(start..end, "<redacted>");
+    }
+}
+
+fn redact_secret_tokens(text: &mut String) {
+    let mut ranges = Vec::new();
+    let mut token_start: Option<usize> = None;
+    let mut spans = Vec::new();
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = token_start.take() {
+                spans.push((start, index));
+            }
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    if let Some(start) = token_start {
+        spans.push((start, text.len()));
+    }
+    for (start, end) in spans {
+        let token = trim_diagnostic_token(&text[start..end]);
+        if token.len() < 16 {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let known_prefix = [
+            "ghp_",
+            "gho_",
+            "ghs_",
+            "github_pat_",
+            "glpat-",
+            "xoxb-",
+            "xoxp-",
+            "sk-",
+            "akia",
+            "eyj",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(*prefix));
+        let jwt_like = token.matches('.').count() == 2
+            && token.len() >= 40
+            && token
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'));
+        // Long mixed-case alphanumeric runs are the common shape of an API key
+        // or session token. Paths (which contain separators) are not matched.
+        let random_like = token.len() >= 32
+            && token
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            && token.chars().any(|ch| ch.is_ascii_digit())
+            && token.chars().any(|ch| ch.is_ascii_uppercase())
+            && token.chars().any(|ch| ch.is_ascii_lowercase());
+        if known_prefix || jwt_like || random_like {
+            ranges.push((start, end));
+        }
+    }
+    for (start, end) in ranges.into_iter().rev() {
+        text.replace_range(start..end, "<redacted>");
+    }
+}
+
+/// Ticket-store files are `server:port=TICKET` lines. They are never read by
+/// the Help surface, but redacting the shape here keeps an accidental log echo
+/// from leaking a ticket.
+fn redact_ticket_store_line(text: &mut String) {
+    if text.split_whitespace().count() != 1 {
+        return;
+    }
+    let Some(equals) = text.find('=') else {
+        return;
+    };
+    if text[equals + 1..].contains('=') {
+        return;
+    }
+    let key = &text[..equals];
+    let value = &text[equals + 1..];
+    let ticket_shaped = key.contains(':')
+        && !key.contains('/')
+        && value.len() >= 8
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_graphic() && ch != '/' && ch != '\\');
+    if ticket_shaped {
+        text.replace_range(equals + 1.., "<redacted>");
+    }
+}
+
+/// Redacts credentials in an arbitrary diagnostic line. The result is safe to
+/// display, copy to the clipboard and write to a support report.
+fn redact_diagnostic_line(line: &str) -> String {
+    let mut out: String = line
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    redact_url_credentials(&mut out);
+    redact_bare_credentials(&mut out);
+    redact_key_values(&mut out);
+    redact_marker_values(&mut out);
+    redact_secret_tokens(&mut out);
+    redact_ticket_store_line(&mut out);
+    out
+}
+
+/// Applies the key rule to a settings row: a sensitive key hides its value
+/// wholesale, while every other value is still scrubbed for inline secrets.
+fn redact_settings_value(key: &str, value: &str) -> String {
+    if diagnostic_sensitive_key(key) {
+        "<redacted>".to_string()
+    } else {
+        redact_diagnostic_line(value)
+    }
+}
+
+/// Resolves a real local documentation file. There is intentionally no URL
+/// fallback: if none of these paths exists the menu entry is disabled.
+fn help_contents_path() -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest.join("../README.md"));
+    candidates.push(manifest.join("../docs/gui-design.md"));
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(directory) = executable.parent() {
+            candidates.push(directory.join("README.md"));
+            candidates.push(directory.join("docs/gui-design.md"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("README.md"));
+        candidates.push(cwd.join("ForceCraft/README.md"));
+        candidates.push(cwd.join("docs/gui-design.md"));
+    }
+    candidates
+        .into_iter()
+        .map(|path| path.canonicalize().unwrap_or(path))
+        .find(|path| path.is_file())
+}
+
+fn default_help_debug_path() -> String {
+    std::env::current_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join("forcecraft-debug-report.txt")
+        .display()
+        .to_string()
+}
+
+fn help_today_stamp() -> String {
+    let (year, month, day) = civil_from_days(today_days());
+    format!("{year:04}/{month:02}/{day:02}")
+}
+
+/// Hook for a future core release-notes command. `None` is the current,
+/// truthful state: the client core exposes no release-notes or update command,
+/// so this function never fabricates a feed or performs a network request.
+fn help_release_feed() -> Option<String> {
+    None
 }
 
 #[derive(Clone, Default)]
@@ -6699,6 +7164,11 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.html.mode=inline|path             HTML tab source mode
 //   ui.html.path / ui.html.inline        local HTML path / bounded inline source
 //   ui.html.editing=1 / ui.html.scroll   inline editor flag / scroll offset
+//   ui.help.tab=systeminfo|debuginfo|whatsnew  last Help tab
+//   ui.help.x/y/w/h                      Help window geometry
+//   ui.help.debug_lines=80               bounded log lines in Debugging Info
+//   ui.help.debug_filter=<escaped text>  Debugging Info log filter
+//   ui.help.debug_path=<escaped text>    default debug-report save path
 //
 // Column entries are stored in display order, so the sequence supplies the
 // order and an explicit `:<order>` field is unnecessary. Names are the stable
@@ -12341,6 +12811,18 @@ struct App {
     reconcile_open: bool,
     reconcile_preview: bool,
     about_open: bool,
+    help_open: bool,
+    help_tab: HelpTab,
+    help_geometry: Option<Rect>,
+    /// Raw `user-info` reply lines captured for System Info. They are never
+    /// written to disk; only the parsed fields are shown.
+    help_info_lines: Vec<String>,
+    help_info_at: Option<Instant>,
+    help_info_error: Option<String>,
+    help_debug_lines: usize,
+    help_debug_filter: String,
+    help_debug_path: String,
+    help_debug_overwrite: bool,
     log_filter_open: bool,
     preferences_page: usize,
     pref_launch: u8,
@@ -14110,6 +14592,16 @@ impl App {
             reconcile_open: false,
             reconcile_preview: false,
             about_open: false,
+            help_open: false,
+            help_tab: HelpTab::SystemInfo,
+            help_geometry: None,
+            help_info_lines: Vec::new(),
+            help_info_at: None,
+            help_info_error: None,
+            help_debug_lines: HELP_DEBUG_LINES_DEFAULT,
+            help_debug_filter: String::new(),
+            help_debug_path: default_help_debug_path(),
+            help_debug_overwrite: false,
             log_filter_open: false,
             preferences_page: 0,
             pref_launch: 2,
@@ -14528,6 +15020,43 @@ impl App {
         } else if !self.html.inline.is_empty() {
             self.html.source = self.html.inline.clone();
             self.apply_html_source(self.html.inline.clone(), false);
+        }
+        // Help geometry, the last Help tab and the debug-report controls are
+        // additive and independent, so a UI schema mismatch does not discard
+        // them. Every malformed/missing value falls back on its own.
+        if let Some(tab) = settings
+            .get("ui.help.tab")
+            .and_then(|value| HelpTab::from_key(value))
+        {
+            self.help_tab = tab;
+        }
+        let help_x = parse_setting_f32(settings, "ui.help.x", -10_000.0, 10_000.0)
+            .unwrap_or(HELP_DEFAULT_POS.0);
+        let help_y = parse_setting_f32(settings, "ui.help.y", -10_000.0, 10_000.0)
+            .unwrap_or(HELP_DEFAULT_POS.1);
+        let help_w = parse_setting_f32(settings, "ui.help.w", 480.0, 5_000.0)
+            .unwrap_or(HELP_DEFAULT_SIZE.0);
+        let help_h = parse_setting_f32(settings, "ui.help.h", 280.0, 4_000.0)
+            .unwrap_or(HELP_DEFAULT_SIZE.1);
+        self.help_geometry = Some(Rect::from_min_size(
+            Pos2::new(help_x, help_y),
+            Vec2::new(help_w, help_h),
+        ));
+        if let Some(lines) = settings
+            .get("ui.help.debug_lines")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        {
+            self.help_debug_lines = lines.clamp(HELP_DEBUG_LINES_MIN, HELP_DEBUG_LINES_MAX);
+        }
+        if let Some(value) = settings.get("ui.help.debug_filter") {
+            self.help_debug_filter =
+                sanitize_graph_text(&unescape_filter_value(value), 256);
+        }
+        if let Some(value) = settings.get("ui.help.debug_path") {
+            let path = sanitize_graph_text(&unescape_filter_value(value), 1_024);
+            if !path.is_empty() {
+                self.help_debug_path = path;
+            }
         }
         if settings.get("ui.version").map(String::as_str) != Some(UI_VERSION) {
             return;
@@ -15823,6 +16352,37 @@ impl App {
             "ui.html.scroll".to_string(),
             format!("{:.1}", self.html.scroll.clamp(0.0, 1_000_000.0)),
         );
+        values.insert("ui.help.tab".to_string(), self.help_tab.key().to_string());
+        let help_rect = self.help_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(HELP_DEFAULT_POS.0, HELP_DEFAULT_POS.1),
+                Vec2::new(HELP_DEFAULT_SIZE.0, HELP_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.help.x".to_string(), format!("{:.1}", help_rect.min.x));
+        values.insert("ui.help.y".to_string(), format!("{:.1}", help_rect.min.y));
+        values.insert(
+            "ui.help.w".to_string(),
+            format!("{:.1}", help_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.help.h".to_string(),
+            format!("{:.1}", help_rect.height().max(1.0)),
+        );
+        values.insert(
+            "ui.help.debug_lines".to_string(),
+            self.help_debug_lines
+                .clamp(HELP_DEBUG_LINES_MIN, HELP_DEBUG_LINES_MAX)
+                .to_string(),
+        );
+        values.insert(
+            "ui.help.debug_filter".to_string(),
+            escape_filter_value(&sanitize_graph_text(&self.help_debug_filter, 256)),
+        );
+        values.insert(
+            "ui.help.debug_path".to_string(),
+            escape_filter_value(&sanitize_graph_text(&self.help_debug_path, 1_024)),
+        );
         let revgraph_rect = self.revision_graph.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(REVGRAPH_DEFAULT_POS.0, REVGRAPH_DEFAULT_POS.1),
@@ -16856,15 +17416,7 @@ impl App {
         } else {
             "default"
         };
-        let state = if self.connection_lost {
-            "disconnected (link lost)"
-        } else if self.connected {
-            "connected"
-        } else if self.configured {
-            "not connected"
-        } else {
-            "not configured"
-        };
+        let state = self.connection_state_label();
         let password = if self.password.is_empty() {
             ("not set".to_string(), "session / ticket store".to_string())
         } else {
@@ -17320,6 +17872,9 @@ impl App {
         // is rebuilt once when it finishes rather than on every frame.
         if job == Job::Info {
             self.client_root = None;
+            self.help_info_lines.clear();
+            self.help_info_at = None;
+            self.help_info_error = None;
         }
         self.begin_activity(command);
         if job == Job::Trust {
@@ -18491,6 +19046,21 @@ impl App {
                                 self.tree_dirty = true;
                             }
                         }
+                    }
+                    // Keep a bounded copy of the info reply for System Info.
+                    // The password and ticket store are never part of this
+                    // reply; the fields are still redacted defensively before
+                    // display.
+                    if self.busy == Some(Job::Info) {
+                        if error {
+                            self.help_info_error = Some(text.clone());
+                        } else {
+                            self.help_info_lines.push(text.clone());
+                            if self.help_info_lines.len() > 200 {
+                                self.help_info_lines.drain(..50);
+                            }
+                        }
+                        self.help_info_at = Some(Instant::now());
                     }
                     let severity = classify_line_severity(&text, error);
                     if severity != LogSeverity::Info {
@@ -26740,6 +27310,7 @@ impl App {
             || self.stream_spec_dialog.is_some()
             || self.populate_dialog.is_some()
             || self.about_open
+            || self.help_open
             || self.log_filter_open
             || self.filter_dialog.is_some()
             || self.job_view_dialog.is_some()
@@ -26799,7 +27370,10 @@ impl App {
             Action::Search => self.open_find(FindMode::Text),
             Action::FindFile => self.open_find(FindMode::File),
             Action::About => self.about_open = true,
-            Action::Info => self.start(Job::Info, "user-info", vec![]),
+            Action::HelpSystemInfo => self.open_help(HelpTab::SystemInfo),
+            Action::HelpDebugInfo => self.open_help(HelpTab::DebuggingInfo),
+            Action::HelpWhatsNew => self.open_help(HelpTab::WhatsNew),
+            Action::HelpContents => self.open_help_contents(),
             Action::Refresh => self.manual_refresh(),
             Action::RefreshAll => self.manual_refresh(),
             Action::TreeToggle(toggle) => {
@@ -27542,6 +28116,8 @@ impl App {
         } else {
             None
         };
+        let help_docs_reason =
+            help_contents_path().is_none().then(|| HELP_DOCS_UNAVAILABLE.to_string());
 
         let file = vec![
             submenu_w(
@@ -28414,13 +28990,18 @@ impl App {
             ),
         ];
         let help = vec![
-            item_disabled_reason(
-                "ForceCraft Help",
+            item_sc("System Info...", "Ctrl+I", Action::HelpSystemInfo),
+            item("Debugging Info...", Action::HelpDebugInfo),
+            item("What's New", Action::HelpWhatsNew),
+            separator(),
+            item_sc_reason(
+                "Help Contents / Documentation",
                 "F1",
-                "Offline help is not bundled; use About for build and connection details.",
+                Action::HelpContents,
+                help_docs_reason,
             ),
-            item_sc("System Info", "Ctrl+I", Action::Info),
-            item_disabled_reason("What's New", "", NOTIFICATION_WHATS_NEW_REASON),
+            item_disabled_reason("Online Help", "", HELP_ONLINE_REASON),
+            item_disabled_reason("Support", "", HELP_SUPPORT_REASON),
             item_disabled_reason(
                 "Show Message of the Day",
                 "",
@@ -43111,6 +43692,7 @@ impl App {
         ui.painter().rect_filled(body, 0.0, BG);
         let mut update_now = false;
         let mut local_update_check = false;
+        let mut open_whats_new = false;
         let mut open_tab: Option<MainTab> = None;
         let inner = body.shrink2(Vec2::new(10.0, 6.0));
         let width = inner.width().max(200.0);
@@ -43226,11 +43808,13 @@ impl App {
                                         .size(10.0),
                                 );
                                 ui.add_space(4.0);
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new("What's New"),
-                                )
-                                .on_hover_text(DASH_WHATS_NEW_NOTE);
+                                if ui
+                                    .button("What's New (local)")
+                                    .on_hover_text(DASH_WHATS_NEW_NOTE)
+                                    .clicked()
+                                {
+                                    open_whats_new = true;
+                                }
                                 ui.label(
                                     RichText::new(DASH_WHATS_NEW_NOTE)
                                         .color(TEXT_MUTED)
@@ -43260,7 +43844,7 @@ impl App {
                         ui.label(
                             RichText::new(
                                 "Notices: Message of the Day unavailable (the core has no MOTD \
-                                 command) · What's New unavailable (no release feed) · Update \
+                                 command) · What's New is local (Help > What's New) · Update \
                                  check is a local placeholder, not an authoritative server notice.",
                             )
                             .color(TEXT_MUTED)
@@ -43545,6 +44129,9 @@ impl App {
         }
         if update_now {
             self.manual_refresh_dashboard();
+        }
+        if open_whats_new {
+            self.open_help(HelpTab::WhatsNew);
         }
         if let Some(tab) = open_tab {
             self.select_tab(tab);
@@ -44041,6 +44628,7 @@ impl App {
         let mut dismiss_all = false;
         let mut select: Option<String> = None;
         let mut open_dashboard = false;
+        let mut open_whats_new = false;
         egui::Window::new("Notification Center")
             .id(Id::new("notification-center"))
             .open(&mut open)
@@ -44262,29 +44850,30 @@ impl App {
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new("Unavailable sources (not notifications)")
+                    RichText::new("Other sources")
                         .strong()
                         .color(TEXT_SOFT)
                         .size(10.5),
                 );
                 ui.label(
                     RichText::new(
-                        "These entries are deliberately not fabricated as server messages. The \
-                         dashboard's Notices menu carries the same unavailable states.",
+                        "Nothing here is fabricated as a server message. What's New is local; \
+                         Message of the Day has no core command.",
                     )
                     .color(TEXT_MUTED)
                     .size(9.5),
                 );
+                if ui
+                    .button("What's New (local)")
+                    .on_hover_text(NOTIFICATION_WHATS_NEW_REASON)
+                    .clicked()
+                {
+                    open_whats_new = true;
+                }
+                ui.label(RichText::new(NOTIFICATION_WHATS_NEW_REASON).color(TEXT_MUTED).size(9.5));
                 ui.add_enabled(false, egui::Button::new("Message of the Day"))
                     .on_hover_text(NOTIFICATION_MOTD_REASON);
                 ui.label(RichText::new(NOTIFICATION_MOTD_REASON).color(TEXT_MUTED).size(9.5));
-                ui.add_enabled(false, egui::Button::new("What's New"))
-                    .on_hover_text(NOTIFICATION_WHATS_NEW_REASON);
-                ui.label(
-                    RichText::new(NOTIFICATION_WHATS_NEW_REASON)
-                        .color(TEXT_MUTED)
-                        .size(9.5),
-                );
                 if ui.link("Open the dashboard").clicked() {
                     open_dashboard = true;
                 }
@@ -44303,6 +44892,10 @@ impl App {
             self.notification_open = false;
             self.dashboard_open = true;
             self.bottom_tab = BottomTab::Dashboard;
+        }
+        if open_whats_new {
+            self.notification_open = false;
+            self.open_help(HelpTab::WhatsNew);
         }
         self.notification_open = self.notification_open && open;
     }
@@ -53059,6 +53652,772 @@ impl App {
         self.workspace_editor = Some(editor);
     }
 
+    fn open_help(&mut self, tab: HelpTab) {
+        self.help_tab = tab;
+        self.help_open = true;
+        self.mark_ui_dirty();
+        // The startup info reply is normally captured during the initial load.
+        // If neither the reply nor a command is available, refresh only when a
+        // live connection exists; otherwise the tab explains how to refresh.
+        if tab == HelpTab::SystemInfo
+            && self.help_info_at.is_none()
+            && self.busy.is_none()
+            && self.configured
+            && self.connected
+        {
+            self.start(Job::Info, "user-info", vec![]);
+        }
+    }
+
+    fn open_help_contents(&mut self) {
+        match help_contents_path() {
+            Some(path) => {
+                let display = path.display().to_string();
+                self.open_external(&display);
+                self.push(format!("fcc: help contents requested: {display}"), false);
+            }
+            None => {
+                self.status = HELP_DOCS_UNAVAILABLE.to_string();
+                self.push(format!("fcc: {HELP_DOCS_UNAVAILABLE}"), true);
+            }
+        }
+    }
+
+    fn help_info_field(&self, label: &str) -> Option<String> {
+        self.help_info_lines.iter().rev().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if key.trim().eq_ignore_ascii_case(label) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(redact_diagnostic_line(value));
+                }
+            }
+            None
+        })
+    }
+
+    fn connection_state_label(&self) -> &'static str {
+        if self.connection_lost {
+            "disconnected (link lost)"
+        } else if self.connected {
+            "connected"
+        } else if self.configured {
+            "not connected"
+        } else {
+            "not configured"
+        }
+    }
+
+    fn tls_trust_label(&self) -> String {
+        let tls = net::ServerAddr::parse(self.server.trim())
+            .map(|address| {
+                if address.tls {
+                    "TLS enabled (ssl: prefix)"
+                } else {
+                    "TLS disabled (plain TCP)"
+                }
+            })
+            .unwrap_or("TLS state unknown (server address is invalid)");
+        let trust = if self.insecure {
+            "accept any certificate (insecure)"
+        } else {
+            "verify pinned certificate"
+        };
+        format!("{tls}; {trust}")
+    }
+
+    fn help_system_info_rows(&self) -> Vec<(String, String)> {
+        let (root, root_source) = self.workspace_root();
+        let trust_path = net::trust_path();
+        let tickets_path = net::tickets_path();
+        let reported_server = self.help_info_field("Server address");
+        let mut rows = vec![
+            (
+                "ForceCraft version".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
+            (
+                "Client core version".to_string(),
+                "Not exposed: forcecraft-client has no version command or reply".to_string(),
+            ),
+            (
+                "Server address".to_string(),
+                redact_diagnostic_line(self.server.trim()),
+            ),
+        ];
+        if let Some(reported) = reported_server {
+            if reported.trim() != self.server.trim() {
+                rows.push(("Server address (reply)".to_string(), reported));
+            }
+        }
+        rows.push((
+            "Server version".to_string(),
+            self.help_info_field("Server version").unwrap_or_else(|| {
+                "Not available: refresh while connected to read the user-info reply"
+                    .to_string()
+            }),
+        ));
+        rows.push((
+            "Server uptime".to_string(),
+            self.help_info_field("Server uptime").unwrap_or_else(|| {
+                "Not available: the user-info reply has not been read".to_string()
+            }),
+        ));
+        if let Some(date) = self.help_info_field("Server date") {
+            rows.push(("Server date".to_string(), date));
+        }
+        rows.push((
+            "User".to_string(),
+            redact_diagnostic_line(self.user.trim()),
+        ));
+        rows.push((
+            "Workspace (client)".to_string(),
+            redact_diagnostic_line(self.client.trim()),
+        ));
+        rows.push((
+            "Workspace root".to_string(),
+            format!("{root}  [{root_source}]"),
+        ));
+        rows.push((
+            "Connection state".to_string(),
+            self.connection_state_label().to_string(),
+        ));
+        rows.push(("TLS / trust".to_string(), self.tls_trust_label()));
+        rows.push((
+            "Settings file".to_string(),
+            settings_path().display().to_string(),
+        ));
+        rows.push((
+            "Tickets file".to_string(),
+            format!(
+                "{}  [path only; ticket contents are never read]",
+                tickets_path.display()
+            ),
+        ));
+        rows.push((
+            "Trust file".to_string(),
+            format!(
+                "{}  [{}]",
+                trust_path.display(),
+                if trust_path.is_file() {
+                    "present"
+                } else {
+                    "not present"
+                }
+            ),
+        ));
+        rows.push((
+            "OS / architecture".to_string(),
+            format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
+        ));
+        rows.push((
+            "UI language".to_string(),
+            "English (only bundled language)".to_string(),
+        ));
+        rows.push((
+            "Credential".to_string(),
+            if self.password.is_empty() {
+                "not set in memory (ticket store may be used; value never displayed)".to_string()
+            } else {
+                "configured in memory (value never displayed)".to_string()
+            },
+        ));
+        rows.push((
+            "Info reply".to_string(),
+            match self.help_info_at {
+                Some(at) => format!("read {}", format_age(at)),
+                None => "not read yet".to_string(),
+            },
+        ));
+        if let Some(error) = &self.help_info_error {
+            rows.push((
+                "Info reply error".to_string(),
+                redact_diagnostic_line(error),
+            ));
+        }
+        rows
+    }
+
+    fn help_system_info_text(&self) -> String {
+        let mut text = format!(
+            "ForceCraft System Information\nGenerated: {} (UTC date)\n\n",
+            help_today_stamp()
+        );
+        for (label, value) in self.help_system_info_rows() {
+            text.push_str(&format!("{label}: {value}\n"));
+        }
+        text
+    }
+
+    fn help_debug_report(&self) -> String {
+        let mut out = String::new();
+        out.push_str("ForceCraft Debugging Information\n");
+        out.push_str(&format!(
+            "Generated: {} (UTC date; command ages are session-relative)\n",
+            help_today_stamp()
+        ));
+        out.push_str(&format!(
+            "App version: {}\nOS / architecture: {} / {}\n",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        out.push_str(
+            "Redaction: password, ticket, token, auth, secret and cookie values are removed \
+             before display, copy or save.\n\n",
+        );
+        out.push_str("Connection\n");
+        out.push_str(&format!(
+            "  server: {}\n",
+            redact_diagnostic_line(self.server.trim())
+        ));
+        out.push_str(&format!(
+            "  user: {}\n",
+            redact_diagnostic_line(self.user.trim())
+        ));
+        out.push_str(&format!(
+            "  workspace: {}\n",
+            redact_diagnostic_line(self.client.trim())
+        ));
+        out.push_str(&format!(
+            "  directory: {}\n",
+            redact_diagnostic_line(self.cwd.trim())
+        ));
+        out.push_str(&format!("  state: {}\n", self.connection_state_label()));
+        out.push_str(&format!("  TLS / trust: {}\n", self.tls_trust_label()));
+        out.push_str(&format!(
+            "  settings file: {}\n",
+            settings_path().display()
+        ));
+        out.push_str(
+            "  credential stores: configured paths are shown in System Info; ticket contents \
+             are never read\n",
+        );
+        let (root, root_source) = self.workspace_root();
+        out.push_str(&format!(
+            "  workspace root: {}  [{root_source}]\n\n",
+            redact_diagnostic_line(&root)
+        ));
+
+        let busy = match self.busy {
+            Some(job) => format!(
+                "{} ({job:?}); {} queued command(s)",
+                self.active_activity_command(job),
+                self.queued.len()
+            ),
+            None => format!("idle; {} queued command(s)", self.queued.len()),
+        };
+        out.push_str(&format!(
+            "Active job: {}\n",
+            redact_diagnostic_line(&busy)
+        ));
+        let tabs: Vec<&str> = self.open_tabs.iter().map(|tab| tab.label()).collect();
+        out.push_str(&format!(
+            "Selected view: {} (tab {})\nOpen tabs: {} [{}]\n",
+            self.active_tab.label(),
+            self.active_tab.persist_key(),
+            tabs.len(),
+            tabs.join(", ")
+        ));
+        let unread = self
+            .notifications
+            .iter()
+            .filter(|notification| !notification.read)
+            .count();
+        out.push_str(&format!(
+            "Notifications: {} total, {unread} unread\nRecorded errors: {}\n\n",
+            self.notifications.len(),
+            self.errors.entries.len()
+        ));
+
+        out.push_str("Recent commands (newest first, max 15)\n");
+        if self.activity.is_empty() {
+            out.push_str("  none\n");
+        } else {
+            for entry in self.activity.iter().rev().take(15) {
+                let state = match entry.state {
+                    ActivityState::Running => "running",
+                    ActivityState::Ok if entry.warnings > 0 => "finished with warnings",
+                    ActivityState::Ok => "completed",
+                    ActivityState::Error => "failed",
+                };
+                out.push_str(&format!(
+                    "  [{}] {} · {} · {} · {} item(s), {} warning(s), {} error(s)\n",
+                    format_age(entry.started),
+                    redact_diagnostic_line(&truncate_chars(&entry.command, 400)),
+                    state,
+                    format_span(entry.duration()),
+                    entry.items,
+                    entry.warnings,
+                    entry.errors
+                ));
+            }
+        }
+
+        out.push_str("\nRecent errors (newest first, max 20)\n");
+        if self.errors.entries.is_empty() {
+            out.push_str("  none\n");
+        } else {
+            for entry in self.errors.entries.iter().rev().take(20) {
+                let kind = if entry.warning { "warning" } else { "error" };
+                out.push_str(&format!(
+                    "  [{}] {kind} (seen {} time(s))\n    {}\n    command: {}\n",
+                    format_age(entry.at),
+                    entry.count,
+                    redact_diagnostic_line(&truncate_chars(&entry.message, 2_000)),
+                    redact_diagnostic_line(&truncate_chars(&entry.command, 400))
+                ));
+            }
+        }
+
+        let filter = self.help_debug_filter.trim();
+        let needle = filter.to_ascii_lowercase();
+        let matching: Vec<&LogLine> = if needle.is_empty() {
+            self.log.iter().collect()
+        } else {
+            self.log
+                .iter()
+                .filter(|line| line.text.to_ascii_lowercase().contains(&needle))
+                .collect()
+        };
+        let requested = self
+            .help_debug_lines
+            .clamp(HELP_DEBUG_LINES_MIN, HELP_DEBUG_LINES_MAX);
+        let shown = requested.min(matching.len());
+        let start = matching.len().saturating_sub(shown);
+        out.push_str(&format!(
+            "\nRecent log (last {shown} of {} matching lines; {} total; filter: {})\n",
+            matching.len(),
+            self.log.len(),
+            if filter.is_empty() {
+                "none"
+            } else {
+                filter
+            }
+        ));
+        if shown == 0 {
+            out.push_str("  no matching log lines\n");
+        } else {
+            for line in &matching[start..] {
+                let clipped = truncate_chars(&line.text, 2_000);
+                let redacted = redact_diagnostic_line(&clipped);
+                out.push_str(&format!(
+                    "  {}{}\n",
+                    if line.error { "! " } else { "" },
+                    truncate_chars(&redacted, 400)
+                ));
+            }
+        }
+
+        let settings_rows: Vec<(&str, String)> = vec![
+            ("settings.file", settings_path().display().to_string()),
+            ("tickets.path", net::tickets_path().display().to_string()),
+            ("trust.path", net::trust_path().display().to_string()),
+            (
+                "insecure",
+                if self.insecure { "1" } else { "0" }.to_string(),
+            ),
+            ("ui.version", UI_VERSION.to_string()),
+            ("ui.current_tab", self.active_tab.persist_key().to_string()),
+            ("ui.refresh.interval", self.refresh_interval_secs.to_string()),
+            ("ui.help.tab", self.help_tab.key().to_string()),
+            ("ui.help.debug_lines", self.help_debug_lines.to_string()),
+            (
+                "ui.help.debug_filter",
+                if self.help_debug_filter.is_empty() {
+                    "(empty)".to_string()
+                } else {
+                    self.help_debug_filter.clone()
+                },
+            ),
+            ("ui.help.debug_path", self.help_debug_path.clone()),
+            ("connection.recents", self.recents.len().to_string()),
+            ("connection.favorites", self.favorites.len().to_string()),
+        ];
+        out.push_str("\nRelevant settings keys (sensitive values redacted)\n");
+        for (key, value) in settings_rows {
+            out.push_str(&format!(
+                "  {key}={}\n",
+                redact_settings_value(key, &value)
+            ));
+        }
+        out
+    }
+
+    fn save_help_debug_report(&mut self) {
+        let path_text = self.help_debug_path.trim().to_string();
+        if path_text.is_empty() {
+            self.status = "Enter a report path before saving.".to_string();
+            self.push(
+                "fcc: debugging report not saved: the path is empty".to_string(),
+                true,
+            );
+            return;
+        }
+        let path = std::path::PathBuf::from(&path_text);
+        if path.is_dir() {
+            self.status = format!("{path_text} is a directory; choose a file path");
+            self.push(
+                format!("fcc: debugging report not saved: {path_text} is a directory"),
+                true,
+            );
+            return;
+        }
+        if path.exists() && !self.help_debug_overwrite {
+            self.status =
+                format!("{path_text} already exists; tick Overwrite to replace it");
+            self.push(
+                format!(
+                    "fcc: debugging report not saved: {path_text} exists (overwrite not confirmed)"
+                ),
+                true,
+            );
+            return;
+        }
+        let report = self.help_debug_report();
+        match std::fs::write(&path, report.as_bytes()) {
+            Ok(()) => {
+                self.help_debug_overwrite = false;
+                self.status = format!("Debugging report saved to {path_text}");
+                self.push(
+                    format!(
+                        "fcc: debugging report saved to {path_text} ({} bytes, {} lines)",
+                        report.len(),
+                        report.lines().count()
+                    ),
+                    false,
+                );
+            }
+            Err(error) => {
+                self.status = format!("Could not save {path_text}: {error}");
+                self.push(
+                    format!("fcc: debugging report not saved: {path_text}: {error}"),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn help_dialog(&mut self, ctx: &egui::Context) {
+        if !self.help_open {
+            return;
+        }
+        let mut open = true;
+        let mut close_requested = false;
+        let mut requested_tab: Option<HelpTab> = None;
+        let mut refresh_requested = false;
+        let mut copy_system = false;
+        let mut copy_debug = false;
+        let mut save_debug = false;
+        let (system_rows, system_text, debug_text) =
+            if self.help_tab == HelpTab::SystemInfo {
+                (
+                    self.help_system_info_rows(),
+                    self.help_system_info_text(),
+                    String::new(),
+                )
+            } else if self.help_tab == HelpTab::DebuggingInfo {
+                (Vec::new(), String::new(), self.help_debug_report())
+            } else {
+                (Vec::new(), String::new(), String::new())
+            };
+        let info_at = self.help_info_at;
+        let info_error = self
+            .help_info_error
+            .as_ref()
+            .map(|error| redact_diagnostic_line(error));
+        let busy = self.busy.is_some();
+        let report_path_exists = {
+            let path = self.help_debug_path.trim();
+            !path.is_empty() && std::path::Path::new(path).exists()
+        };
+        let debug_before = (
+            self.help_debug_lines,
+            self.help_debug_filter.clone(),
+            self.help_debug_path.clone(),
+        );
+        let geometry = self.help_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(HELP_DEFAULT_POS.0, HELP_DEFAULT_POS.1),
+                Vec2::new(HELP_DEFAULT_SIZE.0, HELP_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new("Help")
+            .id(Id::new("help-window"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([620.0, 380.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_min_width(600.0);
+                ui.horizontal(|ui| {
+                    for tab in HelpTab::ALL {
+                        if ui
+                            .selectable_label(self.help_tab == tab, tab.label())
+                            .clicked()
+                        {
+                            requested_tab = Some(tab);
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_requested = true;
+                        }
+                    });
+                });
+                ui.separator();
+                match self.help_tab {
+                    HelpTab::SystemInfo => {
+                        ui.horizontal(|ui| {
+                            let refresh = ui
+                                .add_enabled(!busy && self.configured, egui::Button::new("Refresh"))
+                                .on_hover_text(if self.configured {
+                                    "Run user-info again and update the fields from its reply"
+                                } else {
+                                    "Configure and connect to a server first"
+                                });
+                            if refresh.clicked() {
+                                refresh_requested = true;
+                            }
+                            if ui
+                                .button("Copy All")
+                                .on_hover_text("Copy every System Info field to the clipboard")
+                                .clicked()
+                            {
+                                copy_system = true;
+                            }
+                            let reply = match info_at {
+                                Some(at) => format!("user-info reply: {}", format_age(at)),
+                                None => "user-info reply: not read yet".to_string(),
+                            };
+                            ui.label(RichText::new(reply).color(TEXT_DIM).size(10.5));
+                        });
+                        if let Some(error) = &info_error {
+                            ui.label(
+                                RichText::new(format!("Last info error: {error}"))
+                                    .color(RED)
+                                    .size(10.5),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Grid::new("help-system-info-grid")
+                                    .num_columns(2)
+                                    .spacing([16.0, 6.0])
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        for (label, value) in &system_rows {
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .strong()
+                                                    .color(TEXT_MUTED)
+                                                    .size(11.0),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(value)
+                                                        .monospace()
+                                                        .color(TEXT)
+                                                        .size(11.5),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                    HelpTab::DebuggingInfo => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Log lines:").color(TEXT_DIM));
+                            ui.add(
+                                egui::DragValue::new(&mut self.help_debug_lines)
+                                    .range(HELP_DEBUG_LINES_MIN..=HELP_DEBUG_LINES_MAX),
+                            );
+                            ui.label(RichText::new("Filter:").color(TEXT_DIM));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.help_debug_filter)
+                                    .hint_text("case-insensitive substring")
+                                    .desired_width(220.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("Copy Diagnostics")
+                                .on_hover_text(
+                                    "Copy the redacted report currently shown below",
+                                )
+                                .clicked()
+                            {
+                                copy_debug = true;
+                            }
+                            ui.label(RichText::new("Save to:").color(TEXT_DIM));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.help_debug_path)
+                                    .desired_width(320.0),
+                            );
+                            if report_path_exists {
+                                ui.checkbox(
+                                    &mut self.help_debug_overwrite,
+                                    "Overwrite existing file",
+                                );
+                            }
+                            if ui
+                                .button("Save Report")
+                                .on_hover_text(
+                                    "Write the redacted report to the path above",
+                                )
+                                .clicked()
+                            {
+                                save_debug = true;
+                            }
+                        });
+                        if report_path_exists && !self.help_debug_overwrite {
+                            ui.label(
+                                RichText::new(
+                                    "The target file exists; tick Overwrite to replace it.",
+                                )
+                                .color(Color32::from_rgb(0xE8, 0xC9, 0x5A))
+                                .size(10.5),
+                            );
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&debug_text)
+                                            .monospace()
+                                            .color(TEXT)
+                                            .size(11.0),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                    HelpTab::WhatsNew => {
+                        ui.heading(format!("ForceCraft {}", env!("CARGO_PKG_VERSION")));
+                        ui.label(
+                            RichText::new(format!(
+                                "Release notes (local, non-authoritative) — updated {}",
+                                HELP_WHATS_NEW_UPDATED
+                            ))
+                            .color(TEXT_SOFT),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "These notes ship with the desktop build. There is no network \
+                                 update feed, no release-notes service and no version check.",
+                            )
+                            .color(TEXT_DIM)
+                            .size(10.5),
+                        );
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for entry in HELP_WHATS_NEW_ENTRIES {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("•").color(ACCENT));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(*entry).color(TEXT).size(12.0),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                ui.add_space(6.0);
+                                match help_release_feed() {
+                                    Some(feed) => {
+                                        ui.label(
+                                            RichText::new("Core-provided release notes:")
+                                                .strong()
+                                                .color(TEXT_SOFT),
+                                        );
+                                        ui.label(RichText::new(feed).monospace().color(TEXT));
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new(
+                                                "Core / network feed: not available. The client \
+                                                 core exposes no release-notes command or reply.",
+                                            )
+                                            .color(TEXT_DIM)
+                                            .size(10.5),
+                                        );
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "The dashboard update notice remains a local placeholder; \
+                                         no version information is authoritative.",
+                                    )
+                                    .color(TEXT_MUTED)
+                                    .size(10.0),
+                                );
+                            });
+                    }
+                }
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .help_geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.help_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if requested_tab.is_some() {
+            self.mark_ui_dirty();
+        }
+        if let Some(tab) = requested_tab {
+            self.help_tab = tab;
+        }
+        if refresh_requested {
+            if self.busy.is_none() && self.configured {
+                self.start(Job::Info, "user-info", vec![]);
+            } else {
+                self.status =
+                    "Cannot refresh System Info while another command is running".to_string();
+            }
+        }
+        if copy_system {
+            self.ctx.copy_text(system_text);
+            self.status = "System information copied".to_string();
+        }
+        if copy_debug {
+            self.ctx.copy_text(self.help_debug_report());
+            self.status = "Debugging information copied (redacted)".to_string();
+        }
+        if save_debug {
+            self.save_help_debug_report();
+        }
+        let debug_after = (
+            self.help_debug_lines,
+            self.help_debug_filter.clone(),
+            self.help_debug_path.clone(),
+        );
+        if debug_before != debug_after {
+            self.mark_ui_dirty();
+        }
+        self.help_open = open && !close_requested;
+    }
+
     fn about_dialog(&mut self, ctx: &egui::Context) {
         if !self.about_open {
             return;
@@ -55670,6 +57029,11 @@ impl eframe::App for App {
                     "pending" => self.open_pending_editor(None),
                     "add" => self.add_open = true,
                     "about" => self.about_open = true,
+                    "systeminfo" | "system-info" => self.open_help(HelpTab::SystemInfo),
+                    "debuginfo" | "debug-info" | "debugginginfo" => {
+                        self.open_help(HelpTab::DebuggingInfo)
+                    }
+                    "whatsnew" | "whats-new" => self.open_help(HelpTab::WhatsNew),
                     "unloaded" => self.unloaded_open = true,
                     "notifications" | "notification-center" | "notifications-center" => {
                         self.notification_open = true
@@ -55714,6 +57078,21 @@ impl eframe::App for App {
             })
         {
             self.handle_action(Action::GoTo);
+        }
+        if !self.modal_open()
+            && ctx.input(|input| {
+                (input.modifiers.command || input.modifiers.ctrl)
+                    && !input.modifiers.shift
+                    && input.key_pressed(egui::Key::I)
+            })
+        {
+            self.handle_action(Action::HelpSystemInfo);
+        }
+        if !self.modal_open()
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|input| input.key_pressed(egui::Key::F1))
+        {
+            self.handle_action(Action::HelpContents);
         }
         // Ctrl+F (Find) and Ctrl+Shift+F (Find File) both reach the P1-14
         // flow. Find Text has no core backend, so the dialog explains the
@@ -55806,6 +57185,7 @@ impl eframe::App for App {
         self.populate_stream_dialog(ctx);
         self.stream_spec_dialog(ctx);
         self.about_dialog(ctx);
+        self.help_dialog(ctx);
         self.unloaded_dialog(ctx);
         self.log_filter_dialog(ctx);
         self.filters_dialog(ctx);
@@ -58346,5 +59726,50 @@ fn tree_selection(node: &TreeNode) -> TreeSelection {
         workspace_path: node.workspace_path.clone(),
         depot_path: node.depot_path.clone(),
         is_file: node.is_file,
+    }
+}
+
+#[cfg(test)]
+mod help_redaction_tests {
+    use super::{redact_diagnostic_line, redact_settings_value};
+
+    #[test]
+    fn redacts_password_and_ticket_values() {
+        assert_eq!(
+            redact_diagnostic_line("password: hunter2"),
+            "password: <redacted>"
+        );
+        assert_eq!(
+            redact_diagnostic_line("ticket=ABC123"),
+            "ticket=<redacted>"
+        );
+        assert_eq!(
+            redact_diagnostic_line("localhost:1666=TICKET12345"),
+            "localhost:1666=<redacted>"
+        );
+    }
+
+    #[test]
+    fn redacts_authorization_and_url_credentials() {
+        assert_eq!(
+            redact_diagnostic_line("Authorization: Bearer abc"),
+            "Authorization: <redacted>"
+        );
+        assert_eq!(
+            redact_diagnostic_line("https://alice:secret@host/path"),
+            "https://alice:<redacted>@host/path"
+        );
+    }
+
+    #[test]
+    fn redacts_sensitive_settings_keys_only() {
+        assert_eq!(
+            redact_settings_value("tickets.path", "/home/u/.p4tickets"),
+            "<redacted>"
+        );
+        assert_eq!(
+            redact_settings_value("ui.current_tab", "files"),
+            "files"
+        );
     }
 }

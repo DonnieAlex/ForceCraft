@@ -74,6 +74,10 @@ inert in normal use.
 | `30-image-diff-tween.png` | P2-3 | Tween mode (crossfade). |
 | `31-folder-diff.png` | P2-3 | Folder Diff: changed/unique classification, counts, filters and pair actions. |
 | `32-folder-diff-changed-filter.png` | P2-3 | Folder Diff filtered to Changed only. |
+| `33-system-info.png` | P2-11 | System Info: app/server versions, connection, workspace root source, TLS/trust state, paths, OS and explicit unavailable fields; credential value never shown. |
+| `34-debugging-info.png` | P2-11 | Debugging Info: bounded log, redaction notice, connection summary, active job/tabs/notifications, recent commands/errors, Copy/Save. |
+| `35-whats-new.png` | P2-11 | Local What’s New notes, explicitly non-authoritative with no network feed. |
+| `36-menu-help.png` | P2-11 | Help menu with System Info, Debugging Info, What’s New, local documentation, and disabled online help/support/MOTD with reasons. |
 
 ## Not covered by this run
 
