@@ -1,7 +1,7 @@
-# ForceCraft reference proxy — `forcecraft-p4p`
+# ForceCraft reference proxy — `forcecraft-proxy`
 
-`forcecraft-p4p` is the ForceCraft clean-room implementation of the reference software
-Proxy (`p4p`). It is a protocol-aware reverse proxy that sits between `p4`
+`forcecraft-proxy` is the ForceCraft clean-room implementation of the reference software
+Proxy. It is a protocol-aware reverse proxy that sits between `p4`
 clients and an upstream server, forwarding every request and caching file
 bodies by their p4 digest.
 
@@ -10,10 +10,10 @@ placed in front of the ForceCraft server or the official `p4d`; both are
 supported by the same relay.
 
 - Source: `Server/src/proxy.rs`, `Server/src/cache.rs`, `Server/src/relay.rs`
-- Binary: `target/release/forcecraft-p4p`
-- Reference behavior: `p4p` 2025.2 embedded help, the official reference proxy
+- Binary: `target/release/forcecraft-proxy`
+- Reference behavior: 2025.2 reference proxy embedded help, the reference proxy
   administration documentation, black-box wire observation, and Ghidra
-  confirmation of shipped `p4p` code paths (see [Reference confirmation](#reference-confirmation)).
+  confirmation of shipped reference proxy code paths (see [Reference confirmation](#reference-confirmation)).
   No proprietary source is used and no vendor code was copied.
 
 ## Quick start
@@ -21,7 +21,7 @@ supported by the same relay.
 ```sh
 cargo build --release -p forcecraft
 
-./target/release/forcecraft-p4p \
+./target/release/forcecraft-proxy \
   -p 1667 \
   -t ssl:reference.example.com:1666 \
   --ssl-ca /etc/forcecraft/ca.pem \
@@ -45,7 +45,7 @@ caching and transport compression possible.
 |---|---|
 | `-p PORT` | Port the proxy listens on (default `$P4PORT`, then `1666`). `ssl:PORT` or `ssl:host:port` serves TLS. |
 | `-t TARGET` | Upstream server (default `$P4TARGET`, then `reference:1666`). `ssl:host:port` uses TLS upstream. |
-| `-r DIR` | Cache directory (default `$P4PCACHE`, then `./p4p-cache`). |
+| `-r DIR` | Cache directory (default `$P4PCACHE`, then `./forcecraft-proxy-cache`). |
 | `-R DIR` | Proxy database root (default `$P4PROOT`, otherwise the cache directory). Holds `serverid`, the case-mode marker, and the monitor snapshot. |
 | `-e SIZE` | Cache only files at least this large. Default `$P4PFSIZE`, or zero (cache everything). |
 | `-f` | Handle connections sequentially in one thread. |
@@ -88,7 +88,7 @@ after environment values, so they win.
 | `proxy.maxfilesize=SIZE` | **Extension:** do not store a single body larger than this. |
 | `proxy.compress=1` | **Extension:** compress the proxy↔server link like the reference proxy. |
 
-The reference proxy does not impose a total cache size limit ("P4P does not
+The reference proxy does not impose a total cache size limit ("it does not
 delete its cached files"); `proxy.maxcachesize` is an additive ForceCraft
 safety policy. `P4PFSIZE` follows the official definition: it is the default
 for `-e` (a *minimum* size), not a maximum.
@@ -198,13 +198,13 @@ The p4 protocol negotiates compression **per direction on a connection**:
    so frames remain individually deliverable.
 
 This was observed on the wire against `p4`/`p4d` 2025.2 and confirmed in the
-shipped `p4p`: `FUN_004f6550` initializes a zlib deflate stream with
+shipped reference proxy: `FUN_004f6550` initializes a zlib deflate stream with
 `windowBits = 0xfffffff1` (`-15`, raw DEFLATE), `FUN_004f6620` initializes the
 matching inflate stream, and `FUN_004f2650` writes the `compress1` marker before
 switching. Both `compress1` and `compress2` are accepted as "start decompressing
 this direction"; the relay writes `compress1` when it initiates compression.
 
-Policy in `forcecraft-p4p`:
+Policy in `forcecraft-proxy`:
 
 - **Client ↔ proxy:** the proxy accepts a compressed client stream, and if the
   client sent `user-discover` (the reference client's compression handshake) it
@@ -277,13 +277,13 @@ The proxy supports TLS in both directions:
 
 ```sh
 # TLS client -> plaintext upstream
-forcecraft-p4p -p ssl:1667 --ssl-cert proxy.pem --ssl-key proxy-key.pem
+forcecraft-proxy -p ssl:1667 --ssl-cert proxy.pem --ssl-key proxy-key.pem
 
 # plaintext client -> TLS upstream
-forcecraft-p4p -p 1667 -t ssl:reference.example.com:1666 --ssl-ca ca.pem
+forcecraft-proxy -p 1667 -t ssl:reference.example.com:1666 --ssl-ca ca.pem
 
 # TLS both ways
-forcecraft-p4p -p ssl:1667 --ssl-cert proxy.pem --ssl-key proxy-key.pem \
+forcecraft-proxy -p ssl:1667 --ssl-cert proxy.pem --ssl-key proxy-key.pem \
   -t ssl:reference.example.com:1666 --ssl-ca ca.pem
 ```
 
@@ -312,10 +312,10 @@ Description=ForceCraft reference proxy
 After=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/forcecraft-p4p -p 1667 -t ssl:p4.example.com:1666 \
+ExecStart=/usr/local/bin/forcecraft-proxy -p 1667 -t ssl:p4.example.com:1666 \
   --ssl-ca /etc/forcecraft/ca.pem -r /var/cache/forcecraft-proxy \
   -L /var/log/forcecraft-proxy.log -q
-ExecStartPre=/usr/local/bin/forcecraft-p4p --cache-purge \
+ExecStartPre=/usr/local/bin/forcecraft-proxy --cache-purge \
   -vproxy.clearcachethresh=30 -R /var/cache/forcecraft-proxy
 Restart=on-failure
 User=forcecraft
@@ -365,7 +365,7 @@ WantedBy=multi-user.target
 Primary references (accessed 2026-11-23):
 
 - reference proxy chapter:
-- P4P options:
+- Proxy options:
 - Configurables reference:
 
 Documented facts used here: `lbr.proxy.case` defaults to `1`; `net.maxfaultpub`
@@ -376,7 +376,7 @@ scheduled operation keyed on access time and `proxy.clearcachethresh`;
 `P4PFSIZE` is the default for `-e`; the proxy stores revisions when a user
 submits or syncs.
 
-Ghidra (REA, 12.2) confirmation of the shipped `p4p`
+Ghidra (REA, 12.2) confirmation of the shipped reference proxy
 (`sha256 74d4da61045ac3fb7495a8e87e62c6dd49ee2f6abc312fb849154c3e6b941a60`):
 
 | Behavior | Evidence |
@@ -388,7 +388,7 @@ Ghidra (REA, 12.2) confirmation of the shipped `p4p`
 | `lbr.proxy.case` accepts 1/2/3 and reports `Unexpected value of lbr.proxy.case: %d` otherwise; mode 2 depends on the server's case flag | `FUN_0042c1a0`; evidence `ev_6d8694444dfd452b3c2a8c772521818ad73c4f6456c554d9ca0d0a6aaab315bd` |
 | Fault publication logging (`Initiated ... now own N faults totalling MB`) | same function; strings at `0x9ecee0` / `0xa11930` |
 | `--cache-purge` uses `proxy.clearcachethresh`; `0` disables; missing threshold produces the guidance message | strings at `0x9ec528` and `0xa1bcb8`; evidence `ev_1f8edd6083cbd0cd384e5bb65343a8b6451dc7c58aa95beeb701bc4568bcafb0` |
-| Cache-on-submit log sites (`Cache-on-submit ...`, `COMPLETE`, `FORSAKE`) | code references at `0x4a0848` / `0x4a0da2`; Ghidra did not recover the containing function boundary (recorded limitation), so the cache write behavior was also confirmed black-box against official `p4p` |
+| Cache-on-submit log sites (`Cache-on-submit ...`, `COMPLETE`, `FORSAKE`) | code references at `0x4a0848` / `0x4a0da2`; Ghidra did not recover the containing function boundary (recorded limitation), so the cache write behavior was also confirmed black-box against the official reference proxy |
 
 All addresses are analysis addresses in the open Ghidra session. Evidence IDs
 above are from the REA investigation; the executable is unchanged and was not
@@ -416,4 +416,4 @@ Manual interoperability checks performed:
   purge, eviction.
 - Official `p4d` 2025.2: `info`, submit, forced sync, cache hit, binary
   integrity (SHA-256), compressed client upload with plain and compressed
-  upstream links, `-c`, and monitor query output compared with `p4p`.
+  upstream links, `-c`, and monitor query output compared with the reference proxy.

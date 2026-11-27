@@ -17,7 +17,7 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)
 export PATH="${HOME:-}/.cargo/bin:$PATH"
 
 SERVER_BIN=${SERVER_BIN:-"$REPO_ROOT/target/release/forcecraft"}
-PROXY_BIN=${PROXY_BIN:-"$REPO_ROOT/target/release/forcecraft-p4p"}
+PROXY_BIN=${PROXY_BIN:-"$REPO_ROOT/target/release/forcecraft-proxy"}
 BROKER_BIN=${BROKER_BIN:-"$REPO_ROOT/target/release/forcecraft-broker"}
 FCC_BIN=${FCC:-"$REPO_ROOT/target/release/fcc"}
 SANDBOX_BASE=${PARITY_TMPDIR:-/tmp}

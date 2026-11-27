@@ -17,7 +17,7 @@ Both are members of one Cargo workspace:
 ```sh
 cargo build --release
 # target/release/forcecraft          server
-# target/release/forcecraft-p4p      caching proxy
+# target/release/forcecraft-proxy     caching proxy
 # target/release/forcecraft-broker   command broker
 # target/release/fcc                 client
 # target/release/forcecraft-gui      desktop client
@@ -40,7 +40,7 @@ target/release/fcc -p localhost:1666 -u alice -c myws submit -d "first change"
 Documentation:
 
 - [Server README](Server/README.md) — protocol, features, TLS, replication.
-- [Server proxy](Server/SERVER_PROXY.md) — `forcecraft-p4p` cache, TLS, monitoring.
+- [Server proxy](Server/SERVER_PROXY.md) — `forcecraft-proxy` cache, TLS, monitoring.
 - [Server broker](Server/SERVER_BROKER.md) — `forcecraft-broker` policies, filters, redirection.
 - [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — automated
   Linux/Windows service installers, production setup, first super user, users,
@@ -68,9 +68,12 @@ The server accepts either client and treats them identically on the wire:
   installations keep working untouched.
 - **Settings files** — `.p4config` / `P4ENVIRO` files accept `FCC*` keys too;
   `.fccconfig` is discovered alongside `.p4config`.
-- **Companion daemons** — `forcecraft-p4p` and `forcecraft-broker` resolve their
+- **Companion daemons** — `forcecraft-proxy` and `forcecraft-broker` resolve their
   `P4*` settings the same way, and trigger/filter child processes receive both
   spellings (`P4BROKER_PROG` and `FCCBROKER_PROG`, `P4USER` and `FCCUSER`, ...).
+  The legacy `P4P*` proxy variable spellings (`P4PCACHE`, `P4PFSIZE`,
+  `P4POPTIONS`, ...) remain accepted for drop-in compatibility; `FCCP*`/`FCC*`
+  forms are preferred.
 
 ## Clean-room
 

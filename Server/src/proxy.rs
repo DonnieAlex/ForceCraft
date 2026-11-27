@@ -1,13 +1,13 @@
-//! `forcecraft-p4p` — a clean-room reference software file proxy.
+//! `forcecraft-proxy` — a clean-room reference software file proxy.
 //!
 //! The proxy accepts ordinary p4 client connections, relays the wire protocol
 //! to an upstream server, and caches file bodies by their p4 digest. It is
 //! deliberately independent of the ForceCraft server: it can sit in front of
 //! the official `p4d` as well.
 //!
-//! Reference behavior was established from the 2025.2 `p4p` embedded help,
+//! Reference behavior was established from the 2025.2 reference proxy embedded help,
 //! black-box wire capture against official `p4`/`p4d`, and Ghidra confirmation
-//! of non-obvious paths in the shipped `p4p` (see `SERVER_PROXY.md`).
+//! of non-obvious paths in the shipped reference proxy (see `SERVER_PROXY.md`).
 
 use crate::cache::{Cache, GateGuard};
 use crate::protocol::Message;
@@ -26,12 +26,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const PROXY_VERSION: &str = "ForceCraft-P4P/LINUX26X86_64/0.1.0";
+const PROXY_VERSION: &str = "ForceCraft-Proxy/LINUX26X86_64/0.1.0";
 const PROXY_VERSION_DATE: &str = "2026/11/23";
 const IDLE_POLL: Duration = Duration::from_millis(5);
 const DEFAULT_MAX_FAULT_PUB_MB: u64 = 100;
 
-/// Parsed `p4p` command line and environment.
+/// Parsed reference-proxy command line and environment.
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
     pub listen: String,
@@ -88,7 +88,7 @@ impl Default for ProxyConfig {
             target: relay::env_p4("P4TARGET").unwrap_or_else(|| "reference:1666".to_string()),
             cache: relay::env_p4("P4PCACHE"),
             root: relay::env_p4("P4PROOT"),
-            // Official p4p: `-e` defaults to P4PFSIZE, or zero (cache
+            // Reference proxy: `-e` defaults to P4PFSIZE, or zero (cache
             // everything) when P4PFSIZE is unset.
             min_size: relay::env_p4("P4PFSIZE")
                 .and_then(|value| parse_size(&value).ok())
@@ -296,7 +296,7 @@ impl ProxyConfig {
                 "--ssl-cert" => self.tls_cert = Some(value()?),
                 "--ssl-key" => self.tls_key = Some(value()?),
                 "--ssl-ca" => self.tls_ca = Some(value()?),
-                other => return Err(format!("unknown p4p option '{other}' (try -h)")),
+                other => return Err(format!("unknown proxy option '{other}' (try -h)")),
             }
         }
         Ok(())
@@ -386,7 +386,7 @@ impl ProxyConfig {
             self.cache
                 .clone()
                 .or_else(|| self.root.clone())
-                .unwrap_or_else(|| "./p4p-cache".to_string()),
+                .unwrap_or_else(|| "./forcecraft-proxy-cache".to_string()),
         )
     }
 
@@ -395,7 +395,7 @@ impl ProxyConfig {
             self.root
                 .clone()
                 .or_else(|| self.cache.clone())
-                .unwrap_or_else(|| "./p4p-cache".to_string()),
+                .unwrap_or_else(|| "./forcecraft-proxy-cache".to_string()),
         )
     }
 
@@ -929,7 +929,7 @@ impl ProxyState {
             }
         }
         if self.config.debug_enabled() {
-            crate::safe_eprintln!("forcecraft-p4p: {message}");
+            crate::safe_eprintln!("forcecraft-proxy: {message}");
         }
     }
 }
@@ -941,13 +941,13 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
-/// Proxy entry point used by the `forcecraft-p4p` binary.
+/// Proxy entry point used by the `forcecraft-proxy` binary.
 pub fn main() -> i32 {
     crate::relay::reset_sigpipe();
     match run() {
         Ok(()) => 0,
         Err(error) => {
-            crate::safe_eprintln!("forcecraft-p4p: {error}");
+            crate::safe_eprintln!("forcecraft-proxy: {error}");
             1
         }
     }
@@ -1114,7 +1114,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
 
     if !config.quiet {
         crate::safe_eprintln!(
-            "forcecraft-p4p: listening on {} -> {} (cache {})",
+            "forcecraft-proxy: listening on {} -> {} (cache {})",
             listen.display(),
             target.display(),
             cache_root.display()
@@ -1216,7 +1216,7 @@ fn prepare_case_mode(state: &ProxyState, database_root: &Path) -> io::Result<()>
                 state.config.case_mode,
                 state.cache.root().display()
             );
-            crate::safe_eprintln!("forcecraft-p4p: warning: {warning}");
+            crate::safe_eprintln!("forcecraft-proxy: warning: {warning}");
             state.log(&warning);
         }
     }
@@ -1267,7 +1267,7 @@ fn handle_connection(
     let conn_id = state.connections.fetch_add(1, Ordering::Relaxed) + 1;
     state.active.fetch_add(1, Ordering::Relaxed);
     if state.config.debug_enabled() {
-        crate::safe_eprintln!("forcecraft-p4p: connection accepted");
+        crate::safe_eprintln!("forcecraft-proxy: connection accepted");
     }
     if let Some(monitor) = &state.monitor {
         monitor.register(conn_id, peer);
@@ -1321,7 +1321,7 @@ fn handle_connection(
                 let func = frame.func().unwrap_or("").to_string();
                 if state.config.debug_enabled() {
                     crate::safe_eprintln!(
-                        "forcecraft-p4p: client -> upstream {}",
+                        "forcecraft-proxy: client -> upstream {}",
                         if func.is_empty() {
                             "(none)".to_string()
                         } else {
@@ -1401,7 +1401,7 @@ fn handle_connection(
                 let func = frame.func().unwrap_or("").to_string();
                 if state.config.debug_enabled() {
                     crate::safe_eprintln!(
-                        "forcecraft-p4p: upstream -> client {}",
+                        "forcecraft-proxy: upstream -> client {}",
                         if func.is_empty() {
                             "(none)".to_string()
                         } else {
@@ -1609,11 +1609,11 @@ fn handle_server_frame<'a>(
                 relay
                     .config
                     .debug_enabled()
-                    .then(|| crate::safe_eprintln!("forcecraft-p4p: dropped mismatched cache entry {digest}"));
+                    .then(|| crate::safe_eprintln!("forcecraft-proxy: dropped mismatched cache entry {digest}"));
             } else {
                 if relay.config.debug_enabled() {
                     crate::safe_eprintln!(
-                        "forcecraft-p4p: cache hit {digest} ({} bytes)",
+                        "forcecraft-proxy: cache hit {digest} ({} bytes)",
                         data.len()
                     );
                 }
@@ -1801,7 +1801,7 @@ fn handle_server_frame<'a>(
                             Ok(true) => {
                                 if relay.config.debug_enabled() {
                                     crate::safe_eprintln!(
-                                        "forcecraft-p4p: cached {digest} ({} bytes)",
+                                        "forcecraft-proxy: cached {digest} ({} bytes)",
                                         data.len()
                                     );
                                 }
@@ -2038,8 +2038,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 fn print_usage() {
     println!(
-        "forcecraft-p4p {PROXY_VERSION_DATE}\n\n\
-Usage: forcecraft-p4p [options]\n\n\
+        "forcecraft-proxy {PROXY_VERSION_DATE}\n\n\
+Usage: forcecraft-proxy [options]\n\n\
     Proxy options:\n\
 \t-d              run as a daemon (re-exec detached)\n\
 \t-f              run single-threaded\n\

@@ -101,7 +101,7 @@ used only to confirm understanding — never to copy code.
 
 ---
 
-## Companion daemons — `p4p` and `p4broker` (IN PROGRESS)
+## Companion daemons — reference proxy and broker (IN PROGRESS)
 
 The reference release also ships two proxy executables. They are **not servers**:
 each listens for `p4` protocol connections and opens one upstream connection to a
@@ -115,14 +115,14 @@ configuration, and error strings, plus black-box testing against the official
 
 Implementation note: expose the framing code from `src/protocol.rs` through a
 small library target (`src/lib.rs`) before starting 7.0, then add
-`src/bin/forcecraft-p4p.rs` and `src/bin/forcecraft-broker.rs`. The existing
+`src/bin/forcecraft-proxy.rs` and `src/bin/forcecraft-broker.rs`. The existing
 server binary and its on-disk format stay unchanged.
 
 ### When to start
 
 | Work | Earliest start | Hard dependency |
 |---|---|---|
-| Phase 7.0 — transparent relay (`p4p` skeleton) | **Now**, after Phase 6 | `protocol.rs` framing; no server-state changes |
+| Phase 7.0 — transparent relay (proxy skeleton) | **Now**, after Phase 6 | `protocol.rs` framing; no server-state changes |
 | Phase 7.1 — file cache | After 7.0 passes pass-through tests | Stable `sync` / `print` / `submit` transfers |
 | Phase 7.2 — cache coordination | After 7.1 | Multi-client stress harness |
 | Phase 7.3–7.4 — operations, TLS, monitoring | In parallel with 7.2 | 7.0 |
@@ -131,7 +131,7 @@ server binary and its on-disk format stay unchanged.
 | Phase 8.3–8.5 — filters, triggers, routing modes | After 8.1 | Sandboxed process execution, auth |
 | Phase 9 — integrated topologies + shipping | After 7.6 and 8.7 | Both binaries and existing CI |
 
-**Recommendation: build `p4p` first, then `p4broker`.** `p4p` is a mostly
+**Recommendation: build the proxy first, then the broker.** The proxy is a mostly
 opaque byte relay plus a cache; it can be developed and tested against an
 official `p4d` without changing ForceCraft's server. `p4broker` is a superset of
 that relay with command inspection, policy, and routing, so starting it earlier
@@ -144,7 +144,7 @@ request to the wrong server is worse than no broker.
 ### Implementation status — 2026-11-23
 
 - [x] Shared `lib.rs` + `relay.rs`; server, proxy, and broker use one framing implementation
-- [x] `forcecraft-p4p` binary: listener, upstream relay, `-p`/`-t`, `P4PORT`/`P4TARGET`, `P4POPTIONS`
+- [x] `forcecraft-proxy` binary: listener, upstream relay, `-p`/`-t`, `P4PORT`/`P4TARGET`, `P4POPTIONS`
 - [x] Digest-addressed file cache (`-r`/`P4PCACHE`, `-R`/`P4PROOT`, `-e`, `P4PFSIZE`)
 - [x] Cache hits served locally as `client-WriteFile` bodies with the server's original `client-CloseFile`; atomic writes, size policy, purge
 - [x] Cache fault coordination (single-flight per digest), `-S`
@@ -158,15 +158,15 @@ request to the wrong server is worse than no broker.
 - [x] Broker TLS, logging/audit, config validation, sample `-C`
 - [x] Tested against ForceCraft and official `p4d` (pass, reject, redirect, filter, maintenance mode)
 - [x] Documentation: `SERVER_PROXY.md`, `SERVER_BROKER.md`
-- [x] CI packaging includes `forcecraft-p4p` and `forcecraft-broker`
+- [x] CI packaging includes `forcecraft-proxy` and `forcecraft-broker`
 - [ ] Broker triggers (`trapProg`), DCS/`p4zk`, hot reload
 - [ ] Broker-side `service-user`/`checkauth`/`ticket-file` enforcement
 - [ ] Transport compression, full `-l`/`-m` admin protocol, cache size eviction
 - [ ] Automated end-to-end tests in CI; integrated topology tests
 
-### Phase 7 — `p4p` (reference proxy) parity (IN PROGRESS)
+### Phase 7 — reference proxy parity (IN PROGRESS)
 
-Deliverable: `forcecraft-p4p` (installable/aliasable as `p4p`). It must work in
+Deliverable: `forcecraft-proxy`, installable/aliasable as the reference proxy command. It must work in
 front of any reference software-compatible server, including the official `p4d`, so it can
 be validated independently of ForceCraft.
 
@@ -189,7 +189,7 @@ be validated independently of ForceCraft.
 - [ ] Correct half-close/error propagation: client abort, upstream close, `Connect to server failed; check $P4PORT.`
 - [ ] Forward negotiated protocol level, compression, and authentication/tickets without minting credentials
 - [ ] `-d` daemon, `-f` single-threaded, `-i` inetd (socket on stdin/stdout), `-q` quiet startup
-- [ ] `-V` version, startup banner, `@(#)P4P/...`-style build identity
+- [ ] `-V` version, startup banner, `@(#)ForceCraft-Proxy/...`-style build identity
 - [ ] `$P4POPTIONS` environment option string
 - [ ] Configurable log/error output (`-L` / `$P4LOG`) and debug levels (`-v` / `$P4DEBUG`)
 

@@ -116,9 +116,9 @@ jobs:
       - name: Package server and client
         run: |
           mkdir -p dist
-          cp target/release/forcecraft target/release/forcecraft-p4p target/release/forcecraft-broker target/release/fcc dist/
+          cp target/release/forcecraft target/release/forcecraft-proxy target/release/forcecraft-broker target/release/fcc dist/
           cp scripts/install-server-linux.sh dist/
-          tar -czf forcecraft-${{ matrix.name }}.tar.gz -C dist forcecraft forcecraft-p4p forcecraft-broker fcc install-server-linux.sh
+          tar -czf forcecraft-${{ matrix.name }}.tar.gz -C dist forcecraft forcecraft-proxy forcecraft-broker fcc install-server-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-${{ matrix.name }}
@@ -144,9 +144,9 @@ jobs:
       - name: Package tarball
         run: |
           mkdir -p dist
-          cp target/release/forcecraft target/release/forcecraft-p4p target/release/forcecraft-broker target/release/fcc dist/
+          cp target/release/forcecraft target/release/forcecraft-proxy target/release/forcecraft-broker target/release/fcc dist/
           cp scripts/install-server-linux.sh dist/
-          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft forcecraft-p4p forcecraft-broker fcc install-server-linux.sh
+          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft forcecraft-proxy forcecraft-broker fcc install-server-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-linux-x86_64
@@ -183,7 +183,7 @@ jobs:
             -ConfigDir "$env:TEMP\forcecraft-config"
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\forcecraft-p4p.exe, target\release\forcecraft-broker.exe, target\release\fcc.exe, target\release\forcecraft-gui.exe, scripts\install-server-windows.ps1, scripts\install-server-windows.cmd -DestinationPath forcecraft-windows-x86_64.zip
+        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\forcecraft-proxy.exe, target\release\forcecraft-broker.exe, target\release\fcc.exe, target\release\forcecraft-gui.exe, scripts\install-server-windows.ps1, scripts\install-server-windows.cmd -DestinationPath forcecraft-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-windows-x86_64

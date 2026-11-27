@@ -221,7 +221,7 @@ in the client limitation list is already implemented and tested.
 
 ## Server-work
 
-### 2026-11-23 — reference proxy (`forcecraft-p4p`) and broker (`forcecraft-broker`)
+### 2026-11-23 — reference proxy (`forcecraft-proxy`) and broker (`forcecraft-broker`)
 
 Status: **core implementation complete and manually verified**; advanced parity
 items remain (see "Next work").
@@ -238,9 +238,9 @@ below belongs to the `Server` crate; the `Client` crate was not changed.
 | `Server/src/lib.rs` | Exposes the shared framing/relay modules and the fail-safe logging macro. |
 | `Server/src/relay.rs` | Endpoint parsing, plain/TLS connections, buffered `FrameStream`, socket shutdown, daemonization, option splitting, certificate fingerprints. |
 | `Server/src/cache.rs` | Digest-addressed file cache, atomic writes, size policy, purge, single-flight gate, statistics. |
-| `Server/src/proxy.rs` | `forcecraft-p4p` CLI, listener, relay, cache hit/miss logic, monitoring, TLS, `-Gc`/`-Gf`, serverID. |
+| `Server/src/proxy.rs` | `forcecraft-proxy` CLI, listener, relay, cache hit/miss logic, monitoring, TLS, `-Gc`/`-Gf`, serverID. |
 | `Server/src/broker.rs` | `forcecraft-broker` CLI, config parser, policy engine, actions, filter protocol, redirection, audit logging, TLS. |
-| `Server/src/bin/forcecraft-p4p.rs` | Proxy binary entry point. |
+| `Server/src/bin/forcecraft-proxy.rs` | Proxy binary entry point. |
 | `Server/src/bin/forcecraft-broker.rs` | Broker binary entry point. |
 | `Server/SERVER_PROXY.md` | Full proxy usage/operations documentation. |
 | `Server/SERVER_BROKER.md` | Full broker config/policy/filter documentation. |
@@ -268,7 +268,7 @@ Artifacts:
 
 ```text
 target/debug/forcecraft
-target/debug/forcecraft-p4p
+target/debug/forcecraft-proxy
 target/debug/forcecraft-broker
 ```
 
@@ -389,7 +389,7 @@ Several test daemons were launched with `setsid`; they are not part of the repo.
   (currently parsed/recorded only).
 - Transport compression handling; the relay currently assumes frame-level
   access and the `-c` flag is compatibility-only.
-- Full `p4p` monitor/admin query behavior, cache size eviction, and `lbr.*`
+- Full reference-proxy monitor/admin query behavior, cache size eviction, and `lbr.*`
   tunables beyond the implemented monitor interval.
 - Automated end-to-end tests in CI. The current tests are unit tests plus the
   manual matrix above; CI packages the new binaries but does not run `p4`.
@@ -413,7 +413,7 @@ Server/src/relay.rs            # new
 Server/src/cache.rs            # new
 Server/src/proxy.rs            # new
 Server/src/broker.rs           # new
-Server/src/bin/forcecraft-p4p.rs     # new
+Server/src/bin/forcecraft-proxy.rs     # new
 Server/src/bin/forcecraft-broker.rs  # new
 docs/agent-status.md           # this file
 ```
@@ -615,7 +615,7 @@ derivation used `objdump`/`gdb` directly on the same binary.
 - Client: TLS CertificateVerify signatures are verified while pinning,
   SIGPIPE is restored, piped passwords work, streamlog indentation matches p4,
   and binary prints are byte-exact (binary diffs remain text-converted).
-- p4p gained compression, cache policy/eviction/purge, case folding, monitor
+- The proxy gained compression, cache policy/eviction/purge, case folding, monitor
   queries, and cache-on-submit (see SERVER_PROXY.md and PLAN.md).
 - Harnesses: `scripts/parity.sh` 42/42 and `scripts/parity-authz.sh` 64/64
   against the current server; CI runs both in fcc-only mode.
