@@ -96,6 +96,21 @@ const REVGRAPH_MAX_NODES: usize = 5_000;
 const REVGRAPH_INTEGRATION: Color32 = Color32::from_rgb(0xE0, 0xA8, 0x4E);
 const REVGRAPH_MOVE: Color32 = Color32::from_rgb(0xB4, 0x8E, 0xDE);
 
+// Stream graph (P1-13). The stream list reports path/type/parent/title only,
+// so the hierarchy is laid out from the reported Parent field. Copy/merge
+// sources, deletion state and status are not in the reply; the UI says so
+// rather than inventing records. The limits keep one pass over bounded data.
+const SG_MAX_NODES: usize = 600;
+const SG_NODE_HEIGHT: f32 = 46.0;
+const SG_H_GAP: f32 = 18.0;
+const SG_V_GAP: f32 = 42.0;
+const SG_DEFAULT_WIDTH: f32 = 154.0;
+const SG_MIN_WIDTH: f32 = 92.0;
+const SG_MAX_WIDTH: f32 = 250.0;
+const SG_MIN_ZOOM: f32 = 0.02;
+const SG_MAX_ZOOM: f32 = 3.0;
+const SG_DEFAULT_ZOOM: f32 = 1.0;
+
 // Time-lapse view (P1-2). `user-filelog` supplies revision metadata and
 // `user-print -q depot#rev` supplies each revision's content. Attribution is
 // computed locally with the same line alignment the server's `annotate` uses;
@@ -797,6 +812,7 @@ enum Job {
     RepoSpecs,
     StreamSpecRead,
     StreamSpecSave,
+    StreamGraphSpecRead,
     PopulateStream,
     SwitchStream,
 }
@@ -2077,6 +2093,9 @@ struct StreamEntry {
     parent: String,
     kind: String,
     description: String,
+    /// Optional `[...]` token from the list line. This core sends an empty
+    /// status, so the graph reports it as not provided instead of guessing.
+    status: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3018,6 +3037,113 @@ struct RevisionGraphLayout {
 }
 
 // ---------------------------------------------------------------------------
+// Stream graph model (P1-13)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct StreamSpecDetails {
+    description: String,
+    owner: String,
+    options: String,
+    parent_view: String,
+    paths: String,
+}
+
+#[derive(Clone)]
+struct StreamGraphState {
+    /// Selected depot (first path segment); empty means all depots.
+    depot: String,
+    /// Selected mainline stream path; empty means all mainlines.
+    mainline: String,
+    /// Empty means all reported stream types.
+    kind: String,
+    filter: String,
+    hints: bool,
+    /// 0 = short name, 1 = depot path, 2 = type first.
+    label: usize,
+    width: f32,
+    zoom: f32,
+    pan: Vec2,
+    fit_requested: bool,
+    selected: Option<String>,
+    loading: bool,
+    error: Option<String>,
+    note: Option<String>,
+    /// Spec details are cached by lower-case stream path. The list reply has
+    /// no description, so details load lazily for the selected node only.
+    specs: BTreeMap<String, StreamSpecDetails>,
+    spec_pending: Option<String>,
+    spec_requested: BTreeSet<String>,
+    spec_error: Option<String>,
+}
+
+impl Default for StreamGraphState {
+    fn default() -> Self {
+        Self {
+            depot: String::new(),
+            mainline: String::new(),
+            kind: String::new(),
+            filter: String::new(),
+            hints: true,
+            label: 0,
+            width: SG_DEFAULT_WIDTH,
+            zoom: SG_DEFAULT_ZOOM,
+            pan: Vec2::ZERO,
+            fit_requested: true,
+            selected: None,
+            loading: false,
+            error: None,
+            note: None,
+            specs: BTreeMap::new(),
+            spec_pending: None,
+            spec_requested: BTreeSet::new(),
+            spec_error: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StreamGraphNode {
+    path: String,
+    name: String,
+    kind: String,
+    parent: String,
+    title: String,
+    /// Graph-space rectangle; the canvas applies pan/zoom.
+    rect: Rect,
+}
+
+struct StreamGraphModel {
+    nodes: Vec<StreamGraphNode>,
+    /// Indices into `nodes`; parent -> child from the reported Parent field.
+    edges: Vec<(usize, usize)>,
+    width: f32,
+    height: f32,
+    /// Streams matching the filters before the node cap.
+    total: usize,
+    /// Filtered nodes whose reported parent exists but is filtered out.
+    filtered_parent: usize,
+    /// Parent cycles rendered as extra roots.
+    cycles: usize,
+    kinds: Vec<(String, Color32)>,
+}
+
+impl Default for StreamGraphModel {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            width: 0.0,
+            height: 0.0,
+            total: 0,
+            filtered_parent: 0,
+            cycles: 0,
+            kinds: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Time-lapse view model (P1-2)
 // ---------------------------------------------------------------------------
 
@@ -3219,6 +3345,426 @@ fn revgraph_layout(nodes: &[RevisionNode]) -> RevisionGraphLayout {
         height,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stream graph helpers (P1-13)
+// ---------------------------------------------------------------------------
+
+/// The core's list prints `mainline` for a stream with no explicit type.
+fn stream_graph_kind(kind: &str) -> &str {
+    let kind = kind.trim();
+    if kind.is_empty() {
+        "mainline"
+    } else {
+        kind
+    }
+}
+
+fn stream_kind_rank(kind: &str) -> u8 {
+    let kind = stream_graph_kind(kind);
+    if kind.eq_ignore_ascii_case("mainline") {
+        0
+    } else if kind.eq_ignore_ascii_case("development") {
+        1
+    } else if kind.eq_ignore_ascii_case("release") {
+        2
+    } else if kind.eq_ignore_ascii_case("task") {
+        3
+    } else if kind.eq_ignore_ascii_case("virtual") {
+        4
+    } else {
+        5
+    }
+}
+
+fn stream_kind_color(kind: &str) -> Color32 {
+    let kind = stream_graph_kind(kind);
+    if kind.eq_ignore_ascii_case("mainline") {
+        Color32::from_rgb(0x5A, 0xA4, 0xDB)
+    } else if kind.eq_ignore_ascii_case("development") {
+        Color32::from_rgb(0x6F, 0xB8, 0x7C)
+    } else if kind.eq_ignore_ascii_case("release") {
+        Color32::from_rgb(0xE0, 0xA8, 0x4E)
+    } else if kind.eq_ignore_ascii_case("task") {
+        Color32::from_rgb(0xB4, 0x8E, 0xDE)
+    } else if kind.eq_ignore_ascii_case("virtual") {
+        Color32::from_rgb(0x74, 0xB8, 0xB0)
+    } else {
+        Color32::from_rgb(0x9A, 0x9C, 0x9F)
+    }
+}
+
+fn stream_kind_glyph(kind: &str) -> &'static str {
+    let kind = stream_graph_kind(kind);
+    if kind.eq_ignore_ascii_case("mainline") {
+        "M"
+    } else if kind.eq_ignore_ascii_case("development") {
+        "D"
+    } else if kind.eq_ignore_ascii_case("release") {
+        "R"
+    } else if kind.eq_ignore_ascii_case("task") {
+        "T"
+    } else if kind.eq_ignore_ascii_case("virtual") {
+        "V"
+    } else {
+        "?"
+    }
+}
+
+fn stream_graph_depot(path: &str) -> &str {
+    path.trim_start_matches("//")
+        .split('/')
+        .next()
+        .unwrap_or("")
+}
+
+fn stream_graph_depots(streams: &[StreamEntry]) -> Vec<String> {
+    let mut depots = BTreeSet::new();
+    for entry in streams {
+        let depot = stream_graph_depot(&entry.root);
+        if !depot.is_empty() {
+            depots.insert(depot.to_string());
+        }
+    }
+    depots.into_iter().collect()
+}
+
+/// Mainline candidates come from the stream list itself: a mainline stream or
+/// a root whose parent is not reported. No depot command is needed.
+fn stream_graph_mainlines(streams: &[StreamEntry], depot: &str) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    for entry in streams {
+        if !depot.trim().is_empty() && !stream_graph_depot(&entry.root).eq_ignore_ascii_case(depot) {
+            continue;
+        }
+        let root_stream = entry.parent.trim().is_empty()
+            || entry.parent.eq_ignore_ascii_case("none")
+            || stream_graph_kind(&entry.kind).eq_ignore_ascii_case("mainline");
+        if root_stream {
+            paths.insert(entry.root.clone());
+        }
+    }
+    paths.into_iter().collect()
+}
+
+fn stream_graph_kinds(streams: &[StreamEntry]) -> Vec<String> {
+    let mut kinds = BTreeSet::new();
+    for entry in streams {
+        kinds.insert(stream_graph_kind(&entry.kind).to_string());
+    }
+    let mut kinds: Vec<String> = kinds.into_iter().collect();
+    kinds.sort_by(|left, right| {
+        stream_kind_rank(left)
+            .cmp(&stream_kind_rank(right))
+            .then(left.cmp(right))
+    });
+    kinds
+}
+
+fn stream_graph_reaches_mainline(
+    streams: &[StreamEntry],
+    by_path: &BTreeMap<String, usize>,
+    start: usize,
+    target: &str,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut current = start;
+    for _ in 0..128 {
+        if !seen.insert(current) {
+            return false;
+        }
+        let entry = &streams[current];
+        if entry.root.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        let parent = entry.parent.trim();
+        if parent.is_empty() || parent.eq_ignore_ascii_case("none") {
+            return false;
+        }
+        match by_path.get(&parent.to_ascii_lowercase()) {
+            Some(next) => current = *next,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn parse_stream_spec_details(raw: &str) -> StreamSpecDetails {
+    let body = spec_body(raw);
+    let value = |key: &str| {
+        spec_value(&body, key)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    StreamSpecDetails {
+        description: value("Description"),
+        owner: value("Owner"),
+        options: value("Options"),
+        parent_view: value("ParentView"),
+        paths: value("Paths"),
+    }
+}
+
+/// Classic left-to-right leaf placement: leaves claim slots, parents sit over
+/// the midpoint of their children. The visited set makes parent cycles safe.
+#[allow(clippy::too_many_arguments)]
+fn sg_place_subtree(
+    index: usize,
+    depth: usize,
+    next_x: &mut f32,
+    node_width: f32,
+    children: &BTreeMap<usize, Vec<usize>>,
+    visited: &mut BTreeSet<usize>,
+    placed_count: &mut usize,
+    positions: &mut BTreeMap<usize, (f32, f32)>,
+    depths: &mut BTreeMap<usize, usize>,
+) -> Option<f32> {
+    if *placed_count >= SG_MAX_NODES || !visited.insert(index) {
+        return None;
+    }
+    *placed_count += 1;
+    let mut child_centers = Vec::new();
+    if let Some(kids) = children.get(&index) {
+        for &child in kids {
+            if let Some(center) = sg_place_subtree(
+                child,
+                depth + 1,
+                next_x,
+                node_width,
+                children,
+                visited,
+                placed_count,
+                positions,
+                depths,
+            ) {
+                child_centers.push(center);
+            }
+        }
+    }
+    let center = if child_centers.is_empty() {
+        let center = *next_x + node_width * 0.5;
+        *next_x += node_width + SG_H_GAP;
+        center
+    } else {
+        (child_centers[0] + child_centers[child_centers.len() - 1]) * 0.5
+    };
+    let y = depth as f32 * (SG_NODE_HEIGHT + SG_V_GAP);
+    positions.insert(index, (center, y));
+    depths.insert(index, depth);
+    Some(center)
+}
+
+fn build_stream_graph_model(
+    streams: &[StreamEntry],
+    depot: &str,
+    mainline: &str,
+    kind_filter: &str,
+    text: &str,
+    node_width: f32,
+) -> StreamGraphModel {
+    let needle = text.trim().to_lowercase();
+    let mut by_path: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, entry) in streams.iter().enumerate() {
+        by_path
+            .entry(entry.root.to_ascii_lowercase())
+            .or_insert(index);
+    }
+    let mut filtered = Vec::new();
+    for (index, entry) in streams.iter().enumerate() {
+        if !depot.trim().is_empty() && !stream_graph_depot(&entry.root).eq_ignore_ascii_case(depot.trim()) {
+            continue;
+        }
+        let kind = stream_graph_kind(&entry.kind);
+        if !kind_filter.trim().is_empty() && !kind.eq_ignore_ascii_case(kind_filter.trim()) {
+            continue;
+        }
+        if !needle.is_empty() {
+            let haystack = format!(
+                "{} {} {} {}",
+                entry.root, entry.name, entry.description, kind
+            )
+            .to_lowercase();
+            if !haystack.contains(&needle) {
+                continue;
+            }
+        }
+        if !mainline.trim().is_empty()
+            && !stream_graph_reaches_mainline(streams, &by_path, index, mainline.trim())
+        {
+            continue;
+        }
+        filtered.push(index);
+    }
+    let total = filtered.len();
+    let in_filter: BTreeSet<usize> = filtered.iter().copied().collect();
+    let mut children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut roots = Vec::new();
+    let mut filtered_parent = 0usize;
+    for &index in &filtered {
+        let entry = &streams[index];
+        let parent = entry.parent.trim();
+        if parent.is_empty() || parent.eq_ignore_ascii_case("none") {
+            roots.push(index);
+            continue;
+        }
+        match by_path.get(&parent.to_ascii_lowercase()) {
+            Some(&parent_index) if parent_index == index => roots.push(index),
+            Some(&parent_index) if in_filter.contains(&parent_index) => {
+                children.entry(parent_index).or_default().push(index);
+            }
+            Some(_) => {
+                filtered_parent += 1;
+                roots.push(index);
+            }
+            None => roots.push(index),
+        }
+    }
+    for kids in children.values_mut() {
+        kids.sort_by(|left, right| streams[*left].root.cmp(&streams[*right].root));
+    }
+    roots.sort_by(|left, right| streams[*left].root.cmp(&streams[*right].root));
+
+    let mut visited = BTreeSet::new();
+    let mut placed_count = 0usize;
+    let mut positions: BTreeMap<usize, (f32, f32)> = BTreeMap::new();
+    let mut depths: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut next_x = 0.0_f32;
+    for &root in &roots {
+        sg_place_subtree(
+            root,
+            0,
+            &mut next_x,
+            node_width,
+            &children,
+            &mut visited,
+            &mut placed_count,
+            &mut positions,
+            &mut depths,
+        );
+    }
+    let mut cycles = 0usize;
+    let mut remaining = filtered.clone();
+    remaining.sort_by(|left, right| streams[*left].root.cmp(&streams[*right].root));
+    for &index in &remaining {
+        if placed_count >= SG_MAX_NODES {
+            break;
+        }
+        if !visited.contains(&index)
+            && sg_place_subtree(
+                index,
+                0,
+                &mut next_x,
+                node_width,
+                &children,
+                &mut visited,
+                &mut placed_count,
+                &mut positions,
+                &mut depths,
+            )
+            .is_some()
+        {
+            cycles += 1;
+        }
+    }
+
+    let mut nodes = Vec::with_capacity(positions.len());
+    let mut node_of: BTreeMap<usize, usize> = BTreeMap::new();
+    for (&stream_index, &(center_x, y)) in &positions {
+        let entry = &streams[stream_index];
+        node_of.insert(stream_index, nodes.len());
+        nodes.push(StreamGraphNode {
+            path: entry.root.clone(),
+            name: entry.name.clone(),
+            kind: stream_graph_kind(&entry.kind).to_string(),
+            parent: entry.parent.clone(),
+            title: entry.description.clone(),
+            rect: Rect::from_min_size(
+                Pos2::new(center_x - node_width * 0.5, y),
+                Vec2::new(node_width, SG_NODE_HEIGHT),
+            ),
+        });
+    }
+    let mut edges = Vec::new();
+    for (&stream_index, &node_index) in &node_of {
+        let entry = &streams[stream_index];
+        let parent = entry.parent.trim();
+        if parent.is_empty() || parent.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        let Some(&parent_stream) = by_path.get(&parent.to_ascii_lowercase()) else {
+            continue;
+        };
+        let Some(&parent_node) = node_of.get(&parent_stream) else {
+            continue;
+        };
+        let parent_depth = depths.get(&parent_stream).copied().unwrap_or(0);
+        let child_depth = depths.get(&stream_index).copied().unwrap_or(0);
+        if parent_depth < child_depth {
+            edges.push((parent_node, node_index));
+        }
+    }
+
+    let mut width = 0.0_f32;
+    let mut height = 0.0_f32;
+    if !nodes.is_empty() {
+        let min_x = nodes
+            .iter()
+            .map(|node| node.rect.left())
+            .fold(f32::INFINITY, f32::min);
+        let max_x = nodes
+            .iter()
+            .map(|node| node.rect.right())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = nodes
+            .iter()
+            .map(|node| node.rect.bottom())
+            .fold(0.0_f32, f32::max);
+        if min_x < 0.0 {
+            let shift = -min_x;
+            for node in &mut nodes {
+                node.rect = Rect::from_min_size(
+                    Pos2::new(node.rect.min.x + shift, node.rect.min.y),
+                    node.rect.size(),
+                );
+            }
+            width = max_x + shift;
+        } else {
+            width = max_x;
+        }
+        height = max_y;
+    }
+
+    let mut present = BTreeSet::new();
+    for node in &nodes {
+        present.insert(node.kind.clone());
+    }
+    let mut kinds: Vec<String> = present.into_iter().collect();
+    kinds.sort_by(|left, right| {
+        stream_kind_rank(left)
+            .cmp(&stream_kind_rank(right))
+            .then(left.cmp(right))
+    });
+    let kinds = kinds
+        .into_iter()
+        .map(|kind| {
+            let color = stream_kind_color(&kind);
+            (kind, color)
+        })
+        .collect();
+
+    StreamGraphModel {
+        nodes,
+        edges,
+        width,
+        height,
+        total,
+        filtered_parent,
+        cycles,
+        kinds,
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // File preview model (P1-3)
@@ -5262,6 +5808,92 @@ fn draw_revgraph_legend(painter: &egui::Painter, canvas: Rect) {
     }
 }
 
+fn draw_stream_graph_legend(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    footer: Rect,
+    model: &StreamGraphModel,
+    hints: bool,
+) {
+    painter.rect_filled(footer, 0.0, BG);
+    painter.line_segment(
+        [
+            Pos2::new(footer.left(), footer.top() + 0.5),
+            Pos2::new(footer.right(), footer.top() + 0.5),
+        ],
+        Stroke::new(1.0_f32, HAIRLINE),
+    );
+    let y = footer.center().y;
+    let mut x = footer.left() + 10.0;
+    painter.text(
+        Pos2::new(x, y),
+        Align2::LEFT_CENTER,
+        "Legend:",
+        FontId::proportional(11.0),
+        TEXT_DIM,
+    );
+    x += text_width(ctx, "Legend:", 11.0) + 12.0;
+    if model.kinds.is_empty() {
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_CENTER,
+            "no stream types in the current filters",
+            FontId::proportional(10.5),
+            TEXT_MUTED,
+        );
+    } else {
+        for (kind, color) in &model.kinds {
+            let label = stream_graph_kind(kind);
+            let width = text_width(ctx, label, 10.5);
+            if x + 16.0 + width > footer.right() - 190.0 {
+                break;
+            }
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(x + 5.0, y), Vec2::splat(8.0)),
+                1.0,
+                *color,
+            );
+            painter.text(
+                Pos2::new(x + 14.0, y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(10.5),
+                TEXT_DIM,
+            );
+            x += 14.0 + width + 12.0;
+        }
+    }
+    if hints && x + 140.0 < footer.right() - 190.0 {
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_CENTER,
+            "→ parent to child",
+            FontId::proportional(10.5),
+            TEXT_MUTED,
+        );
+    }
+    let count = if model.total > model.nodes.len() {
+        format!(
+            "{} of {} stream(s) · node limit {}",
+            model.nodes.len(),
+            model.total,
+            SG_MAX_NODES
+        )
+    } else if model.total == 0 {
+        "No matching streams".to_string()
+    } else {
+        format!("{} stream(s)", model.nodes.len())
+    };
+    painter.text(
+        Pos2::new(footer.right() - 10.0, y),
+        Align2::RIGHT_CENTER,
+        count,
+        FontId::proportional(10.5),
+        TEXT_DIM,
+    );
+}
+
+
 /// Read a field from a change specification, including indented multi-line
 /// values such as `Description:`.
 fn spec_value(spec: &str, key: &str) -> Option<String> {
@@ -6364,7 +6996,12 @@ fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
         .copied()
         .collect::<Vec<_>>()
         .join(" ");
+    let mut status = String::new();
     if let Some(index) = description.find('[') {
+        status = description[index..]
+            .trim_matches(|ch| ch == '[' || ch == ']')
+            .trim()
+            .to_string();
         description.truncate(index);
     }
     let description = description
@@ -6379,6 +7016,7 @@ fn parse_stream_entry(line: &str) -> Option<StreamEntry> {
         parent,
         kind,
         description,
+        status,
     })
 }
 
@@ -8994,7 +9632,7 @@ struct App {
     bottom_tab: BottomTab,
     jobs_keyword: String,
     jobs_paths: String,
-    stream_graph_checked: bool,
+    stream_graph: StreamGraphState,
 
     filters: [FilterState; MAIN_TAB_COUNT],
     saved_filters: [Vec<SavedFilter>; MAIN_TAB_COUNT],
@@ -10745,7 +11383,7 @@ impl App {
             },
             jobs_keyword: String::new(),
             jobs_paths: String::new(),
-            stream_graph_checked: true,
+            stream_graph: StreamGraphState::default(),
             filters,
             saved_filters: std::array::from_fn(|_| Vec::new()),
             last_filter: std::array::from_fn(|_| None),
@@ -11458,6 +12096,67 @@ impl App {
         }
         if let Some(value) = settings.get("ui.revgraph.export") {
             self.revision_graph.export_path = sanitize_graph_text(value, 512);
+        }
+
+        // Stream graph picker/filters/zoom/selection. Every key is independent
+        // and malformed values keep their default instead of discarding the rest.
+        if let Some(value) = settings.get("ui.streamgraph.depot") {
+            self.stream_graph.depot = sanitize_graph_text(value, 128);
+        }
+        if let Some(value) = settings.get("ui.streamgraph.mainline") {
+            self.stream_graph.mainline = sanitize_graph_text(value, 512);
+        }
+        if let Some(value) = settings.get("ui.streamgraph.kind") {
+            self.stream_graph.kind = sanitize_graph_text(value, 48);
+        }
+        if let Some(value) = settings.get("ui.streamgraph.filter") {
+            self.stream_graph.filter = sanitize_graph_text(value, 128);
+        }
+        if let Some(value) = settings
+            .get("ui.streamgraph.hints")
+            .and_then(|value| parse_bool(value))
+        {
+            self.stream_graph.hints = value;
+        }
+        if let Some(label) = settings
+            .get("ui.streamgraph.label")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        {
+            self.stream_graph.label = label.min(2);
+        }
+        if let Some(width) =
+            parse_setting_f32(settings, "ui.streamgraph.width", SG_MIN_WIDTH, SG_MAX_WIDTH)
+        {
+            self.stream_graph.width = width;
+        }
+        if let Some(zoom) =
+            parse_setting_f32(settings, "ui.streamgraph.zoom", SG_MIN_ZOOM, SG_MAX_ZOOM)
+        {
+            self.stream_graph.zoom = zoom;
+        }
+        if let Some(pan_x) =
+            parse_setting_f32(settings, "ui.streamgraph.pan_x", -1_000_000.0, 1_000_000.0)
+        {
+            self.stream_graph.pan.x = pan_x;
+        }
+        if let Some(pan_y) =
+            parse_setting_f32(settings, "ui.streamgraph.pan_y", -1_000_000.0, 1_000_000.0)
+        {
+            self.stream_graph.pan.y = pan_y;
+        }
+        if let Some(fit) = settings
+            .get("ui.streamgraph.fit")
+            .and_then(|value| parse_bool(value))
+        {
+            self.stream_graph.fit_requested = fit;
+        }
+        if let Some(value) = settings.get("ui.streamgraph.selected") {
+            let value = sanitize_graph_text(value, 512);
+            self.stream_graph.selected = if value.starts_with("//") {
+                Some(value)
+            } else {
+                None
+            };
         }
 
         // Time-lapse view geometry and display options. Every key falls back
@@ -12271,6 +12970,60 @@ impl App {
         values.insert(
             "ui.revgraph.export".to_string(),
             self.revision_graph.export_path.clone(),
+        );
+        values.insert(
+            "ui.streamgraph.depot".to_string(),
+            self.stream_graph.depot.clone(),
+        );
+        values.insert(
+            "ui.streamgraph.mainline".to_string(),
+            self.stream_graph.mainline.clone(),
+        );
+        values.insert(
+            "ui.streamgraph.kind".to_string(),
+            self.stream_graph.kind.clone(),
+        );
+        values.insert(
+            "ui.streamgraph.filter".to_string(),
+            self.stream_graph.filter.clone(),
+        );
+        values.insert(
+            "ui.streamgraph.hints".to_string(),
+            (self.stream_graph.hints as u8).to_string(),
+        );
+        values.insert(
+            "ui.streamgraph.label".to_string(),
+            self.stream_graph.label.min(2).to_string(),
+        );
+        values.insert(
+            "ui.streamgraph.width".to_string(),
+            format!(
+                "{:.1}",
+                self.stream_graph.width.clamp(SG_MIN_WIDTH, SG_MAX_WIDTH)
+            ),
+        );
+        values.insert(
+            "ui.streamgraph.zoom".to_string(),
+            format!(
+                "{:.3}",
+                self.stream_graph.zoom.clamp(SG_MIN_ZOOM, SG_MAX_ZOOM)
+            ),
+        );
+        values.insert(
+            "ui.streamgraph.pan_x".to_string(),
+            format!("{:.1}", self.stream_graph.pan.x),
+        );
+        values.insert(
+            "ui.streamgraph.pan_y".to_string(),
+            format!("{:.1}", self.stream_graph.pan.y),
+        );
+        values.insert(
+            "ui.streamgraph.fit".to_string(),
+            (self.stream_graph.fit_requested as u8).to_string(),
+        );
+        values.insert(
+            "ui.streamgraph.selected".to_string(),
+            self.stream_graph.selected.clone().unwrap_or_default(),
         );
         let tlv_rect = self.tlv.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
@@ -13613,6 +14366,7 @@ impl App {
             Job::RepoSpecs => "Loading repo specs…",
             Job::StreamSpecRead => "Reading stream spec…",
             Job::StreamSpecSave => "Saving stream spec…",
+            Job::StreamGraphSpecRead => "Reading stream details…",
             Job::PopulateStream => "Populating stream…",
             Job::SwitchStream => "Switching stream…",
         }
@@ -13675,6 +14429,7 @@ impl App {
             }
             Job::Streams => {
                 self.streams.clear();
+                self.stream_graph.loading = true;
             }
             Job::ListSpec(spec) => match spec {
                 SpecType::Branch => self.branches.clear(),
@@ -14639,6 +15394,14 @@ impl App {
                         if let Some(dialog) = self.stream_spec_dialog.as_mut() {
                             dialog.raw = Some(text);
                         }
+                    } else if self.busy == Some(Job::StreamGraphSpecRead) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        if let Some(path) = self.stream_graph.spec_pending.clone() {
+                            let details = parse_stream_spec_details(&text);
+                            self.stream_graph
+                                .specs
+                                .insert(path.to_ascii_lowercase(), details);
+                        }
                     } else if let Some(spec_type) = match self.busy {
                         Some(Job::GetSpec(spec)) => Some(spec),
                         _ => None,
@@ -15190,6 +15953,29 @@ impl App {
                 }
             }
             if job == Job::Streams {
+                self.stream_graph.loading = false;
+                if error {
+                    self.stream_graph.error = Some(
+                        "Could not read the stream list; the server error is shown in the Log."
+                            .to_string(),
+                    );
+                } else {
+                    self.stream_graph.error = None;
+                    // A fresh list can change titles/parents/specs. Drop the
+                    // per-node details cache so the selected node is re-read.
+                    self.stream_graph.specs.clear();
+                    self.stream_graph.spec_requested.clear();
+                    if let Some(path) = self.stream_graph.selected.clone() {
+                        if !self
+                            .streams
+                            .iter()
+                            .any(|entry| entry.root.eq_ignore_ascii_case(&path))
+                        {
+                            self.stream_graph.selected = None;
+                            self.mark_ui_dirty();
+                        }
+                    }
+                }
                 if let Some(path) = self.stream_reselect.take() {
                     let rows = self.visible_rows(MainTab::Streams);
                     if let Some(index) = rows.iter().position(|row| {
@@ -15248,6 +16034,26 @@ impl App {
                             dialog.error =
                                 Some("The server returned an empty stream spec.".to_string());
                         }
+                    }
+                }
+            }
+            if job == Job::StreamGraphSpecRead {
+                let path = self.stream_graph.spec_pending.take();
+                if error {
+                    self.stream_graph.spec_error = Some(
+                        "Could not read the selected stream spec; the details shown are from the stream list."
+                            .to_string(),
+                    );
+                    if let Some(path) = path {
+                        self.stream_graph.specs.remove(&path.to_ascii_lowercase());
+                    }
+                } else {
+                    self.stream_graph.spec_error = None;
+                    if let Some(path) = path {
+                        self.stream_graph
+                            .specs
+                            .entry(path.to_ascii_lowercase())
+                            .or_default();
                     }
                 }
             }
@@ -15424,10 +16230,19 @@ impl App {
             MainTab::Jobs => self.start(Job::ListSpec(SpecType::Job), "user-jobs", vec![]),
             MainTab::Groups => self.start(Job::ListGroups, "user-groups", vec![]),
             MainTab::Repos => self.start(Job::ListRepos, "user-repos", vec![]),
+            // Stream data is shared with the Streams view. On activation only
+            // load it if it is not already present; Apply/Refresh always ask
+            // the core again. This avoids clearing a populated graph just by
+            // switching tabs.
+            MainTab::StreamGraph => {
+                if self.streams.is_empty() {
+                    self.refresh_stream_graph();
+                }
+            }
             // The core exposes no remote-mapping or Git-ref listing command.
             // The views show an explicit not-supported row instead of
             // synthesizing data.
-            MainTab::RemoteMappings | MainTab::GitReferences | MainTab::StreamGraph => {}
+            MainTab::RemoteMappings | MainTab::GitReferences => {}
             MainTab::Html => {}
         }
     }
@@ -23234,7 +24049,9 @@ impl App {
 
     fn draw_stream_graph(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let painter = ui.painter().clone();
-        let toolbar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 38.0));
+        let toolbar_height = 40.0;
+        let footer_height = 26.0;
+        let toolbar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), toolbar_height));
         painter.rect_filled(toolbar, 0.0, BG);
         painter.line_segment(
             [
@@ -23243,84 +24060,21 @@ impl App {
             ],
             Stroke::new(1.0_f32, HAIRLINE),
         );
-        let start = (rect.right() - 887.0).max(rect.left());
-        let y = toolbar.top() + 7.0;
-        let label = |text: &str, xx: f32| {
-            painter.text(
-                Pos2::new(xx, toolbar.center().y - 1.0),
-                Align2::LEFT_CENTER,
-                text,
-                FontId::proportional(13.0),
-                TEXT_SOFT,
-            );
-        };
-        label("Copy/Merge Hints:", start);
-        self.draw_combo_box(
-            ui,
-            Rect::from_min_size(Pos2::new(start + 150.0, y), Vec2::new(127.0, 24.0)),
-            "Files Only",
-            Id::new("sg-hints"),
-        );
-        label("Label:", start + 320.0);
-        self.draw_combo_box(
-            ui,
-            Rect::from_min_size(Pos2::new(start + 375.0, y), Vec2::new(100.0, 24.0)),
-            "Name",
-            Id::new("sg-label"),
-        );
-        label("Width:", start + 515.0);
-        painter.text(
-            Pos2::new(start + 566.0, toolbar.center().y - 1.0),
-            Align2::LEFT_CENTER,
-            "S",
-            FontId::proportional(12.0),
-            TEXT_DIM,
-        );
-        let slider = Rect::from_min_size(
-            Pos2::new(start + 582.0, toolbar.center().y - 1.0),
-            Vec2::new(62.0, 3.0),
-        );
-        painter.rect_filled(slider, 0.0, DIVIDER);
-        painter.circle_filled(
-            Pos2::new(slider.left() + 20.0, slider.center().y),
-            4.0,
-            TEXT_DIM,
-        );
-        painter.text(
-            Pos2::new(slider.right() + 8.0, toolbar.center().y - 1.0),
-            Align2::LEFT_CENTER,
-            "L",
-            FontId::proportional(12.0),
-            TEXT_DIM,
-        );
-        icon_image("search", 16.0).paint_at(
-            ui,
-            Rect::from_center_size(
-                Pos2::new(start + 698.0, toolbar.center().y),
-                Vec2::splat(16.0),
-            ),
-        );
-        let zoom = Rect::from_min_size(
-            Pos2::new(start + 730.0, toolbar.center().y - 1.0),
-            Vec2::new(52.0, 3.0),
-        );
-        painter.rect_filled(zoom, 0.0, DIVIDER);
-        painter.circle_filled(
-            Pos2::new(zoom.right() - 16.0, zoom.center().y),
-            4.0,
-            TEXT_DIM,
-        );
-        icon_image("settings", 16.0).paint_at(
-            ui,
-            Rect::from_center_size(
-                Pos2::new(start + 836.0, toolbar.center().y),
-                Vec2::splat(16.0),
-            ),
-        );
 
+        let panel_width = (rect.width() * 0.42)
+            .clamp(200.0, 330.0)
+            .min((rect.width() - 80.0).max(150.0));
         let panel = Rect::from_min_max(
             Pos2::new(rect.left(), toolbar.bottom()),
-            Pos2::new((rect.left() + 375.0).min(rect.right()), rect.bottom() - 24.0),
+            Pos2::new(rect.left() + panel_width, rect.bottom() - footer_height),
+        );
+        let canvas = Rect::from_min_max(
+            Pos2::new(panel.right() + 1.0, toolbar.bottom()),
+            Pos2::new(rect.right(), rect.bottom() - footer_height),
+        );
+        let footer = Rect::from_min_max(
+            Pos2::new(rect.left(), canvas.bottom()),
+            rect.right_bottom(),
         );
         painter.rect_filled(panel, 0.0, BG);
         painter.line_segment(
@@ -23330,87 +24084,1004 @@ impl App {
             ],
             Stroke::new(1.0_f32, HAIRLINE),
         );
-        painter.text(
-            Pos2::new(panel.left() + 10.0, panel.top() + 20.0),
-            Align2::LEFT_CENTER,
-            "Depot:",
-            FontId::proportional(13.0),
-            TEXT_DIM,
+
+        let before = (
+            self.stream_graph.depot.clone(),
+            self.stream_graph.mainline.clone(),
+            self.stream_graph.kind.clone(),
+            self.stream_graph.filter.clone(),
+            self.stream_graph.hints,
+            self.stream_graph.label,
+            self.stream_graph.width,
+            self.stream_graph.zoom,
+            self.stream_graph.pan.x,
+            self.stream_graph.pan.y,
+            self.stream_graph.fit_requested,
+            self.stream_graph.selected.clone(),
         );
-        self.draw_combo_box(
-            ui,
-            Rect::from_min_size(Pos2::new(panel.left() + 48.0, panel.top() + 8.0), Vec2::new(160.0, 24.0)),
-            "Project",
-            Id::new("sg-depot"),
+        let mut refresh_request = false;
+        let mut open_request: Option<String> = None;
+        let mut edit_request: Option<String> = None;
+        let mut retry_spec = false;
+        let mut zoom_factor: Option<f32> = None;
+
+        let depots = stream_graph_depots(&self.streams);
+        let mainlines = stream_graph_mainlines(&self.streams, &self.stream_graph.depot);
+        let kinds = stream_graph_kinds(&self.streams);
+        let can_refresh = self.connected && self.busy.is_none();
+        let refresh_reason = if !self.connected {
+            "Not connected to a server."
+        } else {
+            "A command is already running; wait for it to finish."
+        };
+
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(toolbar.shrink2(Vec2::new(8.0, 6.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.label("Copy/Merge Hints:");
+                egui::ComboBox::from_id_salt("sg-hints")
+                    .width(198.0)
+                    .selected_text(if self.stream_graph.hints {
+                        "Parent → child direction"
+                    } else {
+                        "Off"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.stream_graph.hints, false, "Off");
+                        ui.selectable_value(
+                            &mut self.stream_graph.hints,
+                            true,
+                            "Parent → child direction",
+                        );
+                    })
+                    .response
+                    .on_hover_text(
+                        "This core reports no copy/merge source records; hints annotate the reported parent → child direction.",
+                    );
+                ui.separator();
+                ui.label("Label:");
+                let label = match self.stream_graph.label {
+                    0 => "Name",
+                    1 => "Path",
+                    _ => "Type",
+                };
+                egui::ComboBox::from_id_salt("sg-label")
+                    .width(92.0)
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.stream_graph.label, 0, "Name");
+                        ui.selectable_value(&mut self.stream_graph.label, 1, "Path");
+                        ui.selectable_value(&mut self.stream_graph.label, 2, "Type");
+                    });
+                ui.separator();
+                ui.label("Width:");
+                ui.add(
+                    egui::Slider::new(
+                        &mut self.stream_graph.width,
+                        SG_MIN_WIDTH..=SG_MAX_WIDTH,
+                    )
+                    .show_value(false),
+                )
+                .on_hover_text("Node width in graph units; labels stay readable when zoomed out.");
+                ui.separator();
+                if ui
+                    .button("−")
+                    .on_hover_text("Zoom out")
+                    .clicked()
+                {
+                    zoom_factor = Some(1.0 / 1.2);
+                }
+                ui.label(format!("{:.0}%", self.stream_graph.zoom * 100.0));
+                if ui.button("+").on_hover_text("Zoom in").clicked() {
+                    zoom_factor = Some(1.2);
+                }
+                if ui
+                    .button("Fit")
+                    .on_hover_text("Fit the whole graph in the canvas")
+                    .clicked()
+                {
+                    self.stream_graph.fit_requested = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let refresh = ui.add_enabled(can_refresh, egui::Button::new("Refresh"));
+                    let refresh = if can_refresh {
+                        refresh
+                    } else {
+                        refresh.on_disabled_hover_text(refresh_reason)
+                    };
+                    if refresh
+                        .on_hover_text("Re-read the stream list from the server")
+                        .clicked()
+                    {
+                        refresh_request = true;
+                    }
+                });
+            },
         );
-        let depot_filter = Rect::from_min_size(Pos2::new(panel.left() + 212.0, panel.top() + 8.0), Vec2::new(22.0, 24.0));
-        ui.interact(depot_filter, Id::new("sg-depot-filter"), Sense::click())
-            .on_hover_text("Filter streams");
-        icon_image("filter_funnel", 16.0).paint_at(
-            ui,
-            Rect::from_center_size(depot_filter.center(), Vec2::splat(16.0)),
+
+        let picker_rect = Rect::from_min_max(
+            Pos2::new(panel.left() + 8.0, panel.top() + 8.0),
+            Pos2::new(
+                panel.right() - 8.0,
+                (panel.top() + 248.0).min((panel.bottom() - 40.0).max(panel.top() + 80.0)),
+            ),
         );
-        painter.text(
-            Pos2::new(panel.left() + 10.0, panel.top() + 55.0),
-            Align2::LEFT_CENTER,
-            "Mainline:",
-            FontId::proportional(13.0),
-            TEXT_DIM,
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(picker_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Depot:");
+                    let selected = if self.stream_graph.depot.is_empty() {
+                        "All depots".to_string()
+                    } else {
+                        self.stream_graph.depot.clone()
+                    };
+                    egui::ComboBox::from_id_salt("sg-depot")
+                        .width((ui.available_width() - 2.0).max(80.0))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.stream_graph.depot,
+                                String::new(),
+                                "All depots",
+                            );
+                            for depot in &depots {
+                                ui.selectable_value(
+                                    &mut self.stream_graph.depot,
+                                    depot.clone(),
+                                    depot,
+                                );
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Mainline:");
+                    let selected = if self.stream_graph.mainline.is_empty() {
+                        "All mainlines".to_string()
+                    } else {
+                        self.stream_graph.mainline.clone()
+                    };
+                    egui::ComboBox::from_id_salt("sg-mainline")
+                        .width((ui.available_width() - 2.0).max(80.0))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.stream_graph.mainline,
+                                String::new(),
+                                "All mainlines",
+                            );
+                            for path in &mainlines {
+                                ui.selectable_value(
+                                    &mut self.stream_graph.mainline,
+                                    path.clone(),
+                                    path,
+                                );
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Stream type:");
+                    let selected = if self.stream_graph.kind.is_empty() {
+                        "All types".to_string()
+                    } else {
+                        self.stream_graph.kind.clone()
+                    };
+                    egui::ComboBox::from_id_salt("sg-kind")
+                        .width((ui.available_width() - 2.0).max(80.0))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.stream_graph.kind,
+                                String::new(),
+                                "All types",
+                            );
+                            for kind in &kinds {
+                                ui.selectable_value(
+                                    &mut self.stream_graph.kind,
+                                    kind.clone(),
+                                    kind,
+                                );
+                            }
+                        });
+                });
+                ui.label("Text / name filter:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.stream_graph.filter)
+                        .hint_text("name, path or title")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.checkbox(&mut self.stream_graph.hints, "Show parent → child hints")
+                    .on_hover_text(
+                        "Copy/merge sources are not reported by this core; this only draws the direction of the reported Parent field.",
+                    );
+                let mut unsupported = false;
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(&mut unsupported, "Deleted / excluded"),
+                )
+                .on_disabled_hover_text(
+                    "The stream list does not report deletion or exclusion state.",
+                );
+                ui.horizontal(|ui| {
+                    let apply = ui.add_enabled(can_refresh, egui::Button::new("Apply"));
+                    let apply = if can_refresh {
+                        apply
+                    } else {
+                        apply.on_disabled_hover_text(refresh_reason)
+                    };
+                    if apply
+                        .on_hover_text(
+                            "Apply these filters and re-read the stream list from the server",
+                        )
+                        .clicked()
+                    {
+                        refresh_request = true;
+                    }
+                    let reload = ui.add_enabled(can_refresh, egui::Button::new("Refresh"));
+                    let reload = if can_refresh {
+                        reload
+                    } else {
+                        reload.on_disabled_hover_text(refresh_reason)
+                    };
+                    if reload
+                        .on_hover_text("Re-read the stream list from the server")
+                        .clicked()
+                    {
+                        refresh_request = true;
+                    }
+                    if self.stream_graph.loading {
+                        ui.spinner();
+                    }
+                });
+                if !mainlines.iter().any(|path| path == &self.stream_graph.mainline)
+                    && !self.stream_graph.mainline.is_empty()
+                {
+                    ui.label(
+                        RichText::new("The selected mainline is not in the current stream list.")
+                            .size(10.0)
+                            .color(TEXT_DIM),
+                    );
+                }
+            },
         );
-        self.draw_combo_box(
-            ui,
-            Rect::from_min_size(Pos2::new(panel.left() + 10.0, panel.top() + 68.0), Vec2::new(panel.width() - 20.0, 24.0)),
-            "",
-            Id::new("sg-mainline"),
+
+        if !self.stream_graph.mainline.is_empty() {
+            let valid_mainlines =
+                stream_graph_mainlines(&self.streams, &self.stream_graph.depot);
+            if !valid_mainlines
+                .iter()
+                .any(|path| path.eq_ignore_ascii_case(&self.stream_graph.mainline))
+            {
+                self.stream_graph.mainline.clear();
+            }
+        }
+
+        let model = build_stream_graph_model(
+            &self.streams,
+            &self.stream_graph.depot,
+            &self.stream_graph.mainline,
+            &self.stream_graph.kind,
+            &self.stream_graph.filter,
+            self.stream_graph.width,
         );
-        let stream_row = Rect::from_min_size(Pos2::new(panel.left() + 8.0, panel.top() + 98.0), Vec2::new(panel.width() - 16.0, 23.0));
-        draw_disclosure(ui, Pos2::new(stream_row.left() + 12.0, stream_row.center().y), false, TEXT_DIM);
-        let check_rect = Rect::from_center_size(Pos2::new(stream_row.left() + 36.0, stream_row.center().y), Vec2::splat(13.0));
-        painter.rect_filled(check_rect, 0.0, BG_ALT);
-        painter.rect_stroke(check_rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0x6A, 0x6B, 0x6D)));
-        if self.stream_graph_checked {
+
+        let selected_path = self.stream_graph.selected.clone();
+        let selected_entry = selected_path
+            .as_deref()
+            .and_then(|path| {
+                self.streams
+                    .iter()
+                    .find(|entry| entry.root.eq_ignore_ascii_case(path))
+            })
+            .cloned();
+        let selected_details = selected_path
+            .as_deref()
+            .and_then(|path| self.stream_graph.specs.get(&path.to_ascii_lowercase()))
+            .cloned();
+        let children = selected_path
+            .as_deref()
+            .map(|path| self.stream_graph_children(path))
+            .unwrap_or_default();
+        let details_loading = selected_path.as_deref().is_some_and(|path| {
+            self.stream_graph
+                .spec_pending
+                .as_deref()
+                .is_some_and(|pending| pending.eq_ignore_ascii_case(path))
+        });
+
+        let details_rect = Rect::from_min_max(
+            Pos2::new(panel.left() + 8.0, picker_rect.bottom() + 4.0),
+            Pos2::new(panel.right() - 8.0, panel.bottom() - 4.0),
+        );
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(details_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("sg-details")
+                    .max_height(details_rect.height().max(40.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Stream details").strong().color(TEXT_SOFT));
+                        ui.separator();
+                        if let Some(entry) = &selected_entry {
+                            graph_detail(ui, "Path", &entry.root);
+                            graph_detail(ui, "Short name", &entry.name);
+                            graph_detail(ui, "Type", stream_graph_kind(&entry.kind));
+                            graph_detail(
+                                ui,
+                                "Parent",
+                                if entry.parent.trim().is_empty() {
+                                    "none (root)"
+                                } else {
+                                    entry.parent.as_str()
+                                },
+                            );
+                            graph_detail(
+                                ui,
+                                "Title (stream list)",
+                                if entry.description.trim().is_empty() {
+                                    "not reported"
+                                } else {
+                                    entry.description.as_str()
+                                },
+                            );
+                            graph_detail(
+                                ui,
+                                "Status",
+                                if entry.status.trim().is_empty() {
+                                    "not reported by the core"
+                                } else {
+                                    entry.status.as_str()
+                                },
+                            );
+                            if let Some(details) = &selected_details {
+                                if !details.description.trim().is_empty() {
+                                    graph_detail(ui, "Description", &details.description);
+                                }
+                                graph_detail(ui, "Owner", &details.owner);
+                                if !details.options.trim().is_empty() {
+                                    graph_detail(ui, "Options", &details.options);
+                                }
+                                if !details.parent_view.trim().is_empty() {
+                                    graph_detail(ui, "ParentView", &details.parent_view);
+                                }
+                                if !details.paths.trim().is_empty() {
+                                    graph_detail(ui, "Paths", &details.paths);
+                                }
+                            } else if details_loading {
+                                ui.label(
+                                    RichText::new("Reading the stream spec…")
+                                        .size(10.0)
+                                        .color(TEXT_DIM),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(
+                                        "Description, options and paths load from the stream spec when the node is selected.",
+                                    )
+                                    .size(10.0)
+                                    .color(TEXT_DIM),
+                                );
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("Children: {}", children.len()))
+                                    .size(11.0)
+                                    .color(TEXT_SOFT),
+                            );
+                            for child in children.iter().take(8) {
+                                ui.label(
+                                    RichText::new(format!("• {child}"))
+                                        .size(10.0)
+                                        .color(TEXT_DIM),
+                                );
+                            }
+                            if children.len() > 8 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "… and {} more child stream(s)",
+                                        children.len() - 8
+                                    ))
+                                    .size(10.0)
+                                    .color(TEXT_DIM),
+                                );
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let open = ui.add_enabled(
+                                    true,
+                                    egui::Button::new("Open in Streams"),
+                                );
+                                if open
+                                    .on_hover_text("Select this stream in the Streams view")
+                                    .clicked()
+                                {
+                                    open_request = Some(entry.root.clone());
+                                }
+                                let edit_enabled =
+                                    self.connected && self.busy.is_none();
+                                let edit = ui.add_enabled(
+                                    edit_enabled,
+                                    egui::Button::new("Edit Spec…"),
+                                );
+                                let edit = if edit_enabled {
+                                    edit
+                                } else if !self.connected {
+                                    edit.on_disabled_hover_text("Not connected to a server.")
+                                } else {
+                                    edit.on_disabled_hover_text(
+                                        "A command is already running; wait for it to finish.",
+                                    )
+                                };
+                                if edit
+                                    .on_hover_text("Open the stream spec editor")
+                                    .clicked()
+                                {
+                                    edit_request = Some(entry.root.clone());
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                let reload_enabled =
+                                    self.connected && self.busy.is_none();
+                                let reload = ui.add_enabled(
+                                    reload_enabled,
+                                    egui::Button::new("Reload details"),
+                                );
+                                let reload = if reload_enabled {
+                                    reload
+                                } else if !self.connected {
+                                    reload.on_disabled_hover_text("Not connected to a server.")
+                                } else {
+                                    reload.on_disabled_hover_text(
+                                        "A command is already running; wait for it to finish.",
+                                    )
+                                };
+                                if reload
+                                    .on_hover_text("Read this stream's spec again")
+                                    .clicked()
+                                {
+                                    retry_spec = true;
+                                }
+                            });
+                        } else {
+                            ui.label(
+                                RichText::new("Select a stream node to see its details.")
+                                    .size(11.0)
+                                    .color(TEXT_DIM),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(false, egui::Button::new("Open in Streams"))
+                                    .on_disabled_hover_text("Select a stream node first.");
+                                ui.add_enabled(false, egui::Button::new("Edit Spec…"))
+                                    .on_disabled_hover_text("Select a stream node first.");
+                            });
+                        }
+                        if let Some(error) = &self.stream_graph.spec_error {
+                            ui.label(RichText::new(error).size(10.0).color(DIFF_REMOVE));
+                        }
+                        ui.separator();
+                        if !self.connected {
+                            ui.label(
+                                RichText::new("Not connected to a server; showing loaded stream data.")
+                                    .size(10.0)
+                                    .color(TEXT_DIM),
+                            );
+                        }
+                        if let Some(error) = &self.stream_graph.error {
+                            ui.label(RichText::new(error).size(10.0).color(DIFF_REMOVE));
+                        }
+                        if let Some(note) = &self.stream_graph.note {
+                            ui.label(RichText::new(note).size(10.0).color(TEXT_DIM));
+                        }
+                        if model.total > model.nodes.len() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Showing {} of {} matching stream(s); the graph is capped at {} nodes.",
+                                    model.nodes.len(),
+                                    model.total,
+                                    SG_MAX_NODES
+                                ))
+                                .size(10.0)
+                                .color(TEXT_DIM),
+                            );
+                        }
+                        if model.filtered_parent > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} node(s) have a filtered-out parent and are shown as roots.",
+                                    model.filtered_parent
+                                ))
+                                .size(10.0)
+                                .color(TEXT_DIM),
+                            );
+                        }
+                        if model.cycles > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} parent cycle(s) were broken and shown as roots.",
+                                    model.cycles
+                                ))
+                                .size(10.0)
+                                .color(TEXT_DIM),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(
+                                "This core reports no copy/merge source records; the hints control only annotates parent → child direction.",
+                            )
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+            },
+        );
+
+        painter.rect_filled(canvas, 0.0, BG_PRESSED);
+        painter.rect_stroke(canvas, 0.0, Stroke::new(1.0_f32, HAIRLINE_DARK));
+        let canvas_response = ui.interact(
+            canvas,
+            Id::new("sg-canvas"),
+            Sense::click_and_drag(),
+        );
+
+        if self.stream_graph.fit_requested {
+            if !model.nodes.is_empty() {
+                self.stream_graph.fit_requested = false;
+                let available = Vec2::new(
+                    (canvas.width() - 48.0).max(80.0),
+                    (canvas.height() - 48.0).max(80.0),
+                );
+                let zoom = (available.x / model.width.max(1.0))
+                    .min(available.y / model.height.max(1.0))
+                    .clamp(SG_MIN_ZOOM, 1.6);
+                self.stream_graph.zoom = zoom;
+                self.stream_graph.pan = Vec2::new(
+                    (canvas.width() - model.width * zoom) * 0.5,
+                    (canvas.height() - model.height * zoom) * 0.5,
+                );
+            }
+        }
+
+        if let Some(factor) = zoom_factor {
+            let old = self.stream_graph.zoom;
+            let new = (old * factor).clamp(SG_MIN_ZOOM, SG_MAX_ZOOM);
+            if (new - old).abs() > 0.0001 {
+                let center = canvas.size() * 0.5;
+                self.stream_graph.pan =
+                    center - (center - self.stream_graph.pan) * (new / old);
+                self.stream_graph.zoom = new;
+                self.stream_graph.fit_requested = false;
+            }
+        }
+        if canvas_response.hovered() {
+            let scroll = ui.input(|input| input.raw_scroll_delta.y);
+            if scroll.abs() > 0.1 {
+                if let Some(pointer) = canvas_response.hover_pos() {
+                    let old = self.stream_graph.zoom;
+                    let factor = (1.0 + scroll * 0.0015).clamp(0.7, 1.4);
+                    let new = (old * factor).clamp(SG_MIN_ZOOM, SG_MAX_ZOOM);
+                    if (new - old).abs() > 0.0001 {
+                        let local = (pointer - canvas.min - self.stream_graph.pan) / old;
+                        self.stream_graph.pan =
+                            pointer - canvas.min - local * new;
+                        self.stream_graph.zoom = new;
+                        self.stream_graph.fit_requested = false;
+                    }
+                }
+            }
+        }
+        if canvas_response.dragged() {
+            let delta = ui.input(|input| input.pointer.delta());
+            if delta != Vec2::ZERO {
+                self.stream_graph.pan += delta;
+                self.stream_graph.fit_requested = false;
+            }
+        }
+
+        let origin = canvas.min + self.stream_graph.pan;
+        let zoom = self.stream_graph.zoom;
+        let to_screen = |graph: Rect| {
+            Rect::from_min_size(
+                origin + graph.min.to_vec2() * zoom,
+                graph.size() * zoom,
+            )
+        };
+
+        if model.nodes.is_empty() {
+            let message = if self.stream_graph.loading {
+                "Reading the stream list…"
+            } else if !self.connected {
+                "Not connected to a server; no stream data is available."
+            } else if !self.streams.is_empty() {
+                "No streams match the current filters."
+            } else {
+                "The server returned no streams."
+            };
             painter.text(
-                check_rect.center(),
+                canvas.center(),
                 Align2::CENTER_CENTER,
-                "✓",
-                FontId::proportional(11.0),
-                TEXT_SOFT,
+                message,
+                FontId::proportional(13.0),
+                TEXT_DIM,
+            );
+        } else {
+            for &(parent, child) in &model.edges {
+                let from = to_screen(model.nodes[parent].rect).center_bottom();
+                let to = to_screen(model.nodes[child].rect).center_top();
+                let color = stream_kind_color(&model.nodes[parent].kind);
+                let color = Color32::from_rgb(
+                    color.r().saturating_add(40),
+                    color.g().saturating_add(40),
+                    color.b().saturating_add(40),
+                );
+                let width = (1.2 * zoom).clamp(0.6, 2.4);
+                painter.line_segment([from, to], Stroke::new(width, color));
+                if self.stream_graph.hints && (to - from).length() > 12.0 {
+                    let direction = (to - from).normalized();
+                    let side = Vec2::new(-direction.y, direction.x);
+                    let base = to - direction * (8.0 * zoom).clamp(4.0, 9.0);
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            to,
+                            base + side * (4.0 * zoom).clamp(2.0, 5.0),
+                            base - side * (4.0 * zoom).clamp(2.0, 5.0),
+                        ],
+                        color,
+                        Stroke::NONE,
+                    ));
+                }
+            }
+
+            let mut hovered_any = false;
+            for node in &model.nodes {
+                let node_rect = to_screen(node.rect);
+                if !node_rect.intersects(canvas) {
+                    continue;
+                }
+                let response = ui.interact(
+                    node_rect,
+                    Id::new(("sg-node", node.path.as_str())),
+                    Sense::click(),
+                );
+                if response.hovered() {
+                    hovered_any = true;
+                }
+                if response.clicked() {
+                    self.stream_graph.selected = Some(node.path.clone());
+                    ui.ctx().request_repaint();
+                }
+                if response.double_clicked() {
+                    open_request = Some(node.path.clone());
+                }
+                let selected = self
+                    .stream_graph
+                    .selected
+                    .as_deref()
+                    .is_some_and(|path| path.eq_ignore_ascii_case(&node.path));
+                let kind_color = stream_kind_color(&node.kind);
+                let mainline = stream_graph_kind(&node.kind).eq_ignore_ascii_case("mainline");
+                let radius = if stream_graph_kind(&node.kind).eq_ignore_ascii_case("task") {
+                    (node_rect.height() * 0.5).min(8.0 * zoom)
+                } else {
+                    (4.0 * zoom).clamp(2.0, 6.0)
+                };
+                painter.rect_filled(
+                    node_rect,
+                    radius,
+                    if selected { SELECTION_UNFOCUSED } else { BG_RAISED },
+                );
+                painter.rect_stroke(
+                    node_rect,
+                    radius,
+                    Stroke::new(
+                        if selected {
+                            2.2_f32
+                        } else if mainline {
+                            1.8_f32
+                        } else {
+                            1.0_f32
+                        },
+                        if selected { ACCENT } else { kind_color },
+                    ),
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        node_rect.min,
+                        Pos2::new(
+                            node_rect.left() + (4.0 * zoom).clamp(2.0, 5.0),
+                            node_rect.bottom(),
+                        ),
+                    ),
+                    0.0,
+                    kind_color,
+                );
+                if mainline {
+                    let center = Pos2::new(
+                        node_rect.left() + (13.0 * zoom).clamp(6.0, 15.0),
+                        node_rect.center().y,
+                    );
+                    let radius = (4.0 * zoom).clamp(2.0, 5.0);
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(center.x, center.y - radius),
+                            Pos2::new(center.x + radius, center.y),
+                            Pos2::new(center.x, center.y + radius),
+                            Pos2::new(center.x - radius, center.y),
+                        ],
+                        kind_color,
+                        Stroke::NONE,
+                    ));
+                }
+                if node_rect.width() >= 48.0 && node_rect.height() >= 22.0 {
+                    let size = (12.5 * zoom).clamp(6.5, 14.0);
+                    let detail_size = (10.5 * zoom).clamp(5.5, 12.0);
+                    let (primary, secondary) = match self.stream_graph.label {
+                        1 => (
+                            node.path.clone(),
+                            if node.title.trim().is_empty() {
+                                node.name.clone()
+                            } else {
+                                node.title.clone()
+                            },
+                        ),
+                        2 => (
+                            format!("{} · {}", node.name, node.kind),
+                            node.path.clone(),
+                        ),
+                        _ => (
+                            node.name.clone(),
+                            if !node.title.trim().is_empty()
+                                && !node.title.eq_ignore_ascii_case(&node.name)
+                            {
+                                node.title.clone()
+                            } else {
+                                node.path.clone()
+                            },
+                        ),
+                    };
+                    let text_width = (node_rect.width() - (34.0 * zoom).clamp(20.0, 36.0))
+                        .max(12.0);
+                    painter.text(
+                        Pos2::new(
+                            node_rect.left() + (10.0 * zoom).clamp(5.0, 12.0),
+                            node_rect.top() + node_rect.height() * 0.36,
+                        ),
+                        Align2::LEFT_CENTER,
+                        truncate_text(ui.ctx(), &primary, size, text_width),
+                        FontId::proportional(size),
+                        TEXT,
+                    );
+                    painter.text(
+                        Pos2::new(
+                            node_rect.left() + (10.0 * zoom).clamp(5.0, 12.0),
+                            node_rect.top() + node_rect.height() * 0.72,
+                        ),
+                        Align2::LEFT_CENTER,
+                        truncate_text(ui.ctx(), &secondary, detail_size, text_width),
+                        FontId::proportional(detail_size),
+                        TEXT_DIM,
+                    );
+                    painter.text(
+                        Pos2::new(
+                            node_rect.right() - (8.0 * zoom).clamp(4.0, 9.0),
+                            node_rect.center().y,
+                        ),
+                        Align2::RIGHT_CENTER,
+                        stream_kind_glyph(&node.kind),
+                        FontId::proportional(size),
+                        kind_color,
+                    );
+                }
+                if response.hovered() {
+                    response.on_hover_ui(|ui| {
+                        ui.label(RichText::new(&node.path).strong());
+                        ui.label(format!("Type: {}", node.kind));
+                        ui.label(format!(
+                            "Parent: {}",
+                            if node.parent.trim().is_empty() {
+                                "none (root)"
+                            } else {
+                                node.parent.as_str()
+                            }
+                        ));
+                        if !node.title.trim().is_empty() {
+                            ui.label(RichText::new(&node.title).color(TEXT_DIM));
+                        }
+                        ui.label(
+                            RichText::new("Double-click to open in the Streams view.")
+                                .size(10.0)
+                                .color(TEXT_DIM),
+                        );
+                    });
+                }
+            }
+            if canvas_response.clicked() && !hovered_any {
+                self.stream_graph.selected = None;
+                ui.ctx().request_repaint();
+            }
+        }
+
+        draw_stream_graph_legend(
+            ui.ctx(),
+            &painter,
+            footer,
+            &model,
+            self.stream_graph.hints,
+        );
+
+        if refresh_request {
+            self.refresh_stream_graph();
+        }
+        if let Some(path) = open_request {
+            self.open_stream_graph_in_streams(path);
+        }
+        if let Some(path) = edit_request {
+            self.open_stream_graph_spec_editor(path);
+        }
+        if retry_spec {
+            if let Some(path) = self.stream_graph.selected.clone() {
+                let key = path.to_ascii_lowercase();
+                self.stream_graph.specs.remove(&key);
+                self.stream_graph.spec_requested.remove(&key);
+                self.stream_graph.spec_error = None;
+            }
+        }
+
+        let after = (
+            self.stream_graph.depot.clone(),
+            self.stream_graph.mainline.clone(),
+            self.stream_graph.kind.clone(),
+            self.stream_graph.filter.clone(),
+            self.stream_graph.hints,
+            self.stream_graph.label,
+            self.stream_graph.width,
+            self.stream_graph.zoom,
+            self.stream_graph.pan.x,
+            self.stream_graph.pan.y,
+            self.stream_graph.fit_requested,
+            self.stream_graph.selected.clone(),
+        );
+        if before != after {
+            self.mark_ui_dirty();
+        }
+        self.ensure_stream_graph_spec();
+    }
+
+    fn stream_graph_children(&self, path: &str) -> Vec<String> {
+        let mut children: Vec<String> = self
+            .streams
+            .iter()
+            .filter(|entry| entry.parent.eq_ignore_ascii_case(path))
+            .map(|entry| entry.root.clone())
+            .collect();
+        children.sort();
+        children
+    }
+
+    /// Re-read the stream list through the real core command. The graph only
+    /// fetches on tab activation, Apply/Refresh and post-edit refreshes; the
+    /// canvas itself never issues a command per frame.
+    fn refresh_stream_graph(&mut self) {
+        if !self.connected {
+            self.stream_graph.error = Some("Not connected to a server.".to_string());
+            return;
+        }
+        if self.busy.is_some() {
+            self.stream_graph.note = Some(
+                "A command is already running; refresh the graph when it finishes.".to_string(),
+            );
+            return;
+        }
+        self.stream_graph.loading = true;
+        self.stream_graph.error = None;
+        self.stream_graph.note = None;
+        self.start(Job::Streams, "user-streams", vec![]);
+        if self.busy.is_none() {
+            self.stream_graph.loading = false;
+            self.stream_graph.error =
+                Some("Could not start the stream list read; check the connection.".to_string());
+        }
+    }
+
+    /// Lazily load the selected node's spec for Description/Options/Paths. The
+    /// list reply has no description field, so this is the only extra fetch.
+    fn ensure_stream_graph_spec(&mut self) {
+        if self.active_tab != MainTab::StreamGraph
+            || !self.connected
+            || self.busy.is_some()
+            || self.modal_open()
+        {
+            return;
+        }
+        let Some(path) = self.stream_graph.selected.clone() else {
+            return;
+        };
+        let key = path.to_ascii_lowercase();
+        if self.stream_graph.specs.contains_key(&key)
+            || self.stream_graph.spec_requested.contains(&key)
+        {
+            return;
+        }
+        self.stream_graph.spec_pending = Some(path.clone());
+        self.stream_graph.spec_requested.insert(key);
+        self.stream_graph.spec_error = None;
+        self.start(
+            Job::StreamGraphSpecRead,
+            "user-stream",
+            vec!["-o".to_string(), path],
+        );
+        if self.busy.is_none() {
+            self.stream_graph.spec_pending = None;
+            self.stream_graph.spec_error = Some(
+                "Could not start the stream detail read; check the server connection."
+                    .to_string(),
             );
         }
-        let stream_response = ui.interact(stream_row, Id::new("sg-stream"), Sense::click());
-        if stream_response.clicked() {
-            self.stream_graph_checked = !self.stream_graph_checked;
-        }
-        icon_image("stream", 16.0).paint_at(
-            ui,
-            Rect::from_center_size(Pos2::new(stream_row.left() + 62.0, stream_row.center().y), Vec2::splat(16.0)),
-        );
-        painter.text(
-            Pos2::new(stream_row.left() + 76.0, stream_row.center().y),
-            Align2::LEFT_CENTER,
-            "Project",
-            FontId::proportional(13.0),
-            TEXT_SOFT,
-        );
-        let apply = Rect::from_min_size(
-            Pos2::new(panel.right() - 205.0, panel.bottom() - 36.0),
-            Vec2::new(70.0, 24.0),
-        );
-        let apply_response = ui.interact(apply, Id::new("sg-apply"), Sense::click());
-        paint_button(ui, apply, "Apply", true, apply_response.hovered());
-        painter.text(
-            Pos2::new(panel.left() + 2.0, rect.bottom() - 10.0),
-            Align2::LEFT_CENTER,
-            "//depot/main",
-            FontId::proportional(13.0),
-            TEXT_SOFT,
-        );
-        let canvas = Rect::from_min_max(
-            Pos2::new(panel.right() + 1.0, toolbar.bottom()),
-            rect.right_bottom(),
-        );
-        painter.rect_filled(canvas, 0.0, BG);
     }
+
+    /// Navigate to Streams and select the node's path. The graph was built
+    /// from the live stream list, so switching tabs does not need another
+    /// command; a Streams filter that hides the target is cleared so the
+    /// selection is visible.
+    fn open_stream_graph_in_streams(&mut self, path: String) {
+        if !self
+            .streams
+            .iter()
+            .any(|entry| entry.root.eq_ignore_ascii_case(&path))
+        {
+            self.status = "The selected stream is no longer in the stream list.".to_string();
+            return;
+        }
+        let visible = self.visible_rows(MainTab::Streams);
+        let visible_match = visible.iter().position(|row| {
+            row.path
+                .as_deref()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&path))
+        });
+        if visible_match.is_none() && !self.streams.is_empty() {
+            self.filters[MainTab::Streams.index()] = FilterState::new(MainTab::Streams);
+            self.status = format!("Cleared the Streams filter to show '{path}'.");
+        }
+        let added = !self.open_tabs.contains(&MainTab::Streams);
+        if added {
+            self.open_tabs.push(MainTab::Streams);
+        }
+        self.active_tab = MainTab::Streams;
+        self.detail_tab = 0;
+        self.mark_ui_dirty();
+        let rows = self.visible_rows(MainTab::Streams);
+        if let Some(index) = rows.iter().position(|row| {
+            row.path
+                .as_deref()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&path))
+        }) {
+            self.select_single(MainTab::Streams, index);
+        }
+        if added {
+            self.flush_ui_state(true);
+        }
+    }
+
+    fn open_stream_graph_spec_editor(&mut self, path: String) {
+        if !self.connected {
+            self.status = "Not connected to a server.".to_string();
+            return;
+        }
+        if self.busy.is_some() {
+            self.status =
+                "A command is already running; wait for it to finish.".to_string();
+            return;
+        }
+        self.open_spec_editor(SpecType::Stream, Some(path), false);
+    }
+
 
     // -----------------------------------------------------------------------
     // Filter bars
