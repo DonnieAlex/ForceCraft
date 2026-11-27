@@ -1368,6 +1368,13 @@ enum Action {
     ReResolveDialog,
     ShowIn(LeftTab),
     ShowInBrowser,
+    TreeToggle(TreeToggle),
+    TreeType(TreeTypeFilter),
+    TreeSort(TreeSortMode),
+    TreeRefresh,
+    TreeCollapseAll,
+    TreeExpandAll,
+    TreeClearFilter,
     ExportDialog,
     PrintPreview,
     Print,
@@ -5579,6 +5586,10 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.find.columns=path,revision,...     visible result columns
 //   ui.find.sort=path / ui.find.asc=1     result sort column and direction
 //   ui.find.x/y/w/h                       Find File window geometry
+//   ui.tree.local/hidden/ignored/deleted   workspace-tree visibility toggles
+//   ui.tree.type=all|text|binary|symlink  depot/stream type restriction
+//   ui.tree.sort=name_asc|name_desc|status
+//   ui.tree.filter=<escaped text>         name/path filter (ancestors kept)
 //   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
 //   ui.error.x/y/w/h                     error-window geometry
 //   ui.custom_tools                      encoded custom-tool list (additive)
@@ -9023,6 +9034,27 @@ fn file_status_label(status: FileStatus) -> &'static str {
     }
 }
 
+/// Per-row tree facts used by the visibility toggles and by the status suffix.
+/// Demo rows leave this at its default; live workspace/depot rows fill it from
+/// `files`, `opened`, `have` and the local scan.
+#[derive(Clone, Default)]
+struct TreeMeta {
+    tracked: bool,
+    /// Local file with no matching depot entry (also used for pending adds
+    /// until the head list catches up).
+    local_only: bool,
+    hidden: bool,
+    /// Local file matched by a root-level `.p4ignore`/`.gitignore` rule.
+    ignored: bool,
+    /// Head action is `delete` (not merely a pending delete).
+    deleted: bool,
+    kind: String,
+    head_rev: u32,
+    have_rev: Option<u32>,
+    pending_action: String,
+    out_of_sync: bool,
+}
+
 #[derive(Clone)]
 struct TreeNode {
     id: String,
@@ -9034,7 +9066,157 @@ struct TreeNode {
     is_file: bool,
     status: Option<FileStatus>,
     stale: bool,
+    meta: TreeMeta,
     children: Vec<TreeNode>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum TreeTypeFilter {
+    #[default]
+    All,
+    Text,
+    Binary,
+    Symlink,
+}
+
+impl TreeTypeFilter {
+    const ALL: [TreeTypeFilter; 4] = [
+        TreeTypeFilter::All,
+        TreeTypeFilter::Text,
+        TreeTypeFilter::Binary,
+        TreeTypeFilter::Symlink,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            TreeTypeFilter::All => "all",
+            TreeTypeFilter::Text => "text",
+            TreeTypeFilter::Binary => "binary",
+            TreeTypeFilter::Symlink => "symlink",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TreeTypeFilter::All => "All Types",
+            TreeTypeFilter::Text => "Text",
+            TreeTypeFilter::Binary => "Binary",
+            TreeTypeFilter::Symlink => "Symlink",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" | "any" => Some(TreeTypeFilter::All),
+            "text" => Some(TreeTypeFilter::Text),
+            "binary" => Some(TreeTypeFilter::Binary),
+            "symlink" | "link" => Some(TreeTypeFilter::Symlink),
+            _ => None,
+        }
+    }
+
+    /// The core reports filetypes such as `text`, `text+k`, `binary+l` and
+    /// `symlink`; the modifiers do not change the family.
+    fn matches(self, kind: &str) -> bool {
+        if self == TreeTypeFilter::All {
+            return true;
+        }
+        let kind = kind.to_ascii_lowercase();
+        match self {
+            TreeTypeFilter::All => true,
+            TreeTypeFilter::Binary => kind.contains("binary"),
+            TreeTypeFilter::Symlink => kind.contains("symlink"),
+            TreeTypeFilter::Text => {
+                !kind.contains("binary") && !kind.contains("symlink")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum TreeSortMode {
+    #[default]
+    NameAsc,
+    NameDesc,
+    Status,
+}
+
+impl TreeSortMode {
+    const ALL: [TreeSortMode; 3] = [
+        TreeSortMode::NameAsc,
+        TreeSortMode::NameDesc,
+        TreeSortMode::Status,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            TreeSortMode::NameAsc => "name_asc",
+            TreeSortMode::NameDesc => "name_desc",
+            TreeSortMode::Status => "status",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TreeSortMode::NameAsc => "Name (A–Z)",
+            TreeSortMode::NameDesc => "Name (Z–A)",
+            TreeSortMode::Status => "Status",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "name_asc" | "name" | "asc" => Some(TreeSortMode::NameAsc),
+            "name_desc" | "desc" => Some(TreeSortMode::NameDesc),
+            "status" => Some(TreeSortMode::Status),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TreeToggle {
+    Local,
+    Hidden,
+    Ignored,
+    Deleted,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TreeViewKey {
+    filter: String,
+    show_local: bool,
+    show_hidden: bool,
+    show_ignored: bool,
+    show_deleted: bool,
+    type_filter: TreeTypeFilter,
+    sort: TreeSortMode,
+}
+
+#[derive(Clone, Default)]
+struct TreeScanStats {
+    files: usize,
+    dirs: usize,
+    tracked: usize,
+    local: usize,
+    hidden: usize,
+    ignored: usize,
+    deleted: usize,
+    truncated: bool,
+    depth_limited: bool,
+    ignore_available: bool,
+    error: Option<String>,
+}
+
+struct LiveTreeCache {
+    depot: bool,
+    root: String,
+    source: &'static str,
+    raw: TreeNode,
+    visible: TreeNode,
+    view_key: TreeViewKey,
+    stats: TreeScanStats,
+    shown_files: usize,
 }
 
 #[derive(Clone)]
@@ -10262,6 +10444,14 @@ struct App {
     user: String,
     client: String,
     cwd: String,
+    /// Workspace root reported by `user-info` (`Client root:`). It is
+    /// authoritative for the navigation tree; `cwd` remains the command
+    /// directory used by the core.
+    client_root: Option<String>,
+    /// Root and view read from the last loaded client spec, used when
+    /// `user-info` did not report a root.
+    client_spec_root: Option<String>,
+    client_view: Vec<ClientViewLine>,
     password: String,
     insecure: bool,
 
@@ -10312,6 +10502,19 @@ struct App {
     /// does not understand; the namespace is then left untouched on save.
     filter_store_compatible: bool,
     expanded: BTreeSet<String>,
+    tree_show_local: bool,
+    tree_show_hidden: bool,
+    tree_show_ignored: bool,
+    tree_show_deleted: bool,
+    tree_type_filter: TreeTypeFilter,
+    tree_sort: TreeSortMode,
+    tree_filter: String,
+    /// Debounce marker for the tree filter: the visible tree is rebuilt once
+    /// typing pauses so a large workspace is not re-pruned on every keystroke.
+    tree_filter_changed_at: Option<Instant>,
+    /// Set when files/opened/have or the local filesystem may have changed.
+    tree_dirty: bool,
+    tree_cache: Option<LiveTreeCache>,
     column_state: [Vec<ColumnState>; MAIN_TAB_COUNT],
     history_file_state: Vec<ColumnState>,
     history: HistoryState,
@@ -10462,6 +10665,10 @@ struct App {
     pending_password_new: Option<String>,
     pending_connection_record: bool,
     reconnect_pending: bool,
+    /// One-shot initial-load chain: `user-info` runs after the workspace list
+    /// so the tree can use the reported client root, then the active view
+    /// refreshes.
+    refresh_after_info: bool,
     connection_lost: bool,
     next_reconnect: Option<Instant>,
     reconnect_attempts: u32,
@@ -12008,6 +12215,9 @@ impl App {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| ".".to_string()),
             ),
+            client_root: None,
+            client_spec_root: None,
+            client_view: Vec::new(),
             password: std::env::var("P4PASSWD").unwrap_or_default(),
             insecure: settings
                 .get("insecure")
@@ -12063,6 +12273,16 @@ impl App {
             filter_dialog: None,
             filter_store_compatible: true,
             expanded,
+            tree_show_local: true,
+            tree_show_hidden: false,
+            tree_show_ignored: false,
+            tree_show_deleted: true,
+            tree_type_filter: TreeTypeFilter::All,
+            tree_sort: TreeSortMode::NameAsc,
+            tree_filter: String::new(),
+            tree_filter_changed_at: None,
+            tree_dirty: true,
+            tree_cache: None,
             column_state,
             history_file_state,
             history: HistoryState::default(),
@@ -12200,6 +12420,7 @@ impl App {
             pending_password_new: None,
             pending_connection_record: false,
             reconnect_pending: false,
+            refresh_after_info: false,
             connection_lost: false,
             next_reconnect: None,
             reconnect_attempts: 0,
@@ -12437,6 +12658,49 @@ impl App {
         }
         if let Some(value) = settings.get("ui.find.asc").and_then(|value| parse_bool(value)) {
             self.find.ascending = value;
+        }
+        // Workspace-tree display preferences are additive, like Find File, so
+        // an older UI snapshot does not silently reset them. Each key falls
+        // back independently when missing or malformed.
+        if let Some(value) = settings
+            .get("ui.tree.local")
+            .and_then(|value| parse_bool(value))
+        {
+            self.tree_show_local = value;
+        }
+        if let Some(value) = settings
+            .get("ui.tree.hidden")
+            .and_then(|value| parse_bool(value))
+        {
+            self.tree_show_hidden = value;
+        }
+        if let Some(value) = settings
+            .get("ui.tree.ignored")
+            .and_then(|value| parse_bool(value))
+        {
+            self.tree_show_ignored = value;
+        }
+        if let Some(value) = settings
+            .get("ui.tree.deleted")
+            .and_then(|value| parse_bool(value))
+        {
+            self.tree_show_deleted = value;
+        }
+        if let Some(filter) = settings
+            .get("ui.tree.type")
+            .and_then(|value| TreeTypeFilter::from_key(value))
+        {
+            self.tree_type_filter = filter;
+        }
+        if let Some(sort) = settings
+            .get("ui.tree.sort")
+            .and_then(|value| TreeSortMode::from_key(value))
+        {
+            self.tree_sort = sort;
+        }
+        if let Some(value) = settings.get("ui.tree.filter") {
+            self.tree_filter =
+                sanitize_graph_text(&unescape_filter_value(value), 512);
         }
         // History filters/limit are additive, so a UI schema mismatch does not
         // silently discard them. Malformed values fall back independently.
@@ -13481,6 +13745,34 @@ impl App {
             "ui.find.asc".to_string(),
             (self.find.ascending as u8).to_string(),
         );
+        values.insert(
+            "ui.tree.local".to_string(),
+            (self.tree_show_local as u8).to_string(),
+        );
+        values.insert(
+            "ui.tree.hidden".to_string(),
+            (self.tree_show_hidden as u8).to_string(),
+        );
+        values.insert(
+            "ui.tree.ignored".to_string(),
+            (self.tree_show_ignored as u8).to_string(),
+        );
+        values.insert(
+            "ui.tree.deleted".to_string(),
+            (self.tree_show_deleted as u8).to_string(),
+        );
+        values.insert(
+            "ui.tree.type".to_string(),
+            self.tree_type_filter.key().to_string(),
+        );
+        values.insert(
+            "ui.tree.sort".to_string(),
+            self.tree_sort.key().to_string(),
+        );
+        values.insert(
+            "ui.tree.filter".to_string(),
+            escape_filter_value(&sanitize_graph_text(&self.tree_filter, 512)),
+        );
         let find_rect = self.find.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(FIND_DEFAULT_POS.0, FIND_DEFAULT_POS.1),
@@ -14372,6 +14664,10 @@ impl App {
         self.server = profile.server.clone();
         self.user = profile.user.clone();
         self.client = profile.client.clone();
+        self.client_root = None;
+        self.client_spec_root = None;
+        self.client_view.clear();
+        self.tree_dirty = true;
         if !profile.cwd.trim().is_empty() {
             self.cwd = profile.cwd.clone();
         }
@@ -15106,6 +15402,11 @@ impl App {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.busy = Some(job);
+        // A command can change server-side metadata or local files; the tree
+        // is rebuilt once when it finishes rather than on every frame.
+        if job == Job::Info {
+            self.client_root = None;
+        }
         self.begin_activity(command);
         if job == Job::Trust {
             let ctx = self.ctx.clone();
@@ -15917,6 +16218,18 @@ impl App {
         for event in events {
             match event {
                 UiEvent::Line { text, error } => {
+                    // `user-info` reports the workspace root configured for
+                    // this client. The navigation tree uses it instead of the
+                    // process cwd; the cwd stays the command directory.
+                    if self.busy == Some(Job::Info) && !error {
+                        if let Some((_, root)) = text.split_once("Client root:") {
+                            let root = root.trim();
+                            if !root.is_empty() {
+                                self.client_root = Some(root.to_string());
+                                self.tree_dirty = true;
+                            }
+                        }
+                    }
                     let severity = classify_line_severity(&text, error);
                     if severity != LogSeverity::Info {
                         let command = match self.busy {
@@ -16258,17 +16571,24 @@ impl App {
                 UiEvent::Text(data) => {
                     if self.busy == Some(Job::GetClientSpec) {
                         let text = String::from_utf8_lossy(&data).into_owned();
-                        if let Some(editor) = self.workspace_editor.as_mut() {
-                            if text.trim().is_empty() {
-                                editor.load_error =
-                                    Some("The server returned an empty client spec.".to_string());
-                                editor.loading = false;
-                            } else {
-                                editor.original_raw = text.clone();
-                                editor.form = parse_client_spec(&text);
+                        if !text.trim().is_empty() {
+                            let parsed = parse_client_spec(&text);
+                            if parsed.client.trim() == self.client {
+                                self.client_spec_root = (!parsed.root.trim().is_empty())
+                                    .then(|| parsed.root.trim().to_string());
+                                self.client_view = parsed.view.clone();
+                                self.tree_dirty = true;
+                            }
+                            if let Some(editor) = self.workspace_editor.as_mut() {
+                                editor.original_raw = text;
+                                editor.form = parsed;
                                 editor.loading = false;
                                 editor.load_error = None;
                             }
+                        } else if let Some(editor) = self.workspace_editor.as_mut() {
+                            editor.load_error =
+                                Some("The server returned an empty client spec.".to_string());
+                            editor.loading = false;
                         }
                     } else if self.busy == Some(Job::StreamSpecRead) {
                         let text = String::from_utf8_lossy(&data).into_owned();
@@ -16451,6 +16771,32 @@ impl App {
             self.busy = None;
             self.rx = None;
             self.in_finish = true;
+            // File/opened/have replies and file-changing commands can change
+            // the rows; rescan once after they finish instead of caching a
+            // partially streamed list.
+            if is_refresh_job(job)
+                || matches!(
+                    job,
+                    Job::Have
+                        | Job::Info
+                        | Job::GetClientSpec
+                        | Job::SaveClientSpec
+                        | Job::Add
+                        | Job::Delete
+                        | Job::Edit
+                        | Job::Revert
+                        | Job::Submit
+                        | Job::Move
+                        | Job::ReopenType
+                        | Job::Reconcile
+                        | Job::Sync
+                        | Job::Shelve
+                        | Job::Unshelve
+                        | Job::ResolveApply
+                )
+            {
+                self.tree_dirty = true;
+            }
             let mut submit_handled = false;
             let mut shelf_handled = false;
             let mut rename_handled = false;
@@ -16509,6 +16855,12 @@ impl App {
                     self.status = "Reconnected".to_string();
                     self.refresh_active();
                 }
+            }
+            if job == Job::Info && self.refresh_after_info {
+                self.refresh_after_info = false;
+                // Even a failed info probe must not leave the workspace view
+                // empty; the tree then falls back to the spec/cwd root.
+                self.refresh_active();
             }
             if job == Job::Passwd {
                 if error {
@@ -16575,7 +16927,10 @@ impl App {
                 self.workspace_check = false;
                 if !error {
                     if self.workspaces.iter().any(|workspace| workspace.name == self.client) {
-                        self.refresh_active();
+                        // Probe `user-info` first: the tree needs the
+                        // `Client root:` value before the first Files refresh.
+                        self.start(Job::Info, "user-info", vec![]);
+                        self.refresh_after_info = true;
                     } else {
                         self.active_tab = MainTab::Files;
                         self.new_workspace_open = true;
@@ -17033,9 +17388,17 @@ impl App {
                         let switch = editor.switch_after;
                         let current = name == self.client;
                         if switch || current {
+                            self.client_spec_root =
+                                (!root.is_empty()).then(|| root.clone());
+                            self.client_view = editor.form.view.clone();
                             self.client = name.clone();
                             self.workspace_choice = name.clone();
                             self.cwd = root;
+                            // The previous `user-info` root belonged to the
+                            // old client; the saved spec is the best root until
+                            // the next info probe.
+                            self.client_root = None;
+                            self.tree_dirty = true;
                             self.address = "//...".to_string();
                             self.configured = true;
                         }
@@ -22434,6 +22797,99 @@ impl App {
             Action::Info => self.start(Job::Info, "user-info", vec![]),
             Action::Refresh => self.manual_refresh(),
             Action::RefreshAll => self.manual_refresh(),
+            Action::TreeToggle(toggle) => {
+                let enabled = match toggle {
+                    TreeToggle::Local => {
+                        self.tree_show_local = !self.tree_show_local;
+                        self.tree_show_local
+                    }
+                    TreeToggle::Hidden => {
+                        self.tree_show_hidden = !self.tree_show_hidden;
+                        self.tree_show_hidden
+                    }
+                    TreeToggle::Ignored => {
+                        self.tree_show_ignored = !self.tree_show_ignored;
+                        self.tree_show_ignored
+                    }
+                    TreeToggle::Deleted => {
+                        self.tree_show_deleted = !self.tree_show_deleted;
+                        self.tree_show_deleted
+                    }
+                };
+                self.tree_filter_changed_at = None;
+                self.mark_ui_dirty();
+                let mut note = String::new();
+                if toggle == TreeToggle::Ignored && enabled {
+                    let (root, _) = self.workspace_root();
+                    let has_ignore = std::path::Path::new(root.as_str())
+                        .join(".p4ignore")
+                        .is_file()
+                        || std::path::Path::new(root.as_str())
+                            .join(".gitignore")
+                            .is_file();
+                    if !has_ignore {
+                        note = " (no .p4ignore/.gitignore at the workspace root; no \
+                            server-side ignore source)"
+                            .to_string();
+                    }
+                }
+                self.status = format!(
+                    "Workspace tree: {} {}{note}",
+                    match toggle {
+                        TreeToggle::Local => "local/untracked files",
+                        TreeToggle::Hidden => "hidden files",
+                        TreeToggle::Ignored => "ignored files",
+                        TreeToggle::Deleted => "deleted files",
+                    },
+                    if enabled { "shown" } else { "hidden" }
+                );
+            }
+            Action::TreeType(filter) => {
+                self.tree_type_filter = filter;
+                self.tree_filter_changed_at = None;
+                self.mark_ui_dirty();
+                self.status = format!("Workspace tree type: {}", filter.label());
+            }
+            Action::TreeSort(sort) => {
+                self.tree_sort = sort;
+                self.tree_filter_changed_at = None;
+                self.mark_ui_dirty();
+                self.status = format!("Workspace tree sort: {}", sort.label());
+            }
+            Action::TreeRefresh => {
+                self.tree_dirty = true;
+                self.tree_filter_changed_at = None;
+                self.manual_refresh();
+                self.status = "Refreshing workspace tree…".to_string();
+            }
+            Action::TreeCollapseAll => {
+                self.expanded.clear();
+                self.status = "Workspace tree collapsed".to_string();
+            }
+            Action::TreeExpandAll => {
+                let depot = self.left_tab == LeftTab::Depot;
+                self.ensure_tree(depot);
+                let mut ids = Vec::new();
+                if let Some(cache) = self.tree_cache.as_ref() {
+                    collect_expand_ids(&cache.visible, &mut ids, TREE_EXPAND_MAX);
+                }
+                let count = ids.len();
+                self.expanded.extend(ids);
+                self.status = if count >= TREE_EXPAND_MAX {
+                    format!(
+                        "Expanded the first {} folders; use disclosure for deeper rows",
+                        TREE_EXPAND_MAX
+                    )
+                } else {
+                    format!("Workspace tree expanded ({count} folders)")
+                };
+            }
+            Action::TreeClearFilter => {
+                self.tree_filter.clear();
+                self.tree_filter_changed_at = None;
+                self.mark_ui_dirty();
+                self.status = "Workspace tree filter cleared".to_string();
+            }
             Action::SelectTab(tab) => self.select_tab(tab),
             Action::SelectLeft(tab) => {
                 self.left_tab = tab;
@@ -22534,6 +22990,11 @@ impl App {
                 if let Some(workspace) = self.workspaces.get(index) {
                     self.workspace_choice = workspace.name.clone();
                     self.client = workspace.name.clone();
+                    self.client_root = None;
+                    self.client_spec_root = None;
+                    self.client_view.clear();
+                    self.tree_dirty = true;
+                    self.tree_cache = None;
                     self.persist_settings();
                     self.refresh_active();
                 }
@@ -24321,8 +24782,13 @@ impl App {
                     Vec2::new((content.width() - 10.0).max(100.0), 27.0),
                 );
                 self.draw_workspace_combo(ui, combo_rect);
+                let toolbar_rect = Rect::from_min_size(
+                    Pos2::new(content.left() + 5.0, content.top() + 72.0),
+                    Vec2::new((content.width() - 10.0).max(100.0), 24.0),
+                );
+                self.draw_tree_toolbar(ui, toolbar_rect);
                 let tree_rect = Rect::from_min_max(
-                    Pos2::new(content.left() + 5.0, content.top() + 69.0),
+                    Pos2::new(content.left() + 5.0, content.top() + 99.0),
                     Pos2::new(content.right() - 5.0, content.bottom()),
                 );
                 self.draw_tree(ui, tree_rect);
@@ -24434,29 +24900,62 @@ impl App {
             response.clone().on_hover_text(tooltip);
         }
         if sort.clicked() {
-            let entries = vec![
-                item("Name", Action::Noop),
-                item("Size", Action::Noop),
-                item("Date Modified", Action::Noop),
-                item("Filetype", Action::Noop),
-            ];
+            let entries: Vec<MenuNode> = TreeSortMode::ALL
+                .iter()
+                .map(|sort| {
+                    item_check(
+                        sort.label(),
+                        self.tree_sort == *sort,
+                        Action::TreeSort(*sort),
+                    )
+                })
+                .collect();
             self.nav_popup = Some(NavPopup {
                 pos: sort_rect.left_bottom(),
                 entries,
             });
         }
         if filter.clicked() {
-            let entries = vec![
-                item_check("Show Files Not in Depot", true, Action::Noop),
-                item("Hide Files Not in Depot", Action::Noop),
-                item("Show Only Files Not in Depot", Action::Noop),
+            let mut entries = vec![
+                item_check(
+                    "Show Local / Untracked Files",
+                    self.tree_show_local,
+                    Action::TreeToggle(TreeToggle::Local),
+                ),
+                item_check(
+                    "Show Hidden Files",
+                    self.tree_show_hidden,
+                    Action::TreeToggle(TreeToggle::Hidden),
+                ),
+                item_check(
+                    "Show Ignored Files",
+                    self.tree_show_ignored,
+                    Action::TreeToggle(TreeToggle::Ignored),
+                ),
+                item_check(
+                    "Show Deleted Files",
+                    self.tree_show_deleted,
+                    Action::TreeToggle(TreeToggle::Deleted),
+                ),
                 separator(),
-                item_check("Show Hidden Files", true, Action::Noop),
-                item("Do Not Show Hidden Files", Action::Noop),
-                separator(),
-                item("Entire Computer", Action::Noop),
-                item_check("Workspace Root", true, Action::Noop),
             ];
+            for filter in TreeTypeFilter::ALL {
+                entries.push(item_check(
+                    filter.label(),
+                    self.tree_type_filter == filter,
+                    Action::TreeType(filter),
+                ));
+            }
+            entries.push(separator());
+            entries.push(item("Refresh Tree", Action::TreeRefresh));
+            entries.push(item("Collapse All", Action::TreeCollapseAll));
+            entries.push(item("Expand All", Action::TreeExpandAll));
+            entries.push(item("Clear Filter", Action::TreeClearFilter));
+            entries.push(separator());
+            entries.push(item_disabled(
+                "Ignore rules: local .p4ignore/.gitignore only",
+                "",
+            ));
             self.nav_popup = Some(NavPopup {
                 pos: filter_rect.left_bottom(),
                 entries,
@@ -24501,133 +25000,256 @@ impl App {
         }
     }
 
+    fn draw_tree_toolbar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, 0.0, BG_ALT);
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
+        icon_image("filter_funnel", 14.0).paint_at(
+            ui,
+            Rect::from_center_size(
+                Pos2::new(rect.left() + 12.0, rect.center().y),
+                Vec2::splat(14.0),
+            ),
+        );
+        let has_filter = !self.tree_filter.is_empty();
+        let clear_width = if has_filter { 22.0 } else { 0.0 };
+        let text_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 22.0, rect.top() + 2.0),
+            Pos2::new(
+                rect.right() - clear_width - 4.0,
+                rect.bottom() - 2.0,
+            ),
+        );
+        let response = ui.put(
+            text_rect,
+            egui::TextEdit::singleline(&mut self.tree_filter)
+                .frame(false)
+                .font(FontId::proportional(12.0))
+                .margin(egui::Margin::ZERO)
+                .text_color(TEXT_SOFT)
+                .hint_text("Filter tree by name or path"),
+        );
+        if response.changed() {
+            self.tree_filter_changed_at = Some(Instant::now());
+            self.mark_ui_dirty();
+            ui.ctx().request_repaint_after(Duration::from_millis(180));
+        }
+        if response.lost_focus()
+            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+        {
+            self.tree_filter_changed_at = None;
+        }
+        response.on_hover_text(
+            "Matches names and workspace/depot paths. Ancestors of a match stay \
+             visible; typing is debounced before the tree is rebuilt.",
+        );
+        if has_filter {
+            let clear_rect = Rect::from_min_max(
+                Pos2::new(rect.right() - 20.0, rect.top() + 2.0),
+                Pos2::new(rect.right() - 4.0, rect.bottom() - 2.0),
+            );
+            let clear = ui.interact(clear_rect, Id::new("tree-filter-clear"), Sense::click());
+            if clear.hovered() {
+                painter.rect_filled(clear_rect, 2.0, HOVER);
+            }
+            painter.text(
+                clear_rect.center(),
+                Align2::CENTER_CENTER,
+                "×",
+                FontId::proportional(13.0),
+                if clear.hovered() { TEXT } else { TEXT_DIM },
+            );
+            if clear.clicked() {
+                self.tree_filter.clear();
+                self.tree_filter_changed_at = None;
+                self.mark_ui_dirty();
+            }
+            clear.on_hover_text("Clear the tree filter");
+        }
+    }
+
     fn draw_tree(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let tree = match self.left_tab {
-            LeftTab::Workspace => self.workspace_tree(),
-            LeftTab::Depot => self.depot_tree(),
-        };
-        let mut rows: Vec<(usize, TreeNode)> = Vec::new();
-        flatten_tree(&tree, 0, &self.expanded, &mut rows);
+        let depot = self.left_tab == LeftTab::Depot;
+        self.ensure_tree(depot);
         let row_height = 23.0;
+        let footer_height = 20.0;
+        if rect.height() <= row_height + footer_height {
+            return;
+        }
+        let rows_rect = Rect::from_min_max(
+            rect.min,
+            Pos2::new(
+                rect.right(),
+                (rect.bottom() - footer_height).max(rect.top() + row_height),
+            ),
+        );
         let mut clicked = None;
         let mut toggled = None;
         let mut secondary = None;
         let mut open_external = None;
-        let selected_id = self.selected_tree.as_ref().map(|selection| selection.id.clone());
-        let expanded_set = self.expanded.clone();
-        ui.allocate_new_ui(
-            egui::UiBuilder::new()
-                .max_rect(rect)
-                .layout(Layout::top_down(Align::Min)),
-            |ui| {
-        ui.set_clip_rect(rect);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_width(rect.width());
-                for (depth, node) in &rows {
-                    let (row_rect, response) = ui.allocate_exact_size(
-                        Vec2::new(rect.width(), row_height),
-                        Sense::click(),
-                    );
-                    let response = response.interact(Sense::click());
-                    let selected = selected_id.as_deref() == Some(node.id.as_str());
-                    let painter = ui.painter();
-                    if response.hovered() && !selected {
-                        painter.rect_filled(row_rect, 0.0, HOVER);
-                    }
-                    if selected {
-                        let fill = if response.has_focus() {
-                            SELECTION
-                        } else {
-                            SELECTION_UNFOCUSED
-                        };
-                        painter.rect_filled(row_rect, 0.0, fill);
-                    }
-                    let indent = *depth as f32 * 20.0;
-                    let base_x = row_rect.left() + 22.0 + indent;
-                    let mut triangle_hit = None;
-                    if !node.children.is_empty() {
-                        let expanded = expanded_set.contains(&node.id);
-                        let triangle_rect = Rect::from_center_size(
-                            Pos2::new(base_x - 9.0, row_rect.center().y),
-                            Vec2::splat(14.0),
-                        );
-                        triangle_hit = Some(triangle_rect);
-                        let triangle = if expanded {
-                            vec![
-                                Pos2::new(triangle_rect.left() + 3.0, triangle_rect.center().y - 2.0),
-                                Pos2::new(triangle_rect.right() - 3.0, triangle_rect.center().y - 2.0),
-                                Pos2::new(triangle_rect.center().x, triangle_rect.center().y + 3.0),
-                            ]
-                        } else {
-                            vec![
-                                Pos2::new(triangle_rect.left() + 4.0, triangle_rect.center().y - 4.0),
-                                Pos2::new(triangle_rect.left() + 4.0, triangle_rect.center().y + 4.0),
-                                Pos2::new(triangle_rect.right() - 3.0, triangle_rect.center().y),
-                            ]
-                        };
-                        painter.add(egui::Shape::convex_polygon(
-                            triangle,
-                            TEXT_DIM,
-                            Stroke::NONE,
-                        ));
-                    }
-                    let icon_center = Pos2::new(base_x + 8.0, row_rect.center().y);
-                    icon_image(node.icon, 16.0).paint_at(
-                        ui,
-                        Rect::from_center_size(icon_center, Vec2::splat(16.0)),
-                    );
-                    paint_status_overlay(ui, icon_center, node.status, node.stale);
-                    let name_color = if selected { TEXT } else { TEXT_SOFT };
-                    let name_x = base_x + 20.0;
-                    let suffix_width = if node.suffix.is_empty() {
-                        0.0
-                    } else {
-                        text_width(ctx(ui), &node.suffix, 13.0) + 6.0
-                    };
-                    let name_avail =
-                        (row_rect.right() - name_x - suffix_width - 8.0).max(40.0);
-                    let name_text = truncate_text(ctx(ui), &node.name, 13.0, name_avail);
-                    let name_drawn_width = text_width(ctx(ui), &name_text, 13.0);
-                    painter.text(
-                        Pos2::new(name_x, row_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &name_text,
-                        FontId::proportional(13.0),
-                        name_color,
-                    );
-                    if !node.suffix.is_empty() {
-                        painter.text(
-                            Pos2::new(name_x + name_drawn_width + 6.0, row_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            &node.suffix,
-                            FontId::proportional(13.0),
-                            TEXT_MUTED,
-                        );
-                    }
-                    if response.clicked() {
-                        response.request_focus();
-                        let triangle_clicked = triangle_hit
-                            .zip(ui.input(|input| input.pointer.interact_pos()))
-                            .map(|(rect, position)| rect.contains(position))
-                            .unwrap_or(false);
-                        if triangle_clicked {
-                            toggled = Some(node.id.clone());
-                        } else {
-                            clicked = Some(node.clone());
-                        }
-                    }
-                    if node.is_file && response.double_clicked() {
-                        open_external = Some(node.clone());
-                    }
-                    if response.secondary_clicked() {
-                        secondary = Some((node.clone(), row_rect));
-                    }
-                }
-            });
-            },
-        );
+        let selected_id = self
+            .selected_tree
+            .as_ref()
+            .map(|selection| selection.id.clone());
+        {
+            let Some(cache) = self.tree_cache.as_ref() else {
+                return;
+            };
+            let mut rows: Vec<(usize, &TreeNode)> = Vec::new();
+            flatten_tree_ref(&cache.visible, 0, &self.expanded, &mut rows);
+            let expanded_set = &self.expanded;
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(rows_rect)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    ui.set_clip_rect(rows_rect);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(rows_rect.width());
+                            for (depth, node) in &rows {
+                                let (row_rect, response) = ui.allocate_exact_size(
+                                    Vec2::new(rows_rect.width(), row_height),
+                                    Sense::click(),
+                                );
+                                let response = response.interact(Sense::click());
+                                let selected = selected_id.as_deref() == Some(node.id.as_str());
+                                let painter = ui.painter();
+                                if response.hovered() && !selected {
+                                    painter.rect_filled(row_rect, 0.0, HOVER);
+                                }
+                                if selected {
+                                    let fill = if response.has_focus() {
+                                        SELECTION
+                                    } else {
+                                        SELECTION_UNFOCUSED
+                                    };
+                                    painter.rect_filled(row_rect, 0.0, fill);
+                                }
+                                let indent = *depth as f32 * 20.0;
+                                let base_x = row_rect.left() + 22.0 + indent;
+                                let mut triangle_hit = None;
+                                if !node.children.is_empty() {
+                                    let expanded = expanded_set.contains(&node.id);
+                                    let triangle_rect = Rect::from_center_size(
+                                        Pos2::new(base_x - 9.0, row_rect.center().y),
+                                        Vec2::splat(14.0),
+                                    );
+                                    triangle_hit = Some(triangle_rect);
+                                    let triangle = if expanded {
+                                        vec![
+                                            Pos2::new(
+                                                triangle_rect.left() + 3.0,
+                                                triangle_rect.center().y - 2.0,
+                                            ),
+                                            Pos2::new(
+                                                triangle_rect.right() - 3.0,
+                                                triangle_rect.center().y - 2.0,
+                                            ),
+                                            Pos2::new(
+                                                triangle_rect.center().x,
+                                                triangle_rect.center().y + 3.0,
+                                            ),
+                                        ]
+                                    } else {
+                                        vec![
+                                            Pos2::new(
+                                                triangle_rect.left() + 4.0,
+                                                triangle_rect.center().y - 4.0,
+                                            ),
+                                            Pos2::new(
+                                                triangle_rect.left() + 4.0,
+                                                triangle_rect.center().y + 4.0,
+                                            ),
+                                            Pos2::new(
+                                                triangle_rect.right() - 3.0,
+                                                triangle_rect.center().y,
+                                            ),
+                                        ]
+                                    };
+                                    painter.add(egui::Shape::convex_polygon(
+                                        triangle,
+                                        TEXT_DIM,
+                                        Stroke::NONE,
+                                    ));
+                                }
+                                let icon_center =
+                                    Pos2::new(base_x + 8.0, row_rect.center().y);
+                                icon_image(node.icon, 16.0).paint_at(
+                                    ui,
+                                    Rect::from_center_size(
+                                        icon_center,
+                                        Vec2::splat(16.0),
+                                    ),
+                                );
+                                paint_status_overlay(
+                                    ui,
+                                    icon_center,
+                                    node.status,
+                                    node.stale,
+                                );
+                                let name_color = if selected { TEXT } else { TEXT_SOFT };
+                                let name_x = base_x + 20.0;
+                                let suffix_width = if node.suffix.is_empty() {
+                                    0.0
+                                } else {
+                                    text_width(ctx(ui), &node.suffix, 13.0) + 6.0
+                                };
+                                let name_avail = (row_rect.right()
+                                    - name_x
+                                    - suffix_width
+                                    - 8.0)
+                                    .max(40.0);
+                                let name_text =
+                                    truncate_text(ctx(ui), &node.name, 13.0, name_avail);
+                                let name_drawn_width =
+                                    text_width(ctx(ui), &name_text, 13.0);
+                                painter.text(
+                                    Pos2::new(name_x, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &name_text,
+                                    FontId::proportional(13.0),
+                                    name_color,
+                                );
+                                if !node.suffix.is_empty() {
+                                    painter.text(
+                                        Pos2::new(
+                                            name_x + name_drawn_width + 6.0,
+                                            row_rect.center().y,
+                                        ),
+                                        Align2::LEFT_CENTER,
+                                        &node.suffix,
+                                        FontId::proportional(13.0),
+                                        TEXT_MUTED,
+                                    );
+                                }
+                                if response.clicked() {
+                                    response.request_focus();
+                                    let triangle_clicked = triangle_hit
+                                        .zip(ui.input(|input| {
+                                            input.pointer.interact_pos()
+                                        }))
+                                        .map(|(rect, position)| rect.contains(position))
+                                        .unwrap_or(false);
+                                    if triangle_clicked {
+                                        toggled = Some(node.id.clone());
+                                    } else {
+                                        clicked = Some((*node).clone());
+                                    }
+                                }
+                                if node.is_file && response.double_clicked() {
+                                    open_external = Some((*node).clone());
+                                }
+                                if response.secondary_clicked() {
+                                    secondary = Some(((*node).clone(), row_rect));
+                                }
+                            }
+                        });
+                },
+            );
+        }
+        self.draw_tree_footer(ui, rect, rows_rect.bottom());
         if let Some(id) = toggled {
             if !self.expanded.remove(&id) {
                 self.expanded.insert(id);
@@ -24655,14 +25277,18 @@ impl App {
                 name: node.name.clone(),
                 workspace_path: node.workspace_path.clone(),
                 depot_path: node.depot_path.clone(),
-                tracked: self.files.iter().any(|entry| {
-                    entry.depot == node.depot_path
-                        || (!node.is_file
-                            && !node.depot_path.is_empty()
-                            && entry
-                                .depot
-                                .starts_with(&format!("{}/", node.depot_path.trim_end_matches('/'))))
-                }),
+                tracked: if node.is_file {
+                    node.meta.tracked
+                } else {
+                    self.files.iter().any(|entry| {
+                        entry.depot == node.depot_path
+                            || (!node.depot_path.is_empty()
+                                && entry.depot.starts_with(&format!(
+                                    "{}/",
+                                    node.depot_path.trim_end_matches('/')
+                                )))
+                    })
+                },
                 paths: Vec::new(),
                 change: None,
                 submenu: Vec::new(),
@@ -24684,6 +25310,80 @@ impl App {
         }
     }
 
+    fn draw_tree_footer(&mut self, ui: &mut egui::Ui, rect: Rect, top: f32) {
+        if top >= rect.bottom() {
+            return;
+        }
+        let Some(cache) = self.tree_cache.as_ref() else {
+            return;
+        };
+        let footer = Rect::from_min_max(
+            Pos2::new(rect.left() + 3.0, top),
+            Pos2::new(rect.right() - 3.0, rect.bottom()),
+        );
+        let stats = cache.stats.clone();
+        let root = cache.root.clone();
+        let source = cache.source;
+        let shown = cache.shown_files;
+        let mut summary = format!("{shown} / {} files · {source}", stats.files);
+        if stats.truncated {
+            summary.push_str(&format!(" · capped at {TREE_MAX_FILES}"));
+        }
+        if stats.depth_limited {
+            summary.push_str(&format!(" · depth {TREE_MAX_DEPTH}"));
+        }
+        if stats.error.is_some() {
+            summary.push_str(" · root unreadable");
+        }
+        let response = ui.interact(footer, Id::new("tree-footer"), Sense::hover());
+        ui.painter().text(
+            Pos2::new(footer.left(), footer.center().y),
+            Align2::LEFT_CENTER,
+            truncate_text(ctx(ui), &summary, 11.0, footer.width()),
+            FontId::proportional(11.0),
+            if stats.truncated || stats.error.is_some() {
+                TEXT_DIM
+            } else {
+                TEXT_MUTED
+            },
+        );
+        let mut details = format!(
+            "Root: {root}\nSource: {source}\nFiles: {shown} shown / {} scanned ({} tracked, {} local, {} deleted, {} ignored, {} hidden) in {} folders",
+            stats.files,
+            stats.tracked,
+            stats.local,
+            stats.deleted,
+            stats.ignored,
+            stats.hidden,
+            stats.dirs
+        );
+        if stats.truncated {
+            details.push_str(&format!(
+                "\nThe local scan stopped at {TREE_MAX_FILES} files, so this tree is incomplete."
+            ));
+        }
+        if stats.depth_limited {
+            details.push_str(&format!(
+                "\nDirectories deeper than {TREE_MAX_DEPTH} levels were not scanned."
+            ));
+        }
+        if stats.ignore_available {
+            details.push_str(
+                "\nIgnore rules: root-level .p4ignore/.gitignore read locally. \
+                 This core exposes no server-side ignore source.",
+            );
+        } else {
+            details.push_str(
+                "\nNo .p4ignore/.gitignore at the workspace root. The core exposes no \
+                 server-side ignore source, so local files are shown as untracked.",
+            );
+        }
+        if let Some(error) = &stats.error {
+            details.push_str(&format!("\n{error}"));
+        }
+        response.on_hover_text(details);
+    }
+
     fn open_external(&mut self, path: &str) {
         if path.is_empty() || !std::path::Path::new(path).is_file() {
             self.status = format!("File is not available locally: {path}");
@@ -24703,18 +25403,153 @@ impl App {
         }
     }
 
-    fn workspace_tree(&self) -> TreeNode {
-        if !self.demo_mode() {
-            return build_live_tree(&self.files, &self.pending, &self.have, false, &self.cwd);
+    /// Root used by the navigation tree. `user-info` reports the client's
+    /// configured root; the loaded client spec is the next best source, and
+    /// the process cwd is only the last resort.
+    fn workspace_root(&self) -> (String, &'static str) {
+        if let Some(root) = self
+            .client_root
+            .as_ref()
+            .map(|root| root.trim())
+            .filter(|root| !root.is_empty())
+        {
+            return (self.absolute_root(root), "user-info Client root");
         }
-        demo_workspace_tree()
+        let spec_root = self
+            .workspace_editor
+            .as_ref()
+            .filter(|editor| {
+                editor.editing_name == self.client
+                    || editor.form.client.trim() == self.client
+            })
+            .map(|editor| editor.form.root.trim().to_string())
+            .filter(|root| !root.is_empty())
+            .or_else(|| {
+                self.client_spec_root
+                    .as_ref()
+                    .map(|root| root.trim().to_string())
+                    .filter(|root| !root.is_empty())
+            });
+        if let Some(root) = spec_root {
+            return (self.absolute_root(&root), "client spec Root");
+        }
+        (normalize_tree_root(&self.cwd), "cwd fallback")
     }
 
-    fn depot_tree(&self) -> TreeNode {
-        if !self.demo_mode() {
-            return build_live_tree(&self.files, &self.pending, &self.have, true, &self.cwd);
+    fn absolute_root(&self, root: &str) -> String {
+        let root = normalize_tree_root(root);
+        if root.is_empty() || std::path::Path::new(root.as_str()).is_absolute() {
+            return root;
         }
-        demo_depot_tree()
+        let base = normalize_tree_root(&self.cwd);
+        if base.ends_with('/') {
+            format!("{base}{}", root.trim_start_matches('/'))
+        } else {
+            format!("{base}/{}", root.trim_start_matches('/'))
+        }
+    }
+
+    fn tree_view_key(&self) -> TreeViewKey {
+        TreeViewKey {
+            filter: self.tree_filter.clone(),
+            show_local: self.tree_show_local,
+            show_hidden: self.tree_show_hidden,
+            show_ignored: self.tree_show_ignored,
+            show_deleted: self.tree_show_deleted,
+            type_filter: self.tree_type_filter,
+            sort: self.tree_sort,
+        }
+    }
+
+    /// Build or reuse the raw tree and then apply the current visibility
+    /// settings. The local scan only runs when the cache is invalid, so typing
+    /// a filter or toggling a row class re-prunes cached rows instead of
+    /// walking the filesystem again.
+    fn ensure_tree(&mut self, depot: bool) {
+        let (root, source) = self.workspace_root();
+        let rebuild = match &self.tree_cache {
+            Some(cache) => {
+                cache.depot != depot || cache.root != root || self.tree_dirty
+            }
+            None => true,
+        };
+        if rebuild {
+            let mut raw = TreeNode {
+                id: if depot { "depot:" } else { "ws:" }.to_string(),
+                name: if depot { "depot".to_string() } else { root.clone() },
+                suffix: String::new(),
+                icon: if depot { "depot_db" } else { "workspace_root" },
+                workspace_path: root.clone(),
+                depot_path: "//".to_string(),
+                is_file: false,
+                status: None,
+                stale: false,
+                meta: TreeMeta::default(),
+                children: Vec::new(),
+            };
+            let stats = if self.demo_mode() {
+                raw = if depot {
+                    demo_depot_tree()
+                } else {
+                    demo_workspace_tree()
+                };
+                TreeScanStats::default()
+            } else {
+                build_live_tree(
+                    &self.files,
+                    &self.pending,
+                    &self.have,
+                    &self.have_local,
+                    depot,
+                    &root,
+                    &self.client_view,
+                    &mut raw,
+                )
+            };
+            let view_key = self.tree_view_key();
+            let (visible, shown_files) = build_visible_tree(&raw, &view_key, &root);
+            self.tree_cache = Some(LiveTreeCache {
+                depot,
+                root,
+                source: if self.demo_mode() { "demo" } else { source },
+                raw,
+                visible,
+                view_key,
+                stats,
+                shown_files,
+            });
+            self.tree_dirty = false;
+            self.tree_filter_changed_at = None;
+            return;
+        }
+        let view_key = self.tree_view_key();
+        let Some(cache) = self.tree_cache.as_ref() else {
+            return;
+        };
+        if cache.view_key == view_key {
+            return;
+        }
+        let mut prior_key = view_key.clone();
+        prior_key.filter = cache.view_key.filter.clone();
+        let only_filter_changed = prior_key == cache.view_key;
+        if only_filter_changed
+            && !view_key.filter.is_empty()
+            && self
+                .tree_filter_changed_at
+                .is_some_and(|changed| changed.elapsed() < Duration::from_millis(180))
+        {
+            self.ctx
+                .request_repaint_after(Duration::from_millis(180));
+            return;
+        }
+        if let Some(cache) = self.tree_cache.as_mut() {
+            let (visible, shown_files) =
+                build_visible_tree(&cache.raw, &view_key, &cache.root);
+            cache.visible = visible;
+            cache.view_key = view_key;
+            cache.shown_files = shown_files;
+        }
+        self.tree_filter_changed_at = None;
     }
 
     // -----------------------------------------------------------------------
@@ -37955,12 +38790,13 @@ impl App {
                 item_sc(
                     format!("Refresh '{}'", menu.name),
                     "",
-                    Action::Refresh,
+                    Action::TreeRefresh,
                 ),
                 item("SetEnvironment", Action::Noop),
             ],
             CtxKind::TreeFile => vec![
                 item("Open", Action::CtxOpen),
+                item("Open in Files", Action::SelectTab(MainTab::Files)),
                 submenu_disabled("Open With"),
                 item_sc("Get Latest Revision", "Ctrl+Shift+G", Action::GetLatest),
                 item_sc_state("Check Out...", "Ctrl+E", menu.tracked, Action::CtxCheckout),
@@ -38034,7 +38870,7 @@ impl App {
                 item_sc(
                     format!("Refresh '{}'", menu.name),
                     "",
-                    Action::Refresh,
+                    Action::TreeRefresh,
                 ),
                 item("SetEnvironment", Action::Noop),
             ],
@@ -38115,7 +38951,7 @@ impl App {
                 item_sc(
                     format!("Refresh '{}'", menu.name),
                     "",
-                    Action::Refresh,
+                    Action::TreeRefresh,
                 ),
                 item("SetEnvironment", Action::Noop),
             ],
@@ -38861,25 +39697,88 @@ impl App {
 
     fn show_in_tree(&mut self, tab: LeftTab, target: &str) -> bool {
         self.left_tab = tab;
-        let tree = match tab {
-            LeftTab::Depot => self.depot_tree(),
-            LeftTab::Workspace => self.workspace_tree(),
-        };
-        let mut ancestors = Vec::new();
-        if let Some((node, ids)) = find_tree_path(&tree, target, tab == LeftTab::Depot, &mut ancestors) {
+        let depot = tab == LeftTab::Depot;
+        let target = normalize_tree_root(target);
+        if target.is_empty() {
+            self.status = format!(
+                "Not found in {} tree: empty path",
+                if depot { "depot" } else { "workspace" }
+            );
+            return false;
+        }
+        let (tree_root, _) = self.workspace_root();
+        self.ensure_tree(depot);
+        // Search the unfiltered tree first. A target hidden by a toggle or the
+        // filter is still a real row; reveal it instead of reporting a false
+        // negative.
+        let mut found = self.tree_cache.as_ref().and_then(|cache| {
+            let mut ancestors = Vec::new();
+            find_tree_path(&cache.raw, &target, depot, &mut ancestors)
+        });
+        if let Some((node, _)) = &found {
+            let mut changed = false;
+            if node.meta.hidden && !self.tree_show_hidden {
+                self.tree_show_hidden = true;
+                changed = true;
+            }
+            if node.meta.local_only && !self.tree_show_local {
+                self.tree_show_local = true;
+                changed = true;
+            }
+            if node.meta.ignored && !self.tree_show_ignored {
+                self.tree_show_ignored = true;
+                changed = true;
+            }
+            if node.meta.deleted && !self.tree_show_deleted {
+                self.tree_show_deleted = true;
+                changed = true;
+            }
+            if node.is_file && !self.tree_type_filter.matches(&node.meta.kind) {
+                self.tree_type_filter = TreeTypeFilter::All;
+                changed = true;
+            }
+            let needle = self.tree_filter.trim().to_ascii_lowercase();
+            if !needle.is_empty() && !tree_node_matches(node, &needle, &tree_root) {
+                self.tree_filter.clear();
+                changed = true;
+            }
+            if changed {
+                self.tree_filter_changed_at = None;
+                self.mark_ui_dirty();
+            }
+        }
+        if found.is_none() {
+            // The map may not have loaded the depot side (for example a
+            // workspace target in a depot tree); try the visible rows too.
+            found = self.tree_cache.as_ref().and_then(|cache| {
+                let mut ancestors = Vec::new();
+                find_tree_path(&cache.visible, &target, depot, &mut ancestors)
+            });
+        }
+        if found.is_some() {
+            self.ensure_tree(depot);
+        }
+        let visible = self.tree_cache.as_ref().and_then(|cache| {
+            let mut ancestors = Vec::new();
+            find_tree_path(&cache.visible, &target, depot, &mut ancestors)
+        });
+        if let Some((node, ids)) = visible.or(found) {
             for id in ids {
                 self.expanded.insert(id);
             }
             self.selected_tree = Some(tree_selection(&node));
             self.selected_row[MainTab::Files.index()] = None;
-            self.address = if tab == LeftTab::Depot {
+            self.address = if depot {
                 node.depot_path.clone()
             } else {
                 node.workspace_path.clone()
             };
             true
         } else {
-            self.status = format!("Not found in {} tree: {target}", if tab == LeftTab::Depot { "depot" } else { "workspace" });
+            self.status = format!(
+                "Not found in {} tree: {target}",
+                if depot { "depot" } else { "workspace" }
+            );
             false
         }
     }
@@ -49358,6 +50257,7 @@ fn tree_node(
         is_file,
         status: None,
         stale: false,
+        meta: TreeMeta::default(),
         children,
     }
 }
@@ -49493,6 +50393,7 @@ fn demo_workspace_tree() -> TreeNode {
         is_file: false,
         status: None,
         stale: false,
+        meta: TreeMeta::default(),
         children: vec![
             tree_node(DEMO_ROOT, "//depot/main", ".git", "", "folder", false, Vec::new()),
             tree_node(DEMO_ROOT, "//depot/main", ".idea", "", "folder", false, Vec::new()),
@@ -49633,6 +50534,7 @@ fn demo_depot_tree() -> TreeNode {
         is_file: false,
         status: None,
         stale: false,
+        meta: TreeMeta::default(),
         children: vec![
             tree_node(
                 &format!("{DEMO_ROOT}"),
@@ -49657,6 +50559,7 @@ fn demo_depot_tree() -> TreeNode {
         is_file: false,
         status: None,
         stale: false,
+        meta: TreeMeta::default(),
         children: vec![stream],
     };
     TreeNode {
@@ -49669,6 +50572,7 @@ fn demo_depot_tree() -> TreeNode {
         is_file: false,
         status: None,
         stale: false,
+        meta: TreeMeta::default(),
         children: vec![
             TreeNode {
                 id: "depot://tools-depot".to_string(),
@@ -49680,6 +50584,7 @@ fn demo_depot_tree() -> TreeNode {
                 is_file: false,
                 status: None,
                 stale: false,
+                meta: TreeMeta::default(),
                 children: vec![tree_node(
                     DEMO_ROOT,
                     "//tools-depot",
@@ -49701,6 +50606,7 @@ fn demo_depot_tree() -> TreeNode {
                 is_file: false,
                 status: None,
                 stale: false,
+                meta: TreeMeta::default(),
                 children: Vec::new(),
             },
             TreeNode {
@@ -49713,6 +50619,7 @@ fn demo_depot_tree() -> TreeNode {
                 is_file: false,
                 status: None,
                 stale: false,
+                meta: TreeMeta::default(),
                 children: Vec::new(),
             },
             TreeNode {
@@ -49725,119 +50632,54 @@ fn demo_depot_tree() -> TreeNode {
                 is_file: false,
                 status: None,
                 stale: false,
+                meta: TreeMeta::default(),
                 children: Vec::new(),
             },
         ],
     }
 }
 
-fn build_live_tree(files: &[FileEntry], opened: &[FileEntry], have: &BTreeMap<String, u32>, depot: bool, cwd: &str) -> TreeNode {
-    let mut root = TreeNode {
-        id: if depot { "depot:" } else { "ws:" }.to_string(),
-        name: if depot {
-            "depot".to_string()
-        } else {
-            cwd.to_string()
-        },
-        suffix: String::new(),
-        icon: if depot { "depot_db" } else { "workspace_root" },
-        workspace_path: cwd.to_string(),
-        depot_path: "//".to_string(),
-        is_file: false,
-        status: None,
-        stale: false,
-        children: Vec::new(),
+/// Bound for the local scan. The tree reports truncation in its footer and
+/// tooltip instead of silently dropping rows.
+const TREE_MAX_FILES: usize = 10_000;
+const TREE_MAX_DEPTH: usize = 32;
+const TREE_EXPAND_MAX: usize = 4_000;
+
+fn normalize_tree_root(root: &str) -> String {
+    let trimmed = root.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return trimmed;
+    }
+    // Keep a drive root (`C:/`) and the Unix root (`/`) intact; trimming them
+    // would change what `Path::new` addresses on Windows.
+    if trimmed.len() == 3
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[2] == b'/'
+    {
+        return trimmed;
+    }
+    if trimmed.len() > 1 {
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn path_relative_to_root(root: &str, path: &str) -> Option<String> {
+    let root = normalize_tree_root(root);
+    let path = normalize_tree_root(path);
+    if root.is_empty() || path.is_empty() {
+        return None;
+    }
+    if path == root {
+        return Some(String::new());
+    }
+    let prefix = if root.ends_with('/') {
+        root.clone()
+    } else {
+        format!("{root}/")
     };
-    for entry in files {
-        let mut parts: Vec<&str> = entry.depot.trim_start_matches("//").split('/').collect();
-        if parts.is_empty() {
-            continue;
-        }
-        let depot_name = parts.remove(0);
-        let mut node = &mut root;
-        for (depth, component) in parts.iter().enumerate() {
-            let last = depth + 1 == parts.len();
-            let mut workspace = node.workspace_path.clone();
-            let mut depot_path = node.depot_path.clone();
-            if depth == 0 {
-                depot_path = format!("//{depot_name}");
-            }
-            let name = if last {
-                (*component).to_string()
-            } else {
-                (*component).to_string()
-            };
-            workspace = format!("{}/{}", workspace.trim_end_matches('/'), name);
-            depot_path = format!("{}/{}", depot_path.trim_end_matches('/'), name);
-            let pos = node.children.iter().position(|child| child.name == name);
-            let index = match pos {
-                Some(index) => index,
-                None => {
-                    let pending = opened.iter().find(|entry| entry.depot == depot_path);
-                    let head_rev = files
-                        .iter()
-                        .find(|file| file.depot == depot_path)
-                        .map_or(0, |file| file.rev);
-                    let synced = have.get(&depot_path).copied().unwrap_or(head_rev);
-                    let stale = synced < head_rev
-                        || pending.is_some_and(|entry| entry.rev < head_rev);
-                    let status = if last {
-                        Some(combine(
-                            Some(FileStatus::Current),
-                            pending.map(|entry| entry.action.as_str()),
-                            !stale,
-                        ))
-                    } else {
-                        None
-                    };
-                    let child = TreeNode {
-                        id: if depot {
-                            format!("depot:{depot_path}")
-                        } else {
-                            format!("ws:{workspace}")
-                        },
-                        name,
-                        suffix: String::new(),
-                        icon: if last {
-                            file_icon(component)
-                        } else {
-                            "folder"
-                        },
-                        workspace_path: workspace,
-                        depot_path,
-                        is_file: last,
-                        status,
-                        stale,
-                        children: Vec::new(),
-                    };
-                    node.children.push(child);
-                    node.children.len() - 1
-                }
-            };
-            node = &mut node.children[index];
-            if last {
-                node.suffix = format!("#{}/{} <{}>", entry.rev, entry.rev, entry.kind);
-            }
-        }
-    }
-    if !depot {
-        let tracked: BTreeSet<String> = files
-            .iter()
-            .map(|entry| depot_relative(&entry.depot))
-            .collect();
-        let mut local = Vec::new();
-        collect_local_files(std::path::Path::new(cwd), "", &mut local);
-        for relative in local {
-            if tracked.contains(&relative) {
-                continue;
-            }
-            let pending = opened.iter().find(|entry| {
-                depot_relative(&entry.depot) == relative
-            });
-            insert_local_file(&mut root, cwd, &relative, pending);
-        }
-    }
-    root
+    path.strip_prefix(&prefix).map(str::to_string)
 }
 
 fn depot_relative(depot: &str) -> String {
@@ -49848,65 +50690,889 @@ fn depot_relative(depot: &str) -> String {
         .unwrap_or_default()
 }
 
-fn collect_local_files(root: &std::path::Path, relative: &str, out: &mut Vec<String>) {
-    if out.len() >= 10_000 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+fn view_pattern_match(pattern: &str, value: &str) -> Option<String> {
+    let recursive = pattern.ends_with("/...");
+    let prefix = if recursive {
+        pattern.trim_end_matches("/...")
+    } else {
+        pattern
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" || name == ".forcecraft_gui.conf" {
+    if recursive {
+        if value == prefix {
+            Some(String::new())
+        } else {
+            value
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .map(str::to_string)
+        }
+    } else if value == prefix {
+        Some(String::new())
+    } else {
+        None
+    }
+}
+
+fn client_path_relative(pattern: &str) -> Option<String> {
+    let rest = pattern.strip_prefix("//")?;
+    let (_, tail) = rest.split_once('/')?;
+    let tail = tail.trim_end_matches("/...").trim_end_matches('/');
+    Some(tail.to_string()).filter(|value| !value.is_empty())
+}
+
+/// Resolve a depot path to a path relative to the client root. The have list
+/// is authoritative when it names a local path under the root; otherwise the
+/// loaded client view mapping is used, with a `//depot`-style fallback only
+/// when no view was loaded at all.
+fn local_relative_for_depot(
+    depot: &str,
+    root: &str,
+    view: &[ClientViewLine],
+    have_local: Option<&str>,
+) -> Option<String> {
+    if let Some(local) = have_local {
+        if let Some(relative) = path_relative_to_root(root, local) {
+            if !relative.is_empty() {
+                return Some(relative);
+            }
+        }
+    }
+    if view.is_empty() {
+        let relative = depot_relative(depot);
+        return (!relative.is_empty()).then_some(relative);
+    }
+    let mut include: Option<String> = None;
+    for line in view {
+        let Some(suffix) = view_pattern_match(&line.depot, depot) else {
+            continue;
+        };
+        if line.exclude {
+            return None;
+        }
+        if include.is_some() {
             continue;
         }
-        let path = entry.path();
-        let next = if relative.is_empty() {
-            name
-        } else {
-            format!("{relative}/{name}")
+        let base = client_path_relative(&line.client).unwrap_or_default();
+        let relative = match (base.is_empty(), suffix.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => suffix,
+            (false, true) => base,
+            (false, false) => format!("{base}/{suffix}"),
         };
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => collect_local_files(&path, &next, out),
-            Ok(kind) if kind.is_file() => out.push(next),
-            _ => {}
+        if !relative.is_empty() {
+            include = Some(relative);
+        }
+    }
+    include
+}
+
+fn local_binary_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico" | "webp" | "tif" | "tiff"
+            | "pdf" | "zip" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "jar"
+            | "exe" | "dll" | "so" | "dylib" | "a" | "o" | "obj" | "lib" | "pdb"
+            | "bin" | "dat" | "pak" | "wav" | "mp3" | "ogg" | "flac" | "mp4"
+            | "mkv" | "mov" | "avi" | "webm" | "woff" | "woff2" | "ttf" | "otf"
+            | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx"
+    )
+}
+
+fn local_file_kind(name: &str, is_symlink: bool) -> String {
+    if is_symlink {
+        return "symlink".to_string();
+    }
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    if local_binary_extension(&extension) {
+        "binary".to_string()
+    } else {
+        "text".to_string()
+    }
+}
+
+#[derive(Clone)]
+struct IgnoreRule {
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    segment_only: bool,
+}
+
+#[derive(Clone, Default)]
+struct IgnoreRules {
+    rules: Vec<IgnoreRule>,
+}
+
+impl IgnoreRules {
+    fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    fn is_ignored(&self, relative: &str, is_dir: bool) -> bool {
+        if self.rules.is_empty() || relative.is_empty() {
+            return false;
+        }
+        let parts: Vec<&str> = relative
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return false;
+        }
+        let mut ignored = false;
+        for rule in &self.rules {
+            let mut matched = false;
+            for end in 1..=parts.len() {
+                let sub_is_dir = end < parts.len() || is_dir;
+                if rule.dir_only && !sub_is_dir {
+                    continue;
+                }
+                if rule.segment_only {
+                    if glob_match(&rule.pattern, parts[end - 1]) {
+                        matched = true;
+                        break;
+                    }
+                } else {
+                    let candidate = parts[..end].join("/");
+                    if glob_match(&rule.pattern, &candidate) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if let Some(rest) = pattern.strip_prefix("**/") {
+        if glob_match(rest, text) {
+            return true;
+        }
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    glob_match_chars(&pattern, &text)
+}
+
+fn glob_match_chars(pattern: &[char], text: &[char]) -> bool {
+    if pattern.is_empty() {
+        return text.is_empty();
+    }
+    match pattern[0] {
+        '*' => {
+            if pattern.get(1) == Some(&'*') {
+                let rest = &pattern[2..];
+                for index in 0..=text.len() {
+                    if glob_match_chars(rest, &text[index..]) {
+                        return true;
+                    }
+                }
+                false
+            } else {
+                for index in 0..=text.len() {
+                    if index > 0 && text[index - 1] == '/' {
+                        break;
+                    }
+                    if glob_match_chars(&pattern[1..], &text[index..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+        '?' => {
+            !text.is_empty()
+                && text[0] != '/'
+                && glob_match_chars(&pattern[1..], &text[1..])
+        }
+        value => {
+            !text.is_empty()
+                && value == text[0]
+                && glob_match_chars(&pattern[1..], &text[1..])
         }
     }
 }
 
-fn insert_local_file(root: &mut TreeNode, cwd: &str, relative: &str, pending: Option<&FileEntry>) {
-    let parts: Vec<&str> = relative.split('/').collect();
+fn load_ignore_rules(root: &std::path::Path) -> (IgnoreRules, bool) {
+    let mut rules = IgnoreRules::default();
+    let mut available = false;
+    for name in [".p4ignore", ".gitignore"] {
+        let path = root.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        available = true;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (negated, line) = match line.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, line),
+            };
+            let dir_only = line.ends_with('/');
+            let line = line.trim_end_matches('/');
+            let line = line.trim_start_matches('/');
+            if line.is_empty() {
+                continue;
+            }
+            rules.rules.push(IgnoreRule {
+                pattern: line.to_string(),
+                negated,
+                dir_only,
+                segment_only: !line.contains('/'),
+            });
+        }
+    }
+    (rules, available)
+}
+
+fn tree_meta_for(
+    head: Option<&FileEntry>,
+    opened: Option<&FileEntry>,
+    have_rev: Option<u32>,
+    local_only: bool,
+    ignored: bool,
+    hidden: bool,
+) -> TreeMeta {
+    let head_rev = head.map(|entry| entry.rev).unwrap_or(0);
+    let kind = opened
+        .map(|entry| entry.kind.clone())
+        .filter(|kind| !kind.is_empty())
+        .or_else(|| head.map(|entry| entry.kind.clone()))
+        .unwrap_or_default();
+    let pending_action = opened
+        .map(|entry| entry.action.clone())
+        .filter(|action| !action.is_empty())
+        .unwrap_or_default();
+    let out_of_sync = head.is_some_and(|entry| {
+        have_rev.is_some_and(|have| have < entry.rev)
+            || opened.is_some_and(|opened| opened.rev < entry.rev)
+    });
+    let pending_add = opened.is_some_and(|entry| entry.action == "add");
+    TreeMeta {
+        tracked: !local_only || pending_add,
+        local_only: local_only && !pending_add,
+        hidden,
+        ignored: ignored && local_only && !pending_add,
+        deleted: head.is_some_and(|entry| entry.action == "delete"),
+        kind,
+        head_rev,
+        have_rev,
+        pending_action,
+        out_of_sync,
+    }
+}
+
+fn tree_status_for(meta: &TreeMeta) -> Option<FileStatus> {
+    if meta.deleted && meta.pending_action.is_empty() {
+        return Some(FileStatus::MarkedDelete);
+    }
+    if !meta.pending_action.is_empty() {
+        return Some(combine(
+            Some(if meta.tracked {
+                FileStatus::Current
+            } else {
+                FileStatus::Untracked
+            }),
+            Some(meta.pending_action.as_str()),
+            !meta.out_of_sync,
+        ));
+    }
+    if meta.local_only || !meta.tracked {
+        return Some(FileStatus::Untracked);
+    }
+    if meta.out_of_sync {
+        Some(FileStatus::NotLatest)
+    } else {
+        Some(FileStatus::Current)
+    }
+}
+
+fn tree_suffix(meta: &TreeMeta) -> String {
+    let mut suffix = String::new();
+    if meta.head_rev > 0 {
+        let have = meta.have_rev.unwrap_or(meta.head_rev);
+        if have != meta.head_rev {
+            suffix.push_str(&format!("#{have}/{}", meta.head_rev));
+        } else {
+            suffix.push_str(&format!("#{}", meta.head_rev));
+        }
+        if !meta.kind.is_empty() {
+            suffix.push_str(&format!(" <{}>", meta.kind));
+        }
+    } else if !meta.kind.is_empty() {
+        suffix.push_str(&format!("<{}>", meta.kind));
+    }
+    if !meta.pending_action.is_empty() {
+        if !suffix.is_empty() {
+            suffix.push_str(" · ");
+        }
+        suffix.push_str(&meta.pending_action);
+    }
+    if meta.deleted {
+        if !suffix.is_empty() {
+            suffix.push_str(" · ");
+        }
+        suffix.push_str("deleted");
+    } else if meta.local_only {
+        if !suffix.is_empty() {
+            suffix.push_str(" · ");
+        }
+        suffix.push_str("local");
+    }
+    if meta.ignored {
+        if !suffix.is_empty() {
+            suffix.push_str(" · ");
+        }
+        suffix.push_str("ignored");
+    }
+    suffix
+}
+
+fn join_depot_path(parent: &str, name: &str) -> String {
+    if parent == "//" || parent.is_empty() {
+        format!("//{name}")
+    } else {
+        format!("{}/{}", parent.trim_end_matches('/'), name)
+    }
+}
+
+fn insert_tree_path(
+    root: &mut TreeNode,
+    components: &[&str],
+    is_file: bool,
+    depot_path: &str,
+    file_workspace: Option<&str>,
+    meta: TreeMeta,
+    suffix: String,
+    icon: &'static str,
+    depot_tree: bool,
+) {
+    if components.is_empty() {
+        return;
+    }
     let mut node = root;
-    for (index, name) in parts.iter().enumerate() {
-        let last = index + 1 == parts.len();
+    for (index, name) in components.iter().enumerate() {
+        let last = index + 1 == components.len();
         let workspace = format!("{}/{}", node.workspace_path.trim_end_matches('/'), name);
-        let position = node.children.iter().position(|child| child.name == *name);
-        let position = match position {
-            Some(position) => position,
+        let existing = node.children.iter().position(|child| child.name == *name);
+        let index_in_parent = match existing {
+            Some(index) => index,
             None => {
-                let status = if last {
-                    Some(combine(None, pending.map(|entry| entry.action.as_str()), true))
+                let folder_depot = if depot_tree {
+                    join_depot_path(&node.depot_path, name)
+                } else if !last && !depot_path.is_empty() {
+                    let parts: Vec<&str> =
+                        depot_path.trim_start_matches("//").split('/').collect();
+                    let remove = components.len().saturating_sub(index + 1);
+                    let keep = parts.len().saturating_sub(remove);
+                    if keep > 0 {
+                        format!("//{}", parts[..keep].join("/"))
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                let node_depot = if last {
+                    depot_path.to_string()
+                } else {
+                    folder_depot
+                };
+                let status = if last && is_file {
+                    tree_status_for(&meta)
                 } else {
                     None
                 };
                 node.children.push(TreeNode {
-                    id: format!("ws:{workspace}"),
+                    id: if depot_tree {
+                        format!("depot:{node_depot}")
+                    } else {
+                        format!("ws:{workspace}")
+                    },
                     name: (*name).to_string(),
-                    suffix: String::new(),
-                    icon: if last { file_icon(name) } else { "folder" },
+                    suffix: if last && is_file {
+                        suffix.clone()
+                    } else {
+                        String::new()
+                    },
+                    icon: if last && is_file { icon } else { "folder" },
                     workspace_path: workspace,
-                    depot_path: String::new(),
-                    is_file: last,
+                    depot_path: node_depot,
+                    is_file: last && is_file,
                     status,
-                    stale: false,
+                    stale: last && is_file && meta.out_of_sync,
+                    meta: if last && is_file {
+                        meta.clone()
+                    } else {
+                        TreeMeta::default()
+                    },
                     children: Vec::new(),
                 });
                 node.children.len() - 1
             }
         };
-        node = &mut node.children[position];
+        node = &mut node.children[index_in_parent];
+        if last {
+            if is_file {
+                node.is_file = true;
+                node.icon = icon;
+                node.suffix = suffix.clone();
+                node.status = tree_status_for(&meta);
+                node.stale = meta.out_of_sync;
+                node.meta = meta.clone();
+                if let Some(workspace) = file_workspace {
+                    node.workspace_path = workspace.to_string();
+                }
+                if !depot_path.is_empty() {
+                    node.depot_path = depot_path.to_string();
+                }
+            } else if node.depot_path.is_empty() && !depot_path.is_empty() {
+                node.depot_path = depot_path.to_string();
+            }
+        } else if node.depot_path.is_empty() {
+            // A later tracked file can name the depot side of a directory first
+            // created by a local-only file.
+            if depot_tree {
+                node.depot_path = join_depot_path(&node.depot_path, name);
+            }
+        }
     }
-    let _ = cwd;
+}
+
+fn scan_local_tree(
+    node: &mut TreeNode,
+    directory: &std::path::Path,
+    relative: &str,
+    inherited_hidden: bool,
+    inherited_ignored: bool,
+    rules: &IgnoreRules,
+    opened_by_local: &BTreeMap<String, &FileEntry>,
+    tracked_local: &BTreeSet<String>,
+    stats: &mut TreeScanStats,
+    depth: usize,
+) {
+    if stats.files >= TREE_MAX_FILES {
+        stats.truncated = true;
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        if stats.error.is_none() && relative.is_empty() {
+            stats.error = Some(format!(
+                "could not read the workspace root {}",
+                directory.display()
+            ));
+        }
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by(|left, right| {
+        left.file_name()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .cmp(&right.file_name().to_string_lossy().to_ascii_lowercase())
+    });
+    for entry in entries {
+        if stats.files >= TREE_MAX_FILES {
+            stats.truncated = true;
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".forcecraft_gui.conf" {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = file_type.is_dir();
+        let is_symlink = file_type.is_symlink();
+        if is_dir && matches!(name.as_str(), ".git" | ".svn" | ".hg" | ".jj" | "CVS") {
+            continue;
+        }
+        let next = if relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative}/{name}")
+        };
+        let hidden = inherited_hidden || name.starts_with('.');
+        let ignored = inherited_ignored
+            || (!rules.is_empty() && rules.is_ignored(&next, is_dir));
+        if is_dir {
+            stats.dirs += 1;
+            let parts: Vec<&str> = next.split('/').collect();
+            insert_tree_path(
+                node,
+                &parts,
+                false,
+                "",
+                None,
+                TreeMeta::default(),
+                String::new(),
+                "folder",
+                false,
+            );
+            if depth + 1 < TREE_MAX_DEPTH {
+                scan_local_tree(
+                    node,
+                    &entry.path(),
+                    &next,
+                    hidden,
+                    ignored,
+                    rules,
+                    opened_by_local,
+                    tracked_local,
+                    stats,
+                    depth + 1,
+                );
+            } else {
+                stats.depth_limited = true;
+            }
+            continue;
+        }
+        if tracked_local.contains(&next) {
+            continue;
+        }
+        let opened = opened_by_local.get(&next).copied();
+        let local_only = opened.is_none();
+        let mut meta = tree_meta_for(
+            None,
+            opened,
+            None,
+            local_only,
+            ignored,
+            hidden,
+        );
+        if meta.kind.is_empty() {
+            meta.kind = local_file_kind(&name, is_symlink);
+        }
+        stats.files += 1;
+        stats.local += usize::from(meta.local_only);
+        stats.hidden += usize::from(meta.hidden);
+        stats.ignored += usize::from(meta.ignored);
+        let depot = opened.map(|entry| entry.depot.clone()).unwrap_or_default();
+        let icon = file_icon(&name);
+        let suffix = tree_suffix(&meta);
+        let parts: Vec<&str> = next.split('/').collect();
+        insert_tree_path(
+            node,
+            &parts,
+            true,
+            &depot,
+            None,
+            meta,
+            suffix,
+            icon,
+            false,
+        );
+    }
+}
+
+fn build_live_tree(
+    files: &[FileEntry],
+    opened: &[FileEntry],
+    have: &BTreeMap<String, u32>,
+    have_local: &BTreeMap<String, String>,
+    depot: bool,
+    root_path: &str,
+    view: &[ClientViewLine],
+    root: &mut TreeNode,
+) -> TreeScanStats {
+    let mut stats = TreeScanStats::default();
+    let opened_by_depot: BTreeMap<&str, &FileEntry> = opened
+        .iter()
+        .map(|entry| (entry.depot.as_str(), entry))
+        .collect();
+    let mut tracked_local: BTreeSet<String> = BTreeSet::new();
+    let mut opened_by_local: BTreeMap<String, &FileEntry> = BTreeMap::new();
+    for entry in opened {
+        if let Some(relative) =
+            local_relative_for_depot(&entry.depot, root_path, view, have_local.get(&entry.depot).map(String::as_str))
+        {
+            opened_by_local.insert(relative, entry);
+        }
+    }
+    let mut head_depots: BTreeSet<&str> = BTreeSet::new();
+    for entry in files {
+        head_depots.insert(entry.depot.as_str());
+        let local_relative =
+            local_relative_for_depot(&entry.depot, root_path, view, have_local.get(&entry.depot).map(String::as_str));
+        if let Some(relative) = &local_relative {
+            tracked_local.insert(relative.clone());
+        }
+        let hidden = local_relative
+            .as_ref()
+            .is_some_and(|relative| relative.split('/').any(|part| part.starts_with('.')));
+        let meta = tree_meta_for(
+            Some(entry),
+            opened_by_depot.get(entry.depot.as_str()).copied(),
+            have.get(&entry.depot).copied(),
+            false,
+            false,
+            hidden,
+        );
+        stats.files += 1;
+        stats.tracked += usize::from(meta.tracked && !meta.local_only);
+        stats.hidden += usize::from(meta.hidden);
+        stats.deleted += usize::from(meta.deleted);
+        let icon = file_icon(&entry.depot);
+        let suffix = tree_suffix(&meta);
+        let local_abs = local_relative.as_ref().map(|relative| {
+            format!(
+                "{}/{}",
+                root_path.trim_end_matches('/'),
+                relative.trim_start_matches('/')
+            )
+        });
+        if depot {
+            let parts: Vec<&str> = entry.depot.trim_start_matches("//").split('/').collect();
+            if !parts.is_empty() {
+                insert_tree_path(
+                    root,
+                    &parts,
+                    true,
+                    &entry.depot,
+                    local_abs.as_deref(),
+                    meta,
+                    suffix,
+                    icon,
+                    true,
+                );
+            }
+        } else if let Some(relative) = local_relative {
+            let parts: Vec<&str> = relative.split('/').collect();
+            insert_tree_path(
+                root,
+                &parts,
+                true,
+                &entry.depot,
+                None,
+                meta,
+                suffix,
+                icon,
+                false,
+            );
+        }
+    }
+    // Pending adds do not appear in the head list yet. Show the ones the core
+    // reports instead of pretending they are untracked local files.
+    for entry in opened {
+        if head_depots.contains(entry.depot.as_str()) {
+            continue;
+        }
+        let local_relative =
+            local_relative_for_depot(&entry.depot, root_path, view, have_local.get(&entry.depot).map(String::as_str));
+        if let Some(relative) = &local_relative {
+            tracked_local.insert(relative.clone());
+        }
+        let hidden = local_relative
+            .as_ref()
+            .is_some_and(|relative| relative.split('/').any(|part| part.starts_with('.')));
+        let meta = tree_meta_for(None, Some(entry), None, false, false, hidden);
+        stats.files += 1;
+        stats.tracked += 1;
+        stats.hidden += usize::from(meta.hidden);
+        let icon = file_icon(&entry.depot);
+        let suffix = tree_suffix(&meta);
+        let local_abs = local_relative.as_ref().map(|relative| {
+            format!(
+                "{}/{}",
+                root_path.trim_end_matches('/'),
+                relative.trim_start_matches('/')
+            )
+        });
+        if depot {
+            let parts: Vec<&str> = entry.depot.trim_start_matches("//").split('/').collect();
+            if !parts.is_empty() {
+                insert_tree_path(
+                    root,
+                    &parts,
+                    true,
+                    &entry.depot,
+                    local_abs.as_deref(),
+                    meta,
+                    suffix,
+                    icon,
+                    true,
+                );
+            }
+        } else if let Some(relative) = local_relative {
+            let parts: Vec<&str> = relative.split('/').collect();
+            insert_tree_path(
+                root,
+                &parts,
+                true,
+                &entry.depot,
+                None,
+                meta,
+                suffix,
+                icon,
+                false,
+            );
+        }
+    }
+    if !depot {
+        let (rules, ignore_available) =
+            load_ignore_rules(std::path::Path::new(root_path));
+        stats.ignore_available = ignore_available;
+        scan_local_tree(
+            root,
+            std::path::Path::new(root_path),
+            "",
+            false,
+            false,
+            &rules,
+            &opened_by_local,
+            &tracked_local,
+            &mut stats,
+            0,
+        );
+    }
+    stats
+}
+
+fn tree_node_matches(node: &TreeNode, needle: &str, root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    let workspace = node
+        .workspace_path
+        .strip_prefix(root)
+        .unwrap_or(&node.workspace_path);
+    node.name.to_ascii_lowercase().contains(needle)
+        || workspace.to_ascii_lowercase().contains(needle)
+        || node.depot_path.to_ascii_lowercase().contains(needle)
+}
+
+fn tree_file_visible(node: &TreeNode, view: &TreeViewKey) -> bool {
+    if node.meta.local_only && !view.show_local {
+        return false;
+    }
+    if node.meta.hidden && !view.show_hidden {
+        return false;
+    }
+    if node.meta.ignored && !view.show_ignored {
+        return false;
+    }
+    if node.meta.deleted && !view.show_deleted {
+        return false;
+    }
+    view.type_filter.matches(&node.meta.kind)
+}
+
+fn tree_status_rank(node: &TreeNode) -> u8 {
+    if node.meta.deleted {
+        return 0;
+    }
+    match node.status {
+        Some(FileStatus::MarkedDelete) => 0,
+        Some(FileStatus::MarkedAdd) => 1,
+        Some(FileStatus::CheckedOut) => 2,
+        Some(FileStatus::NotLatest) => 3,
+        Some(FileStatus::Untracked) => 4,
+        Some(FileStatus::Current) => 5,
+        None => 6,
+    }
+}
+
+fn sort_tree_children(node: &mut TreeNode, sort: TreeSortMode) {
+    node.children.sort_by(|left, right| {
+        let left_dir = !left.is_file;
+        let right_dir = !right.is_file;
+        if left_dir != right_dir {
+            return right_dir.cmp(&left_dir);
+        }
+        match sort {
+            TreeSortMode::NameAsc => left
+                .name
+                .to_ascii_lowercase()
+                .cmp(&right.name.to_ascii_lowercase())
+                .then_with(|| left.name.cmp(&right.name)),
+            TreeSortMode::NameDesc => right
+                .name
+                .to_ascii_lowercase()
+                .cmp(&left.name.to_ascii_lowercase())
+                .then_with(|| right.name.cmp(&left.name)),
+            TreeSortMode::Status => tree_status_rank(left)
+                .cmp(&tree_status_rank(right))
+                .then_with(|| {
+                    left.name
+                        .to_ascii_lowercase()
+                        .cmp(&right.name.to_ascii_lowercase())
+                }),
+        }
+    });
+    for child in &mut node.children {
+        sort_tree_children(child, sort);
+    }
+}
+
+fn prune_tree(
+    node: &TreeNode,
+    view: &TreeViewKey,
+    root: &str,
+    needle: Option<&str>,
+    forced: bool,
+    is_root: bool,
+    shown_files: &mut usize,
+) -> Option<TreeNode> {
+    if node.is_file && !tree_file_visible(node, view) {
+        return None;
+    }
+    let self_match = !is_root
+        && needle.is_some_and(|needle| tree_node_matches(node, needle, root));
+    let keep_self = is_root || forced || self_match || needle.is_none();
+    let child_forced = forced || self_match;
+    let mut children = Vec::new();
+    for child in &node.children {
+        if let Some(filtered) =
+            prune_tree(child, view, root, needle, child_forced, false, shown_files)
+        {
+            children.push(filtered);
+        }
+    }
+    if node.is_file {
+        if !keep_self || (needle.is_some() && !self_match && !forced) {
+            return None;
+        }
+        *shown_files += 1;
+    } else if children.is_empty() && !is_root {
+        return None;
+    }
+    Some(TreeNode {
+        id: node.id.clone(),
+        name: node.name.clone(),
+        suffix: node.suffix.clone(),
+        icon: node.icon,
+        workspace_path: node.workspace_path.clone(),
+        depot_path: node.depot_path.clone(),
+        is_file: node.is_file,
+        status: node.status,
+        stale: node.stale,
+        meta: node.meta.clone(),
+        children,
+    })
+}
+
+fn build_visible_tree(
+    raw: &TreeNode,
+    view: &TreeViewKey,
+    root: &str,
+) -> (TreeNode, usize) {
+    let needle = view.filter.trim().to_ascii_lowercase();
+    let needle = (!needle.is_empty()).then_some(needle.as_str());
+    let mut shown_files = 0;
+    let mut visible = prune_tree(raw, view, root, needle, false, true, &mut shown_files)
+        .unwrap_or_else(|| raw.clone());
+    sort_tree_children(&mut visible, view.sort);
+    (visible, shown_files)
 }
 
 fn find_tree_path(
@@ -49929,18 +51595,30 @@ fn find_tree_path(
     None
 }
 
-fn flatten_tree(
-    node: &TreeNode,
+fn flatten_tree_ref<'a>(
+    node: &'a TreeNode,
     depth: usize,
     expanded: &BTreeSet<String>,
-    out: &mut Vec<(usize, TreeNode)>,
+    out: &mut Vec<(usize, &'a TreeNode)>,
 ) {
-    out.push((depth, node.clone()));
+    out.push((depth, node));
     if node.children.is_empty() || !expanded.contains(&node.id) {
         return;
     }
     for child in &node.children {
-        flatten_tree(child, depth + 1, expanded, out);
+        flatten_tree_ref(child, depth + 1, expanded, out);
+    }
+}
+
+fn collect_expand_ids(node: &TreeNode, ids: &mut Vec<String>, limit: usize) {
+    if ids.len() >= limit {
+        return;
+    }
+    if !node.children.is_empty() {
+        ids.push(node.id.clone());
+    }
+    for child in &node.children {
+        collect_expand_ids(child, ids, limit);
     }
 }
 
