@@ -59,7 +59,10 @@ struct Revision {
     action: String,
     change: u32,
     time: i64,
+    #[serde(default, skip_serializing)]
     content: Vec<u8>,
+    #[serde(default)]
+    content_id: String,
 }
 
 /// A depot file's head revision (what `files`/`fstat` report) plus its history.
@@ -72,7 +75,10 @@ struct FileRecord {
     head_change: u32,
     head_mod_time: i64,
     client_file: String,
+    #[serde(default, skip_serializing)]
     content: Vec<u8>,
+    #[serde(default)]
+    content_id: String,
     #[serde(default)]
     revisions: Vec<Revision>,
 }
@@ -99,7 +105,10 @@ struct ChangeRecord {
 struct ShelvedFile {
     depot_file: String,
     action: String,
+    #[serde(default, skip_serializing)]
     content: Vec<u8>,
+    #[serde(default)]
+    content_id: String,
 }
 
 /// A job (issue) tracked by the server.
@@ -556,7 +565,10 @@ struct ArchiveEntry {
     rev: u32,
     action: String,
     change: u32,
+    #[serde(default, skip_serializing)]
     content: Vec<u8>,
+    #[serde(default)]
+    content_id: String,
     archive_path: String,
 }
 
@@ -1305,9 +1317,167 @@ fn default_state() -> State {
     }
 }
 
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(data);
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn blob_path(root: &str, id: &str) -> Option<std::path::PathBuf> {
+    if id.len() != 64 || !id.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(
+        std::path::Path::new(root)
+            .join("blobs")
+            .join(&id[0..2])
+            .join(&id[2..4])
+            .join(id),
+    )
+}
+
+fn sync_blob_dir(path: &std::path::Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+}
+
+/// Store bytes in the content-addressed blob store; returns the SHA-256 id.
+fn write_blob(root: &str, data: &[u8]) -> std::io::Result<String> {
+    let id = sha256_hex(data);
+    let Some(path) = blob_path(root, &id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid blob id",
+        ));
+    };
+    if path.is_file() {
+        return Ok(id);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", new_token()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &path)?;
+    sync_blob_dir(&path);
+    Ok(id)
+}
+
+fn read_blob(root: &str, id: &str) -> std::io::Result<Vec<u8>> {
+    let Some(path) = blob_path(root, id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid blob id",
+        ));
+    };
+    std::fs::read(path)
+}
+
+fn ensure_blob(
+    root: &str,
+    content: &mut Vec<u8>,
+    content_id: &mut String,
+) -> std::io::Result<()> {
+    if content.is_empty() {
+        return Ok(());
+    }
+    if !content_id.is_empty() {
+        if blob_path(root, content_id).map(|path| path.is_file()).unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    *content_id = write_blob(root, content)?;
+    Ok(())
+}
+
+/// Move all in-memory revision/shelf/archive bodies into the blob store. The
+/// serialized state keeps only content ids, so snapshots no longer grow with
+/// depot bytes.
+fn store_blobs(root: &str, state: &mut State) -> std::io::Result<()> {
+    for file in state.files.values_mut() {
+        for revision in &mut file.revisions {
+            ensure_blob(root, &mut revision.content, &mut revision.content_id)?;
+        }
+        ensure_blob(root, &mut file.content, &mut file.content_id)?;
+    }
+    for change in state.changes.values_mut() {
+        for shelved in &mut change.shelved {
+            ensure_blob(root, &mut shelved.content, &mut shelved.content_id)?;
+        }
+    }
+    for archive in &mut state.archives {
+        ensure_blob(root, &mut archive.content, &mut archive.content_id)?;
+    }
+    Ok(())
+}
+
+/// Reload revision/shelf/archive bodies from the blob store after a snapshot
+/// load. Legacy snapshots that still contain inline content keep working.
+fn hydrate_blobs(root: &str, state: &mut State) {
+    for file in state.files.values_mut() {
+        for revision in &mut file.revisions {
+            if revision.content.is_empty() && !revision.content_id.is_empty() {
+                match read_blob(root, &revision.content_id) {
+                    Ok(data) => revision.content = data,
+                    Err(error) => eprintln!(
+                        "forcecraft: missing blob {} for {}#{}: {error}",
+                        revision.content_id, file.head_rev, revision.rev
+                    ),
+                }
+            }
+        }
+        if file.content.is_empty() && !file.content_id.is_empty() {
+            if let Ok(data) = read_blob(root, &file.content_id) {
+                file.content = data;
+            }
+        }
+        if file.content.is_empty() {
+            if let Some(head) = file
+                .revisions
+                .iter()
+                .find(|revision| revision.rev == file.head_rev)
+                .or_else(|| file.revisions.last())
+            {
+                file.content = head.content.clone();
+            }
+        }
+    }
+    for change in state.changes.values_mut() {
+        for shelved in &mut change.shelved {
+            if shelved.content.is_empty() && !shelved.content_id.is_empty() {
+                if let Ok(data) = read_blob(root, &shelved.content_id) {
+                    shelved.content = data;
+                }
+            }
+        }
+    }
+    for archive in &mut state.archives {
+        if archive.content.is_empty() && !archive.content_id.is_empty() {
+            if let Ok(data) = read_blob(root, &archive.content_id) {
+                archive.content = data;
+            }
+        }
+    }
+}
+
 /// Load persisted state, or a fresh one.
 fn load_state(root: &str) -> State {
-    if let Some(state) = store::load::<State>(std::path::Path::new(root)) {
+    if let Some(mut state) = store::load::<State>(std::path::Path::new(root)) {
+        hydrate_blobs(root, &mut state);
         return state;
     }
     default_state()
@@ -1322,7 +1492,8 @@ fn save_state(root: &str, state: &Arc<Mutex<State>>) {
 
 /// Persist state durably to `root/<name>` (atomic replace + fsync).
 fn save_state_to(root: &str, name: &str, state: &Arc<Mutex<State>>) -> std::io::Result<()> {
-    let state = state.lock().unwrap();
+    let mut state = state.lock().unwrap();
+    store_blobs(root, &mut state)?;
     let dir = std::path::Path::new(root);
     if name == "state.json" {
         store::save_primary(dir, &*state)
@@ -6182,6 +6353,7 @@ fn handle_client<S: ClientIo + Send>(
                             action: rv.action.clone(),
                             change: rv.change,
                             content: rv.content.clone(),
+                            content_id: String::new(),
                             archive_path: archive_path.clone(),
                         });
                         send_message_line(
@@ -6636,12 +6808,14 @@ fn handle_client<S: ClientIo + Send>(
                                 head_mod_time: now,
                                 client_file: String::new(),
                                 content: data.clone(),
+                                content_id: String::new(),
                                 revisions: vec![Revision {
                                     rev: 1,
                                     action: "branch".to_string(),
                                     change: n,
                                     time: now,
                                     content: data.clone(),
+                                    content_id: String::new(),
                                 }],
                             },
                         );
@@ -7256,12 +7430,14 @@ fn handle_client<S: ClientIo + Send>(
                                     head_mod_time: now,
                                     client_file: String::new(),
                                     content: sf.content.clone(),
+                                    content_id: String::new(),
                                     revisions: vec![Revision {
                                         rev: 1,
                                         action: "add".to_string(),
                                         change: c.number,
                                         time: now,
                                         content: sf.content.clone(),
+                                        content_id: String::new(),
                                     }],
                                 },
                             );
@@ -7273,12 +7449,14 @@ fn handle_client<S: ClientIo + Send>(
                             f.head_time = now;
                             f.head_mod_time = now;
                             f.content = sf.content.clone();
+                            f.content_id.clear();
                             f.revisions.push(Revision {
                                 rev,
                                 action: sf.action.clone(),
                                 change: c.number,
                                 time: now,
                                 content: sf.content.clone(),
+                                content_id: String::new(),
                             });
                         }
                     }
@@ -7368,6 +7546,7 @@ fn handle_client<S: ClientIo + Send>(
                                 depot_file: depot.clone(),
                                 action: rv.action.clone(),
                                 content: rv.content.clone(),
+                                content_id: String::new(),
                             });
                             let prev = file.revisions.iter().filter(|r| r.rev < rv.rev).max_by_key(|r| r.rev).cloned();
                             match prev {
@@ -7379,6 +7558,7 @@ fn handle_client<S: ClientIo + Send>(
                                         f.head_time = p.time;
                                         f.head_mod_time = p.time;
                                         f.content = p.content.clone();
+                                        f.content_id.clear();
                                         f.revisions.retain(|r| r.rev != rv.rev);
                                     }
                                 }
@@ -8876,6 +9056,7 @@ fn handle_client<S: ClientIo + Send>(
                                     depot_file: depot.clone(),
                                     action,
                                     content: s.content.get(depot).cloned().unwrap_or_default(),
+                                    content_id: String::new(),
                                 });
                             }
                         }
@@ -8984,12 +9165,14 @@ fn handle_client<S: ClientIo + Send>(
                                     rec.head_type = ftype.clone();
                                 }
                                 rec.content = data.clone();
+                                rec.content_id.clear();
                                 rec.revisions.push(Revision {
                                     rev,
                                     action,
                                     change,
                                     time: now,
                                     content: data.clone(),
+                                    content_id: String::new(),
                                 });
                             } else {
                                 // A new file: revision 1.
@@ -9004,12 +9187,14 @@ fn handle_client<S: ClientIo + Send>(
                                         head_mod_time: now,
                                         client_file: local.clone(),
                                         content: data.clone(),
+                                        content_id: String::new(),
                                         revisions: vec![Revision {
                                             rev: 1,
                                             action,
                                             change,
                                             time: now,
                                             content: data.clone(),
+                                            content_id: String::new(),
                                         }],
                                     },
                                 );
@@ -13054,6 +13239,71 @@ mod type_lock_tests {
 }
 
 #[cfg(test)]
+mod storage_blob_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("forcecraft-blob-{name}-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn blob_roundtrip_is_content_addressed() {
+        let root = scratch("roundtrip");
+        let root_s = root.to_string_lossy().into_owned();
+        let one = write_blob(&root_s, b"hello").unwrap();
+        let two = write_blob(&root_s, b"hello").unwrap();
+        assert_eq!(one, two);
+        assert_eq!(read_blob(&root_s, &one).unwrap(), b"hello");
+        assert!(blob_path(&root_s, &one).unwrap().is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_serializes_without_revision_content_and_hydrates() {
+        let root = scratch("state");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut st = default_state();
+        st.files.insert(
+            "//depot/a.txt".to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: "add".to_string(),
+                head_type: "text".to_string(),
+                head_time: 1,
+                head_change: 1,
+                head_mod_time: 1,
+                client_file: "/ws/a.txt".to_string(),
+                content: b"payload".to_vec(),
+                content_id: String::new(),
+                revisions: vec![Revision {
+                    rev: 1,
+                    action: "add".to_string(),
+                    change: 1,
+                    time: 1,
+                    content: b"payload".to_vec(),
+                    content_id: String::new(),
+                }],
+            },
+        );
+        store_blobs(&root_s, &mut st).unwrap();
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("\"content\""));
+        let mut loaded: State = serde_json::from_str(&json).unwrap();
+        hydrate_blobs(&root_s, &mut loaded);
+        let file = loaded.files.get("//depot/a.txt").unwrap();
+        assert_eq!(file.content, b"payload");
+        assert_eq!(file.revisions[0].content, b"payload");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
 mod read_only_tests {
     use super::*;
 
@@ -13140,12 +13390,14 @@ mod resolve_tests {
             head_mod_time: 0,
             client_file: String::new(),
             content: content.to_vec(),
+            content_id: String::new(),
             revisions: vec![Revision {
                 rev,
                 action: "edit".to_string(),
                 change: rev,
                 time: 0,
                 content: content.to_vec(),
+                content_id: String::new(),
             }],
         }
     }
@@ -13845,6 +14097,7 @@ mod parity_tests {
             head_mod_time: 0,
             client_file: String::new(),
             content: content.to_vec(),
+            content_id: String::new(),
             revisions: Vec::new(),
         }
     }

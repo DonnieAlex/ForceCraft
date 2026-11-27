@@ -1,0 +1,18 @@
+Content-addressed revision storage acceptance — 2026-11-27
+
+A 1 MiB binary was added and submitted, then the server was restarted.
+
+  state.json size: 4,408 bytes
+  blobs:           1 blob, 1,048,576 bytes
+  inline "content" fields in state.json: 0
+  print v1 after restart: checksum matched
+  print #1 after restart: checksum matched
+
+A second 1 MiB revision was submitted; after restart both the new head and
+revision #1 round-tripped with matching checksums and two blobs existed.
+
+Notes:
+- Revision, head, shelf and archive bodies now live in blobs/<aa>/<bb>/<sha256>.
+- state.json keeps only content ids and metadata.
+- Blob garbage collection, a backup/restore manifest and streaming over the
+  wire remain future storage-v2 work.

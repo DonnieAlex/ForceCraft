@@ -254,7 +254,8 @@ Targets (to be validated with a load harness):
 ### M2 — Storage v2
 - [x] Read-only commands no longer rewrite the full state snapshot.
 - [ ] `StateStore` trait; SQLite WAL metadata.
-- [ ] CAS blob store and streaming transfers.
+- [x] CAS blob store for revisions/shelves/archives; streaming transfers remain.
+- [ ] Blob garbage collection and backup/restore manifest.
 - [ ] Migration and shadow verification.
 - [ ] Durability: commit-before-release; checkpoint/backup.
 
