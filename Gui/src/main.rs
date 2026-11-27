@@ -290,6 +290,28 @@ const BOOKMARK_ADD_DEFAULT_POS: (f32, f32) = (300.0, 180.0);
 const GOTO_DEFAULT_SIZE: (f32, f32) = (520.0, 270.0);
 const GOTO_DEFAULT_POS: (f32, f32) = (300.0, 170.0);
 
+// Find File (P1-14). The core's `files` command is the only search primitive:
+// it takes wildcard depot patterns, `-e` (exclude deleted) and `-m <cap>`.
+// There is no content/grep command, so Find Text stays disabled instead of
+// pretending the depot was indexed.
+const FIND_DEFAULT_SIZE: (f32, f32) = (900.0, 560.0);
+const FIND_DEFAULT_POS: (f32, f32) = (220.0, 110.0);
+const FIND_DEFAULT_MAX: usize = 500;
+const FIND_MAX_RESULTS: usize = 5000;
+const FIND_TEXT_UNAVAILABLE: &str =
+    "Find Text is unavailable: the bundled core exposes no grep, content index or search service. \
+     Find File only searches names and depot paths.";
+const FIND_SERVICE_UNAVAILABLE: &str =
+    "Search Service is unavailable: the bundled core has no server-side search backend.";
+const FIND_TEXT_FALLBACK: &str =
+    "Find Text cannot run against this core; the dialog switched to Find File.";
+const FIND_CASE_NOTE: &str =
+    "Pattern matching is case-sensitive in the core (no match-case option); the result filter below \
+     is case-insensitive.";
+const FIND_DATE_SIZE_NOTE: &str =
+    "Date and size are not part of the core's files reply; fstat is a per-file command, so these \
+     columns show — instead of guessing values.";
+
 // Generic spec editor (P1-5). The standard server forms share one
 // descriptor-driven window: label, job, branch, stream, depot, user, group and
 // repo.
@@ -745,6 +767,9 @@ struct SpecListEntry {
 enum Job {
     Info,
     Files,
+    /// Find File runs `user-files` with its own result set so a search cannot
+    /// clear or reselect the Files/Pending tables.
+    FindFiles,
     Opened,
     Have,
     Changes,
@@ -1541,6 +1566,242 @@ struct ChangeEntry {
     user: String,
     client: String,
     description: String,
+}
+
+// ---------------------------------------------------------------------------
+// Find File (P1-14)
+//
+// The core's `files` reply is a file+revision line, so the result model is a
+// `FileEntry` list. Date and size are deliberately blank columns: this reply
+// does not carry them and `fstat` would need one command per file. Query state
+// is persisted additively (`ui.find.*`) and malformed values fall back to the
+// built-in defaults.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FindMode {
+    File,
+    Text,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FindScopeMode {
+    Depot,
+    Workspace,
+}
+
+impl FindScopeMode {
+    fn key(self) -> &'static str {
+        match self {
+            FindScopeMode::Depot => "depot",
+            FindScopeMode::Workspace => "workspace",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        match value.trim() {
+            "depot" => Some(FindScopeMode::Depot),
+            "workspace" => Some(FindScopeMode::Workspace),
+            _ => None,
+        }
+    }
+}
+
+const FIND_COLUMN_COUNT: usize = 7;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+enum FindColumn {
+    Path = 0,
+    Revision = 1,
+    Action = 2,
+    Change = 3,
+    Filetype = 4,
+    Date = 5,
+    Size = 6,
+}
+
+impl FindColumn {
+    const ALL: [FindColumn; FIND_COLUMN_COUNT] = [
+        FindColumn::Path,
+        FindColumn::Revision,
+        FindColumn::Action,
+        FindColumn::Change,
+        FindColumn::Filetype,
+        FindColumn::Date,
+        FindColumn::Size,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            FindColumn::Path => "path",
+            FindColumn::Revision => "revision",
+            FindColumn::Action => "action",
+            FindColumn::Change => "change",
+            FindColumn::Filetype => "filetype",
+            FindColumn::Date => "date",
+            FindColumn::Size => "size",
+        }
+    }
+
+    fn from_key(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|column| column.key().eq_ignore_ascii_case(value.trim()))
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            FindColumn::Path => "Path",
+            FindColumn::Revision => "Revision",
+            FindColumn::Action => "Action",
+            FindColumn::Change => "Change",
+            FindColumn::Filetype => "Filetype",
+            FindColumn::Date => "Date",
+            FindColumn::Size => "Size",
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            FindColumn::Path => 320.0,
+            FindColumn::Revision => 70.0,
+            FindColumn::Action => 72.0,
+            FindColumn::Change => 78.0,
+            FindColumn::Filetype => 110.0,
+            FindColumn::Date => 80.0,
+            FindColumn::Size => 70.0,
+        }
+    }
+
+    fn value(self, entry: &FileEntry) -> String {
+        match self {
+            FindColumn::Path => entry.depot.clone(),
+            FindColumn::Revision => format!("#{}", entry.rev),
+            FindColumn::Action => {
+                if entry.action.is_empty() {
+                    "—".to_string()
+                } else {
+                    entry.action.clone()
+                }
+            }
+            FindColumn::Change => {
+                if entry.change == 0 {
+                    "—".to_string()
+                } else {
+                    entry.change.to_string()
+                }
+            }
+            FindColumn::Filetype => {
+                if entry.kind.is_empty() {
+                    "—".to_string()
+                } else {
+                    entry.kind.clone()
+                }
+            }
+            // Not present in the files reply; see FIND_DATE_SIZE_NOTE.
+            FindColumn::Date | FindColumn::Size => "—".to_string(),
+        }
+    }
+}
+
+struct FindState {
+    open: bool,
+    mode: FindMode,
+    pattern: String,
+    scope: String,
+    scope_mode: FindScopeMode,
+    /// True when the scope seed came from a file selection, so an empty
+    /// pattern queries that exact path instead of appending `/...`.
+    scope_is_file: bool,
+    exclude_deleted: bool,
+    max_results: String,
+    filter: String,
+    results: Vec<FileEntry>,
+    /// Number of rows the core returned for the last run (before the
+    /// client-side scope/filter pass). Used for the "showing N of at most M"
+    /// state, including the client-capped @label path.
+    received: usize,
+    /// Server-side cap used by the last run, clamped to FIND_MAX_RESULTS.
+    cap: usize,
+    /// Depot prefix applied locally when the core cannot combine a bare name
+    /// with a scope. Empty means no client-side scope pass.
+    scope_filter: Option<String>,
+    /// Relative path fragment applied locally for a non-wildcard pattern that
+    /// contains `/`; the core otherwise reduces the pattern to a basename.
+    pattern_filter: Option<String>,
+    selected: Option<String>,
+    sort: FindColumn,
+    ascending: bool,
+    visible: [bool; FIND_COLUMN_COUNT],
+    error: Option<String>,
+    notice: Option<String>,
+    executed: bool,
+    geometry: Option<Rect>,
+}
+
+impl Default for FindState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            mode: FindMode::File,
+            pattern: String::new(),
+            scope: String::new(),
+            scope_mode: FindScopeMode::Depot,
+            scope_is_file: false,
+            exclude_deleted: true,
+            max_results: FIND_DEFAULT_MAX.to_string(),
+            filter: String::new(),
+            results: Vec::new(),
+            received: 0,
+            cap: FIND_DEFAULT_MAX,
+            scope_filter: None,
+            pattern_filter: None,
+            selected: None,
+            sort: FindColumn::Path,
+            ascending: true,
+            visible: [true; FIND_COLUMN_COUNT],
+            error: None,
+            notice: None,
+            executed: false,
+            geometry: None,
+        }
+    }
+}
+
+/// Best-effort "this scope names a file, not a folder" test used only when an
+/// empty pattern has to choose between `path` and `path/...`.
+fn find_scope_is_file_like(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.ends_with("...") {
+        return false;
+    }
+    trimmed
+        .rsplit('/')
+        .next()
+        .map(|name| name.contains('.'))
+        .unwrap_or(false)
+}
+
+fn find_compare(left: &FileEntry, right: &FileEntry, column: FindColumn) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let order = match column {
+        FindColumn::Path => left.depot.cmp(&right.depot),
+        FindColumn::Revision => left.rev.cmp(&right.rev),
+        FindColumn::Action => left
+            .action
+            .to_lowercase()
+            .cmp(&right.action.to_lowercase()),
+        FindColumn::Change => left.change.cmp(&right.change),
+        FindColumn::Filetype => left.kind.to_lowercase().cmp(&right.kind.to_lowercase()),
+        // Both columns are placeholders in this core; keep a stable order.
+        FindColumn::Date | FindColumn::Size => Ordering::Equal,
+    };
+    order.then_with(|| left.depot.cmp(&right.depot))
 }
 
 // ---------------------------------------------------------------------------
@@ -4952,6 +5213,11 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.bookmarks.x/y/w/h                  Manage Bookmarks window geometry
 //   ui.bookmark.add.x/y/w/h               Add Bookmark window geometry
 //   ui.goto.x/y/w/h                       Go To window geometry
+//   ui.find.query/scope/scope_mode        Find File pattern and root
+//   ui.find.exclude=1 / ui.find.max=500   exclude-deleted flag / server cap (-e, -m)
+//   ui.find.columns=path,revision,...     visible result columns
+//   ui.find.sort=path / ui.find.asc=1     result sort column and direction
+//   ui.find.x/y/w/h                       Find File window geometry
 //   ui.refresh.interval=60               active-view auto-refresh seconds (0=off)
 //   ui.error.x/y/w/h                     error-window geometry
 //   ui.custom_tools                      encoded custom-tool list (additive)
@@ -9792,8 +10058,7 @@ struct App {
     next_reconnect: Option<Instant>,
     reconnect_attempts: u32,
     preferences_open: bool,
-    search_open: bool,
-    search_text: String,
+    find: FindState,
     reconcile_open: bool,
     reconcile_preview: bool,
     about_open: bool,
@@ -11529,8 +11794,7 @@ impl App {
             next_reconnect: None,
             reconnect_attempts: 0,
             preferences_open: false,
-            search_open: false,
-            search_text: String::new(),
+            find: FindState::default(),
             reconcile_open: false,
             reconcile_preview: false,
             about_open: false,
@@ -11709,6 +11973,73 @@ impl App {
         if let Some(raw) = settings.get(BOOKMARK_STORE_KEY) {
             self.bookmarks = decode_bookmarks(raw);
         }
+        // Find File query/state is additive like the bookmark list so a UI
+        // schema mismatch does not silently forget the last search. Every key
+        // falls back independently.
+        if let Some(value) = settings.get("ui.find.query") {
+            self.find.pattern =
+                sanitize_graph_text(&unescape_filter_value(value), 512);
+        }
+        if let Some(value) = settings.get("ui.find.scope") {
+            self.find.scope =
+                sanitize_graph_text(&unescape_filter_value(value), 1024);
+        }
+        if let Some(mode) = settings
+            .get("ui.find.scope_mode")
+            .and_then(|value| FindScopeMode::from_key(value))
+        {
+            self.find.scope_mode = mode;
+        }
+        if let Some(value) = settings
+            .get("ui.find.exclude")
+            .and_then(|value| parse_bool(value))
+        {
+            self.find.exclude_deleted = value;
+        }
+        if let Some(cap) = settings
+            .get("ui.find.max")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        {
+            self.find.max_results = cap.clamp(1, FIND_MAX_RESULTS).to_string();
+        }
+        if let Some(raw) = settings.get("ui.find.columns") {
+            if raw.trim() == "none" {
+                self.find.visible = [false; FIND_COLUMN_COUNT];
+            } else {
+                let mut visible = [false; FIND_COLUMN_COUNT];
+                let mut known = false;
+                for part in raw.split(',') {
+                    if let Some(column) = FindColumn::from_key(part) {
+                        visible[column.index()] = true;
+                        known = true;
+                    }
+                }
+                if known {
+                    self.find.visible = visible;
+                }
+            }
+        }
+        if let Some(column) = settings
+            .get("ui.find.sort")
+            .and_then(|value| FindColumn::from_key(value))
+        {
+            self.find.sort = column;
+        }
+        if let Some(value) = settings.get("ui.find.asc").and_then(|value| parse_bool(value)) {
+            self.find.ascending = value;
+        }
+        let find_x = parse_setting_f32(settings, "ui.find.x", -10000.0, 10000.0)
+            .unwrap_or(FIND_DEFAULT_POS.0);
+        let find_y = parse_setting_f32(settings, "ui.find.y", -10000.0, 10000.0)
+            .unwrap_or(FIND_DEFAULT_POS.1);
+        let find_w = parse_setting_f32(settings, "ui.find.w", 480.0, 5000.0)
+            .unwrap_or(FIND_DEFAULT_SIZE.0);
+        let find_h = parse_setting_f32(settings, "ui.find.h", 300.0, 4000.0)
+            .unwrap_or(FIND_DEFAULT_SIZE.1);
+        self.find.geometry = Some(Rect::from_min_size(
+            Pos2::new(find_x, find_y),
+            Vec2::new(find_w, find_h),
+        ));
         // Custom tools are additive. A malformed list is discarded as a whole
         // rather than partially applied, and the reason is reported. The
         // manager and console geometry follow the usual per-key fallback.
@@ -12675,6 +13006,68 @@ impl App {
         values.insert(
             BOOKMARK_STORE_KEY.to_string(),
             encode_bookmarks(&self.bookmarks),
+        );
+        values.insert(
+            "ui.find.query".to_string(),
+            escape_filter_value(&sanitize_graph_text(&self.find.pattern, 512)),
+        );
+        values.insert(
+            "ui.find.scope".to_string(),
+            escape_filter_value(&sanitize_graph_text(&self.find.scope, 1024)),
+        );
+        values.insert(
+            "ui.find.scope_mode".to_string(),
+            self.find.scope_mode.key().to_string(),
+        );
+        values.insert(
+            "ui.find.exclude".to_string(),
+            (self.find.exclude_deleted as u8).to_string(),
+        );
+        values.insert(
+            "ui.find.max".to_string(),
+            self.find
+                .max_results
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(FIND_DEFAULT_MAX)
+                .clamp(1, FIND_MAX_RESULTS)
+                .to_string(),
+        );
+        values.insert(
+            "ui.find.columns".to_string(),
+            {
+                let visible: Vec<&str> = FindColumn::ALL
+                    .iter()
+                    .filter(|column| self.find.visible[column.index()])
+                    .map(|column| column.key())
+                    .collect();
+                if visible.is_empty() {
+                    "none".to_string()
+                } else {
+                    visible.join(",")
+                }
+            },
+        );
+        values.insert("ui.find.sort".to_string(), self.find.sort.key().to_string());
+        values.insert(
+            "ui.find.asc".to_string(),
+            (self.find.ascending as u8).to_string(),
+        );
+        let find_rect = self.find.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(FIND_DEFAULT_POS.0, FIND_DEFAULT_POS.1),
+                Vec2::new(FIND_DEFAULT_SIZE.0, FIND_DEFAULT_SIZE.1),
+            )
+        });
+        values.insert("ui.find.x".to_string(), format!("{:.1}", find_rect.min.x));
+        values.insert("ui.find.y".to_string(), format!("{:.1}", find_rect.min.y));
+        values.insert(
+            "ui.find.w".to_string(),
+            format!("{:.1}", find_rect.width().max(1.0)),
+        );
+        values.insert(
+            "ui.find.h".to_string(),
+            format!("{:.1}", find_rect.height().max(1.0)),
         );
         let error_rect = self.errors.geometry.unwrap_or_else(|| {
             Rect::from_min_size(
@@ -14301,6 +14694,7 @@ impl App {
         self.status = match job {
             Job::Info => "Reading server info…",
             Job::Files => "Listing files…",
+            Job::FindFiles => "Searching files…",
             Job::Opened => "Listing pending changelists…",
             Job::Have => "Reading have list…",
             Job::Changes => "Listing changelists…",
@@ -14374,6 +14768,13 @@ impl App {
         match job {
             Job::Files => {
                 self.files.clear();
+            }
+            Job::FindFiles => {
+                self.find.results.clear();
+                self.find.received = 0;
+                self.find.selected = None;
+                self.find.error = None;
+                self.find.executed = false;
             }
             Job::Opened => {
                 if self.pending_reselect.is_none() {
@@ -14655,6 +15056,7 @@ impl App {
     fn activity_item_count(&self, job: Job) -> Option<usize> {
         match job {
             Job::Files => Some(self.files.len()),
+            Job::FindFiles => Some(self.find.results.len()),
             Job::Opened => Some(self.pending.len()),
             Job::Have => Some(self.have.len()),
             Job::Changes => Some(self.changes.len()),
@@ -15072,6 +15474,9 @@ impl App {
                     if error && self.shelf_stage != ShelfStage::Idle {
                         self.shelf_errors.push(text.clone());
                     }
+                    if error && self.busy == Some(Job::FindFiles) {
+                        self.find.error = Some(text.clone());
+                    }
                     if error
                         && (matches!(
                             self.busy,
@@ -15097,6 +15502,14 @@ impl App {
                         Some(Job::Files) => {
                             if let Some(entry) = parse_file_entry(&text) {
                                 self.files.push(entry);
+                            }
+                        }
+                        Some(Job::FindFiles) => {
+                            if let Some(entry) = parse_file_entry(&text) {
+                                self.find.received = self.find.received.saturating_add(1);
+                                if self.find.results.len() < self.find.cap.max(1) {
+                                    self.find.results.push(entry);
+                                }
                             }
                         }
                         Some(Job::Opened) => {
@@ -15705,6 +16118,18 @@ impl App {
                         );
                     }
                 }
+            }
+            if job == Job::FindFiles {
+                self.find.executed = true;
+                if error && self.find.error.is_none() {
+                    self.find.error =
+                        Some("The core could not complete the file search.".to_string());
+                }
+                self.find.selected = self
+                    .find_view_indices()
+                    .first()
+                    .map(|index| self.find.results[*index].depot.clone());
+                self.mark_ui_dirty();
             }
             if job == Job::Files {
                 self.process_pending_location(error);
@@ -21362,7 +21787,7 @@ impl App {
             || self.environment_open
             || self.password_open
             || self.preferences_open
-            || self.search_open
+            || self.find.open
             || self.bookmarks_open
             || self.bookmark_draft.is_some()
             || self.goto.is_some()
@@ -21442,7 +21867,8 @@ impl App {
                 self.password_confirm.clear();
             }
             Action::Preferences => self.preferences_open = true,
-            Action::Search | Action::FindFile => self.search_open = true,
+            Action::Search => self.open_find(FindMode::Text),
+            Action::FindFile => self.open_find(FindMode::File),
             Action::About => self.about_open = true,
             Action::Info => self.start(Job::Info, "user-info", vec![]),
             Action::Refresh => self.manual_refresh(),
@@ -38747,35 +39173,819 @@ impl App {
         if ui.button("Restore Defaults").clicked() {}
     }
 
-    fn search_dialog(&mut self, ctx: &egui::Context) {
-        if !self.search_open {
+    // -----------------------------------------------------------------------
+    // Find File (P1-14)
+    // -----------------------------------------------------------------------
+
+    fn open_find(&mut self, requested: FindMode) {
+        self.find.open = true;
+        // Find Text cannot run against this core, so the dialog always opens
+        // in the only executable mode and says why instead of hiding the
+        // request.
+        self.find.mode = FindMode::File;
+        if requested == FindMode::Text {
+            self.find.notice = Some(FIND_TEXT_FALLBACK.to_string());
+        } else if self.find.notice.as_deref() == Some(FIND_TEXT_FALLBACK) {
+            self.find.notice = None;
+        }
+        if self.find.scope.trim().is_empty() {
+            self.find_seed_scope();
+            self.mark_ui_dirty();
+        }
+    }
+
+    /// Prefill the scope from the current tree selection, then the address bar.
+    /// A persisted scope is never overwritten just by reopening the dialog.
+    fn find_seed_scope(&mut self) {
+        if let Some(selection) = self.selected_tree.clone() {
+            if !selection.depot_path.trim().is_empty() {
+                self.find.scope = selection.depot_path;
+                self.find.scope_mode = FindScopeMode::Depot;
+                self.find.scope_is_file = selection.is_file;
+                return;
+            }
+            if !selection.workspace_path.trim().is_empty() {
+                self.find.scope = selection.workspace_path;
+                self.find.scope_mode = FindScopeMode::Workspace;
+                self.find.scope_is_file = selection.is_file;
+                return;
+            }
+        }
+        let address = self.address.trim().to_string();
+        if address.is_empty() {
             return;
         }
-        let mut open = self.search_open;
-        egui::Window::new("Find")
-            .frame(dialog_frame(ctx))
+        if address.starts_with("//") {
+            self.find.scope = address;
+            self.find.scope_mode = FindScopeMode::Depot;
+            self.find.scope_is_file = false;
+        } else {
+            self.find.scope = address;
+            self.find.scope_mode = FindScopeMode::Workspace;
+            self.find.scope_is_file = false;
+        }
+    }
+
+    /// Build the single filespec this core can execute plus an optional
+    /// client-side scope filter. The core ORs multiple patterns, so passing
+    /// the scope and the name separately would widen the query; a bare name is
+    /// therefore queried alone and narrowed locally.
+    fn find_build_query(&self) -> Result<(String, Option<String>, Option<String>), String> {
+        let pattern = self.find.pattern.trim().to_string();
+        let mut raw = self.find.scope.trim().to_string();
+        if raw.is_empty() {
+            raw = "//...".to_string();
+        }
+        if !pattern.starts_with("//")
+            && !pattern.starts_with('@')
+            && !raw.starts_with("//")
+            && !raw.starts_with('@')
+        {
+            if self.find.scope_mode == FindScopeMode::Depot {
+                return Err(format!(
+                    "The depot scope must start with // (use //... for the whole depot): {raw}. \
+                     Switch Scope to Workspace to map a local path."
+                ));
+            }
+            if raw.trim_end_matches('/') == self.cwd.trim_end_matches('/') {
+                raw = "//depot".to_string();
+            } else {
+                raw = self.depot_path_for_local(raw.trim()).ok_or_else(|| {
+                    format!(
+                        "The core cannot map this workspace path to the depot: {raw}. \
+                         Use a depot path starting with // or a path under the workspace root."
+                    )
+                })?;
+            }
+        }
+        if pattern.starts_with("//") || pattern.starts_with('@') {
+            return Ok((
+                pattern,
+                None,
+                Some("The pattern is absolute (// or @label); the scope was ignored.".to_string()),
+            ));
+        }
+        if raw.starts_with('@') {
+            let notice = if pattern.is_empty() {
+                None
+            } else {
+                Some(
+                    "Label scope lists the label's revisions; this core does not combine a name \
+                     pattern with @label."
+                        .to_string(),
+                )
+            };
+            return Ok((raw, None, notice));
+        }
+        if !raw.starts_with("//") {
+            return Err(
+                "The scope must be a depot path starting with //, a @label, or a workspace path \
+                 under the current root."
+                    .to_string(),
+            );
+        }
+        let trimmed = raw.trim_end_matches('/').to_string();
+        let whole_depot = trimmed == "//" || trimmed == "//...";
+        let root = if whole_depot {
+            "//".to_string()
+        } else {
+            trimmed
+                .trim_end_matches("/...")
+                .trim_end_matches('/')
+                .to_string()
+        };
+        let folder = !whole_depot
+            && !trimmed.ends_with("...")
+            && !(self.find.scope_is_file || find_scope_is_file_like(&trimmed));
+        let mut scope_filter = None;
+        let spec = if pattern.is_empty() {
+            if whole_depot {
+                "//...".to_string()
+            } else if trimmed.ends_with("...") {
+                trimmed.clone()
+            } else if folder {
+                format!("{}/...", root.trim_end_matches('/'))
+            } else {
+                trimmed.clone()
+            }
+        } else if pattern.contains('*') {
+            if whole_depot {
+                pattern.clone()
+            } else if !folder {
+                // A file scope cannot contain a wildcard subtree. Let the
+                // pattern run depot-wide instead of building `file/*.rs`.
+                return Ok((
+                    pattern,
+                    None,
+                    Some(
+                        "The scope names a file; the wildcard pattern was searched across the depot."
+                            .to_string(),
+                    ),
+                ));
+            } else {
+                format!(
+                    "{}/{}",
+                    root.trim_end_matches('/'),
+                    pattern.trim_start_matches('/')
+                )
+            }
+        } else {
+            if !whole_depot {
+                scope_filter = Some(if folder {
+                    format!("{}/", root.trim_end_matches('/'))
+                } else {
+                    trimmed.clone()
+                });
+            }
+            pattern.clone()
+        };
+        Ok((spec, scope_filter, None))
+    }
+
+    fn run_find(&mut self) {
+        let cap = self
+            .find
+            .max_results
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(FIND_DEFAULT_MAX)
+            .clamp(1, FIND_MAX_RESULTS);
+        self.find.max_results = cap.to_string();
+        let (spec, scope_filter, notice) = match self.find_build_query() {
+            Ok(result) => result,
+            Err(error) => {
+                self.find.error = Some(error);
+                self.find.notice = None;
+                self.find.executed = false;
+                return;
+            }
+        };
+        // A dedicated job keeps these rows out of the Files/Pending tables.
+        self.find.results.clear();
+        self.find.received = 0;
+        self.find.cap = cap;
+        self.find.scope_filter = scope_filter;
+        {
+            let pattern = self.find.pattern.trim().to_string();
+            self.find.pattern_filter = if !pattern.is_empty()
+                && !pattern.contains('*')
+                && !pattern.starts_with("//")
+                && !pattern.starts_with('@')
+                && pattern.contains('/')
+            {
+                Some(pattern)
+            } else {
+                None
+            };
+        }
+        self.find.notice = notice;
+        self.find.error = None;
+        self.find.executed = false;
+        self.find.selected = None;
+        let mut args = Vec::new();
+        let label_query = spec.starts_with('@');
+        if self.find.exclude_deleted && !label_query {
+            args.push("-e".to_string());
+        }
+        if !label_query {
+            // `user-files` treats non-flag arguments as patterns, including the
+            // value after -m. A label query must be the only @pattern or the
+            // core's label branch is skipped, so labels get a client-side cap.
+            args.push("-m".to_string());
+            args.push(cap.to_string());
+        }
+        args.push(spec);
+        self.start(Job::FindFiles, "user-files", args);
+        if self.busy != Some(Job::FindFiles) {
+            self.status = "Find queued behind the running command…".to_string();
+        }
+        self.mark_ui_dirty();
+    }
+
+    fn find_view_indices(&self) -> Vec<usize> {
+        let needle = self.find.filter.trim().to_lowercase();
+        let mut rows: Vec<usize> = self
+            .find
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| {
+                self.find
+                    .pattern_filter
+                    .as_deref()
+                    .map_or(true, |fragment| file.depot.contains(fragment))
+            })
+            .filter(|(_, file)| {
+                self.find
+                    .scope_filter
+                    .as_deref()
+                    .map_or(true, |prefix| file.depot.starts_with(prefix))
+            })
+            .filter(|(_, file)| {
+                if needle.is_empty() {
+                    return true;
+                }
+                file.depot.to_lowercase().contains(needle.as_str())
+                    || format!("#{}", file.rev).contains(needle.as_str())
+                    || file.action.to_lowercase().contains(needle.as_str())
+                    || file.change.to_string().contains(needle.as_str())
+                    || file.kind.to_lowercase().contains(needle.as_str())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        rows.sort_by(|left, right| {
+            let order = find_compare(
+                &self.find.results[*left],
+                &self.find.results[*right],
+                self.find.sort,
+            );
+            if self.find.ascending {
+                order
+            } else {
+                order.reverse()
+            }
+        });
+        rows
+    }
+
+    fn find_selected_result(&self) -> Option<FileEntry> {
+        let selected = self.find.selected.as_deref()?;
+        self.find
+            .results
+            .iter()
+            .find(|file| file.depot == selected)
+            .cloned()
+    }
+
+    /// Reveal a result in the depot tree (Open) or at least list its containing
+    /// folder in the Files view (Open in Files), updating the address bar.
+    fn find_open_selected(&mut self, in_files: bool) {
+        let Some(result) = self.find_selected_result() else {
+            self.status = "Select a Find File result first.".to_string();
+            return;
+        };
+        let depot = result.depot;
+        self.active_tab = MainTab::Files;
+        if !self.open_tabs.contains(&MainTab::Files) {
+            self.open_tabs.push(MainTab::Files);
+        }
+        self.detail_tab = 0;
+        if !in_files && self.show_in_tree(LeftTab::Depot, &depot) {
+            self.address = Self::location_parent(&depot);
+            self.status = format!("Selected {} in the depot tree", depot);
+            self.start(Job::Files, "user-files", vec![depot]);
+            return;
+        }
+        self.left_tab = LeftTab::Depot;
+        self.address = Self::location_parent(&depot);
+        self.start(Job::Files, "user-files", vec![depot.clone()]);
+        self.status = format!("Opening {} in Files…", depot);
+    }
+
+    fn find_get_latest(&mut self) {
+        let Some(result) = self.find_selected_result() else {
+            self.status = "Select a Find File result first.".to_string();
+            return;
+        };
+        self.start(Job::Sync, "user-sync", vec!["-f".to_string(), result.depot.clone()]);
+        self.status = format!("Getting latest {}…", result.depot);
+    }
+
+    fn search_dialog(&mut self, ctx: &egui::Context) {
+        if !self.find.open {
+            return;
+        }
+        let running = self.busy == Some(Job::FindFiles);
+        let queued_find = self
+            .queued
+            .iter()
+            .any(|command| command.job == Job::FindFiles);
+        let find_active = running || queued_find;
+        let mut open = self.find.open;
+        let mut run = false;
+        let mut close = false;
+        let mut open_tree = false;
+        let mut open_files = false;
+        let mut get_latest = false;
+        let mut add_bookmark = false;
+        let mut copy_path: Option<String> = None;
+        let geometry = self.find.geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(FIND_DEFAULT_POS.0, FIND_DEFAULT_POS.1),
+                Vec2::new(FIND_DEFAULT_SIZE.0, FIND_DEFAULT_SIZE.1),
+            )
+        });
+        let response = egui::Window::new("Find File")
+            .id(Id::new("find-file-dialog"))
             .open(&mut open)
-            .resizable(false)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([720.0, 420.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Search for");
-                    ui.add(egui::TextEdit::singleline(&mut self.search_text).desired_width(300.0));
+                    if ui
+                        .selectable_label(self.find.mode == FindMode::File, "Find File")
+                        .on_hover_text("Search depot names and paths with the core's files command.")
+                        .clicked()
+                    {
+                        self.find.mode = FindMode::File;
+                    }
+                    ui.add_enabled(false, egui::SelectableLabel::new(false, "Find Text"))
+                        .on_disabled_hover_text(FIND_TEXT_UNAVAILABLE);
+                    ui.add_enabled(false, egui::SelectableLabel::new(false, "Search Service"))
+                        .on_disabled_hover_text(FIND_SERVICE_UNAVAILABLE);
                 });
-                ui.horizontal(|ui| {
-                    if ui.button("Find").clicked() {
-                        if !self.search_text.trim().is_empty() {
-                            self.address = self.search_text.trim().to_string();
+                ui.label(RichText::new("Find Text / Search Service are disabled: no grep, content index or server-side search backend exists in the bundled core.").color(TEXT_DIM));
+
+                ui.add_space(4.0);
+                egui::Grid::new("find-query-grid")
+                    .num_columns(2)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Name/path pattern:");
+                        let pattern_response = ui.add(
+                            egui::TextEdit::singleline(&mut self.find.pattern)
+                                .id(Id::new("find-pattern"))
+                                .desired_width(430.0)
+                                .hint_text("*.rs, main.rs, //depot/src/..., or @label"),
+                        );
+                        if !find_active
+                            && pattern_response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            run = true;
                         }
-                        self.search_open = false;
-                        self.active_tab = MainTab::Files;
-                        self.refresh_active();
+                        if pattern_response.changed() {
+                            self.mark_ui_dirty();
+                        }
+                        ui.end_row();
+
+                        ui.label("Scope/root:");
+                        ui.horizontal(|ui| {
+                            let scope_response = ui.add(
+                                egui::TextEdit::singleline(&mut self.find.scope)
+                                    .id(Id::new("find-scope"))
+                                    .desired_width(300.0)
+                                    .hint_text("//... (whole depot), //depot/folder, or a workspace path"),
+                            );
+                            if scope_response.changed() {
+                                // The typed value replaces the selection seed, so
+                                // let the path heuristic decide file vs folder.
+                                self.find.scope_is_file = false;
+                                self.mark_ui_dirty();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.find.scope_mode == FindScopeMode::Depot,
+                                    "Depot",
+                                )
+                                .clicked()
+                            {
+                                self.find.scope_mode = FindScopeMode::Depot;
+                                self.mark_ui_dirty();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.find.scope_mode == FindScopeMode::Workspace,
+                                    "Workspace",
+                                )
+                                .on_hover_text(
+                                    "The core has no local search; a workspace path is mapped to \
+                                     its depot file or folder before the query.",
+                                )
+                                .clicked()
+                            {
+                                self.find.scope_mode = FindScopeMode::Workspace;
+                                self.mark_ui_dirty();
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Options:");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.find.exclude_deleted,
+                                    "Exclude deleted (-e)",
+                                )
+                                .on_hover_text(
+                                    "Passes -e to the core. The core truncates at the cap before \
+                                     applying -e, so fewer than the cap may be returned.",
+                                )
+                                .changed()
+                            {
+                                self.mark_ui_dirty();
+                            }
+                            ui.label("Max results:");
+                            let max_response = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.find.max_results)
+                                        .id(Id::new("find-max"))
+                                        .desired_width(64.0),
+                                )
+                                .on_hover_text(format!(
+                                    "Passed as -m; clamped to 1..{FIND_MAX_RESULTS}."
+                                ));
+                            if max_response.changed() {
+                                self.mark_ui_dirty();
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.label(RichText::new(FIND_CASE_NOTE).color(TEXT_DIM));
+
+                ui.add_space(4.0);
+                let open_reason = if find_active {
+                    "A find is already running or queued; wait for it to finish."
+                } else {
+                    "Select a result row first."
+                };
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!find_active, egui::Button::new("Find"))
+                        .on_disabled_hover_text(
+                            "A find is already running or queued; the single worker has no \
+                             cancel command.",
+                        )
+                        .clicked()
+                    {
+                        run = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !find_active && self.find_selected_result().is_some(),
+                            egui::Button::new("Open"),
+                        )
+                        .on_disabled_hover_text(open_reason)
+                        .clicked()
+                    {
+                        open_tree = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !find_active && self.find_selected_result().is_some(),
+                            egui::Button::new("Open in Files"),
+                        )
+                        .on_disabled_hover_text(open_reason)
+                        .clicked()
+                    {
+                        open_files = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            self.find_selected_result().is_some(),
+                            egui::Button::new("Copy Path"),
+                        )
+                        .on_disabled_hover_text("Select a result row first.")
+                        .clicked()
+                    {
+                        copy_path = self.find_selected_result().map(|file| file.depot);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.find_selected_result().is_some(),
+                            egui::Button::new("Add Bookmark"),
+                        )
+                        .on_disabled_hover_text("Select a result row first.")
+                        .clicked()
+                    {
+                        add_bookmark = true;
+                    }
+                    let delete_head = self
+                        .find_selected_result()
+                        .map(|file| {
+                            matches!(
+                                file.action.to_ascii_lowercase().as_str(),
+                                "delete" | "purge" | "archive"
+                            )
+                        })
+                        .unwrap_or(false);
+                    if ui
+                        .add_enabled(
+                            self.find_selected_result().is_some() && !delete_head,
+                            egui::Button::new("Get Latest"),
+                        )
+                        .on_disabled_hover_text(if delete_head {
+                            "The head revision is a delete/purge/archive; there is no revision to sync."
+                        } else {
+                            "Select a result row first."
+                        })
+                        .clicked()
+                    {
+                        get_latest = true;
                     }
                     if ui.button("Close").clicked() {
-                        self.search_open = false;
+                        close = true;
+                    }
+                    if running {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(
+                                "Searching… (this build runs one command at a time and cannot \
+                                 cancel it)",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    } else if queued_find {
+                        ui.label(RichText::new("Queued behind the current command.").color(TEXT_DIM));
                     }
                 });
+
+                if let Some(error) = &self.find.error {
+                    ui.label(RichText::new(error).color(RED));
+                }
+                if let Some(notice) = &self.find.notice {
+                    ui.label(RichText::new(notice).color(TEXT_DIM));
+                }
+                ui.add_space(2.0);
+
+                let mut columns_changed = false;
+                ui.horizontal(|ui| {
+                    ui.menu_button("Columns", |ui| {
+                        for column in FindColumn::ALL {
+                            let mut visible = self.find.visible[column.index()];
+                            if ui.checkbox(&mut visible, column.title()).changed() {
+                                self.find.visible[column.index()] = visible;
+                                columns_changed = true;
+                            }
+                        }
+                        if ui.button("Show All").clicked() {
+                            self.find.visible = [true; FIND_COLUMN_COUNT];
+                            columns_changed = true;
+                        }
+                    });
+                    if self.find.executed && !running {
+                        let shown = self.find_view_indices().len();
+                        ui.label(format!(
+                            "Showing {shown} of at most {} result(s).",
+                            self.find.cap
+                        ));
+                        if shown < self.find.results.len() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} loaded row(s) hidden by the scope/pattern/filter.",
+                                    self.find.results.len() - shown
+                                ))
+                                .color(TEXT_DIM),
+                            );
+                        }
+                        if self.find.cap > 0
+                            && self.find.received >= self.find.cap
+                            && self.find.received > 0
+                        {
+                            ui.label(
+                                RichText::new(
+                                    "The result cap was reached; refine the pattern or raise Max results.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
+                    } else if !find_active {
+                        ui.label(
+                            RichText::new("No search has run yet.").color(TEXT_DIM),
+                        );
+                    }
+                });
+                if columns_changed {
+                    self.mark_ui_dirty();
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label("Filter results:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find.filter)
+                            .id(Id::new("find-filter"))
+                            .desired_width(280.0)
+                            .hint_text("substring in path, revision, action, change or filetype"),
+                    );
+                    if !self.find.filter.is_empty() && ui.small_button("Clear").clicked() {
+                        self.find.filter.clear();
+                    }
+                });
+
+                let rows = self.find_view_indices();
+                let any_visible = FindColumn::ALL
+                    .iter()
+                    .any(|column| self.find.visible[column.index()]);
+                if rows.is_empty() {
+                    if self.find.executed && !running {
+                        if self.find.results.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No files matched this pattern/scope (deleted or inaccessible files may be hidden).",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "The loaded results do not match the current filter/scope.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
+                    }
+                } else if !any_visible {
+                    ui.label(
+                        RichText::new("No result columns are visible; use Columns to enable one.")
+                            .color(TEXT_DIM),
+                    );
+                } else {
+                    let mut sort_clicked: Option<FindColumn> = None;
+                    let mut clicked_row: Option<usize> = None;
+                    let mut opened_row: Option<usize> = None;
+                    egui::ScrollArea::both()
+                        .id_salt("find-results")
+                        .max_height(300.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Grid::new("find-results-grid")
+                                .num_columns(
+                                    FindColumn::ALL
+                                        .iter()
+                                        .filter(|column| {
+                                            self.find.visible[column.index()]
+                                        })
+                                        .count(),
+                                )
+                                .striped(true)
+                                .spacing([12.0, 2.0])
+                                .show(ui, |ui| {
+                                    for column in FindColumn::ALL {
+                                        if !self.find.visible[column.index()] {
+                                            continue;
+                                        }
+                                        let title = if self.find.sort == column {
+                                            format!(
+                                                "{} {}",
+                                                column.title(),
+                                                if self.find.ascending { "▲" } else { "▼" }
+                                            )
+                                        } else {
+                                            column.title().to_string()
+                                        };
+                                        if ui
+                                            .add_sized(
+                                                [column.width(), 20.0],
+                                                egui::SelectableLabel::new(
+                                                    self.find.sort == column,
+                                                    RichText::new(title).strong(),
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            sort_clicked = Some(column);
+                                        }
+                                    }
+                                    ui.end_row();
+                                    for index in &rows {
+                                        let file = &self.find.results[*index];
+                                        let selected = self.find.selected.as_deref()
+                                            == Some(file.depot.as_str());
+                                        for column in FindColumn::ALL {
+                                            if !self.find.visible[column.index()] {
+                                                continue;
+                                            }
+                                            let cell = column.value(file);
+                                            let response = ui
+                                                .add_sized(
+                                                    [column.width(), 18.0],
+                                                    egui::SelectableLabel::new(selected, cell),
+                                                )
+                                                .on_hover_text(file.depot.as_str());
+                                            if response.clicked() {
+                                                clicked_row = Some(*index);
+                                            }
+                                            if response.double_clicked() {
+                                                opened_row = Some(*index);
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    if let Some(column) = sort_clicked {
+                        if self.find.sort == column {
+                            self.find.ascending = !self.find.ascending;
+                        } else {
+                            self.find.sort = column;
+                            self.find.ascending = true;
+                        }
+                        self.mark_ui_dirty();
+                    }
+                    if let Some(index) = clicked_row.or(opened_row) {
+                        self.find.selected =
+                            Some(self.find.results[index].depot.clone());
+                        self.mark_ui_dirty();
+                    }
+                    if opened_row.is_some() {
+                        open_tree = true;
+                    }
+                }
+
+                ui.label(RichText::new(FIND_DATE_SIZE_NOTE).color(TEXT_DIM));
+                let pattern_id = Id::new("find-pattern");
+                let filter_id = Id::new("find-filter");
+                let text_focus = ui.memory(|memory| {
+                    memory.has_focus(pattern_id) || memory.has_focus(filter_id)
+                });
+                if !text_focus
+                    && !find_active
+                    && !run
+                    && !close
+                    && self.find.selected.is_some()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    open_tree = true;
+                }
             });
-        self.search_open = open && self.search_open;
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .find
+                .geometry
+                .map(|old| {
+                    (old.min - rect.min).length() > 0.5
+                        || (old.size() - rect.size()).length() > 0.5
+                })
+                .unwrap_or(true);
+            if changed {
+                self.find.geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        if run {
+            self.run_find();
+        }
+        if let Some(path) = copy_path {
+            self.ctx.copy_text(path.clone());
+            self.status = format!("Copied {}", path);
+        }
+        if add_bookmark {
+            if let Some(result) = self.find_selected_result() {
+                let label = basename(&result.depot).to_string();
+                self.open_add_bookmark_for(BookmarkKind::DepotFile, result.depot, label);
+                // The Add Bookmark window is drawn before this one; hide Find
+                // for the duration so the bookmark dialog is not behind it.
+                open = false;
+            }
+        }
+        if open_tree {
+            self.find_open_selected(false);
+        }
+        if open_files {
+            self.find_open_selected(true);
+        }
+        if get_latest {
+            self.find_get_latest();
+        }
+        if close {
+            open = false;
+        }
+        self.find.open = open && self.find.open;
     }
 
     fn add_files_dialog(&mut self, ctx: &egui::Context) {
@@ -44749,6 +45959,7 @@ impl eframe::App for App {
                     "add" => self.add_open = true,
                     "about" => self.about_open = true,
                     "unloaded" => self.unloaded_open = true,
+                    "find" | "findfile" | "find-file" => self.open_find(FindMode::File),
                     _ => {}
                 }
             }
@@ -44784,6 +45995,22 @@ impl eframe::App for App {
             })
         {
             self.handle_action(Action::GoTo);
+        }
+        // Ctrl+F (Find) and Ctrl+Shift+F (Find File) both reach the P1-14
+        // flow. Find Text has no core backend, so the dialog explains the
+        // fallback instead of silently becoming a text box.
+        if !self.modal_open()
+            && ctx.input(|input| {
+                (input.modifiers.command || input.modifiers.ctrl)
+                    && input.key_pressed(egui::Key::F)
+            })
+        {
+            let action = if ctx.input(|input| input.modifiers.shift) {
+                Action::FindFile
+            } else {
+                Action::Search
+            };
+            self.handle_action(action);
         }
         if !self.modal_open()
             && !ctx.wants_keyboard_input()
