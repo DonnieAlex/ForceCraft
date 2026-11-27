@@ -1474,6 +1474,135 @@ fn hydrate_blobs(root: &str, state: &mut State) {
     }
 }
 
+fn blob_ids_in_state(state: &State) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for file in state.files.values() {
+        if !file.content_id.is_empty() {
+            ids.insert(file.content_id.clone());
+        }
+        for revision in &file.revisions {
+            if !revision.content_id.is_empty() {
+                ids.insert(revision.content_id.clone());
+            }
+        }
+    }
+    for change in state.changes.values() {
+        for shelved in &change.shelved {
+            if !shelved.content_id.is_empty() {
+                ids.insert(shelved.content_id.clone());
+            }
+        }
+    }
+    for archive in &state.archives {
+        if !archive.content_id.is_empty() {
+            ids.insert(archive.content_id.clone());
+        }
+    }
+    ids
+}
+
+fn referenced_blob_ids(root: &str, state: &State) -> std::collections::BTreeSet<String> {
+    let mut ids = blob_ids_in_state(state);
+    let root_path = std::path::Path::new(root);
+    // Protect snapshots that may still be restored.
+    let mut snapshots = vec![root_path.join("state.json.prev")];
+    if let Ok(entries) = std::fs::read_dir(root_path) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("checkpoint.") || name == "journal" {
+                snapshots.push(entry.path());
+            }
+        }
+    }
+    for path in snapshots {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(snapshot) = serde_json::from_slice::<State>(&bytes) else { continue };
+        ids.extend(blob_ids_in_state(&snapshot));
+    }
+    ids
+}
+
+fn write_text_atomic(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", new_token()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    sync_blob_dir(path);
+    Ok(())
+}
+
+fn write_blob_manifest(root: &str, state: &State) -> std::io::Result<()> {
+    let root_path = std::path::Path::new(root);
+    let mut lines = String::new();
+    for id in referenced_blob_ids(root, state) {
+        let size = blob_path(root, &id)
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        lines.push_str(&format!("{id} {size}\n"));
+    }
+    write_text_atomic(&root_path.join("blobs.manifest"), &lines)
+}
+
+fn gc_unreferenced_blobs(
+    root: &str,
+    state: &State,
+    grace_seconds: u64,
+) -> std::io::Result<usize> {
+    let referenced = referenced_blob_ids(root, state);
+    let root_path = std::path::Path::new(root).join("blobs");
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    let Ok(level1) = std::fs::read_dir(&root_path) else {
+        return Ok(0);
+    };
+    for entry1 in level1.flatten() {
+        if !entry1.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(level2) = std::fs::read_dir(entry1.path()) else { continue };
+        for entry2 in level2.flatten() {
+            if !entry2.file_type()?.is_dir() {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(entry2.path()) else { continue };
+            for file in files.flatten() {
+                if !file.file_type()?.is_file() {
+                    continue;
+                }
+                let id = file.file_name().to_string_lossy().into_owned();
+                if referenced.contains(&id) {
+                    continue;
+                }
+                let Ok(meta) = file.metadata() else { continue };
+                let age = meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(u64::MAX);
+                if age >= grace_seconds {
+                    std::fs::remove_file(file.path())?;
+                    removed += 1;
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Load persisted state, or a fresh one.
 fn load_state(root: &str) -> State {
     if let Some(mut state) = store::load::<State>(std::path::Path::new(root)) {
@@ -7835,10 +7964,27 @@ fn handle_client<S: ClientIo + Send>(
                             }
                         }
                         save_state_to(root, &format!("checkpoint.{}", n), state)?;
+                        {
+                            let st = state.lock().unwrap();
+                            write_blob_manifest(root, &st)?;
+                        }
                         send_release(&mut stream)?;
                     }
                     Some("journal") => {
                         save_state_to(root, "journal", state)?;
+                        send_release(&mut stream)?;
+                    }
+                    Some("gcblobs") => {
+                        let removed = {
+                            let st = state.lock().unwrap();
+                            gc_unreferenced_blobs(root, &st, 3600)?
+                        };
+                        send_message_line(
+                            &mut stream,
+                            "301996900",
+                            "Removed %count% unreferenced blob(s).",
+                            &[("count", &removed.to_string())],
+                        )?;
                         send_release(&mut stream)?;
                     }
                     Some("stop") | Some("restart") => {
@@ -7848,7 +7994,7 @@ fn handle_client<S: ClientIo + Send>(
                         std::process::exit(0);
                     }
                     _ => {
-                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile }'%", &[])?;
+                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | gcblobs | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile }'%", &[])?;
                         send_release(&mut stream)?;
                     }
                 }
@@ -13322,6 +13468,38 @@ mod storage_blob_tests {
         assert_eq!(one, two);
         assert_eq!(read_blob(&root_s, &one).unwrap(), b"hello");
         assert!(blob_path(&root_s, &one).unwrap().is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_keeps_referenced_blobs_and_removes_orphans() {
+        let root = scratch("gc");
+        let root_s = root.to_string_lossy().into_owned();
+        let kept = write_blob(&root_s, b"kept").unwrap();
+        let orphan = write_blob(&root_s, b"orphan").unwrap();
+        let mut st = default_state();
+        st.files.insert(
+            "//depot/a.txt".to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: "add".to_string(),
+                head_type: "text".to_string(),
+                head_time: 1,
+                head_change: 1,
+                head_mod_time: 1,
+                client_file: String::new(),
+                content: Vec::new(),
+                content_id: kept.clone(),
+                revisions: Vec::new(),
+            },
+        );
+        let removed = gc_unreferenced_blobs(&root_s, &st, 0).unwrap();
+        assert_eq!(removed, 1);
+        assert!(blob_path(&root_s, &kept).unwrap().is_file());
+        assert!(!blob_path(&root_s, &orphan).unwrap().is_file());
+        write_blob_manifest(&root_s, &st).unwrap();
+        let manifest = std::fs::read_to_string(root.join("blobs.manifest")).unwrap();
+        assert!(manifest.contains(&kept));
         let _ = std::fs::remove_dir_all(&root);
     }
 

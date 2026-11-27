@@ -256,7 +256,7 @@ Targets (to be validated with a load harness):
 - [x] Read-only commands no longer rewrite the full state snapshot.
 - [ ] `StateStore` trait; SQLite WAL metadata.
 - [x] CAS blob store for revisions/shelves/archives; streaming transfers remain.
-- [ ] Blob garbage collection and backup/restore manifest.
+- [x] Blob garbage collection (reference-aware, grace period) and checkpoint `blobs.manifest`.
 - [ ] Migration and shadow verification.
 - [ ] Durability: commit-before-release; checkpoint/backup.
 
