@@ -875,6 +875,13 @@ enum Job {
     GroupSpecs,
     ListRepos,
     RepoSpecs,
+    /// Jobs view query, driven by the active saved Job View. It is separate
+    /// from `ListSpec` so the loading/error state belongs to the builder.
+    JobView,
+    /// Pending bridge: resolve a job view to job names, then map those jobs to
+    /// change numbers through `user-fixes` without touching the Jobs table.
+    JobBridgeJobs,
+    JobBridgeFixes,
     StreamSpecRead,
     StreamSpecSave,
     StreamGraphSpecRead,
@@ -1131,10 +1138,9 @@ impl MainTab {
                 // TODO(P0-14): `user-streams` only returns name/type/parent/
                 // title, so Owner, Date and Options cannot be populated yet.
             ],
-            // TODO(P0-14): Branches/Labels/Jobs have no live model or fetch at
-            // all. Their reference columns (Description/Options, User/Date,
-            // Global) must wait for their own view models rather than being
-            // filled with placeholders.
+            // Branches/Labels have no live model or fetch at all. Jobs uses the
+            // saved Job View query and fills Job/Status/User/Description from
+            // `user-jobs`; other reference columns wait for their own models.
             MainTab::Branches => vec![
                 Column::new("branch_mapping", "Branch Mapping", 100.0),
                 Column::new("date_accessed", "Date accessed", 100.0),
@@ -1148,6 +1154,7 @@ impl MainTab {
             MainTab::Jobs => vec![
                 Column::new("job", "Job", 100.0),
                 Column::new("status", "Status", 100.0),
+                Column::new("user", "User", 140.0),
                 Column::flex("description", "Description", 1559.0),
             ],
             // The group list command returns names only; the group specs are
@@ -1350,6 +1357,17 @@ enum Action {
     ManageFilters,
     ApplySavedFilter(MainTab, usize),
     ApplyBuiltinFilter(MainTab, usize),
+    JobViewSelect(Option<usize>),
+    JobViewApply,
+    JobViewRefresh,
+    JobViewNew,
+    JobViewSaveAs,
+    JobViewEdit,
+    JobViewRename,
+    JobViewDelete,
+    JobViewUseInPending,
+    JobViewClearPending,
+    JobViewCopyQuery,
     ClearLog,
     CopyLog,
     CopySelectedPaths,
@@ -1787,6 +1805,7 @@ fn is_refresh_job(job: Job) -> bool {
             | Job::ListSpec(_)
             | Job::ListGroups
             | Job::ListRepos
+            | Job::JobView
     )
 }
 
@@ -5758,6 +5777,14 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
 //   ui.filters.<tab>.<name>=<filter>       named filter (%-escaped key, same
 //                                          value encoding as `.filter`)
 //   ui.filters.<tab>.last=<name>           last applied named filter
+//   ui.jobviews.version=1                  job-view schema version
+//   ui.jobviews.v1.<conn>.view.<name>=<rows>
+//                                          named job view (per connection;
+//                                          rows are field|operator|value)
+//   ui.jobviews.v1.<conn>.last=<name>      last applied job view
+//   ui.jobviews.v1.<conn>.pending=<name>|<changes>
+//                                          active Pending job-view bridge
+//   ui.jobview.builder.x/y/w/h             job-view builder geometry
 //   ui.diff.x=220 / ui.diff.y=120 / ui.diff.w=1120 / ui.diff.h=720
 //   ui.diff.split=0.500 / ui.diff.combined=1 / ui.diff.whitespace=show_all
 //   ui.diff.chunks=1                     integrated diff window geometry/mode
@@ -7371,6 +7398,12 @@ fn parse_job_list_entry(line: &str) -> Option<SpecListEntry> {
         ..SpecListEntry::default()
     };
     let rest = line.trim();
+    // `user-jobs` prints `job on date by user *status* 'description'`.
+    // Requiring the two separators keeps a wrapped/multi-line description from
+    // being mistaken for another job row.
+    if !rest.contains(" on ") || !rest.contains(" by ") {
+        return None;
+    }
     entry.name = rest.split_whitespace().next()?.to_string();
     if entry.name.is_empty() {
         return None;
@@ -7847,11 +7880,19 @@ fn parse_fstat_field(line: &str) -> Option<(String, String)> {
 
 /// Parse a `fixes -c` line: `JOB fixed by change N on ...`.
 fn parse_fixed_job(line: &str) -> Option<String> {
+    parse_fixed_change(line).map(|(job, _)| job)
+}
+
+fn parse_fixed_change(line: &str) -> Option<(String, u32)> {
     let (job, rest) = line.trim().split_once(" fixed by change ")?;
-    if job.is_empty() || rest.is_empty() {
+    if job.is_empty() {
         return None;
     }
-    Some(job.to_string())
+    let number = rest.split_whitespace().next()?.parse::<u32>().ok()?;
+    if number == 0 {
+        return None;
+    }
+    Some((job.to_string(), number))
 }
 
 fn parse_workspace_entry(line: &str) -> Option<WorkspaceEntry> {
@@ -9906,6 +9947,395 @@ struct FilterDialog {
 }
 
 // ---------------------------------------------------------------------------
+// Job views (P2-2)
+//
+// A job view is a bounded list of ANDed conditions over the fields the bundled
+// core can report for a job (`Job`, `Status`, `User`, `Description`). The core
+// accepts only `user-jobs -e field=value` for status (exact), user (exact) and
+// description (substring); it ORs multiple `-e` filters inside one request.
+// ForceCraft therefore sends every server-expressible condition to get a
+// superset, then applies the full AND locally. Job-name and `is not empty`
+// predicates are local-only and are labelled as such in the query text.
+//
+// Named views are stored per connection under
+// `ui.jobviews.v1.<server|user|client>.*`; the connection key is opaque and
+// percent-encoded, so switching connections cannot read another server's
+// views. A malformed view is dropped; a malformed last/pending marker falls
+// back to Default/none.
+// ---------------------------------------------------------------------------
+
+const JOB_VIEW_STORE_VERSION: &str = "1";
+const JOB_VIEW_STORE_PREFIX: &str = "ui.jobviews.v1.";
+const JOB_VIEW_STORE_VERSION_KEY: &str = "ui.jobviews.version";
+const MAX_SAVED_JOB_VIEWS: usize = 30;
+const MAX_JOB_VIEW_ROWS: usize = 12;
+const MAX_JOB_VIEW_VALUE_CHARS: usize = 256;
+const JOB_VIEW_RESULT_LIMIT: usize = 2000;
+const JOB_BRIDGE_MAX_JOBS: usize = 500;
+const JOB_VIEW_DEFAULT_POS: (f32, f32) = (240.0, 140.0);
+const JOB_VIEW_DEFAULT_SIZE: (f32, f32) = (760.0, 520.0);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JobViewField {
+    Job,
+    Status,
+    User,
+    Description,
+}
+
+impl JobViewField {
+    const ALL: [JobViewField; 4] = [
+        JobViewField::Job,
+        JobViewField::Status,
+        JobViewField::User,
+        JobViewField::Description,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            JobViewField::Job => "Job",
+            JobViewField::Status => "Status",
+            JobViewField::User => "User",
+            JobViewField::Description => "Description",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            JobViewField::Job => "job",
+            JobViewField::Status => "status",
+            JobViewField::User => "user",
+            JobViewField::Description => "description",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|field| field.key() == key)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JobViewOp {
+    Is,
+    Contains,
+    NotEmpty,
+}
+
+impl JobViewOp {
+    fn label(self) -> &'static str {
+        match self {
+            JobViewOp::Is => "is",
+            JobViewOp::Contains => "contains",
+            JobViewOp::NotEmpty => "is not empty",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            JobViewOp::Is => "is",
+            JobViewOp::Contains => "contains",
+            JobViewOp::NotEmpty => "not-empty",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "is" => Some(JobViewOp::Is),
+            "contains" => Some(JobViewOp::Contains),
+            "not-empty" => Some(JobViewOp::NotEmpty),
+            _ => None,
+        }
+    }
+}
+
+/// Only combinations the UI can actually evaluate are offered. `Status` is
+/// single-valued and exact in `user-jobs`; `Description` is a substring; job
+/// names and emptiness have no server filter and are applied to the reply.
+fn job_view_ops(field: JobViewField) -> &'static [JobViewOp] {
+    match field {
+        JobViewField::Job => &[JobViewOp::Is, JobViewOp::Contains],
+        JobViewField::Status => &[JobViewOp::Is],
+        JobViewField::User => &[JobViewOp::Is, JobViewOp::Contains],
+        JobViewField::Description => &[JobViewOp::Contains, JobViewOp::NotEmpty],
+    }
+}
+
+#[derive(Clone)]
+struct JobViewRow {
+    field: JobViewField,
+    op: JobViewOp,
+    value: String,
+}
+
+#[derive(Clone)]
+struct JobView {
+    name: String,
+    rows: Vec<JobViewRow>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobViewDialogMode {
+    New,
+    SaveAs,
+    Edit,
+    Rename,
+    Delete,
+}
+
+#[derive(Clone)]
+struct JobViewDialog {
+    mode: JobViewDialogMode,
+    name: String,
+    rows: Vec<JobViewRow>,
+    original: Option<String>,
+    message: Option<String>,
+    message_error: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingJobBridgeStage {
+    ResolvingJobs,
+    ResolvingFixes,
+    Ready,
+    Empty,
+    Error,
+}
+
+#[derive(Clone)]
+struct PendingJobBridge {
+    view: String,
+    /// Runtime copy of the applied view's rows so a later edit cannot change
+    /// an in-flight resolution.
+    rows: Vec<JobViewRow>,
+    jobs: Vec<String>,
+    changes: BTreeSet<u32>,
+    stage: PendingJobBridgeStage,
+    error: Option<String>,
+}
+
+fn job_view_default_row() -> JobViewRow {
+    JobViewRow {
+        field: JobViewField::Job,
+        op: JobViewOp::Is,
+        value: String::new(),
+    }
+}
+
+fn valid_job_view_name(list: &[JobView], name: &str, ignore: Option<&str>) -> bool {
+    valid_filter_name(name)
+        && !list
+            .iter()
+            .any(|view| view.name.eq_ignore_ascii_case(name) && Some(view.name.as_str()) != ignore)
+}
+
+fn validate_job_view_rows(rows: &[JobViewRow]) -> Result<(), String> {
+    if rows.len() > MAX_JOB_VIEW_ROWS {
+        return Err(format!(
+            "A job view can have at most {MAX_JOB_VIEW_ROWS} conditions."
+        ));
+    }
+    for (index, row) in rows.iter().enumerate() {
+        let number = index + 1;
+        if !job_view_ops(row.field).contains(&row.op) {
+            return Err(format!(
+                "Condition {number}: {} cannot use \"{}\".",
+                row.field.label(),
+                row.op.label()
+            ));
+        }
+        if row.op == JobViewOp::NotEmpty {
+            continue;
+        }
+        let value = row.value.trim();
+        if value.is_empty() {
+            return Err(format!("Condition {number} needs a value."));
+        }
+        if value.chars().count() > MAX_JOB_VIEW_VALUE_CHARS {
+            return Err(format!(
+                "Condition {number}: the value is longer than {MAX_JOB_VIEW_VALUE_CHARS} characters."
+            ));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(format!(
+                "Condition {number}: the value contains a control character."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_job_view_rows(rows: &[JobViewRow]) -> Vec<JobViewRow> {
+    rows.iter()
+        .map(|row| JobViewRow {
+            field: row.field,
+            op: row.op,
+            value: if row.op == JobViewOp::NotEmpty {
+                String::new()
+            } else {
+                row.value.trim().to_string()
+            },
+        })
+        .collect()
+}
+
+fn job_view_field_value<'a>(field: JobViewField, entry: &'a SpecListEntry) -> &'a str {
+    match field {
+        JobViewField::Job => &entry.name,
+        JobViewField::Status => &entry.kind,
+        JobViewField::User => &entry.owner,
+        JobViewField::Description => &entry.description,
+    }
+}
+
+fn job_view_rows_match(rows: &[JobViewRow], entry: &SpecListEntry) -> bool {
+    rows.iter().all(|row| {
+        let cell = job_view_field_value(row.field, entry);
+        match row.op {
+            JobViewOp::Is => cell == row.value,
+            JobViewOp::Contains => cell.contains(&row.value),
+            JobViewOp::NotEmpty => !cell.trim().is_empty(),
+        }
+    })
+}
+
+/// The server expression, if this condition can be pushed into `user-jobs`.
+fn job_view_server_arg(row: &JobViewRow) -> Option<String> {
+    let value = row.value.trim();
+    match (row.field, row.op) {
+        (JobViewField::Status, JobViewOp::Is) => Some(format!("status={value}")),
+        (JobViewField::User, JobViewOp::Is) => Some(format!("user={value}")),
+        (JobViewField::Description, JobViewOp::Contains) => {
+            Some(format!("description={value}"))
+        }
+        _ => None,
+    }
+}
+
+fn job_view_query_args(rows: &[JobViewRow]) -> Vec<String> {
+    let mut args = vec!["-m".to_string(), JOB_VIEW_RESULT_LIMIT.to_string()];
+    for row in rows {
+        if let Some(expression) = job_view_server_arg(row) {
+            args.push("-e".to_string());
+            args.push(expression);
+        }
+    }
+    args
+}
+
+fn quote_cli_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '=' | ':' | '/' | '\\'))
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn job_view_query_text(rows: &[JobViewRow]) -> String {
+    let mut text = "user-jobs".to_string();
+    for arg in job_view_query_args(rows) {
+        text.push(' ');
+        text.push_str(&quote_cli_arg(&arg));
+    }
+    let local: Vec<String> = rows
+        .iter()
+        .filter(|row| job_view_server_arg(row).is_none())
+        .map(|row| {
+            if row.op == JobViewOp::NotEmpty {
+                format!("{} {}", row.field.label(), row.op.label())
+            } else {
+                format!(
+                    "{} {} \"{}\"",
+                    row.field.label(),
+                    row.op.label(),
+                    row.value
+                )
+            }
+        })
+        .collect();
+    if !local.is_empty() {
+        text.push_str("  |  client-side AND: ");
+        text.push_str(&local.join("; "));
+    }
+    text
+}
+
+fn encode_job_view_rows(rows: &[JobViewRow]) -> String {
+    rows.iter()
+        .map(|row| {
+            [
+                row.field.key(),
+                row.op.key(),
+                if row.op == JobViewOp::NotEmpty {
+                    ""
+                } else {
+                    row.value.trim()
+                },
+            ]
+            .iter()
+            .map(|value| encode_connection_field(value))
+            .collect::<Vec<_>>()
+            .join("|")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn decode_job_view_rows(raw: &str) -> Option<Vec<JobViewRow>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut rows = Vec::new();
+    for record in raw.split(';') {
+        if record.is_empty() || rows.len() >= MAX_JOB_VIEW_ROWS {
+            return None;
+        }
+        let parts: Vec<&str> = record.split('|').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let field = JobViewField::from_key(&decode_connection_field(parts[0])?)?;
+        let op = JobViewOp::from_key(&decode_connection_field(parts[1])?)?;
+        let value = decode_connection_field(parts[2])?;
+        if !job_view_ops(field).contains(&op) {
+            return None;
+        }
+        rows.push(JobViewRow {
+            field,
+            op,
+            value: if op == JobViewOp::NotEmpty {
+                String::new()
+            } else {
+                value.trim().to_string()
+            },
+        });
+    }
+    validate_job_view_rows(&rows).ok()?;
+    Some(rows)
+}
+
+fn parse_pending_bridge_changes(raw: &str) -> Option<BTreeSet<u32>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Some(BTreeSet::new());
+    }
+    let mut changes = BTreeSet::new();
+    for part in raw.split(',') {
+        let change = part.trim().parse::<u32>().ok()?;
+        if change > 0 {
+            changes.insert(change);
+        }
+        if changes.len() > 10_000 {
+            return None;
+        }
+    }
+    Some(changes)
+}
+
+// ---------------------------------------------------------------------------
 // Connection manager (P1-7)
 //
 // A connection profile is the small, non-secret part of a connection: the
@@ -10756,7 +11186,20 @@ struct App {
     dashboard_open: bool,
     bottom_tab: BottomTab,
     jobs_keyword: String,
-    jobs_paths: String,
+    /// Named job views for the loaded connection. The connection key is held
+    /// separately so an edited connection dialog cannot write one server's
+    /// views into another's namespace before Connect.
+    job_views: Vec<JobView>,
+    job_view_active: Option<String>,
+    job_view_choice: Option<String>,
+    job_view_loading: bool,
+    job_view_error: Option<String>,
+    job_view_dialog: Option<JobViewDialog>,
+    job_view_geometry: Option<Rect>,
+    job_view_store_compatible: bool,
+    job_views_connection: String,
+    job_pending_bridge: Option<PendingJobBridge>,
+    job_bridge_entries: Vec<SpecListEntry>,
     stream_graph: StreamGraphState,
 
     filters: [FilterState; MAIN_TAB_COUNT],
@@ -12536,7 +12979,17 @@ impl App {
                 BottomTab::Log
             },
             jobs_keyword: String::new(),
-            jobs_paths: String::new(),
+            job_views: Vec::new(),
+            job_view_active: None,
+            job_view_choice: None,
+            job_view_loading: false,
+            job_view_error: None,
+            job_view_dialog: None,
+            job_view_geometry: None,
+            job_view_store_compatible: true,
+            job_views_connection: String::new(),
+            job_pending_bridge: None,
+            job_bridge_entries: Vec::new(),
             stream_graph: StreamGraphState::default(),
             filters,
             saved_filters: std::array::from_fn(|_| Vec::new()),
@@ -12865,6 +13318,21 @@ impl App {
                 );
             }
         }
+        // Job views are per-connection and additive like saved filters, so they
+        // load before the general `ui.version` gate.
+        self.restore_job_views(settings);
+        let job_x = parse_setting_f32(settings, "ui.jobview.builder.x", -10_000.0, 10_000.0)
+            .unwrap_or(JOB_VIEW_DEFAULT_POS.0);
+        let job_y = parse_setting_f32(settings, "ui.jobview.builder.y", -10_000.0, 10_000.0)
+            .unwrap_or(JOB_VIEW_DEFAULT_POS.1);
+        let job_w = parse_setting_f32(settings, "ui.jobview.builder.w", 480.0, 5_000.0)
+            .unwrap_or(JOB_VIEW_DEFAULT_SIZE.0);
+        let job_h = parse_setting_f32(settings, "ui.jobview.builder.h", 280.0, 4_000.0)
+            .unwrap_or(JOB_VIEW_DEFAULT_SIZE.1);
+        self.job_view_geometry = Some(Rect::from_min_size(
+            Pos2::new(job_x, job_y),
+            Vec2::new(job_w, job_h),
+        ));
         // Connection recents/favourites have their own additive schema and are
         // restored even if the general UI snapshot is from an older version.
         if let Some(raw) = settings.get(RECENT_STORE_KEY) {
@@ -14874,6 +15342,25 @@ impl App {
                 }
             }
         }
+        self.write_job_views(&mut values);
+        if let Some(rect) = self.job_view_geometry {
+            values.insert(
+                "ui.jobview.builder.x".to_string(),
+                format!("{:.1}", rect.min.x),
+            );
+            values.insert(
+                "ui.jobview.builder.y".to_string(),
+                format!("{:.1}", rect.min.y),
+            );
+            values.insert(
+                "ui.jobview.builder.w".to_string(),
+                format!("{:.1}", rect.width().max(1.0)),
+            );
+            values.insert(
+                "ui.jobview.builder.h".to_string(),
+                format!("{:.1}", rect.height().max(1.0)),
+            );
+        }
         let history_file_columns = history_file_columns();
         values.insert(
             "ui.view.historyfile.columns".to_string(),
@@ -14940,6 +15427,7 @@ impl App {
     }
 
     fn apply_connection_profile(&mut self, profile: &ConnectionProfile) {
+        self.persist_job_views_now();
         self.server = profile.server.clone();
         self.user = profile.user.clone();
         self.client = profile.client.clone();
@@ -14955,6 +15443,8 @@ impl App {
         // for forward compatibility but must not imply a switch that the core
         // cannot perform.
         self.connection_error = None;
+        let settings = load_settings();
+        self.restore_job_views(&settings);
     }
 
     fn connect_current(&mut self) -> bool {
@@ -14969,6 +15459,10 @@ impl App {
         }
         self.connection_error = None;
         self.persist_settings();
+        if self.job_view_connection_key() != self.job_views_connection {
+            let settings = load_settings();
+            self.restore_job_views(&settings);
+        }
         self.sync_notification_profile();
         self.configured = true;
         self.live_data = true;
@@ -15851,6 +16345,9 @@ impl App {
             Job::GroupSpecs => "Loading group specs…",
             Job::ListRepos => "Listing repos…",
             Job::RepoSpecs => "Loading repo specs…",
+            Job::JobView => "Loading job view…",
+            Job::JobBridgeJobs => "Resolving job view jobs…",
+            Job::JobBridgeFixes => "Mapping job fixes to changes…",
             Job::StreamSpecRead => "Reading stream spec…",
             Job::StreamSpecSave => "Saving stream spec…",
             Job::StreamGraphSpecRead => "Reading stream details…",
@@ -15932,6 +16429,27 @@ impl App {
                 _ => {}
             },
             Job::ListGroups => self.groups.clear(),
+            Job::JobView => {
+                self.jobs.clear();
+                self.job_view_loading = true;
+                self.job_view_error = None;
+            }
+            Job::JobBridgeJobs => {
+                self.job_bridge_entries.clear();
+                if let Some(bridge) = self.job_pending_bridge.as_mut() {
+                    bridge.stage = PendingJobBridgeStage::ResolvingJobs;
+                    bridge.jobs.clear();
+                    bridge.changes.clear();
+                    bridge.error = None;
+                }
+            }
+            Job::JobBridgeFixes => {
+                if let Some(bridge) = self.job_pending_bridge.as_mut() {
+                    bridge.stage = PendingJobBridgeStage::ResolvingFixes;
+                    bridge.changes.clear();
+                    bridge.error = None;
+                }
+            }
             Job::ListRepos => self.repos.clear(),
             Job::GetSpec(spec) => {
                 if let Some(editor) = self.spec_editor.as_mut() {
@@ -16178,6 +16696,15 @@ impl App {
             Job::Streams => Some(self.streams.len()),
             Job::ListGroups => Some(self.groups.len()),
             Job::ListRepos => Some(self.repos.len()),
+            Job::JobView => Some(self.jobs.len()),
+            Job::JobBridgeJobs => self
+                .job_pending_bridge
+                .as_ref()
+                .map(|bridge| bridge.jobs.len()),
+            Job::JobBridgeFixes => self
+                .job_pending_bridge
+                .as_ref()
+                .map(|bridge| bridge.changes.len()),
             Job::Shelves => Some(self.shelf_scan.len()),
             Job::Filelog => Some(self.revision_graph.nodes.len()),
             Job::TlvFilelog => Some(self.tlv.nodes.len()),
@@ -17167,6 +17694,39 @@ impl App {
                                 self.streams.push(entry);
                             }
                         }
+                        Some(Job::JobView) => {
+                            if error {
+                                if self.job_view_error.is_none() {
+                                    self.job_view_error = Some(text.clone());
+                                }
+                            } else if let Some(entry) = parse_job_list_entry(&text) {
+                                self.jobs.push(entry);
+                            }
+                        }
+                        Some(Job::JobBridgeJobs) => {
+                            if error {
+                                if let Some(bridge) = self.job_pending_bridge.as_mut() {
+                                    if bridge.error.is_none() {
+                                        bridge.error = Some(text.clone());
+                                    }
+                                }
+                            } else if let Some(entry) = parse_job_list_entry(&text) {
+                                self.job_bridge_entries.push(entry);
+                            }
+                        }
+                        Some(Job::JobBridgeFixes) => {
+                            if error {
+                                if let Some(bridge) = self.job_pending_bridge.as_mut() {
+                                    if bridge.error.is_none() {
+                                        bridge.error = Some(text.clone());
+                                    }
+                                }
+                            } else if let Some((_, change)) = parse_fixed_change(&text) {
+                                if let Some(bridge) = self.job_pending_bridge.as_mut() {
+                                    bridge.changes.insert(change);
+                                }
+                            }
+                        }
                         Some(Job::ListSpec(spec)) => {
                             let entry = match spec {
                                 SpecType::Branch => parse_spec_list_entry(&text, "Branch"),
@@ -17720,6 +18280,27 @@ impl App {
                     .collect();
                 self.start_batch(Job::GroupSpecs, "user-group", arg_sets);
             }
+            if job == Job::JobView {
+                self.job_view_loading = false;
+                if error && self.job_view_error.is_none() {
+                    self.job_view_error =
+                        Some("The core could not complete the job query.".to_string());
+                }
+                if !error && self.job_view_error.is_none() {
+                    let count = self.jobs.len();
+                    self.status = match self.active_job_view() {
+                        Some(view) => format!("Job view \"{}\": {count} job(s)", view.name),
+                        None => format!("Default job view: {count} job(s)"),
+                    };
+                }
+                self.mark_ui_dirty();
+            }
+            if job == Job::JobBridgeJobs {
+                self.finish_job_bridge_jobs(error);
+            }
+            if job == Job::JobBridgeFixes {
+                self.finish_job_bridge_fixes(error);
+            }
             if job == Job::ListRepos && !error && self.busy.is_none() && !self.repos.is_empty() {
                 let arg_sets = self
                     .repos
@@ -18130,6 +18711,7 @@ impl App {
                         let switch = editor.switch_after;
                         let current = name == self.client;
                         if switch || current {
+                            self.persist_job_views_now();
                             self.client_spec_root =
                                 (!root.is_empty()).then(|| root.clone());
                             self.client_view = editor.form.view.clone();
@@ -18143,6 +18725,8 @@ impl App {
                             self.tree_dirty = true;
                             self.address = "//...".to_string();
                             self.configured = true;
+                            let settings = load_settings();
+                            self.restore_job_views(&settings);
                         }
                         if switch {
                             self.active_tab = MainTab::Files;
@@ -18245,7 +18829,7 @@ impl App {
             MainTab::Labels => {
                 self.start(Job::ListSpec(SpecType::Label), "user-labels", vec![])
             }
-            MainTab::Jobs => self.start(Job::ListSpec(SpecType::Job), "user-jobs", vec![]),
+            MainTab::Jobs => self.refresh_jobs(),
             MainTab::Groups => self.start(Job::ListGroups, "user-groups", vec![]),
             MainTab::Repos => self.start(Job::ListRepos, "user-repos", vec![]),
             // Stream data is shared with the Streams view. On activation only
@@ -18279,7 +18863,7 @@ impl App {
                 self.start(Job::ListSpec(SpecType::Label), "user-labels", vec![])
             }
             (SpecType::Job, MainTab::Jobs) => {
-                self.start(Job::ListSpec(SpecType::Job), "user-jobs", vec![])
+                self.refresh_jobs();
             }
             (SpecType::Group, MainTab::Groups) => {
                 self.start(Job::ListGroups, "user-groups", vec![])
@@ -23568,6 +24152,7 @@ impl App {
             || self.about_open
             || self.log_filter_open
             || self.filter_dialog.is_some()
+            || self.job_view_dialog.is_some()
             || self.new_workspace_open
             || self.unloaded_open
             || self.errors.open
@@ -23875,15 +24460,61 @@ impl App {
                 self.last_filter[index] = None;
                 if tab == MainTab::Jobs {
                     self.jobs_keyword.clear();
-                    self.jobs_paths.clear();
+                    self.job_view_active = None;
+                    self.job_view_choice = None;
+                    self.job_view_error = None;
+                }
+                if tab == MainTab::Pending {
+                    self.job_pending_bridge = None;
                 }
                 self.mark_ui_dirty();
+                if tab == MainTab::Jobs {
+                    // A job-view query may have been narrowed on the server, so
+                    // clearing the view must ask the core again instead of just
+                    // revealing rows that were never returned.
+                    self.refresh_jobs();
+                }
             }
             Action::RefreshFilter => self.refresh_active(),
             Action::SaveFilterDialog => self.open_filter_dialog(FilterDialogPage::Save),
             Action::ManageFilters => self.open_filter_dialog(FilterDialogPage::Manage),
             Action::ApplySavedFilter(tab, index) => self.apply_saved_filter_at(tab, index),
             Action::ApplyBuiltinFilter(tab, index) => self.apply_builtin_filter(tab, index),
+            Action::JobViewSelect(index) => {
+                self.job_view_choice = index.and_then(|index| {
+                    self.job_views
+                        .get(index)
+                        .map(|view| view.name.clone())
+                });
+                self.mark_ui_dirty();
+            }
+            Action::JobViewApply => self.apply_job_view_choice(),
+            Action::JobViewRefresh => self.refresh_jobs(),
+            Action::JobViewNew => self.open_job_view_dialog(JobViewDialogMode::New),
+            Action::JobViewSaveAs => self.open_job_view_dialog(JobViewDialogMode::SaveAs),
+            Action::JobViewEdit => self.open_job_view_dialog(JobViewDialogMode::Edit),
+            Action::JobViewRename => self.open_job_view_dialog(JobViewDialogMode::Rename),
+            Action::JobViewDelete => self.open_job_view_dialog(JobViewDialogMode::Delete),
+            Action::JobViewUseInPending => self.use_job_view_in_pending(),
+            Action::JobViewClearPending => self.clear_pending_job_view(),
+            Action::JobViewCopyQuery => {
+                let text = self
+                    .job_view_choice_name()
+                    .and_then(|name| {
+                        self.job_views
+                            .iter()
+                            .find(|view| view.name == name)
+                    })
+                    .or_else(|| {
+                        self.job_view_active
+                            .as_ref()
+                            .and_then(|name| self.job_views.iter().find(|view| &view.name == name))
+                    })
+                    .map(|view| job_view_query_text(&view.rows))
+                    .unwrap_or_else(|| job_view_query_text(&[]));
+                self.ctx.copy_text(text);
+                self.status = "Copied the job view query".to_string();
+            }
             Action::ClearLog => self.log.clear(),
             Action::CopySelectedPaths => self.copy_selected_paths(),
             Action::SelectAllRows => {
@@ -23908,14 +24539,21 @@ impl App {
             }
             Action::LogFilterDialog => self.log_filter_open = true,
             Action::WorkspaceChoice(index) => {
-                if let Some(workspace) = self.workspaces.get(index) {
-                    self.workspace_choice = workspace.name.clone();
-                    self.client = workspace.name.clone();
+                let name = self
+                    .workspaces
+                    .get(index)
+                    .map(|workspace| workspace.name.clone());
+                if let Some(name) = name {
+                    self.persist_job_views_now();
+                    self.workspace_choice = name.clone();
+                    self.client = name;
                     self.client_root = None;
                     self.client_spec_root = None;
                     self.client_view.clear();
                     self.tree_dirty = true;
                     self.tree_cache = None;
+                    let settings = load_settings();
+                    self.restore_job_views(&settings);
                     self.persist_settings();
                     self.refresh_active();
                 }
@@ -24582,8 +25220,13 @@ impl App {
                 "Save Filter...",
                 "",
                 Action::SaveFilterDialog,
-                (!saved_filters_supported(self.active_tab))
-                    .then(|| "This view has no saved-filter model or filter bar".to_string()),
+                (!saved_filters_supported(self.active_tab)).then(|| {
+                    if self.active_tab == MainTab::Jobs {
+                        "Jobs use Job Views; use View > Job Views > Save As...".to_string()
+                    } else {
+                        "This view has no saved-filter model or filter bar".to_string()
+                    }
+                }),
             ),
             item("Manage Filters...", Action::ManageFilters),
             item_sc_reason(
@@ -24625,7 +25268,7 @@ impl App {
                 "Workspace Filters",
                 self.filter_menu_children(MainTab::Workspaces),
             ),
-            submenu("Job Filters", self.filter_menu_children(MainTab::Jobs)),
+            submenu("Job Views", self.job_view_menu_children()),
             submenu(
                 "Stream Filters",
                 self.filter_menu_children(MainTab::Streams),
@@ -28801,6 +29444,30 @@ impl App {
             );
             x += width;
         }
+        let mut pending_clear_clicked = false;
+        if tab == MainTab::Pending && self.job_pending_bridge.is_some() {
+            let link_text = "clear job view";
+            let link_width = text_width(ui.ctx(), link_text, 12.0);
+            let link_rect = Rect::from_min_size(
+                Pos2::new(x + 8.0, header_y),
+                Vec2::new(link_width + 4.0, header_height),
+            );
+            let response = ui.interact(
+                link_rect,
+                Id::new(("pending-jobview-clear", index)),
+                Sense::click(),
+            );
+            painter.text(
+                Pos2::new(link_rect.left(), header_y + header_height / 2.0),
+                Align2::LEFT_CENTER,
+                link_text,
+                FontId::proportional(12.0),
+                if response.hovered() { ACCENT } else { TEXT_DIM },
+            );
+            if response.clicked() {
+                pending_clear_clicked = true;
+            }
+        }
         let count = self.filter_count(tab);
         let count_text = match count {
             Some(0) => "no matches".to_string(),
@@ -28840,6 +29507,9 @@ impl App {
                 _ => false,
             };
             let tip = match slot {
+                1 if !saved_supported && tab == MainTab::Jobs => {
+                    "Jobs use named Job Views; use the selector below"
+                }
                 1 if !saved_supported => "Saved filters are not available for this view",
                 1 if !saved_available => "No saved filters for this view",
                 _ => *tooltip,
@@ -28873,6 +29543,8 @@ impl App {
         }
         if let Some(action) = filter_action {
             self.handle_action(action);
+        } else if pending_clear_clicked {
+            self.handle_action(Action::JobViewClearPending);
         }
         if filter.expanded {
             let bottom = if matches!(
@@ -28897,61 +29569,182 @@ impl App {
     }
 
     fn draw_jobs_filter_fields(&mut self, ui: &mut egui::Ui, area: Rect) {
-        let label_color = TEXT_DIM;
-        ui.painter().text(
-            Pos2::new(area.left() + 20.0, area.top() + 10.0),
-            Align2::LEFT_CENTER,
-            "Keywords or search query:",
-            FontId::proportional(13.0),
-            label_color,
+        let names: Vec<String> = self.job_views.iter().map(|view| view.name.clone()).collect();
+        let choice = self.job_view_choice.clone();
+        let selected_saved = self.job_view_choice_name();
+        let query = self
+            .active_job_view()
+            .map(|view| job_view_query_text(&view.rows))
+            .unwrap_or_else(|| job_view_query_text(&[]));
+        let run_reason = self.job_view_run_blocker();
+        let use_reason = self.job_view_use_pending_blocker();
+        let bridge_active = self.job_pending_bridge.is_some();
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.add_space(4.0);
+                let mut selected_choice: Option<Option<usize>> = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Job view:").color(TEXT_DIM));
+                    let selected_text = choice
+                        .clone()
+                        .unwrap_or_else(|| "Default (all jobs)".to_string());
+                    egui::ComboBox::from_id_salt("jobs-view-selector")
+                        .width(220.0)
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(choice.is_none(), "Default (all jobs)")
+                                .clicked()
+                            {
+                                selected_choice = Some(None);
+                                ui.close_menu();
+                            }
+                            for (index, name) in names.iter().enumerate() {
+                                if ui
+                                    .selectable_label(
+                                        choice.as_deref() == Some(name.as_str()),
+                                        name,
+                                    )
+                                    .clicked()
+                                {
+                                    selected_choice = Some(Some(index));
+                                    ui.close_menu();
+                                }
+                            }
+                            if names.is_empty() {
+                                ui.label(
+                                    RichText::new("No saved job views for this connection")
+                                        .color(TEXT_DIM),
+                                );
+                            }
+                        });
+                    let apply = ui.add_enabled(
+                        run_reason.is_none(),
+                        egui::Button::new("Apply").small(),
+                    );
+                    if let Some(reason) = &run_reason {
+                        apply.clone().on_disabled_hover_text(reason);
+                    }
+                    if apply.clicked() {
+                        self.handle_action(Action::JobViewApply);
+                    }
+                    if ui.small_button("New…").clicked() {
+                        self.handle_action(Action::JobViewNew);
+                    }
+                    if ui.small_button("Save As…").clicked() {
+                        self.handle_action(Action::JobViewSaveAs);
+                    }
+                    let edit = ui.add_enabled(
+                        selected_saved.is_some(),
+                        egui::Button::new("Edit…").small(),
+                    );
+                    if selected_saved.is_none() {
+                        edit.clone()
+                            .on_disabled_hover_text("Select a saved job view first.");
+                    }
+                    if edit.clicked() {
+                        self.handle_action(Action::JobViewEdit);
+                    }
+                    let rename = ui.add_enabled(
+                        selected_saved.is_some(),
+                        egui::Button::new("Rename…").small(),
+                    );
+                    if selected_saved.is_none() {
+                        rename
+                            .clone()
+                            .on_disabled_hover_text("Select a saved job view first.");
+                    }
+                    if rename.clicked() {
+                        self.handle_action(Action::JobViewRename);
+                    }
+                    let delete = ui.add_enabled(
+                        selected_saved.is_some(),
+                        egui::Button::new("Delete").small(),
+                    );
+                    if selected_saved.is_none() {
+                        delete
+                            .clone()
+                            .on_disabled_hover_text("Select a saved job view first.");
+                    }
+                    if delete.clicked() {
+                        self.handle_action(Action::JobViewDelete);
+                    }
+                    let use_pending = ui.add_enabled(
+                        use_reason.is_none(),
+                        egui::Button::new("Use in Pending").small(),
+                    );
+                    if let Some(reason) = &use_reason {
+                        use_pending.clone().on_disabled_hover_text(reason);
+                    }
+                    if use_pending.clicked() {
+                        self.handle_action(Action::JobViewUseInPending);
+                    }
+                    let clear_pending = ui.add_enabled(
+                        bridge_active,
+                        egui::Button::new("Clear Pending").small(),
+                    );
+                    if !bridge_active {
+                        clear_pending
+                            .clone()
+                            .on_disabled_hover_text("No job view is filtering Pending.");
+                    }
+                    if clear_pending.clicked() {
+                        self.handle_action(Action::JobViewClearPending);
+                    }
+                });
+                if let Some(choice) = selected_choice {
+                    self.handle_action(Action::JobViewSelect(choice));
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Quick filter:").color(TEXT_DIM));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.jobs_keyword)
+                            .hint_text("Job, status, user or description")
+                            .desired_width(360.0),
+                    );
+                    if !self.jobs_keyword.is_empty() && ui.small_button("Clear").clicked() {
+                        self.jobs_keyword.clear();
+                        self.mark_ui_dirty();
+                    }
+                    if ui.small_button("Refresh").clicked() {
+                        self.handle_action(Action::JobViewRefresh);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Query (applied):").color(TEXT_DIM));
+                    let width = (ui.available_width() - 70.0).max(120.0);
+                    ui.label(
+                        RichText::new(truncate_text(ui.ctx(), &query, 12.0, width))
+                            .monospace()
+                            .color(TEXT_SOFT),
+                    )
+                    .on_hover_text(query.clone());
+                    if ui.small_button("Copy").clicked() {
+                        self.handle_action(Action::JobViewCopyQuery);
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Rows are ANDed and the quick filter is combined with the job view. The core \
+                         ORs multiple -e filters and has no job-name or empty-field filter, so those \
+                         predicates are applied to the reply. -m 2000 bounds the result.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_DIM),
+                );
+                ui.label(
+                    RichText::new(
+                        "File-path filtering is unavailable: user-jobs returns no file data.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_DIM),
+                );
+            },
         );
-        let keyword_rect = Rect::from_min_size(
-            Pos2::new(area.left() + 20.0, area.top() + 22.0),
-            Vec2::new((area.width() - 40.0).max(100.0), 25.0),
-        );
-        ui.painter().rect_filled(keyword_rect, 0.0, BG_PRESSED);
-        ui.painter()
-            .rect_stroke(keyword_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
-        ui.put(
-            keyword_rect.shrink2(Vec2::new(6.0, 3.0)),
-            egui::TextEdit::singleline(&mut self.jobs_keyword)
-                .frame(false)
-                .font(FontId::proportional(13.0))
-                .margin(egui::Margin::ZERO)
-                .text_color(TEXT),
-        );
-        ui.painter().text(
-            Pos2::new(area.left() + 20.0, area.top() + 61.0),
-            Align2::LEFT_CENTER,
-            "Files match any of the following file paths:",
-            FontId::proportional(13.0),
-            label_color,
-        );
-        let paths_rect = Rect::from_min_size(
-            Pos2::new(area.left() + 20.0, area.top() + 73.0),
-            Vec2::new((area.width() - 110.0).max(100.0), 25.0),
-        );
-        ui.painter().rect_filled(paths_rect, 0.0, BG_PRESSED);
-        ui.painter()
-            .rect_stroke(paths_rect, 0.0, Stroke::new(1.0_f32, FIELD_BORDER));
-        ui.put(
-            paths_rect.shrink2(Vec2::new(6.0, 3.0)),
-            egui::TextEdit::singleline(&mut self.jobs_paths)
-                .frame(false)
-                .font(FontId::proportional(13.0))
-                .margin(egui::Margin::ZERO)
-                .text_color(TEXT),
-        );
-        let minus = Rect::from_min_size(
-            Pos2::new(area.right() - 63.0, area.top() + 73.0),
-            Vec2::new(24.0, 25.0),
-        );
-        let plus = Rect::from_min_size(
-            Pos2::new(area.right() - 33.0, area.top() + 73.0),
-            Vec2::new(24.0, 25.0),
-        );
-        draw_square_button(ui, minus, "−", true, "Remove file path");
-        draw_square_button(ui, plus, "+", true, "Add file path");
     }
 
     fn draw_condition_rows(
@@ -29551,13 +30344,781 @@ impl App {
         self.flush_ui_state(true);
     }
 
+    // -----------------------------------------------------------------------
+    // Job views and the Pending job bridge (P2-2)
+    // -----------------------------------------------------------------------
+
+    fn job_view_connection_key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            encode_connection_field(self.server.trim()),
+            encode_connection_field(self.user.trim()),
+            encode_connection_field(self.client.trim())
+        )
+    }
+
+    fn restore_job_views(&mut self, settings: &std::collections::HashMap<String, String>) {
+        self.job_views.clear();
+        self.job_view_active = None;
+        self.job_view_choice = None;
+        self.job_view_loading = false;
+        self.job_view_error = None;
+        self.job_view_dialog = None;
+        self.job_pending_bridge = None;
+        self.job_bridge_entries.clear();
+        let connection = self.job_view_connection_key();
+        self.job_views_connection = connection.clone();
+        let compatible = settings
+            .get(JOB_VIEW_STORE_VERSION_KEY)
+            .map_or(true, |value| value.trim() == JOB_VIEW_STORE_VERSION);
+        self.job_view_store_compatible = compatible;
+        if !compatible {
+            self.push(
+                format!(
+                    "fcc: job views use schema {}; this build understands {} (ignored)",
+                    settings
+                        .get(JOB_VIEW_STORE_VERSION_KEY)
+                        .map(String::as_str)
+                        .unwrap_or("?")
+                        .trim(),
+                    JOB_VIEW_STORE_VERSION
+                ),
+                true,
+            );
+            return;
+        }
+        let prefix = format!("{JOB_VIEW_STORE_PREFIX}{connection}.");
+        let mut views: Vec<JobView> = Vec::new();
+        let mut last_raw = None;
+        let mut pending_raw = None;
+        for (key, raw) in settings {
+            let Some(suffix) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            if suffix == "last" {
+                last_raw = Some(raw.clone());
+            } else if suffix == "pending" {
+                pending_raw = Some(raw.clone());
+            } else if let Some(encoded_name) = suffix.strip_prefix("view.") {
+                let Some(name) = decode_connection_field(encoded_name) else {
+                    continue;
+                };
+                if !valid_filter_name(&name)
+                    || views
+                        .iter()
+                        .any(|view| view.name.eq_ignore_ascii_case(&name))
+                    || views.len() >= MAX_SAVED_JOB_VIEWS
+                {
+                    continue;
+                }
+                let Some(rows) = decode_job_view_rows(raw) else {
+                    continue;
+                };
+                views.push(JobView { name, rows });
+            }
+        }
+        views.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        if let Some(raw) = last_raw {
+            if let Some(name) = decode_connection_field(raw.trim()) {
+                if views.iter().any(|view| view.name == name) {
+                    self.job_view_active = Some(name.clone());
+                    self.job_view_choice = Some(name);
+                }
+            }
+        }
+        if let Some(raw) = pending_raw {
+            if let Some((name_part, changes_part)) = raw.split_once('|') {
+                let name = decode_connection_field(name_part.trim());
+                let changes = parse_pending_bridge_changes(changes_part);
+                if let (Some(name), Some(changes)) = (name, changes) {
+                    if let Some(view) = views.iter().find(|view| view.name == name) {
+                        self.job_pending_bridge = Some(PendingJobBridge {
+                            view: name,
+                            rows: view.rows.clone(),
+                            jobs: Vec::new(),
+                            changes: changes.clone(),
+                            stage: if changes.is_empty() {
+                                PendingJobBridgeStage::Empty
+                            } else {
+                                PendingJobBridgeStage::Ready
+                            },
+                            error: None,
+                        });
+                    }
+                }
+            }
+        }
+        self.job_views = views;
+    }
+
+    fn write_job_views(&self, values: &mut std::collections::HashMap<String, String>) {
+        if !self.job_view_store_compatible {
+            return;
+        }
+        let connection = if self.job_views_connection.is_empty() {
+            self.job_view_connection_key()
+        } else {
+            self.job_views_connection.clone()
+        };
+        let prefix = format!("{JOB_VIEW_STORE_PREFIX}{connection}.");
+        let stale: Vec<String> = values
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in stale {
+            values.remove(&key);
+        }
+        values.insert(
+            JOB_VIEW_STORE_VERSION_KEY.to_string(),
+            JOB_VIEW_STORE_VERSION.to_string(),
+        );
+        for view in &self.job_views {
+            values.insert(
+                format!("{prefix}view.{}", encode_connection_field(&view.name)),
+                encode_job_view_rows(&view.rows),
+            );
+        }
+        if let Some(name) = self
+            .job_view_active
+            .as_ref()
+            .filter(|name| self.job_views.iter().any(|view| &view.name == *name))
+        {
+            values.insert(format!("{prefix}last"), encode_connection_field(name));
+        }
+        if let Some(bridge) = self.job_pending_bridge.as_ref().filter(|bridge| {
+            matches!(
+                bridge.stage,
+                PendingJobBridgeStage::Ready | PendingJobBridgeStage::Empty
+            ) && self
+                .job_views
+                .iter()
+                .any(|view| view.name.as_str() == bridge.view.as_str())
+        }) {
+            let changes = bridge
+                .changes
+                .iter()
+                .take(10_000)
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            values.insert(
+                format!("{prefix}pending"),
+                format!(
+                    "{}|{}",
+                    encode_connection_field(&bridge.view),
+                    changes
+                ),
+            );
+        }
+    }
+
+    fn persist_job_views_now(&mut self) {
+        if !self.job_view_store_compatible {
+            return;
+        }
+        let mut values = load_settings();
+        self.write_job_views(&mut values);
+        if let Err(error) = save_settings(&values) {
+            self.push(format!("fcc: {error}"), true);
+        }
+    }
+
+    fn active_job_view(&self) -> Option<&JobView> {
+        self.job_view_active
+            .as_ref()
+            .and_then(|name| self.job_views.iter().find(|view| &view.name == name))
+    }
+
+    /// The saved view currently highlighted in the selector. `None` means the
+    /// Default (all jobs) choice, not "fall back to the applied view".
+    fn job_view_choice_name(&self) -> Option<String> {
+        self.job_view_choice
+            .as_ref()
+            .and_then(|name| self.job_views.iter().find(|view| &view.name == name))
+            .map(|view| view.name.clone())
+    }
+
+    fn job_view_source_view(&self) -> Option<JobView> {
+        self.job_view_choice_name()
+            .or_else(|| self.job_view_active.clone())
+            .and_then(|name| {
+                self.job_views
+                    .iter()
+                    .find(|view| view.name == name)
+                    .cloned()
+            })
+    }
+
+    fn job_view_run_blocker(&self) -> Option<String> {
+        if !self.connected {
+            return Some("Not connected to a server.".to_string());
+        }
+        if self.busy.is_some() {
+            return Some("A command is already running; wait for it to finish.".to_string());
+        }
+        None
+    }
+
+    fn job_view_use_pending_blocker(&self) -> Option<String> {
+        if let Some(reason) = self.job_view_run_blocker() {
+            return Some(reason);
+        }
+        if self.active_job_view().is_none() {
+            return Some("Apply a saved job view first.".to_string());
+        }
+        if self.job_view_choice_name().as_deref() != self.job_view_active.as_deref() {
+            return Some("Apply the selected job view before using it in Pending.".to_string());
+        }
+        None
+    }
+
+    fn apply_job_view_choice(&mut self) {
+        if let Some(reason) = self.job_view_run_blocker() {
+            self.status = reason;
+            return;
+        }
+        self.job_view_active = self.job_view_choice_name();
+        if let Some(name) = &self.job_view_active {
+            self.status = format!("Applied job view \"{name}\"");
+        } else {
+            self.status = "Applied the Default job view (all jobs)".to_string();
+        }
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+        self.refresh_jobs();
+    }
+
+    fn refresh_jobs(&mut self) {
+        if !self.configured || !self.connected {
+            self.job_view_loading = false;
+            self.job_view_error = None;
+            self.jobs.clear();
+            self.status =
+                "Job view is saved but no server is connected; Connect to run it.".to_string();
+            self.mark_ui_dirty();
+            return;
+        }
+        let args = self
+            .active_job_view()
+            .map(|view| job_view_query_args(&view.rows))
+            .unwrap_or_else(|| {
+                vec!["-m".to_string(), JOB_VIEW_RESULT_LIMIT.to_string()]
+            });
+        if let Some(view) = self.active_job_view().cloned() {
+            if let Err(error) = validate_job_view_rows(&view.rows) {
+                self.job_view_loading = false;
+                self.job_view_error = Some(format!(
+                    "Job view \"{}\" is not valid: {error}",
+                    view.name
+                ));
+                self.status = "Fix the job view before running it".to_string();
+                return;
+            }
+        }
+        self.job_view_loading = true;
+        self.job_view_error = None;
+        self.start(Job::JobView, "user-jobs", args);
+        if self.busy.is_none() {
+            self.job_view_loading = false;
+            if self.job_view_error.is_none() {
+                self.job_view_error = Some("The job query could not be started.".to_string());
+            }
+        }
+    }
+
+    fn open_job_view_dialog(&mut self, mode: JobViewDialogMode) {
+        if matches!(
+            mode,
+            JobViewDialogMode::Edit
+                | JobViewDialogMode::Rename
+                | JobViewDialogMode::Delete
+        ) && self.job_view_choice_name().is_none()
+        {
+            self.status = "Select a saved job view first (Default has nothing to edit).".to_string();
+            return;
+        }
+        let source = self.job_view_source_view();
+        let (name, rows, original) = match mode {
+            JobViewDialogMode::New => (String::new(), vec![job_view_default_row()], None),
+            JobViewDialogMode::SaveAs => (
+                source
+                    .as_ref()
+                    .map(|view| format!("{} copy", view.name))
+                    .unwrap_or_default(),
+                source
+                    .as_ref()
+                    .map(|view| view.rows.clone())
+                    .filter(|rows| !rows.is_empty())
+                    .unwrap_or_else(|| vec![job_view_default_row()]),
+                None,
+            ),
+            JobViewDialogMode::Edit => {
+                let Some(view) = source else {
+                    self.status = "The selected job view no longer exists.".to_string();
+                    return;
+                };
+                (view.name.clone(), view.rows, Some(view.name))
+            }
+            JobViewDialogMode::Rename | JobViewDialogMode::Delete => {
+                let Some(view) = source else {
+                    self.status = "The selected job view no longer exists.".to_string();
+                    return;
+                };
+                (view.name.clone(), Vec::new(), Some(view.name))
+            }
+        };
+        self.job_view_dialog = Some(JobViewDialog {
+            mode,
+            name,
+            rows,
+            original,
+            message: None,
+            message_error: false,
+        });
+    }
+
+    fn commit_job_view(
+        &mut self,
+        name: &str,
+        rows: &[JobViewRow],
+        original: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.job_view_store_compatible {
+            return Err(
+                "Job views are read-only: the settings file uses a newer schema.".to_string(),
+            );
+        }
+        let name = name.trim();
+        if !valid_filter_name(name) {
+            return Err(format!(
+                "Enter a name of at most {MAX_FILTER_NAME_CHARS} characters without leading or trailing spaces."
+            ));
+        }
+        if !valid_job_view_name(&self.job_views, name, original) {
+            return Err(format!("A job view named \"{name}\" already exists."));
+        }
+        let rows = normalize_job_view_rows(rows);
+        validate_job_view_rows(&rows)?;
+        let replacement = JobView {
+            name: name.to_string(),
+            rows,
+        };
+        let mut previous_name = None;
+        if let Some(old) = original {
+            let Some(existing) = self
+                .job_views
+                .iter_mut()
+                .find(|view| view.name.as_str() == old)
+            else {
+                return Err(format!("The job view \"{old}\" no longer exists."));
+            };
+            previous_name = Some(existing.name.clone());
+            *existing = replacement;
+        } else {
+            if self.job_views.len() >= MAX_SAVED_JOB_VIEWS {
+                return Err(format!(
+                    "This connection already has {MAX_SAVED_JOB_VIEWS} job views; delete one first."
+                ));
+            }
+            self.job_views.push(replacement);
+        }
+        self.job_views.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        let mut bridge_cleared = false;
+        if let Some(old) = &previous_name {
+            if self
+                .job_pending_bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.view == *old)
+            {
+                self.job_pending_bridge = None;
+                bridge_cleared = true;
+            }
+        }
+        self.job_view_active = Some(name.to_string());
+        self.job_view_choice = Some(name.to_string());
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+        self.refresh_jobs();
+        self.status = if bridge_cleared {
+            format!("Saved job view \"{name}\"; its Pending filter was cleared")
+        } else {
+            format!("Saved job view \"{name}\"")
+        };
+        Ok(())
+    }
+
+    fn rename_job_view(&mut self, old: &str, new: &str) -> Result<(), String> {
+        if !self.job_view_store_compatible {
+            return Err(
+                "Job views are read-only: the settings file uses a newer schema.".to_string(),
+            );
+        }
+        let new = new.trim();
+        if !valid_filter_name(new) {
+            return Err(format!(
+                "Enter a name of at most {MAX_FILTER_NAME_CHARS} characters without leading or trailing spaces."
+            ));
+        }
+        if old == new {
+            return Ok(());
+        }
+        if !valid_job_view_name(&self.job_views, new, Some(old)) {
+            return Err(format!("A job view named \"{new}\" already exists."));
+        }
+        let Some(view) = self
+            .job_views
+            .iter_mut()
+            .find(|view| view.name.as_str() == old)
+        else {
+            return Err(format!("The job view \"{old}\" no longer exists."));
+        };
+        view.name = new.to_string();
+        self.job_views.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        if self.job_view_active.as_deref() == Some(old) {
+            self.job_view_active = Some(new.to_string());
+        }
+        if self.job_view_choice.as_deref() == Some(old) {
+            self.job_view_choice = Some(new.to_string());
+        }
+        if let Some(bridge) = self.job_pending_bridge.as_mut() {
+            if bridge.view == old {
+                bridge.view = new.to_string();
+            }
+        }
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+        self.status = format!("Renamed job view \"{old}\" to \"{new}\"");
+        Ok(())
+    }
+
+    fn delete_job_view(&mut self, name: &str) {
+        if !self.job_view_store_compatible {
+            self.status =
+                "Job views are read-only: the settings file uses a newer schema.".to_string();
+            return;
+        }
+        self.job_views.retain(|view| view.name != name);
+        if self.job_view_active.as_deref() == Some(name) {
+            self.job_view_active = None;
+            self.job_view_choice = None;
+            self.refresh_jobs();
+        } else if self.job_view_choice.as_deref() == Some(name) {
+            self.job_view_choice = self.job_view_active.clone();
+        }
+        let bridge_cleared = self
+            .job_pending_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.view == name);
+        if bridge_cleared {
+            self.job_pending_bridge = None;
+        }
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+        self.status = if bridge_cleared {
+            format!("Deleted job view \"{name}\" and cleared its Pending filter")
+        } else {
+            format!("Deleted job view \"{name}\"")
+        };
+    }
+
+    fn job_view_menu_children(&self) -> Vec<MenuNode> {
+        let mut children = Vec::new();
+        children.push(item_check(
+            "Default (all jobs)",
+            self.job_view_choice.is_none(),
+            Action::JobViewSelect(None),
+        ));
+        for (index, view) in self.job_views.iter().enumerate() {
+            children.push(item_check(
+                view.name.clone(),
+                self.job_view_choice.as_deref() == Some(view.name.as_str()),
+                Action::JobViewSelect(Some(index)),
+            ));
+        }
+        if self.job_views.is_empty() {
+            children.push(item_disabled(
+                "No saved job views for this connection",
+                "",
+            ));
+        }
+        children.push(separator());
+        let run_reason = self.job_view_run_blocker();
+        children.push(item_sc_reason(
+            "Apply",
+            "",
+            Action::JobViewApply,
+            run_reason.clone(),
+        ));
+        children.push(item_sc_reason(
+            "Refresh",
+            "",
+            Action::JobViewRefresh,
+            run_reason.clone(),
+        ));
+        children.push(separator());
+        children.push(item("New Job View...", Action::JobViewNew));
+        children.push(item("Save As...", Action::JobViewSaveAs));
+        let selected_reason = self
+            .job_view_choice_name()
+            .is_none()
+            .then(|| "Select a saved job view first.".to_string());
+        children.push(item_sc_reason(
+            "Edit...",
+            "",
+            Action::JobViewEdit,
+            selected_reason.clone(),
+        ));
+        children.push(item_sc_reason(
+            "Rename...",
+            "",
+            Action::JobViewRename,
+            selected_reason.clone(),
+        ));
+        children.push(item_sc_reason(
+            "Delete",
+            "",
+            Action::JobViewDelete,
+            selected_reason,
+        ));
+        children.push(separator());
+        children.push(item_sc_reason(
+            "Copy Query",
+            "",
+            Action::JobViewCopyQuery,
+            None,
+        ));
+        children.push(item_sc_reason(
+            "Use in Pending",
+            "",
+            Action::JobViewUseInPending,
+            self.job_view_use_pending_blocker(),
+        ));
+        children.push(item_sc_reason(
+            "Clear Pending Job View",
+            "",
+            Action::JobViewClearPending,
+            self.job_pending_bridge.is_none().then(|| {
+                "No job view is filtering the Pending view.".to_string()
+            }),
+        ));
+        children
+    }
+
+    fn use_job_view_in_pending(&mut self) {
+        if let Some(reason) = self.job_view_use_pending_blocker() {
+            self.status = reason;
+            return;
+        }
+        let Some(view) = self.active_job_view().cloned() else {
+            self.status = "Apply a saved job view first.".to_string();
+            return;
+        };
+        self.job_pending_bridge = Some(PendingJobBridge {
+            view: view.name.clone(),
+            rows: view.rows.clone(),
+            jobs: Vec::new(),
+            changes: BTreeSet::new(),
+            stage: PendingJobBridgeStage::ResolvingJobs,
+            error: None,
+        });
+        self.job_bridge_entries.clear();
+        self.status = format!(
+            "Resolving job view \"{}\" to change numbers through user-fixes…",
+            view.name
+        );
+        self.mark_ui_dirty();
+        self.select_tab(MainTab::Pending);
+        self.start(
+            Job::JobBridgeJobs,
+            "user-jobs",
+            job_view_query_args(&view.rows),
+        );
+    }
+
+    fn clear_pending_job_view(&mut self) {
+        if self.job_pending_bridge.take().is_some() {
+            self.status = "Cleared the Pending job-view filter".to_string();
+            self.mark_ui_dirty();
+            self.flush_ui_state(true);
+        } else {
+            self.status = "The Pending view has no job-view filter".to_string();
+        }
+    }
+
+    fn pending_job_bridge_filter(&self) -> Option<&BTreeSet<u32>> {
+        self.job_pending_bridge.as_ref().and_then(|bridge| {
+            matches!(
+                bridge.stage,
+                PendingJobBridgeStage::Ready | PendingJobBridgeStage::Empty
+            )
+            .then_some(&bridge.changes)
+        })
+    }
+
+    fn finish_job_bridge_jobs(&mut self, error: bool) {
+        let Some(mut bridge) = self.job_pending_bridge.take() else {
+            self.job_bridge_entries.clear();
+            return;
+        };
+        if error {
+            bridge.stage = PendingJobBridgeStage::Error;
+            bridge.error =
+                Some("The core could not list jobs for this job view.".to_string());
+            self.job_pending_bridge = Some(bridge);
+            self.job_bridge_entries.clear();
+            self.mark_ui_dirty();
+            self.flush_ui_state(true);
+            return;
+        }
+        let entries = std::mem::take(&mut self.job_bridge_entries);
+        let mut jobs = Vec::new();
+        for entry in &entries {
+            if job_view_rows_match(&bridge.rows, entry) && !jobs.contains(&entry.name) {
+                jobs.push(entry.name.clone());
+            }
+        }
+        if jobs.len() > JOB_BRIDGE_MAX_JOBS {
+            jobs.truncate(JOB_BRIDGE_MAX_JOBS);
+            bridge.error = Some(format!(
+                "Only the first {JOB_BRIDGE_MAX_JOBS} matching jobs were resolved; narrow the job view."
+            ));
+        }
+        bridge.jobs = jobs.clone();
+        if jobs.is_empty() {
+            bridge.stage = PendingJobBridgeStage::Empty;
+            self.job_pending_bridge = Some(bridge);
+            self.mark_ui_dirty();
+            self.flush_ui_state(true);
+            return;
+        }
+        bridge.stage = PendingJobBridgeStage::ResolvingFixes;
+        self.job_pending_bridge = Some(bridge);
+        let arg_sets = jobs
+            .iter()
+            .map(|job| vec!["-j".to_string(), job.clone()])
+            .collect();
+        self.start_batch(Job::JobBridgeFixes, "user-fixes", arg_sets);
+    }
+
+    fn finish_job_bridge_fixes(&mut self, error: bool) {
+        let Some(mut bridge) = self.job_pending_bridge.take() else {
+            return;
+        };
+        if error && bridge.changes.is_empty() {
+            bridge.stage = PendingJobBridgeStage::Error;
+            bridge.error =
+                Some("The core could not map the matching jobs to changes.".to_string());
+        } else {
+            bridge.stage = if bridge.changes.is_empty() {
+                PendingJobBridgeStage::Empty
+            } else {
+                PendingJobBridgeStage::Ready
+            };
+            if error {
+                bridge.error = Some(
+                    "Some user-fixes lookups failed; the linked changes shown are a partial result."
+                        .to_string(),
+                );
+            }
+        }
+        let stage = bridge.stage;
+        let count = bridge.changes.len();
+        self.job_pending_bridge = Some(bridge);
+        self.status = match stage {
+            PendingJobBridgeStage::Ready => {
+                format!("Pending job view linked to {count} change(s)")
+            }
+            PendingJobBridgeStage::Empty => {
+                "The job view matched jobs but no fixes link them to changes".to_string()
+            }
+            _ => "Could not resolve the job view to Pending changes".to_string(),
+        };
+        self.mark_ui_dirty();
+        self.flush_ui_state(true);
+    }
+
+    fn job_quick_matches(entry: &SpecListEntry, needle: &str) -> bool {
+        let needle = needle.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        [
+            entry.name.as_str(),
+            entry.kind.as_str(),
+            entry.owner.as_str(),
+            entry.description.as_str(),
+        ]
+        .iter()
+        .any(|value| value.to_lowercase().contains(&needle))
+    }
+
     fn filter_summary(&self, tab: MainTab) -> Vec<(String, Color32)> {
         if tab == MainTab::Jobs {
-            return vec![("none applied".to_string(), TEXT_MUTED)];
+            let mut parts = Vec::new();
+            match self.active_job_view() {
+                Some(view) => parts.push((format!("job view \"{}\"", view.name), TEXT_MUTED)),
+                None => parts.push(("Default (all jobs)".to_string(), TEXT_MUTED)),
+            }
+            if !self.jobs_keyword.trim().is_empty() {
+                parts.push((" and quick filter ".to_string(), TEXT_MUTED));
+                parts.push((
+                    format!("\"{}\"", self.jobs_keyword.trim()),
+                    TEXT_MUTED,
+                ));
+            }
+            if self.job_view_loading {
+                parts.push((" (loading…)".to_string(), TEXT_MUTED));
+            } else if let Some(error) = &self.job_view_error {
+                parts.push((format!(" ({})", truncate_chars(error, 90)), RED));
+            }
+            return parts;
         }
         let filter = &self.filters[tab.index()];
         let mut parts: Vec<(String, Color32)> = Vec::new();
         let mut shown = 0;
+        if tab == MainTab::Pending {
+            if let Some(bridge) = &self.job_pending_bridge {
+                let detail = match bridge.stage {
+                    PendingJobBridgeStage::ResolvingJobs => " (resolving jobs…)".to_string(),
+                    PendingJobBridgeStage::ResolvingFixes => " (mapping fixes…)".to_string(),
+                    PendingJobBridgeStage::Ready => {
+                        format!(" ({} linked change(s))", bridge.changes.len())
+                    }
+                    PendingJobBridgeStage::Empty => " (no linked changes)".to_string(),
+                    PendingJobBridgeStage::Error => " (error)".to_string(),
+                };
+                let note = bridge
+                    .error
+                    .as_ref()
+                    .map(|error| format!(" · {}", truncate_chars(error, 70)))
+                    .unwrap_or_default();
+                parts.push((
+                    format!("job view \"{}\"{detail}{note}", bridge.view),
+                    if bridge.stage == PendingJobBridgeStage::Error {
+                        RED
+                    } else {
+                        TEXT_MUTED
+                    },
+                ));
+                shown += 1;
+            }
+        }
         for row in &filter.rows {
             let op = operators_for(tab).get(row.op).copied().unwrap_or("");
             let value = row.value.trim();
@@ -30507,8 +32068,15 @@ impl App {
             }
             MainTab::Jobs => {
                 let columns = self.columns_for(tab);
-                self.jobs
+                let view = self.active_job_view();
+                let keyword = self.jobs_keyword.trim().to_lowercase();
+                let rows: Vec<TableRow> = self
+                    .jobs
                     .iter()
+                    .filter(|entry| Self::job_quick_matches(entry, &keyword))
+                    .filter(|entry| {
+                        view.map_or(true, |view| job_view_rows_match(&view.rows, entry))
+                    })
                     .map(|entry| {
                         TableRow::new(
                             cells_for(
@@ -30516,13 +32084,35 @@ impl App {
                                 &[
                                     ("job", cell(&entry.name)),
                                     ("status", cell(&entry.kind)),
+                                    ("user", cell(&entry.owner)),
                                     ("description", cell(&entry.description)),
                                 ],
                             ),
                             Some("job"),
                         )
                     })
-                    .collect()
+                    .collect();
+                if !rows.is_empty() {
+                    rows
+                } else {
+                    let message = if let Some(error) = &self.job_view_error {
+                        format!(
+                            "Job view query failed: {}",
+                            truncate_chars(error, 300).replace('\n', " ")
+                        )
+                    } else if self.job_view_loading {
+                        "Loading jobs…".to_string()
+                    } else if !self.connected {
+                        "Not connected to a server; connect to run the job view.".to_string()
+                    } else if let Some(view) = view {
+                        format!("No jobs match job view \"{}\".", view.name)
+                    } else if !keyword.is_empty() {
+                        "No jobs match the quick filter.".to_string()
+                    } else {
+                        "No jobs available. Use Refresh to query user-jobs.".to_string()
+                    };
+                    unsupported_view_row(columns.len(), &message)
+                }
             }
             MainTab::Groups => {
                 let columns = self.columns_for(tab);
@@ -41154,24 +42744,31 @@ impl App {
                 separator(),
                 item("Refresh", Action::Refresh),
             ],
-            CtxKind::SpecRow(spec) => vec![
-                item(
-                    format!("Edit {} '{}'...", spec.label(), menu.name),
-                    Action::EditSpec(spec),
-                ),
-                item(
-                    format!("Delete {} '{}'…", spec.label(), menu.name),
-                    Action::DeleteSpec(spec),
-                ),
-                separator(),
-                item(
-                    format!("New {}...", spec.label()),
-                    Action::NewSpec(spec),
-                ),
-                item("Bookmark...", Action::AddBookmark),
-                separator(),
-                item("Refresh", Action::Refresh),
-            ],
+            CtxKind::SpecRow(spec) => {
+                let mut entries = vec![
+                    item(
+                        format!("Edit {} '{}'...", spec.label(), menu.name),
+                        Action::EditSpec(spec),
+                    ),
+                    item(
+                        format!("Delete {} '{}'…", spec.label(), menu.name),
+                        Action::DeleteSpec(spec),
+                    ),
+                    separator(),
+                    item(
+                        format!("New {}...", spec.label()),
+                        Action::NewSpec(spec),
+                    ),
+                    item("Bookmark...", Action::AddBookmark),
+                    separator(),
+                    item("Refresh", Action::Refresh),
+                ];
+                if spec == SpecType::Job {
+                    entries.push(separator());
+                    entries.push(submenu("Job Views", self.job_view_menu_children()));
+                }
+                entries
+            }
             CtxKind::Tab => {
                 let tab = MainTab::ALL_TABS
                     .iter()
@@ -41210,6 +42807,10 @@ impl App {
                         format!("New {}...", spec.label()),
                         Action::NewSpec(spec),
                     ));
+                }
+                if tab == Some(MainTab::Jobs) {
+                    entries.push(separator());
+                    entries.push(submenu("Job Views", self.job_view_menu_children()));
                 }
                 entries
             }
@@ -49303,7 +50904,7 @@ impl App {
                 if !supported {
                     ui.label(
                         RichText::new(
-                            "Jobs keyword/path filters are not part of the saved-filter model yet.",
+                            "Jobs use the Job Views selector and builder; these saved filters do not cover Jobs.",
                         )
                         .color(TEXT_DIM),
                     );
@@ -49335,6 +50936,285 @@ impl App {
         } else {
             self.filter_dialog = Some(dialog);
         }
+    }
+
+    fn job_view_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.job_view_dialog.take() else {
+            return;
+        };
+        let geometry = self.job_view_geometry.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(JOB_VIEW_DEFAULT_POS.0, JOB_VIEW_DEFAULT_POS.1),
+                Vec2::new(JOB_VIEW_DEFAULT_SIZE.0, JOB_VIEW_DEFAULT_SIZE.1),
+            )
+        });
+        let mode = dialog.mode;
+        let existing_names: Vec<String> = self
+            .job_views
+            .iter()
+            .map(|view| view.name.clone())
+            .collect();
+        let title = match mode {
+            JobViewDialogMode::New => "New Job View",
+            JobViewDialogMode::SaveAs => "Save Job View As",
+            JobViewDialogMode::Edit => "Edit Job View",
+            JobViewDialogMode::Rename => "Rename Job View",
+            JobViewDialogMode::Delete => "Delete Job View",
+        };
+        let mut open = true;
+        let mut close = false;
+        let mut commit = false;
+        let response = egui::Window::new(title)
+            .id(Id::new("job-view-builder"))
+            .open(&mut open)
+            .default_pos(geometry.min)
+            .default_size([geometry.width(), geometry.height()])
+            .min_size([620.0, 360.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                if mode == JobViewDialogMode::Delete {
+                    ui.label(format!(
+                        "Delete the job view \"{}\"? This cannot be undone.",
+                        dialog.name
+                    ));
+                    if let Some(bridge) = &self.job_pending_bridge {
+                        if bridge.view == dialog.name {
+                            ui.label(
+                                RichText::new(
+                                    "This view is the active Pending bridge; deleting it also clears that filter.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            commit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                } else {
+                    let builder = !matches!(
+                        mode,
+                        JobViewDialogMode::Rename
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.name)
+                                .hint_text("Job view name")
+                                .desired_width(360.0),
+                        );
+                    });
+                    let candidate = dialog.name.trim().to_string();
+                    let duplicate = existing_names.iter().any(|name| {
+                        name.eq_ignore_ascii_case(&candidate)
+                            && Some(name.as_str()) != dialog.original.as_deref()
+                    });
+                    if builder {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Each row is a condition. Rows are ANDed; leave none to match every job.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                        ui.add_space(4.0);
+                        let mut remove_row = None;
+                        for index in 0..dialog.rows.len() {
+                            let mut field = dialog.rows[index].field;
+                            let mut op = dialog.rows[index].op;
+                            let mut changed = false;
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt(("jobview-field", index))
+                                    .width(120.0)
+                                    .selected_text(field.label())
+                                    .show_ui(ui, |ui| {
+                                        for option in JobViewField::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut field,
+                                                    option,
+                                                    option.label(),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                let ops = job_view_ops(field);
+                                if !ops.contains(&op) {
+                                    op = ops[0];
+                                    changed = true;
+                                }
+                                egui::ComboBox::from_id_salt(("jobview-op", index))
+                                    .width(120.0)
+                                    .selected_text(op.label())
+                                    .show_ui(ui, |ui| {
+                                        for option in ops.iter().copied() {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut op,
+                                                    option,
+                                                    option.label(),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                if op == JobViewOp::NotEmpty {
+                                    ui.label(RichText::new("(no value)").color(TEXT_DIM));
+                                } else {
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut dialog.rows[index].value,
+                                        )
+                                        .hint_text("Value")
+                                        .desired_width(260.0),
+                                    );
+                                }
+                                if ui.small_button("−").clicked() {
+                                    remove_row = Some(index);
+                                }
+                            });
+                            if changed {
+                                dialog.rows[index].field = field;
+                                dialog.rows[index].op = op;
+                            }
+                        }
+                        if let Some(index) = remove_row {
+                            dialog.rows.remove(index);
+                        }
+                        if dialog.rows.len() < MAX_JOB_VIEW_ROWS
+                            && ui.small_button("+ Add condition").clicked()
+                        {
+                            dialog.rows.push(job_view_default_row());
+                        }
+                        ui.add_space(6.0);
+                        let query = job_view_query_text(&dialog.rows);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Query:").color(TEXT_DIM));
+                            ui.label(RichText::new(&query).monospace().color(TEXT_SOFT));
+                            if ui.small_button("Copy").clicked() {
+                                self.ctx.copy_text(query.clone());
+                            }
+                        });
+                        ui.label(
+                            RichText::new(
+                                "The core ORs multiple -e filters and has no job-name or \
+                                 empty-field filter; those predicates run on the reply. -m 2000 \
+                                 bounds the query.",
+                            )
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                        );
+                    }
+                    let row_error = builder
+                        .then(|| validate_job_view_rows(&dialog.rows).err())
+                        .flatten();
+                    let name_error = if !valid_filter_name(&candidate) {
+                        Some(format!(
+                            "Enter a name of at most {MAX_FILTER_NAME_CHARS} characters without leading or trailing spaces."
+                        ))
+                    } else if duplicate {
+                        Some(format!("A job view named \"{candidate}\" already exists."))
+                    } else {
+                        None
+                    };
+                    if let Some(error) = name_error.as_ref().or(row_error.as_ref()) {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(error).color(RED));
+                    }
+                    let same_name = dialog.original.as_deref() == Some(candidate.as_str());
+                    let can_commit = name_error.is_none()
+                        && row_error.is_none()
+                        && !(mode == JobViewDialogMode::Rename && same_name);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let label = match mode {
+                            JobViewDialogMode::New => "Create",
+                            JobViewDialogMode::SaveAs => "Save As",
+                            JobViewDialogMode::Edit => "Save",
+                            JobViewDialogMode::Rename => "Rename",
+                            JobViewDialogMode::Delete => "Delete",
+                        };
+                        if ui
+                            .add_enabled(can_commit, egui::Button::new(label))
+                            .clicked()
+                        {
+                            commit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                        if builder {
+                            ui.label(
+                                RichText::new(
+                                    "Saving applies the view to the live Jobs list.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                        }
+                    });
+                }
+                if let Some(message) = &dialog.message {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(message).color(if dialog.message_error {
+                            RED
+                        } else {
+                            ACCENT
+                        }),
+                    );
+                }
+            });
+        if let Some(inner) = response {
+            let rect = inner.response.rect;
+            let changed = self
+                .job_view_geometry
+                .map(|saved| saved != rect)
+                .unwrap_or(true);
+            if changed {
+                self.job_view_geometry = Some(rect);
+                self.mark_ui_dirty();
+            }
+        }
+        let mut keep_open = open && !close;
+        if commit {
+            let outcome = match mode {
+                JobViewDialogMode::Delete => {
+                    self.delete_job_view(dialog.name.trim());
+                    Ok(())
+                }
+                JobViewDialogMode::Rename => self.rename_job_view(
+                    dialog.original.as_deref().unwrap_or(""),
+                    &dialog.name,
+                ),
+                _ => self.commit_job_view(
+                    &dialog.name,
+                    &dialog.rows,
+                    dialog.original.as_deref(),
+                ),
+            };
+            match outcome {
+                Ok(()) => keep_open = false,
+                Err(message) => {
+                    dialog.message = Some(message);
+                    dialog.message_error = true;
+                    keep_open = true;
+                }
+            }
+        }
+        self.job_view_dialog = if keep_open { Some(dialog) } else { None };
     }
 
     fn log_filter_dialog(&mut self, ctx: &egui::Context) {
@@ -51181,6 +53061,9 @@ impl eframe::App for App {
                         self.notification_open = true
                     }
                     "find" | "findfile" | "find-file" => self.open_find(FindMode::File),
+                    "jobview" | "job-view" | "jobviews" => {
+                        self.open_job_view_dialog(JobViewDialogMode::New)
+                    }
                     _ => {}
                 }
             }
@@ -51311,6 +53194,7 @@ impl eframe::App for App {
         self.unloaded_dialog(ctx);
         self.log_filter_dialog(ctx);
         self.filters_dialog(ctx);
+        self.job_view_dialog(ctx);
         self.draw_diff_window(ctx);
         self.draw_export_dialog(ctx);
         self.draw_print_preview(ctx);
@@ -52155,14 +54039,22 @@ impl App {
         filter: &FilterState,
         active: &[&FilterRow],
     ) -> Vec<TableRow> {
-        if active.is_empty() && !filter.show_shelved {
+        let bridge_filter = self.pending_job_bridge_filter();
+        if active.is_empty() && !filter.show_shelved && bridge_filter.is_none() {
             return rows;
         }
         let mut keep = BTreeSet::new();
+        let mut bridge_candidate_seen = false;
         for row in rows.iter().filter(|row| row.depth == 0) {
             let Some(change) = row.change else {
                 continue;
             };
+            if let Some(linked) = bridge_filter {
+                if !linked.contains(&change) {
+                    continue;
+                }
+                bridge_candidate_seen = true;
+            }
             if filter.show_shelved && !self.shelves.contains_key(&change) {
                 continue;
             }
@@ -52172,9 +54064,58 @@ impl App {
                 keep.insert(change);
             }
         }
-        rows.into_iter()
+        let filtered: Vec<TableRow> = rows
+            .into_iter()
             .filter(|row| row.change.is_some_and(|change| keep.contains(&change)))
-            .collect()
+            .collect();
+        if bridge_filter.is_some() && !bridge_candidate_seen {
+            return self.pending_bridge_notice_rows();
+        }
+        filtered
+    }
+
+    /// Explain an empty Pending result caused by the job bridge instead of
+    /// letting the table look like a generic empty view. Change records in this
+    /// core carry no job list at all; the only real link is `user-fixes`.
+    fn pending_bridge_notice_rows(&self) -> Vec<TableRow> {
+        let Some(bridge) = &self.job_pending_bridge else {
+            return Vec::new();
+        };
+        let message = match bridge.stage {
+            PendingJobBridgeStage::Empty => {
+                if bridge.jobs.is_empty() {
+                    format!(
+                        "Job view \"{}\" has no user-fixes links to show. This core does not store jobs on change records; adjust the view or record a fix for its jobs.",
+                        bridge.view
+                    )
+                } else {
+                    format!(
+                        "Job view \"{}\" matched {} job(s), but no user-fixes record links them to a change. This core does not store jobs on change records, so there is nothing to show here.",
+                        bridge.view,
+                        bridge.jobs.len()
+                    )
+                }
+            }
+            PendingJobBridgeStage::Ready => {
+                if bridge.changes.is_empty() {
+                    format!(
+                        "Job view \"{}\" has no linked changes. This core does not store jobs on change records.",
+                        bridge.view
+                    )
+                } else {
+                    format!(
+                        "Job view \"{}\" is linked to {} change(s) through user-fixes, but none of them are pending changes listed here. Submitted or fixed changes do not appear in Pending.",
+                        bridge.view,
+                        bridge.changes.len()
+                    )
+                }
+            }
+            _ => format!(
+                "Job view \"{}\" could not be resolved to Pending changes; clear the Pending job-view filter or try again.",
+                bridge.view
+            ),
+        };
+        unsupported_view_row(MainTab::Pending.columns().len(), &message)
     }
 
     fn pending_condition_matches(
@@ -52230,6 +54171,12 @@ impl App {
             .collect();
         if tab == MainTab::Pending {
             return self.apply_pending_filters(rows, filter, &active);
+        }
+        if tab == MainTab::Jobs {
+            // Jobs filtering happens on `SpecListEntry` before the table model
+            // is built, so both the job view and the quick keyword can use the
+            // real Status/User/Description values even when a column is hidden.
+            return rows;
         }
         let mut rows = rows;
         if tab == MainTab::Workspaces && filter.workspace_only {
@@ -52314,9 +54261,9 @@ fn filter_bar_supported(tab: MainTab) -> bool {
     )
 }
 
-/// Views whose `FilterState` fully describes the predicate. Jobs uses keyword
-/// and path fields outside `FilterState`, so it is deliberately excluded from
-/// saved filters rather than saving only half of what the user sees.
+/// Views whose `FilterState` fully describes the predicate. Jobs has its own
+/// `JobView` model (saved per connection), so it is deliberately excluded from
+/// generic saved filters rather than saving only part of the predicate.
 fn saved_filters_supported(tab: MainTab) -> bool {
     filter_bar_supported(tab) && tab != MainTab::Jobs
 }
