@@ -3898,6 +3898,31 @@ fn handle_client<S: ClientIo + Send>(
                         let st = state.lock().unwrap();
                         typemap_lookup(&st.typemap, &depot).unwrap_or_else(|| "text".to_string())
                     });
+                    let exclusive = filetype_is_exclusive(&filetype);
+                    let conflict = {
+                        let st = state.lock().unwrap();
+                        exclusive_open_conflict(&st, &client, &depot)
+                    };
+                    if let Some((owner, other_client)) = conflict {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "%depotFile% - can't add exclusive file already opened for add",
+                            &[("depotFile", &depot)],
+                        )?;
+                        send_message_line(
+                            &mut stream,
+                            "805379478",
+                            "... %depotFile% - also opened by %user%@%client%",
+                            &[
+                                ("depotFile", &depot),
+                                ("user", &owner),
+                                ("client", &other_client),
+                            ],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     send_message_line(
                         &mut stream,
                         "318773544",
@@ -3916,7 +3941,7 @@ fn handle_client<S: ClientIo + Send>(
                                 action: "add".to_string(),
                                 local_file: local.clone(),
                                 change: 0,
-                                locked: false,
+                                locked: exclusive,
                                 client: client.clone(),
                                 file_type: filetype.clone(),
                             },
@@ -3983,10 +4008,46 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
-                let head_rev = {
+                let (head_rev, head_type) = {
                     let st = state.lock().unwrap();
-                    st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1)
+                    (
+                        st.files.get(&depot).map(|r| r.head_rev).unwrap_or(1),
+                        st.files
+                            .get(&depot)
+                            .map(|r| r.head_type.clone())
+                            .unwrap_or_else(|| "text".to_string()),
+                    )
                 };
+                let effective_type = if filetype.is_empty() {
+                    head_type
+                } else {
+                    filetype.clone()
+                };
+                let exclusive = filetype_is_exclusive(&effective_type);
+                let conflict = {
+                    let st = state.lock().unwrap();
+                    exclusive_open_conflict(&st, &client, &depot)
+                };
+                if let Some((owner, other_client)) = conflict {
+                    send_message_line(
+                        &mut stream,
+                        "805379477",
+                        "%depotFile% - can't %action% exclusive file already opened for %action%",
+                        &[("depotFile", &depot), ("action", action)],
+                    )?;
+                    send_message_line(
+                        &mut stream,
+                        "805379478",
+                        "... %depotFile% - also opened by %user%@%client%",
+                        &[
+                            ("depotFile", &depot),
+                            ("user", &owner),
+                            ("client", &other_client),
+                        ],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let rev_str = format!("#{}", head_rev);
                 send_message_line(
                     &mut stream,
@@ -4004,7 +4065,7 @@ fn handle_client<S: ClientIo + Send>(
                                 action: action.to_string(),
                                 local_file: local.clone(),
                                 change: 0,
-                                locked: false,
+                                locked: exclusive,
                                 client: client.clone(),
                                 file_type: filetype.clone(),
                             },
@@ -4992,11 +5053,53 @@ fn handle_client<S: ClientIo + Send>(
                         &[("depotFile", &depot), ("workRev", "#1"), ("user", ""), ("type", ""), ("change", "")],
                     )?;
                 } else {
+                    if !type_arg.is_empty() {
+                        let new_exclusive = filetype_is_exclusive(&type_arg);
+                        let conflict = if new_exclusive {
+                            let st = state.lock().unwrap();
+                            exclusive_open_conflict(&st, &client, &depot)
+                        } else {
+                            None
+                        };
+                        if let Some((owner, other_client)) = conflict {
+                            send_message_line(
+                                &mut stream,
+                                "805379477",
+                                "%depotFile% - can't reopen exclusive file already opened",
+                                &[("depotFile", &depot)],
+                            )?;
+                            send_message_line(
+                                &mut stream,
+                                "805379478",
+                                "... %depotFile% - also opened by %user%@%client%",
+                                &[
+                                    ("depotFile", &depot),
+                                    ("user", &owner),
+                                    ("client", &other_client),
+                                ],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                        let was_exclusive = filetype_is_exclusive(
+                            if of.file_type.is_empty() {
+                                "text"
+                            } else {
+                                of.file_type.as_str()
+                            },
+                        );
+                        if let Some(o) = state.lock().unwrap().opened.get_mut(&local) {
+                            o.file_type = type_arg.clone();
+                            if new_exclusive {
+                                o.locked = true;
+                            } else if was_exclusive {
+                                // Removing +l releases the automatic exclusive lock.
+                                o.locked = false;
+                            }
+                        }
+                    }
                     if let Some(o) = state.lock().unwrap().opened.get_mut(&local) {
                         o.change = new_change;
-                        if !type_arg.is_empty() {
-                            o.file_type = type_arg.clone();
-                        }
                     }
                     let change = if new_change > 0 { format!("change {}", new_change) } else { String::new() };
                     send_message_line(
@@ -5840,8 +5943,30 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
-                    let table = spec_field(&spec, "TypeMap").unwrap_or_default();
-                    state.lock().unwrap().typemap = table;
+                    // TypeMap is a free-form table: comments may be unindented,
+                    // and only the final table body follows the header. Do not
+                    // use spec_field(), which stops at the first unindented line.
+                    let mut body: Vec<String> = Vec::new();
+                    let mut in_table = false;
+                    for line in spec.lines() {
+                        let trimmed = line.trim();
+                        if !in_table {
+                            if trimmed.starts_with("TypeMap:") {
+                                in_table = true;
+                                let rest = trimmed.trim_start_matches("TypeMap:").trim();
+                                if !rest.is_empty() {
+                                    body.push(rest.to_string());
+                                }
+                            }
+                            continue;
+                        }
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        body.push(trimmed.to_string());
+                    }
+                    state.lock().unwrap().typemap = body.join("
+");
                     send_message_line(&mut stream, "285219170", "%type% saved.", &[("type", "Typemap")])?;
                 }
                 send_release(&mut stream)?;
@@ -11553,6 +11678,41 @@ fn lcs_line_matches(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
     pairs
 }
 
+fn filetype_is_exclusive(kind: &str) -> bool {
+    kind.split_once('+')
+        .map(|(_, modifiers)| modifiers.contains('l'))
+        .unwrap_or(false)
+}
+
+fn client_owner_name(st: &State, client: &str) -> String {
+    st.clients
+        .get(client)
+        .and_then(|spec| spec_field(spec, "Owner"))
+        .unwrap_or_default()
+}
+
+/// Return the owner/client of another exclusive open for this depot path.
+fn exclusive_open_conflict(st: &State, client: &str, depot: &str) -> Option<(String, String)> {
+    for entry in st
+        .opened
+        .values()
+        .filter(|entry| entry.depot_file == depot && entry.client != client)
+    {
+        let kind = if entry.file_type.is_empty() {
+            st.files
+                .get(depot)
+                .map(|rec| rec.head_type.clone())
+                .unwrap_or_default()
+        } else {
+            entry.file_type.clone()
+        };
+        if entry.locked || filetype_is_exclusive(&kind) {
+            return Some((client_owner_name(st, &entry.client), entry.client.clone()));
+        }
+    }
+    None
+}
+
 fn send_opened(
     stream: &mut impl Write,
     state: &Arc<Mutex<State>>,
@@ -11601,7 +11761,9 @@ fn send_opened(
         } else {
             files.get(&of.depot_file).map(|r| r.head_type.clone()).unwrap_or_else(|| "text".to_string())
         };
-        let (code, fmt) = if of.locked {
+        let (code, fmt) = if of.locked && filetype_is_exclusive(&ftype) {
+            ("352327984", "%depotFile%%workRev% - %action% %change% (%type%) *exclusive*")
+        } else if of.locked {
             ("352327984", "%depotFile%%workRev% - %action% %change% (%type%) *locked*")
         } else {
             ("352327982", "%depotFile%%workRev% - %action% %change% (%type%)")
@@ -12208,6 +12370,10 @@ fn has_read_access(st: &State, user: &str, path: &str) -> bool {
 /// Resolve a file type from a typemap table for a depot path.
 fn typemap_lookup(table: &str, depot: &str) -> Option<String> {
     for line in table.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         let mut parts = line.split_whitespace();
         let Some(kind) = parts.next() else { continue };
         let Some(pattern) = parts.next() else { continue };
@@ -12622,6 +12788,56 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 fn format_uptime(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+#[cfg(test)]
+mod type_lock_tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_modifier_is_detected() {
+        assert!(filetype_is_exclusive("binary+l"));
+        assert!(filetype_is_exclusive("text+Sl"));
+        assert!(!filetype_is_exclusive("binary"));
+        assert!(!filetype_is_exclusive("text+Sw"));
+    }
+
+    #[test]
+    fn typemap_ignores_comments_and_uses_first_match() {
+        let table = "# comment\n\tbinary //depot/....png\n\tbinary+l //depot/.../....png";
+        assert_eq!(
+            typemap_lookup(table, "//depot/assets/a.png").as_deref(),
+            Some("binary")
+        );
+        assert_eq!(
+            typemap_lookup(table, "//depot/a.txt").as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn exclusive_conflict_reports_owner_and_client() {
+        let mut st = default_state();
+        st.clients
+            .insert("w1".to_string(), "Client:\tw1\n\nOwner:\tu1\n".to_string());
+        st.clients
+            .insert("w2".to_string(), "Client:\tw2\n\nOwner:\tu2\n".to_string());
+        st.opened.insert(
+            "/ws1/a.bin".to_string(),
+            OpenedFile {
+                depot_file: "//depot/a.bin".to_string(),
+                action: "edit".to_string(),
+                local_file: "/ws1/a.bin".to_string(),
+                change: 0,
+                locked: true,
+                client: "w1".to_string(),
+                file_type: "binary+l".to_string(),
+            },
+        );
+        let conflict = exclusive_open_conflict(&st, "w2", "//depot/a.bin");
+        assert_eq!(conflict, Some(("u1".to_string(), "w1".to_string())));
+        assert_eq!(exclusive_open_conflict(&st, "w1", "//depot/a.bin"), None);
+    }
 }
 
 #[cfg(test)]

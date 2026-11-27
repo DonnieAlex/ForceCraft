@@ -39,7 +39,8 @@ target/release/fcc -p localhost:1666 -u alice -c myws submit -d "first change"
 
 Documentation:
 
-- [Server README](Server/README.md) — protocol, features, TLS, replication.
+- [Server README](Server/README.md)
+- [Server storage, locking and typemap roadmap](docs/server-usability-roadmap.md) — scale, large-asset, typemap UI and locking plan. — protocol, features, TLS, replication.
 - [Server proxy](Server/SERVER_PROXY.md) — `forcecraft-proxy` cache, TLS, monitoring.
 - [Server broker](Server/SERVER_BROKER.md) — `forcecraft-broker` policies, filters, redirection.
 - [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — automated

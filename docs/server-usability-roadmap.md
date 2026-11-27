@@ -1,0 +1,292 @@
+# Server usability, storage and typemap roadmap
+
+Status: planning + immediate fixes
+Scope: ForceCraft server, client-facing behaviour, administration UI
+Non-goal: reproducing or linking vendor code or its on-disk database format.
+Compatibility target: `p4` wire protocol and command semantics only.
+
+---
+
+## 1. Non-negotiable workload characteristics
+
+1. **High concurrency**
+   - Hundreds to thousands of concurrent users.
+   - Queries, syncs, submits, resolves, locks and spec reads can overlap.
+   - The server must remain responsive under mixed read/write load and must not
+     serialise every command behind one global lock.
+
+2. **Very large binary assets**
+   - Game/art projects routinely store assets in the hundreds of MiB to tens of
+     GiB range.
+   - Per-asset size support is a server requirement; disk capacity is an
+     infrastructure concern, not a protocol excuse.
+   - Transfers must stream; the server must not require a complete asset in RAM
+     or in a single wire frame.
+
+3. **Server-authoritative file types and locking**
+   - File type (base type + modifiers) must be a server decision, with the
+     typemap applied at add/open time.
+   - `+l` exclusive checkout must be enforced across all clients, not merely
+     recorded.
+   - Locks must be durable, consistent after restart, and recoverable when a
+     client disappears.
+
+4. **Typemap usability**
+   - The typemap is a server-wide policy. Editing it only through
+     `p4 typemap -o/-i` is not acceptable for daily administration.
+   - A dedicated in-app server typemap editor is required, while keeping the
+     CLI form fully compatible.
+
+---
+
+## 2. Current implementation snapshot
+
+### Storage
+- One in-memory `State` guarded by `Arc<Mutex<State>>`.
+- Full-state snapshot to `state.json`; previous generation in
+  `state.json.prev`; MD5 sidecars; `fsync` + atomic rename; root `0700`,
+  files `0600`.
+- Revision bytes are embedded in the state snapshot (`Vec<u8>` inside JSON).
+- A current-content mirror is written under `root/archive/<depot path>`.
+- Graph repos use bare Git storage separately.
+- No WAL, no transactions beyond whole-snapshot replacement, no per-record
+  recovery, no functional indexes beyond in-memory `HashMap`s.
+
+### Concurrency
+- Every command takes the global state lock.
+- One connection is handled at a time per protocol command; long transfers and
+  submit validation can block unrelated administrative reads.
+- Saves happen at connection end; a kill between release and save can lose the
+  last command (observed during resolve testing).
+
+### Large assets
+- Wire frame limit: `MAX_FRAME_SIZE = 256 MiB` (`Server/src/protocol.rs`).
+- Revisions are buffered in memory and serialised into JSON.
+- Client transfer sizes are currently advertised conservatively; there is no
+  chunked/resumable streaming pipeline or 64-bit asset budgeting.
+- This does **not** meet the tens-of-GiB requirement.
+
+### File types / locking
+- Base type + modifiers are stored per revision/open and reported by
+  `files`, `fstat`, `opened` and `filelog`.
+- Typemap is stored server-side and applied on add through
+  `typemap_lookup`; comments are preserved and ignored during matching.
+- `+l` is now enforced on **add**, **edit/open/delete**, and **reopen -t**:
+  opening sets an exclusive lock, a second client is refused with the
+  reference-style message, and removing `+l` releases the automatic lock.
+- `opened` marks `+l` files as `*exclusive*`; `fstat` exposes
+  `ourLock`/`otherLock`.
+- Remaining gaps: `+l` on move/integrate paths, lock takeover/recovery,
+  replica semantics, and full type/modifier validation.
+- Per-file Change Filetype already exists in the GUI and feeds `reopen -t`.
+
+### Typemap
+- `user-typemap -o/-i` and `dm-UpdateTypeMapSpec` are implemented.
+- Matching supports `....ext`, `//depot/...`, `*`, comments and first-match
+  order.
+- Known divergence to verify: the reference may materialise a bare `text`
+  typemap entry as `text+C` (storage-compressed) on add; ForceCraft currently
+  stores `text` as-is.
+- There is no admin UI, validation feedback, effective-type preview, or
+  typemap audit history.
+
+---
+
+## 3. Storage v2 design
+
+### 3.1 Metadata: embedded transactional database
+
+Use SQLite in WAL mode (or an equivalent embedded transactional KV store)
+behind a `StateStore` trait. Keep the current JSON backend as a migration and
+diagnostic fallback.
+
+Minimum tables:
+- `clients`, `client_views`
+- `files`, `revisions` (`depot`, `rev`, `action`, `change`, `time`, `type`,
+  `content_id`)
+- `changes`, `change_files`, `opened`, `have`
+- `labels`, `label_revs`, `jobs`, `fixes`, `branches`, `streams`, `depots`
+- `groups`, `users`, `protections`, `triggers`, `config`, `counters`,
+  `properties`
+- `resolves` (`client`, `depot`, `source`, `revs`, `resolved`, `accepted`)
+- `locks` (`client`, `user`, `depot`, `open_action`, `acquired`, `type`)
+
+Indexes: `(client, depot)`, `(depot, rev)`, `(change)`, `(client, change)`,
+`(depot)` for path search, `(job, change)`, `(resolved, client)`.
+
+### 3.2 Content: content-addressed blob store
+
+- `blobs/<aa>/<bb>/<sha256>`; atomic temp-file write + rename.
+- `revisions.content_id` references the blob; `digest` remains the
+  p4-visible MD5.
+- Deduplicate identical content automatically; optional zstd/gzip per blob
+  with a stored-compression flag.
+- Stream upload from `client-WriteFile` chunks directly to a temp file while
+  hashing; never accumulate a full asset in memory.
+- 64-bit sizes and quotas; disk-full and interrupted-transfer recovery.
+
+### 3.3 Transactions and durability
+
+- One transaction per command; commit before releasing the client.
+- Submit: resolve/lock/change validation + revision creation + `have` update in
+  one transaction.
+- Revert/unload/delete/cleanup in one transaction.
+- `checkpoint` = SQLite backup/VACUUM INTO + blob manifest; journaling is the
+  database's WAL, not a custom whole-state snapshot.
+- Root lock file prevents two server processes on one root.
+
+### 3.4 Migration path
+
+1. Add `StateStore` abstraction and keep the JSON backend.
+2. Implement SQLite schema + blob store.
+3. Import `state.json`: write blobs by digest, populate rows, verify checksums.
+4. Run both backends in a shadow verification mode for one release.
+5. Switch default; retain JSON export/backup.
+
+---
+
+## 4. Concurrency design
+
+- Thread-per-connection (or bounded worker pool) rather than one global state
+  mutex.
+- Read snapshots for queries; short write transactions for mutations.
+- Per-client and per-depot queues where ordering matters (submit, resolve,
+  lock, move).
+- Lock acquisition is a database operation with a unique constraint on active
+  exclusive locks.
+- Background jobs for checkpoints, blob garbage collection, archive verify.
+- Metrics: active sessions, command latency, queue depth, transfer throughput,
+  lock contention, WAL size, blob GC backlog.
+
+Targets (to be validated with a load harness):
+- 1,000 concurrent sessions, mixed read/write.
+- p95 metadata command latency under 250 ms at target load.
+- Submit throughput scaling with CPU cores and disk, not with repository size.
+- 10 GiB asset transfer with bounded per-transfer memory (e.g. ≤64 MiB).
+- Snapshot/checkpoint time independent of total depot bytes.
+
+---
+
+## 5. Locking model
+
+### 5.1 Required semantics
+- `+l` on a file means exclusive checkout:
+  - one client may open it for edit/delete;
+  - other clients are refused, with owner/client attribution;
+  - the lock belongs to the server, not the workspace or client cache.
+- Explicit `p4 lock`/`unlock` remains available for non-`+l` files.
+- Submit, revert, client deletion, and unload release locks.
+- Server restart preserves active locks.
+- Stale/orphan locks from a deleted/recreated client must be recoverable by an
+  administrator with an auditable action.
+
+### 5.2 Implementation
+- `locks` table with unique active lock per depot.
+- Lock row: depot, client, user, open action, acquired, last seen, type.
+- Open/edit/delete/reopen/move/integrate consult the lock table inside the same
+  transaction that creates the open record.
+- Replica/multi-server: locks are owned by the commit server; replicas must
+  route lock/open decisions upstream rather than deciding locally.
+- No time-based lease expiry by default (reference locks persist); leases only
+  for orphan detection and admin recovery.
+
+---
+
+## 6. Typemap administration UI
+
+### 6.1 Placement
+- `Tools → Administration → File Types (Typemap)…`
+- Super/admin only; read-only view for other users.
+- Separate from the per-file `Change Filetype…` dialog, with a link from that
+  dialog to “Edit server typemap…”.
+
+### 6.2 Layout
+- Ordered table: **File type**, **Path pattern**, **Effective example**,
+  **Enabled**.
+- Move Up/Down, Add row, Remove, Duplicate detection.
+- Comment rows preserved; “Add comment” inserts a `#` row.
+- Validation:
+  - known base types (`text`, `binary`, `symlink`, `apple`, `resource`,
+    `unicode`, …);
+  - valid modifiers (`+l`, `+S`, `+C`, `+w`, `+x`, `+k`, `+ko`, `+m`, `+D`,
+    `+E`, …);
+  - pattern syntax (`//depot/...`, `....ext`, `*`, `%%` rules as supported);
+  - duplicate/conflicting patterns and empty filetype/pattern;
+  - unsupported combinations explained inline.
+- **Test a path**: enter a depot path and show the effective type and which
+  row matched, using the same first-match engine as the server.
+- Import/Export the `TypeMap:` form; save via the existing server command;
+  reload without restarting the server.
+- Show a diff/preview of pending changes and require confirmation.
+- Optional audit: who changed which row, when, previous value; rollback.
+
+### 6.3 Server API
+- Keep `p4 typemap -o/-i` byte-compatible.
+- Add a validation/check endpoint (or client-side mirror plus authoritative
+  server validation on save) so the UI can report exact row errors.
+- Return the stored table plus parse diagnostics; never silently drop bad rows.
+- Enforce admin/super on write; read permission policy documented.
+
+### 6.4 Interaction with per-file types
+- Typemap applies at add/open for unmapped files.
+- Existing files keep their recorded type unless reopened or changed.
+- `Change Filetype…` updates the open record via `reopen -t`, with lock
+  consequences for `+l`.
+- Both surfaces should display the same effective type and lock state.
+
+---
+
+## 7. Milestones
+
+### M0 — Immediate (partly done)
+- [x] `+l` enforced on add/edit/delete/reopen; `*exclusive*` reporting.
+- [x] Typemap comments preserved; lookup ignores comments.
+- [ ] `+l` on move/integrate; lock takeover/recovery.
+- [ ] Typemap validation tests against reference field semantics.
+- [ ] Read-only typemap viewer + “test path”.
+
+### M1 — Typemap UI
+- [ ] Full editor, validation, preview, import/export, audit.
+- [ ] Server validation endpoint and diagnostics.
+- [ ] Acceptance: edit rows, test paths, save, reload, confirm `p4 typemap -o`
+      parity and effective add types.
+
+### M2 — Storage v2
+- [ ] `StateStore` trait; SQLite WAL metadata.
+- [ ] CAS blob store and streaming transfers.
+- [ ] Migration and shadow verification.
+- [ ] Durability: commit-before-release; checkpoint/backup.
+
+### M3 — Concurrency and large assets
+- [ ] Remove global state mutex from command hot paths.
+- [ ] Chunked/resumable transfer pipeline; 64-bit quotas.
+- [ ] Load harness and published benchmarks.
+- [ ] Replica-aware lock routing.
+
+---
+
+## 8. Acceptance and performance evidence
+
+- Concurrency: repeatable harness with N readers/writers/submitters; publish
+  p50/p95/p99, error rate, queue depth.
+- Large asset: 1 GiB, 10 GiB, and interrupted/resumed transfers; memory ceiling
+  and checksum verification.
+- Typemap: fixture table with comments, duplicate/conflicting rows, `....ext`,
+  `...`, modifiers; compare effective types against the reference client/server.
+- Locking: two-client exclusive tests for add/edit/delete/reopen/move/integrate,
+  restart persistence, orphan recovery, admin takeover audit.
+- Durability: kill -9 during submit/checkpoint; verify last committed command
+  survives and no partial revision/lock remains.
+
+---
+
+## 9. Open questions
+
+- Exact reference typemap canonicalisation (`text` becoming `text+C` in one
+  observation) and when storage modifiers are added.
+- Case-insensitive typemap matching rules on case-insensitive servers.
+- Lock semantics for `move`/`integrate` when source and target have different
+  types.
+- Whether multi-server deployments need lock leases or commit-server forwarding
+  only.
+- Blob compression policy by type and per-depot quota defaults.
