@@ -1,16 +1,17 @@
 //! Authoritative SQLite metadata store.
 //!
-//! File and revision metadata live in normalized tables so a save writes only
-//! the entries a command touched. Everything else (clients, changes, opened
-//! files, have/rev maps, specs, counters, ...) is still serialized as one JSON
-//! value in `meta('state')`; that row is deliberately temporary and keeps the
-//! first cutover small. Content remains in the content-addressed blob store;
-//! the database stores only ids/sizes/digests.
+//! File/revision, change and opened-file metadata live in normalized tables so
+//! a save writes only the entries a command touched. Everything else (clients,
+//! have/rev maps, specs, counters, ...) is still serialized as one JSON value in
+//! `meta('state')`; that row is deliberately temporary and keeps the remaining
+//! cutover small. Content remains in the content-addressed blob store; the
+//! database stores only ids/sizes/digests (and change/opened bodies never carry
+//! content bytes, since shelved bodies are lazy blob references).
 //!
 //! `state.json`/`state.json.prev` are read-only migration inputs after the
 //! cutover. Named checkpoints/journals continue to use JSON snapshots.
 
-use crate::{DirtyMap, FileRecord, Revision, State};
+use crate::{ChangeRecord, DirtyMap, FileRecord, OpenedFile, Revision, State};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashMap};
 use std::io;
@@ -38,6 +39,27 @@ CREATE TABLE IF NOT EXISTS revisions (
     content_digest TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (depot, rev)
 );
+CREATE TABLE IF NOT EXISTS changes (
+    number INTEGER PRIMARY KEY,
+    body   TEXT NOT NULL,
+    user   TEXT NOT NULL DEFAULT '',
+    client TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS changes_client ON changes(client);
+CREATE INDEX IF NOT EXISTS changes_status ON changes(status);
+CREATE TABLE IF NOT EXISTS opened (
+    local     TEXT PRIMARY KEY,
+    body      TEXT NOT NULL,
+    depot     TEXT NOT NULL DEFAULT '',
+    client    TEXT NOT NULL DEFAULT '',
+    action    TEXT NOT NULL DEFAULT '',
+    change    INTEGER NOT NULL DEFAULT 0,
+    locked    INTEGER NOT NULL DEFAULT 0,
+    file_type TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS opened_client ON opened(client);
+CREATE INDEX IF NOT EXISTS opened_depot ON opened(depot);
 CREATE TABLE IF NOT EXISTS meta (
     key  TEXT PRIMARY KEY,
     body TEXT NOT NULL
@@ -124,6 +146,10 @@ pub fn load(root: &str) -> Option<State> {
 
 fn load_from(path: &Path) -> io::Result<Option<State>> {
     let conn = Connection::open(path).map_err(io_err)?;
+    // Repair/upgrade the schema before reading: a pre-cutover database has no
+    // `changes`/`opened` tables yet, and those maps are recovered from the JSON
+    // meta row below.
+    conn.execute_batch(SCHEMA).map_err(io_err)?;
     let meta: Option<String> = conn
         .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| {
             row.get(0)
@@ -133,8 +159,13 @@ fn load_from(path: &Path) -> io::Result<Option<State>> {
     let Some(meta) = meta else {
         return Ok(None);
     };
-    // The JSON row intentionally omits `files`; `State::files` defaults empty.
+    // The JSON row intentionally omits `files`, `changes` and `opened`; their
+    // `State` fields default empty. A pre-cutover database may still carry the
+    // last two maps inside this same JSON row, so keep them as migration input
+    // when the normalized tables are empty.
     let mut state: State = serde_json::from_str(&meta).map_err(io_err)?;
+    let legacy_changes = state.changes.clone_inner();
+    let legacy_opened = state.opened.clone_inner();
 
     let mut files: HashMap<String, FileRecord> = HashMap::new();
     {
@@ -243,6 +274,134 @@ fn load_from(path: &Path) -> io::Result<Option<State>> {
     }
 
     state.files = DirtyMap::from_inner(files);
+
+    let mut changes: HashMap<u32, ChangeRecord> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT number, body, user, client, status FROM changes")
+            .map_err(io_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(io_err)?;
+        for row in rows {
+            let (number, body, user, client, status) = row.map_err(io_err)?;
+            let number = number.max(0) as u32;
+            let mut record: ChangeRecord = if body.trim().is_empty() {
+                ChangeRecord {
+                    number,
+                    user: String::new(),
+                    client: String::new(),
+                    time: 0,
+                    description: String::new(),
+                    files: Vec::new(),
+                    status: String::new(),
+                    shelved: Vec::new(),
+                    unsubmitted: false,
+                }
+            } else {
+                serde_json::from_str(&body).map_err(io_err)?
+            };
+            if record.number == 0 {
+                record.number = number;
+            }
+            if record.user.is_empty() {
+                record.user = user;
+            }
+            if record.client.is_empty() {
+                record.client = client;
+            }
+            if record.status.is_empty() {
+                record.status = status;
+            }
+            changes.insert(number, record);
+        }
+    }
+    let changes_migrated = changes.is_empty() && !legacy_changes.is_empty();
+    if changes_migrated {
+        changes = legacy_changes;
+    }
+    state.changes = DirtyMap::from_inner(changes);
+    if changes_migrated {
+        state.changes.mark_all_dirty();
+    }
+
+    let mut opened: HashMap<String, OpenedFile> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT local, body, depot, client, action, change, locked, file_type \
+                 FROM opened",
+            )
+            .map_err(io_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })
+            .map_err(io_err)?;
+        for row in rows {
+            let (local, body, depot, client, action, change, locked, file_type) =
+                row.map_err(io_err)?;
+            let mut record: OpenedFile = if body.trim().is_empty() {
+                OpenedFile {
+                    depot_file: String::new(),
+                    action: String::new(),
+                    local_file: String::new(),
+                    change: 0,
+                    locked: false,
+                    client: String::new(),
+                    file_type: String::new(),
+                }
+            } else {
+                serde_json::from_str(&body).map_err(io_err)?
+            };
+            if record.local_file.is_empty() {
+                record.local_file = local.clone();
+            }
+            if record.depot_file.is_empty() {
+                record.depot_file = depot;
+            }
+            if record.client.is_empty() {
+                record.client = client;
+            }
+            if record.action.is_empty() {
+                record.action = action;
+            }
+            if record.change == 0 {
+                record.change = change.max(0) as u32;
+            }
+            record.locked = record.locked || locked != 0;
+            if record.file_type.is_empty() {
+                record.file_type = file_type;
+            }
+            opened.insert(local, record);
+        }
+    }
+    let opened_migrated = opened.is_empty() && !legacy_opened.is_empty();
+    if opened_migrated {
+        opened = legacy_opened;
+    }
+    state.opened = DirtyMap::from_inner(opened);
+    if opened_migrated {
+        state.opened.mark_all_dirty();
+    }
+
     Ok(Some(state))
 }
 
@@ -255,28 +414,60 @@ fn file_body(record: &FileRecord) -> io::Result<String> {
     serde_json::to_string(&value).map_err(io_err)
 }
 
-/// Persist one transaction: the meta row, every dirty file plus its complete
-/// revision list, and deletions for removed files. Tracking is cleared only
-/// after the transaction commits.
+/// Counts of entity rows written by one save. Used by the cutover benchmark and
+/// available for diagnostics without emitting product log lines.
+///
+/// Fields are only read by tests in non-production builds.
+#[allow(dead_code)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SaveReport {
+    pub files: usize,
+    pub revisions: usize,
+    pub changes: usize,
+    pub opened: usize,
+    /// Rows inserted/updated/deleted reported by SQLite for this transaction.
+    pub sql_changes: usize,
+}
+
+/// Persist one transaction: the meta row, every dirty file/change/opened entry,
+/// and deletions for removed entities. Tracking is cleared only after the
+/// transaction commits.
 pub fn save(root: &str, state: &mut State) -> io::Result<()> {
-    let dirty: Vec<String> = state.files.dirty_keys().iter().cloned().collect();
-    let removed: Vec<String> = state.files.removed_keys().iter().cloned().collect();
+    save_reporting(root, state).map(|_| ())
+}
+
+/// Like [`save`], but reports how many entity rows were written. This exists so
+/// tests can assert that a save is proportional to the dirty set rather than to
+/// the size of the store; production callers use [`save`].
+pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
+    let file_dirty: Vec<String> = state.files.dirty_keys().iter().cloned().collect();
+    let file_removed: Vec<String> = state.files.removed_keys().iter().cloned().collect();
+    let change_dirty: Vec<u32> = state.changes.dirty_keys().iter().copied().collect();
+    let change_removed: Vec<u32> = state.changes.removed_keys().iter().copied().collect();
+    let opened_dirty: Vec<String> = state.opened.dirty_keys().iter().cloned().collect();
+    let opened_removed: Vec<String> = state.opened.removed_keys().iter().cloned().collect();
 
     let mut conn = open(root)?;
     let tx = conn.transaction().map_err(io_err)?;
 
-    // Serialize the meta row without walking the (potentially large) file map:
-    // temporarily take it out, serialize the remaining State, then restore it
-    // with its dirty/removed sets intact.
+    // Serialize the meta row without walking the (potentially large) entity
+    // maps: temporarily take them out, serialize the remaining State, then
+    // restore them with their dirty/removed sets intact.
     let files = std::mem::take(&mut state.files);
+    let changes = std::mem::take(&mut state.changes);
+    let opened = std::mem::take(&mut state.opened);
     let meta = (|| -> io::Result<String> {
         let mut value = serde_json::to_value(&*state).map_err(io_err)?;
         if let Some(object) = value.as_object_mut() {
             object.remove("files");
+            object.remove("changes");
+            object.remove("opened");
         }
         serde_json::to_string(&value).map_err(io_err)
     })();
     state.files = files;
+    state.changes = changes;
+    state.opened = opened;
     let meta_json = meta?;
     tx.execute(
         "INSERT OR REPLACE INTO meta(key, body) VALUES('state', ?1)",
@@ -284,14 +475,16 @@ pub fn save(root: &str, state: &mut State) -> io::Result<()> {
     )
     .map_err(io_err)?;
 
-    for depot in &removed {
+    let mut report = SaveReport::default();
+
+    for depot in &file_removed {
         tx.execute("DELETE FROM revisions WHERE depot = ?1", params![depot])
             .map_err(io_err)?;
         tx.execute("DELETE FROM files WHERE depot = ?1", params![depot])
             .map_err(io_err)?;
     }
 
-    for depot in &dirty {
+    for depot in &file_dirty {
         let Some(record) = state.files.get(depot) else {
             continue;
         };
@@ -311,6 +504,7 @@ pub fn save(root: &str, state: &mut State) -> io::Result<()> {
             ],
         )
         .map_err(io_err)?;
+        report.files += 1;
         // A dirty file row always owns the complete revision list so removed
         // revisions cannot linger.
         tx.execute("DELETE FROM revisions WHERE depot = ?1", params![depot])
@@ -333,18 +527,80 @@ pub fn save(root: &str, state: &mut State) -> io::Result<()> {
                 ],
             )
             .map_err(io_err)?;
+            report.revisions += 1;
         }
     }
 
+    for number in &change_removed {
+        tx.execute("DELETE FROM changes WHERE number = ?1", params![*number as i64])
+            .map_err(io_err)?;
+    }
+
+    for number in &change_dirty {
+        let Some(record) = state.changes.get(number) else {
+            continue;
+        };
+        // Shelved content is a lazy blob reference (`skip_serializing`), so this
+        // body only carries ids/sizes/digests, never bytes.
+        let body = serde_json::to_string(record).map_err(io_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO changes(number, body, user, client, status)\
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                *number as i64,
+                body,
+                record.user,
+                record.client,
+                record.status
+            ],
+        )
+        .map_err(io_err)?;
+        report.changes += 1;
+    }
+
+    for local in &opened_removed {
+        tx.execute("DELETE FROM opened WHERE local = ?1", params![local])
+            .map_err(io_err)?;
+    }
+
+    for local in &opened_dirty {
+        let Some(record) = state.opened.get(local) else {
+            continue;
+        };
+        let body = serde_json::to_string(record).map_err(io_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO opened\
+             (local, body, depot, client, action, change, locked, file_type)\
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                local,
+                body,
+                record.depot_file,
+                record.client,
+                record.action,
+                record.change as i64,
+                record.locked as i64,
+                record.file_type
+            ],
+        )
+        .map_err(io_err)?;
+        report.opened += 1;
+    }
+
     tx.commit().map_err(io_err)?;
+    report.sql_changes = conn.total_changes() as usize;
     secure_db_files(root);
     state.files.clear_tracking();
-    Ok(())
+    state.changes.clear_tracking();
+    state.opened.clear_tracking();
+    Ok(report)
 }
 
 /// One-time (or repair) import from the legacy JSON state: everything is dirty.
 pub fn migrate_from_json(root: &str, state: &mut State) -> io::Result<()> {
     state.files.mark_all_dirty();
+    state.changes.mark_all_dirty();
+    state.opened.mark_all_dirty();
     save(root, state)
 }
 
@@ -428,6 +684,41 @@ mod tests {
         }
     }
 
+    fn change(number: u32, description: &str) -> ChangeRecord {
+        ChangeRecord {
+            number,
+            user: "alice".to_string(),
+            client: "ws".to_string(),
+            time: 1_700_000_000,
+            description: description.to_string(),
+            files: vec![format!("//depot/g{number}.txt")],
+            status: "pending".to_string(),
+            shelved: vec![crate::ShelvedFile {
+                depot_file: format!("//depot/g{number}.txt"),
+                action: "edit".to_string(),
+                // Deliberately present in memory but never persisted: bodies
+                // keep only the lazy blob reference.
+                content: b"SECRET-SHELVED-BYTES".to_vec(),
+                content_id: "e".repeat(64),
+                content_size: 19,
+                content_digest: "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE".to_string(),
+            }],
+            unsubmitted: false,
+        }
+    }
+
+    fn opened_file(local: &str) -> OpenedFile {
+        OpenedFile {
+            depot_file: format!("//depot/{}", local.rsplit('/').next().unwrap_or(local)),
+            action: "edit".to_string(),
+            local_file: local.to_string(),
+            change: 7,
+            locked: true,
+            client: "ws".to_string(),
+            file_type: "text".to_string(),
+        }
+    }
+
     #[test]
     fn dirty_map_tracks_mutations_and_clones_clean() {
         let mut map: DirtyMap<String, u32> = DirtyMap::new();
@@ -468,6 +759,15 @@ mod tests {
         map.clear_tracking();
         assert!(map.dirty_keys().is_empty());
         assert!(map.removed_keys().is_empty());
+
+        // `retain` queues deletes for dropped keys and dirties survivors.
+        map.insert("keep".to_string(), 1);
+        map.insert("drop".to_string(), 2);
+        map.clear_tracking();
+        map.retain(|_, value| *value == 1);
+        assert!(!map.contains_key("drop"));
+        assert!(map.removed_keys().contains("drop"));
+        assert!(map.dirty_keys().contains("keep"));
     }
 
     #[test]
@@ -556,6 +856,8 @@ mod tests {
             })
             .unwrap();
         assert!(!meta_body.contains("\"files\""));
+        assert!(!meta_body.contains("\"changes\""));
+        assert!(!meta_body.contains("\"opened\""));
         let file_body: String = conn
             .query_row(
                 "SELECT body FROM files WHERE depot = ?1",
@@ -570,6 +872,251 @@ mod tests {
     }
 
     #[test]
+    fn changes_and_opened_roundtrip_updates_and_removes() {
+        let root = scratch("core-roundtrip");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.changes.insert(7, change(7, "first pending change"));
+        state.changes.insert(8, change(8, "second pending change"));
+        state
+            .opened
+            .insert("/ws/a.txt".to_string(), opened_file("/ws/a.txt"));
+        state
+            .opened
+            .insert("/ws/b.txt".to_string(), opened_file("/ws/b.txt"));
+
+        save(&root_s, &mut state).unwrap();
+        assert!(state.changes.dirty_keys().is_empty());
+        assert!(state.changes.removed_keys().is_empty());
+        assert!(state.opened.dirty_keys().is_empty());
+        assert!(state.opened.removed_keys().is_empty());
+
+        let loaded = load(&root_s).expect("metadata db");
+        assert_eq!(loaded.changes.len(), 2);
+        assert!(loaded.changes.dirty_keys().is_empty());
+        let seven = loaded.changes.get(&7).unwrap();
+        assert_eq!(seven.description, "first pending change");
+        assert_eq!(seven.user, "alice");
+        assert_eq!(seven.client, "ws");
+        assert_eq!(seven.status, "pending");
+        assert_eq!(seven.shelved.len(), 1);
+        assert_eq!(seven.shelved[0].content_id, "e".repeat(64));
+        assert_eq!(loaded.opened.len(), 2);
+        assert!(loaded.opened.dirty_keys().is_empty());
+        let a = loaded.opened.get("/ws/a.txt").unwrap();
+        assert_eq!(a.depot_file, "//depot/a.txt");
+        assert_eq!(a.change, 7);
+        assert!(a.locked);
+        assert_eq!(a.client, "ws");
+        assert_eq!(a.file_type, "text");
+
+        // Bodies contain metadata only: shelved content never reaches the row.
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let change_body: String = conn
+            .query_row(
+                "SELECT body FROM changes WHERE number = 7",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!change_body.contains("\"content\""));
+        assert!(!change_body.contains("SECRET-SHELVED-BYTES"));
+        assert!(change_body.contains(&"e".repeat(64)));
+        let opened_body: String = conn
+            .query_row(
+                "SELECT body FROM opened WHERE local = '/ws/a.txt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!opened_body.contains("\"content\""));
+
+        // Dirty update keeps the other entry untouched; removals delete rows.
+        let mut loaded = loaded;
+        loaded.changes.get_mut(&7).unwrap().description = "edited".to_string();
+        loaded.changes.remove(&8);
+        loaded.opened.get_mut(&"/ws/a.txt".to_string()).unwrap().change = 9;
+        loaded.opened.remove(&"/ws/b.txt".to_string());
+        let report = save_reporting(&root_s, &mut loaded).unwrap();
+        assert_eq!(report.changes, 1);
+        assert_eq!(report.opened, 1);
+        assert!(loaded.changes.dirty_keys().is_empty());
+        assert!(loaded.opened.dirty_keys().is_empty());
+
+        let reopened = load(&root_s).expect("metadata db after update");
+        assert_eq!(reopened.changes.len(), 1);
+        assert_eq!(reopened.changes.get(&7).unwrap().description, "edited");
+        assert!(!reopened.changes.contains_key(&8));
+        assert_eq!(reopened.opened.len(), 1);
+        assert_eq!(reopened.opened.get("/ws/a.txt").unwrap().change, 9);
+        assert!(!reopened.opened.contains_key("/ws/b.txt"));
+
+        let change_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM changes", [], |row| row.get(0))
+            .unwrap();
+        let opened_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM opened", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(change_rows, 1);
+        assert_eq!(opened_rows, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_writes_only_dirty_core_rows() {
+        const FILES: u32 = 10_000;
+        const CHANGES: u32 = 5_000;
+        const OPENED: u32 = 10_000;
+
+        let root = scratch("dirty-bench");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        for i in 0..FILES {
+            let mut rec = FileRecord::default();
+            rec.head_rev = 1;
+            rec.head_type = "text".to_string();
+            rec.content_id = format!("{i:064x}");
+            rec.content_size = 1;
+            rec.content_digest = "D".repeat(32);
+            state.files.insert(format!("//depot/file{i:05}.txt"), rec);
+        }
+        for i in 0..CHANGES {
+            state
+                .changes
+                .insert(100 + i, change(100 + i, &format!("seeded change {i}")));
+        }
+        for i in 0..OPENED {
+            let local = format!("/ws/file{i:05}.txt");
+            state.opened.insert(local.clone(), opened_file(&local));
+        }
+
+        save(&root_s, &mut state).unwrap();
+        assert!(state.files.dirty_keys().is_empty());
+        assert!(state.changes.dirty_keys().is_empty());
+        assert!(state.opened.dirty_keys().is_empty());
+
+        // Touch exactly one entity of each kind.
+        state
+            .files
+            .get_mut(&"//depot/file00000.txt".to_string())
+            .unwrap()
+            .head_rev = 2;
+        state.changes.get_mut(&100).unwrap().description = "touched".to_string();
+        state
+            .opened
+            .get_mut(&"/ws/file00000.txt".to_string())
+            .unwrap()
+            .change = 9;
+
+        let report = save_reporting(&root_s, &mut state).unwrap();
+        assert_eq!(report.files, 1, "only the dirty file is rewritten");
+        assert_eq!(report.revisions, 0);
+        assert_eq!(report.changes, 1, "only the dirty change is rewritten");
+        assert_eq!(report.opened, 1, "only the dirty opened row is rewritten");
+        // meta (1) + file upsert/replace + revision delete + change + opened.
+        assert!(
+            report.sql_changes <= 12,
+            "save touched {} rows for 3 dirty entities",
+            report.sql_changes
+        );
+        assert!(
+            report.sql_changes < (FILES + CHANGES + OPENED) as usize,
+            "save must not rewrite the seeded store"
+        );
+        assert!(state.files.dirty_keys().is_empty());
+        assert!(state.changes.dirty_keys().is_empty());
+        assert!(state.opened.dirty_keys().is_empty());
+
+        let loaded = load(&root_s).expect("bench store");
+        assert_eq!(loaded.files.len() as u32, FILES);
+        assert_eq!(loaded.changes.len() as u32, CHANGES);
+        assert_eq!(loaded.opened.len() as u32, OPENED);
+        assert_eq!(
+            loaded.files.get("//depot/file00000.txt").unwrap().head_rev,
+            2
+        );
+        assert_eq!(loaded.changes.get(&100).unwrap().description, "touched");
+        assert_eq!(loaded.opened.get("/ws/file00000.txt").unwrap().change, 9);
+        assert!(loaded.files.dirty_keys().is_empty());
+        assert!(loaded.changes.dirty_keys().is_empty());
+        assert!(loaded.opened.dirty_keys().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_meta_row_core_maps_migrate_into_tables() {
+        let root = scratch("legacy-meta");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut legacy = default_state();
+        legacy.changes.insert(3, change(3, "legacy change"));
+        legacy
+            .opened
+            .insert("/ws/legacy.txt".to_string(), opened_file("/ws/legacy.txt"));
+
+        // Simulate a database written by the previous cutover: the core maps
+        // still live in the JSON meta row and the new tables do not exist yet.
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, body TEXT NOT NULL);")
+            .unwrap();
+        let mut value = serde_json::to_value(&legacy).unwrap();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("files");
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, body) VALUES('state', ?1)",
+            params![serde_json::to_string(&value).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut loaded = load(&root_s).expect("legacy db");
+        assert_eq!(loaded.changes.len(), 1);
+        assert_eq!(loaded.opened.len(), 1);
+        // Loaded-but-not-yet-persisted legacy rows are queued for the next save.
+        assert!(loaded.changes.dirty_keys().contains(&3));
+        assert!(loaded
+            .opened
+            .dirty_keys()
+            .contains("/ws/legacy.txt"));
+
+        let report = save_reporting(&root_s, &mut loaded).unwrap();
+        assert_eq!(report.changes, 1);
+        assert_eq!(report.opened, 1);
+
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let change_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM changes", [], |row| row.get(0))
+            .unwrap();
+        let opened_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM opened", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(change_rows, 1);
+        assert_eq!(opened_rows, 1);
+        let meta_body: String = conn
+            .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!meta_body.contains("\"files\""));
+        assert!(!meta_body.contains("\"changes\""));
+        assert!(!meta_body.contains("\"opened\""));
+
+        let reopened = load(&root_s).expect("migrated db");
+        assert_eq!(reopened.changes.get(&3).unwrap().description, "legacy change");
+        assert_eq!(
+            reopened.opened.get("/ws/legacy.txt").unwrap().depot_file,
+            "//depot/legacy.txt"
+        );
+        assert!(reopened.changes.dirty_keys().is_empty());
+        assert!(reopened.opened.dirty_keys().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn wal_mode_survives_reopen_and_integrity_is_ok() {
         let root = scratch("wal");
         let root_s = root.to_string_lossy().into_owned();
@@ -578,11 +1125,17 @@ mod tests {
             "//depot/a.txt".to_string(),
             record(1, &"c".repeat(64), "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"),
         );
+        state.changes.insert(4, change(4, "wal change"));
+        state
+            .opened
+            .insert("/ws/a.txt".to_string(), opened_file("/ws/a.txt"));
         save(&root_s, &mut state).unwrap();
         drop(state);
 
         let reopened = load(&root_s).expect("reopen");
         assert_eq!(reopened.files.len(), 1);
+        assert_eq!(reopened.changes.get(&4).unwrap().description, "wal change");
+        assert_eq!(reopened.opened.get("/ws/a.txt").unwrap().change, 7);
 
         let conn = Connection::open(db_path(&root_s)).unwrap();
         let mode: String = conn
@@ -611,6 +1164,10 @@ mod tests {
             "//depot/migrated.txt".to_string(),
             record(3, &content_id, "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"),
         );
+        state.changes.insert(11, change(11, "imported change"));
+        state
+            .opened
+            .insert("/ws/migrated.txt".to_string(), opened_file("/ws/migrated.txt"));
         std::fs::create_dir_all(&root).unwrap();
         crate::store::save_primary(&root, &state).unwrap();
         assert!(!exists(&root_s));
@@ -626,6 +1183,11 @@ mod tests {
                 .revisions[0]
                 .rev,
             3
+        );
+        assert_eq!(loaded.changes.get(&11).unwrap().description, "imported change");
+        assert_eq!(
+            loaded.opened.get("/ws/migrated.txt").unwrap().depot_file,
+            "//depot/migrated.txt"
         );
         // The JSON snapshot remains as a read-only fallback/migration input.
         assert!(root.join("state.json").is_file());
@@ -644,6 +1206,31 @@ mod tests {
                 .content_id,
             content_id
         );
+        assert_eq!(from_db.changes.get(&11).unwrap().description, "imported change");
+        assert_eq!(
+            from_db.opened.get("/ws/migrated.txt").unwrap().change,
+            7
+        );
+        assert!(from_db.changes.dirty_keys().is_empty());
+        assert!(from_db.opened.dirty_keys().is_empty());
+
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let change_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM changes", [], |row| row.get(0))
+            .unwrap();
+        let opened_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM opened", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(change_rows, 1);
+        assert_eq!(opened_rows, 1);
+        let meta_body: String = conn
+            .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!meta_body.contains("\"files\""));
+        assert!(!meta_body.contains("\"changes\""));
+        assert!(!meta_body.contains("\"opened\""));
 
         let _ = std::fs::remove_dir_all(&root);
     }

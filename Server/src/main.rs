@@ -726,9 +726,9 @@ impl UnloadKind {
 ///
 /// Reads go through `Deref<Target = HashMap<..>>` and never touch the tracking
 /// sets. Every mutating method records the affected key so the metadata store
-/// can write only changed files/revisions. `Clone` deliberately produces a
-/// clean map (no dirty/removed keys) because callers use clones as read-only
-/// snapshots.
+/// can write only changed files/revisions/changes/opened rows. `Clone`
+/// deliberately produces a clean map (no dirty/removed keys) because callers
+/// use clones as read-only snapshots.
 struct DirtyMap<K, V> {
     inner: HashMap<K, V>,
     dirty: HashSet<K>,
@@ -813,9 +813,22 @@ where
         self.inner.get_mut(key)
     }
 
+    /// Removing an entry through `retain` must queue a row delete; surviving
+    /// values cannot tell us whether `f` mutated them, so they are marked dirty.
     #[allow(dead_code)]
     fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
-        self.inner.retain(&mut f);
+        let mut removed_now: Vec<K> = Vec::new();
+        self.inner.retain(|key, value| {
+            let keep = f(key, value);
+            if !keep {
+                removed_now.push(key.clone());
+            }
+            keep
+        });
+        for key in removed_now {
+            self.dirty.remove(&key);
+            self.removed.insert(key);
+        }
         self.mark_all_dirty();
     }
 
@@ -908,16 +921,18 @@ impl<'de, K: Deserialize<'de> + Eq + std::hash::Hash, V: Deserialize<'de>> Deser
     }
 }
 
-/// Shared server state. File/revision metadata lives in `root/metadata.db`;
-/// the remaining fields are still persisted as one JSON row inside that
-/// database (and in JSON snapshots for named checkpoints/journals).
+/// Shared server state. File/revision, change and opened-file metadata live in
+/// `root/metadata.db`; the remaining fields are still persisted as one JSON row
+/// inside that database (and in JSON snapshots for named checkpoints/journals).
 #[derive(Serialize, Deserialize)]
 struct State {
     clients: HashMap<String, String>,
     #[serde(default)]
     files: DirtyMap<String, FileRecord>,
-    changes: HashMap<u32, ChangeRecord>,
-    opened: HashMap<String, OpenedFile>,
+    #[serde(default)]
+    changes: DirtyMap<u32, ChangeRecord>,
+    #[serde(default)]
+    opened: DirtyMap<String, OpenedFile>,
     have: HashMap<String, String>, // depot path -> local path
     #[serde(default)]
     have_rev: HashMap<String, u32>, // depot path -> synced revision
@@ -1742,8 +1757,8 @@ fn default_state() -> State {
     State {
         clients: HashMap::new(),
         files: DirtyMap::new(),
-        changes: HashMap::new(),
-        opened: HashMap::new(),
+        changes: DirtyMap::new(),
+        opened: DirtyMap::new(),
         have: HashMap::new(),
         have_rev: HashMap::new(),
         resolves: HashMap::new(),
@@ -1974,7 +1989,7 @@ fn store_blobs(root: &str, state: &mut State) -> std::io::Result<()> {
             &mut file.content_digest,
         )?;
     }
-    for change in state.changes.values_mut() {
+    for change in state.changes.values_mut_untracked() {
         for shelved in &mut change.shelved {
             store_content_blob(
                 root,
@@ -2038,7 +2053,7 @@ fn trim_large_content(state: &mut State) {
             file.content = Vec::new();
         }
     }
-    for change in state.changes.values_mut() {
+    for change in state.changes.values_mut_untracked() {
         for shelved in &mut change.shelved {
             if shelved.content.len() as u64 > limit && !shelved.content_id.is_empty() {
                 shelved.content = Vec::new();
@@ -2131,7 +2146,7 @@ fn hydrate_blobs(root: &str, state: &mut State) {
             }
         }
     }
-    for change in state.changes.values_mut() {
+    for change in state.changes.values_mut_untracked() {
         for shelved in &mut change.shelved {
             hydrate_entry(
                 root,
@@ -2331,6 +2346,15 @@ fn gc_unreferenced_blobs(
         }
     }
     Ok(removed)
+}
+
+/// Queue every normalized entity for a full rewrite. Used when a whole `State`
+/// arrives from serialized data (replication): the deserialized `DirtyMap`s are
+/// deliberately clean, but the SQLite tables must match the incoming snapshot.
+fn mark_metadata_dirty(state: &mut State) {
+    state.files.mark_all_dirty();
+    state.changes.mark_all_dirty();
+    state.opened.mark_all_dirty();
 }
 
 /// Load persisted state, or a fresh one. The SQLite metadata store is
@@ -3306,6 +3330,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 if let Some(data) = msg.get_str("data") {
                     if let Ok(mut new_state) = serde_json::from_str::<State>(data) {
+                        mark_metadata_dirty(&mut new_state);
                         hydrate_blobs(root, &mut new_state);
                         let snapshot = new_state.files.clone_inner();
                         *state.write().unwrap() = new_state;
@@ -7055,7 +7080,7 @@ fn handle_client<S: ClientIo + Send>(
                     HashMap<u32, ChangeRecord>,
                 ) = {
                     let st = state.read().unwrap();
-                    (st.jobs.clone(), st.fixes.clone(), st.changes.clone())
+                    (st.jobs.clone(), st.fixes.clone(), st.changes.clone_inner())
                 };
                 let mut rows: Vec<(String, FixRecord, JobRecord)> = Vec::new();
                 for (job, list) in &fixes {
@@ -8351,7 +8376,8 @@ fn handle_client<S: ClientIo + Send>(
                 if let Ok(master) = std::env::var("FORCECRAFT_MASTER") {
                     if !master.is_empty() && !msg.args().iter().any(|a| *a == b"-l".as_slice()) {
                         match pull_remote_state(&master) {
-                            Ok(new_state) => {
+                            Ok(mut new_state) => {
+                                mark_metadata_dirty(&mut new_state);
                                 let change = new_state
                                     .counters
                                     .get("change")
@@ -10019,8 +10045,14 @@ fn handle_client<S: ClientIo + Send>(
                     {
                         let mut st = state.write().unwrap();
                         let locals: Vec<String> = opened.iter().map(|o| o.local_file.clone()).collect();
-                        for of in st.opened.values_mut() {
-                            if locals.contains(&of.local_file) {
+                        let keys: Vec<String> = st
+                            .opened
+                            .iter()
+                            .filter(|(_, of)| locals.contains(&of.local_file))
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        for key in keys {
+                            if let Some(of) = st.opened.get_mut(&key) {
                                 of.change = change;
                             }
                         }
@@ -10658,8 +10690,17 @@ fn handle_client<S: ClientIo + Send>(
                         let n = st.next_change;
                         st.next_change += 1;
                         // Files opened in this workspace's default changelist join it.
-                        for of in st.opened.values_mut() {
-                            if of.change == 0 && (of.client.is_empty() || of.client == client) {
+                        let keys: Vec<String> = st
+                            .opened
+                            .iter()
+                            .filter(|(_, of)| {
+                                of.change == 0
+                                    && (of.client.is_empty() || of.client == client)
+                            })
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        for key in keys {
+                            if let Some(of) = st.opened.get_mut(&key) {
                                 of.change = n;
                             }
                         }
@@ -11384,7 +11425,17 @@ fn remove_resolves_for_client(st: &mut State, client: &str) {
 
 /// Remove open/have/resolve state for a client that is being deleted.
 fn purge_client_workspace_state(st: &mut State, client: &str) {
-    st.opened.retain(|_, entry| entry.client != client);
+    // Delete exactly this client's rows so the save does not rewrite other
+    // workspaces' opened files.
+    let locals: Vec<String> = st
+        .opened
+        .iter()
+        .filter(|(_, entry)| entry.client == client)
+        .map(|(local, _)| local.clone())
+        .collect();
+    for local in locals {
+        st.opened.remove(&local);
+    }
     let prefix = format!("{client}\u{1}");
     st.have.retain(|key, _| !key.starts_with(&prefix));
     st.have_rev.retain(|key, _| !key.starts_with(&prefix));

@@ -256,7 +256,8 @@ Targets (to be validated with a load harness):
 - [x] Read-only commands no longer rewrite the full state snapshot.
 - [x] Normalized SQLite schema + offline export/import/verify/benchmark tool (`scripts/metadata-sqlite.py`).
 - [x] SQLite WAL cutover for file/revision metadata with dirty-row writes.
-- [ ] Normalize changes/opened/have/specs and run a shadow-verification period for the remaining JSON meta row.
+- [x] Normalize `changes` and `opened` into dirty-tracked SQLite tables.
+- [ ] Normalize `have`/specs and run a shadow-verification period for the remaining JSON meta row.
 - [x] CAS blob store for revisions/shelves/archives; streaming transfers remain.
 - [x] Blob garbage collection (reference-aware, grace period) and checkpoint `blobs.manifest`.
 - [ ] Migration and shadow verification (SQLite).
