@@ -11647,15 +11647,20 @@ fn write_archive_from_blob(root: &str, depot: &str, content_id: &str) -> std::io
     if let Some(parent) = std::path::Path::new(&path).parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut source = File::open(blob)?;
-    let mut target = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)?;
-    std::io::copy(&mut source, &mut target)?;
-    target.flush()?;
-    drop(target);
+    // The archive mirror is a read-only current-content view of an immutable
+    // blob. Prefer a hardlink so multi-GiB submits do not spend time copying
+    // data while holding the state lock; fall back to a copy across devices.
+    let _ = std::fs::remove_file(&path);
+    if std::fs::hard_link(&blob, &path).is_err() {
+        let mut source = File::open(blob)?;
+        let mut target = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        std::io::copy(&mut source, &mut target)?;
+        target.flush()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
