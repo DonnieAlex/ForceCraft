@@ -61,6 +61,11 @@ inert in normal use.
 | `17-preview.png` | P1-3 | Preview pane renders the workspace text of `hello.txt` with line numbers. |
 | `18-connection.png` | P1-7 | Connection dialog shows the live profile, recent/favourite selectors, environment access and the saved-setting sources. |
 | `19-notifications.png` | P1-17 | Notification Center shows the local update-check placeholder, severity filters, dismiss controls and explicitly unavailable MOTD/What’s New sources. |
+| `20-menu-file.png` | P0-13 | File menu renders real commands and disabled items with no silent placeholders (`Print...` disabled without a backend, `Cancel Operation` disabled while idle). |
+| `21-menu-actions.png` | P0-13 | Actions menu disables selection-dependent commands; no `Noop` entries. |
+| `22-menu-view.png` | P0-13 | View menu: tree/view actions are wired or disabled with reasons. |
+| `23-menu-tools.png` | P0-13 | Tools menu: custom tools, HTML tools and disabled administration entries. |
+| `24-context-header.png` | P0-13 | Table-header context menu: column toggles, Export, Print Preview and the disabled print backend. |
 
 ## Not covered by this run
 
