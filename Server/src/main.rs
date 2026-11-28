@@ -2938,6 +2938,7 @@ fn run_server() -> std::io::Result<()> {
         .filter(|value| *value > 0)
         .unwrap_or(4096);
     let active_connections = Arc::new(AtomicUsize::new(0));
+    let ip_limiter = forcecraft::limits::IpLimiter::from_env();
     let mut conn_seq: u32 = 0;
 
     for conn in listener.incoming() {
@@ -2962,6 +2963,16 @@ fn run_server() -> std::io::Result<()> {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     continue;
                 };
+                let ip_guard = peer.and_then(|addr| ip_limiter.acquire(addr.ip()));
+                if peer.is_some() && ip_guard.is_none() {
+                    eprintln!(
+                        "forcecraft: per-IP connection limit {} reached; rejecting {:?}",
+                        ip_limiter.limit(),
+                        peer
+                    );
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    continue;
+                }
                 conn_seq = conn_seq.wrapping_add(1);
                 let conn_id = std::process::id().wrapping_add(conn_seq);
                 match tls_config.clone() {
@@ -2974,6 +2985,7 @@ fn run_server() -> std::io::Result<()> {
                                 .stack_size(1024 * 1024)
                                 .spawn(move || {
                                     let _guard = guard;
+                                    let _ip_guard = ip_guard;
                                     if let Err(e) = handle_client(
                                         tls_stream, peer, local, &root, &state, &monitors,
                                         conn_id, &persist, replica, cert_map,
@@ -2993,6 +3005,7 @@ fn run_server() -> std::io::Result<()> {
                             .stack_size(1024 * 1024)
                             .spawn(move || {
                                 let _guard = guard;
+                                let _ip_guard = ip_guard;
                                 if let Err(e) = handle_client(
                                     stream, peer, local, &root, &state, &monitors, conn_id,
                                     &persist, replica, cert_map,

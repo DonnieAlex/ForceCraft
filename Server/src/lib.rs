@@ -7,6 +7,7 @@
 
 pub mod broker;
 pub mod cache;
+pub mod limits;
 pub mod protocol;
 pub mod proxy;
 pub mod relay;

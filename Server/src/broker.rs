@@ -6,6 +6,7 @@
 //! blocks, `command` rules, `pass`/`reject`/`redirect`/`filter` actions) plus
 //! the same TLS, logging, and daemonisation surface as the proxy.
 
+use crate::limits::IpLimiter;
 use crate::protocol::Message;
 use crate::relay::{
     self, accept_tls, connect_endpoint, daemonize, daemonized, ensure_private_dir, split_options,
@@ -1292,6 +1293,8 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         directory,
     });
 
+    let ip_limiter = IpLimiter::from_env();
+
     if let Some(user) = &state.config.service_user {
         // Never log the ticket itself, only the lookup configuration.
         let path = state
@@ -1363,12 +1366,27 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
             state.log("connection limit reached; rejecting client");
             continue;
         }
+        let ip_guard = match stream.peer_addr() {
+            Ok(addr) => match ip_limiter.acquire(addr.ip()) {
+                Some(guard) => Some(guard),
+                None => {
+                    state.log(&format!(
+                        "per-IP connection limit {} reached; rejecting {}",
+                        ip_limiter.limit(),
+                        addr.ip()
+                    ));
+                    continue;
+                }
+            },
+            Err(_) => None,
+        };
         let state = Arc::clone(&state);
         let log_state = Arc::clone(&state);
         let inbound_tls = inbound_tls.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("forcecraft-broker-conn".to_string())
             .spawn(move || {
+                let _ip_guard = ip_guard;
                 if let Err(error) = accept_and_run(stream, inbound_tls, &state) {
                     state.log(&format!("connection error: {error}"));
                 }

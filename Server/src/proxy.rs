@@ -9,7 +9,8 @@
 //! black-box wire capture against official `p4`/`p4d`, and Ghidra confirmation
 //! of non-obvious paths in the shipped reference proxy (see `SERVER_PROXY.md`).
 
-use crate::cache::{Cache, GateGuard};
+use crate::cache::{Cache, CacheWriter, GateGuard};
+use crate::limits::IpLimiter;
 use crate::protocol::Message;
 use crate::relay::{
     self, accept_tls, connect_endpoint, daemonize, daemonized, ensure_private_dir,
@@ -1102,6 +1103,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         monitor,
         server_case_insensitive: AtomicU64::new(0),
     });
+    let ip_limiter = IpLimiter::from_env();
 
     // Case-folding mode applies to cache keys. The reference proxy warns that
     // changing it requires clearing the cache; detect the change across runs.
@@ -1186,6 +1188,20 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
             state.log("connection limit reached; rejecting client");
             continue;
         }
+        let ip_guard = match stream.peer_addr() {
+            Ok(addr) => match ip_limiter.acquire(addr.ip()) {
+                Some(guard) => Some(guard),
+                None => {
+                    state.log(&format!(
+                        "per-IP connection limit {} reached; rejecting {}",
+                        ip_limiter.limit(),
+                        addr.ip()
+                    ));
+                    continue;
+                }
+            },
+            Err(_) => None,
+        };
         let state = Arc::clone(&state);
         let log_state = Arc::clone(&state);
         let target = target.clone();
@@ -1194,6 +1210,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         if let Err(error) = std::thread::Builder::new()
             .name("forcecraft-proxy-conn".to_string())
             .spawn(move || {
+                let _ip_guard = ip_guard;
                 if let Err(error) =
                     accept_and_run(stream, inbound_tls, &target, &upstream_tls, &state)
                 {
@@ -1561,18 +1578,20 @@ fn observe_submit(
     }
 }
 
-enum PendingKind {
+enum PendingKind<'a> {
     Hit,
-    Miss {
+    /// A cache miss streamed straight to a temporary cache object. The body is
+    /// never buffered in proxy memory.
+    Stream {
         digest: String,
-        data: Vec<u8>,
+        writer: Option<CacheWriter<'a>>,
         size: u64,
     },
     Ignore,
 }
 
 struct Pending<'a> {
-    kind: PendingKind,
+    kind: PendingKind<'a>,
     _gate: Option<GateGuard<'a>>,
 }
 
@@ -1683,7 +1702,7 @@ fn handle_server_frame<'a>(
         // Never wait on ourselves: a second OpenFile for the same digest on
         // this connection would block the CloseFile that releases the gate.
         let same_connection = pending.values().any(|entry| {
-            matches!(&entry.kind, PendingKind::Miss { digest: other, .. } if other == &digest)
+            matches!(&entry.kind, PendingKind::Stream { digest: other, .. } if other == &digest)
         });
         let gate = if relay.config.disable_coordination || !publish || same_connection {
             None
@@ -1757,13 +1776,19 @@ fn handle_server_frame<'a>(
         }
 
         write_to_client(client, &frame)?;
-        let kind = if size > 0 && size > max_object {
-            PendingKind::Ignore
-        } else {
-            PendingKind::Miss {
+        let kind = match relay.cache.begin(&digest) {
+            Ok(Some(writer)) => PendingKind::Stream {
                 digest,
-                data: Vec::new(),
+                writer: Some(writer),
                 size,
+            },
+            Ok(None) => PendingKind::Ignore,
+            Err(error) => {
+                relay.stats.errors.fetch_add(1, Ordering::Relaxed);
+                crate::safe_eprintln!(
+                    "forcecraft-proxy: cannot start cache writer for {digest}: {error}"
+                );
+                PendingKind::Ignore
             }
         };
         pending.insert(
@@ -1784,23 +1809,27 @@ fn handle_server_frame<'a>(
                     // This body was served from the local cache.
                     return Ok(());
                 }
-                PendingKind::Miss { data, size, .. } => {
+                PendingKind::Stream { writer, .. } => {
                     if let Some(chunk) = frame.get(b"data") {
-                        // Bound memory to the advertised size when possible; if
-                        // the server did not advertise a size, allow up to the
-                        // wire-frame cap and let the final size policy decide.
-                        let cap = if *size > 0 {
-                            *size as usize
-                        } else {
-                            crate::protocol::MAX_FRAME_SIZE
+                        let keep = match writer.as_mut() {
+                            Some(sink) => match sink.append(chunk) {
+                                Ok(keep) => keep,
+                                Err(error) => {
+                                    relay.stats.errors.fetch_add(1, Ordering::Relaxed);
+                                    crate::safe_eprintln!(
+                                        "forcecraft-proxy: cache append failed: {error}"
+                                    );
+                                    false
+                                }
+                            },
+                            None => false,
                         };
-                        if data.len() + chunk.len() <= cap {
-                            data.extend_from_slice(chunk);
+                        if keep {
                             if let Some(monitor) = &relay.monitor {
                                 monitor.transfer_progress(&handle, chunk.len() as u64);
                             }
                         } else {
-                            entry.kind = PendingKind::Ignore;
+                            *writer = None;
                         }
                     }
                 }
@@ -1819,24 +1848,22 @@ fn handle_server_frame<'a>(
                     // type fields) while the body itself came from cache.
                     return write_to_client(client, &frame);
                 }
-                PendingKind::Miss { digest, data, size } => {
-                    let size_ok = size == 0 || data.len() as u64 == size;
-                    let raw_ok = data.starts_with(&[0x1f, 0x8b])
-                        || md5_hex(&data) == digest.to_ascii_lowercase();
-                    if !data.is_empty() && size_ok && raw_ok {
-                        match relay.cache.put(&digest, &data) {
+                PendingKind::Stream { digest, writer, size } => {
+                    if let Some(sink) = writer {
+                        match sink.commit(&digest, size) {
                             Ok(true) => {
                                 if relay.config.debug_enabled() {
                                     crate::safe_eprintln!(
-                                        "forcecraft-proxy: cached {digest} ({} bytes)",
-                                        data.len()
+                                        "forcecraft-proxy: cached {digest}"
                                     );
                                 }
                             }
                             Ok(false) => {}
                             Err(error) => {
                                 relay.stats.errors.fetch_add(1, Ordering::Relaxed);
-                                let _ = error;
+                                crate::safe_eprintln!(
+                                    "forcecraft-proxy: cache commit failed: {error}"
+                                );
                             }
                         }
                     }

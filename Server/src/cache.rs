@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
+/// Largest object the proxy will cache or buffer. Larger assets are streamed
+/// through to the client and never held in proxy memory.
+pub const MAX_CACHE_OBJECT: u64 = 64 * 1024 * 1024;
+
 /// Counters exposed by the proxy's monitor output.
 #[derive(Default)]
 pub struct CacheStats {
@@ -209,7 +213,6 @@ impl Cache {
     pub fn should_cache_size(&self, size: u64) -> bool {
         // Hard ceiling: a cache hit reads the object into memory. Larger assets
         // are still served by the relay, just not cached as one buffer.
-        const MAX_CACHE_OBJECT: u64 = 64 * 1024 * 1024;
         if size > MAX_CACHE_OBJECT {
             return false;
         }
@@ -275,6 +278,54 @@ impl Cache {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Start streaming a cache miss into a temporary object.
+    ///
+    /// The caller forwards each `client-WriteFile` chunk to the client and
+    /// appends it here; nothing is buffered in memory. `commit` verifies the
+    /// advertised size and MD5 before publishing the object.
+    pub fn begin<'a>(&'a self, digest: &str) -> io::Result<Option<CacheWriter<'a>>> {
+        let Some(path) = self.object_path(digest) else {
+            return Ok(None);
+        };
+        let Some(parent) = path.parent() else {
+            return Ok(None);
+        };
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(
+            ".{}.{}.{}.part",
+            digest_for_name(digest),
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&tmp)?;
+        let limit = self
+            .max_size
+            .unwrap_or(MAX_CACHE_OBJECT)
+            .min(MAX_CACHE_OBJECT);
+        Ok(Some(CacheWriter {
+            cache: self,
+            tmp,
+            path,
+            file: Some(file),
+            md5: md5::Context::new(),
+            bytes: 0,
+            head: [0u8; 2],
+            head_len: 0,
+            limit,
+            done: false,
+        }))
     }
 
     pub fn put(&self, digest: &str, data: &[u8]) -> io::Result<bool> {
@@ -343,6 +394,118 @@ impl Cache {
         Ok(true)
     }
 
+}
+
+/// Streaming writer for one cache miss. Dropping it without `commit` removes
+/// the temporary object; `commit` verifies size and MD5 first.
+pub struct CacheWriter<'a> {
+    cache: &'a Cache,
+    tmp: PathBuf,
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    md5: md5::Context,
+    bytes: u64,
+    head: [u8; 2],
+    head_len: usize,
+    limit: u64,
+    done: bool,
+}
+
+impl CacheWriter<'_> {
+    /// Append one chunk. Returns `false` when the object exceeds the cache
+    /// ceiling; the caller should stop caching and keep relaying.
+    pub fn append(&mut self, data: &[u8]) -> io::Result<bool> {
+        if self.bytes.saturating_add(data.len() as u64) > self.limit {
+            self.abort();
+            return Ok(false);
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Ok(false);
+        };
+        file.write_all(data)?;
+        self.md5.consume(data);
+        self.bytes += data.len() as u64;
+        if self.head_len < 2 {
+            let take = (2 - self.head_len).min(data.len());
+            self.head[self.head_len..self.head_len + take].copy_from_slice(&data[..take]);
+            self.head_len += take;
+        }
+        Ok(true)
+    }
+
+    /// Publish the object when it is complete and valid.
+    pub fn commit(mut self, digest: &str, expected_size: u64) -> io::Result<bool> {
+        let Some(file) = self.file.take() else {
+            return Ok(false);
+        };
+        file.sync_all()?;
+        drop(file);
+        self.done = true;
+        let size_ok = expected_size == 0 || self.bytes == expected_size;
+        // The proxy may cache a compressed body when the link is compressed;
+        // anything else must match the digest the server advertised.
+        let gzip = self.head_len == 2 && self.head == [0x1f, 0x8b];
+        let digest_ok = gzip
+            || format!("{:X}", self.md5.clone().compute()).eq_ignore_ascii_case(digest);
+        if self.bytes == 0 || !size_ok || !digest_ok {
+            let _ = fs::remove_file(&self.tmp);
+            return Ok(false);
+        }
+        let previous = fs::metadata(&self.path).ok().map(|meta| meta.len());
+        if let Err(error) = fs::rename(&self.tmp, &self.path) {
+            let _ = fs::remove_file(&self.tmp);
+            self.cache.stats.errors.fetch_add(1, Ordering::Relaxed);
+            return Err(error);
+        }
+        self.cache
+            .stats
+            .bytes_stored
+            .fetch_add(self.bytes, Ordering::Relaxed);
+        self.cache
+            .stats
+            .files_stored
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(previous) = previous {
+            let on_disk = self.cache.stats.bytes_on_disk.load(Ordering::Relaxed);
+            self.cache
+                .stats
+                .bytes_on_disk
+                .store(on_disk.saturating_sub(previous), Ordering::Relaxed);
+        } else {
+            self.cache
+                .stats
+                .files_on_disk
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.cache
+            .stats
+            .bytes_on_disk
+            .fetch_add(self.bytes, Ordering::Relaxed);
+        if let Err(error) = self.cache.evict(Some(&self.path)) {
+            self.cache.stats.errors.fetch_add(1, Ordering::Relaxed);
+            let _ = error;
+        }
+        Ok(true)
+    }
+
+    fn abort(&mut self) {
+        self.done = true;
+        self.file.take();
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+impl Drop for CacheWriter<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.done = true;
+            self.file.take();
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+impl Cache {
     /// Delete a cache entry that failed validation (for example a size
     /// mismatch against the server's `serverSize`).
     pub fn discard(&self, digest: &str) -> io::Result<bool> {
@@ -599,6 +762,72 @@ mod tests {
         assert!(cache.put(digest, b"hello").unwrap());
         assert_eq!(cache.get(digest).unwrap().unwrap(), b"hello");
         assert_eq!(cache.stats().snapshot().bytes_on_disk, 5);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn streaming_writer_publishes_after_commit() {
+        let root = temp_root("stream");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let data = b"streamed body";
+        let digest = format!("{:X}", md5::compute(data));
+        let mut writer = cache.begin(&digest).unwrap().expect("writer");
+        assert!(writer.append(&data[..5]).unwrap());
+        assert!(writer.append(&data[5..]).unwrap());
+        assert!(writer.commit(&digest, data.len() as u64).unwrap());
+        assert_eq!(cache.get(&digest).unwrap().unwrap(), data);
+        assert_eq!(cache.stats().snapshot().bytes_on_disk, data.len() as u64);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn streaming_writer_rejects_bad_digest_and_size() {
+        let root = temp_root("stream-bad");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let data = b"streamed body";
+        let digest = format!("{:X}", md5::compute(data));
+
+        let mut wrong_digest = cache.begin(&digest).unwrap().unwrap();
+        wrong_digest.append(data).unwrap();
+        assert!(!wrong_digest
+            .commit("00000000000000000000000000000000", data.len() as u64)
+            .unwrap());
+        assert!(cache.get(&digest).unwrap().is_none());
+
+        let mut wrong_size = cache.begin(&digest).unwrap().unwrap();
+        wrong_size.append(data).unwrap();
+        assert!(!wrong_size.commit(&digest, data.len() as u64 + 1).unwrap());
+        assert!(cache.get(&digest).unwrap().is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dropping_a_streaming_writer_leaves_no_temp_file() {
+        let root = temp_root("stream-drop");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let digest = format!("{:X}", md5::compute(b"partial"));
+        {
+            let mut writer = cache.begin(&digest).unwrap().unwrap();
+            writer.append(b"partial").unwrap();
+        }
+        assert!(cache.get(&digest).unwrap().is_none());
+        let leftovers: Vec<_> = fs::read_dir(root.join("objects"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn streaming_writer_stops_above_the_size_ceiling() {
+        let root = temp_root("stream-limit");
+        let cache = Cache::open(&root, 0, Some(4), None).unwrap();
+        let digest = format!("{:X}", md5::compute(b"12345"));
+        let mut writer = cache.begin(&digest).unwrap().unwrap();
+        assert!(!writer.append(b"12345").unwrap());
+        assert!(cache.get(&digest).unwrap().is_none());
         let _ = fs::remove_dir_all(root);
     }
 
