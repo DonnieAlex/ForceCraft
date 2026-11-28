@@ -1,0 +1,143 @@
+# Security, stability and scale review — 2026-11-28
+
+Scope: current server/client/GUI/proxy/broker tree, with emphasis on
+authentication, workspace paths, durability, connection handling, metadata
+scale and very large transfers. This records both what changed in this pass and
+what remains.
+
+## Fixed in this pass
+
+### Security
+
+- Empty protections no longer grant `super` to everyone. At security 0 they
+  grant ordinary access (reference behaviour); the first registered account is
+  a hidden bootstrap super, revoked when a real protections table is installed.
+  Default bind is `127.0.0.1`.
+- Server-side workspace reads/writes require loopback **and**
+  `FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1`; a broker/Proxy on localhost does not
+  count as local. Initial-password bootstrap is separately opt-in.
+- Client ownership is enforced for workspaces, deletes, listings, opens,
+  revert/reopen/lock/unlock, merge/integrate and reconcile. Reconcile cannot
+  overwrite another client's open.
+- Read gates cover diff, revert/release, populate, merge and grep/describe.
+  Safe/source resolve paths are confined to the client Root.
+- Optional mutual TLS verifies a client CA and maps SHA-256 leaf fingerprints
+  to users. A mapped certificate authenticates without a ticket and is bound to
+  the claimed user. A configured-but-unreadable map refuses startup.
+- Remote accept-source resolve streams the source revision to a client that
+  advertises `resolveCallback=1` (fcc/GUI); the client writes it locally.
+- `FORCECRAFT_AUDIT_LOG` records accepted mutating commands as JSON lines,
+  mode 0600, without field values/passwords, and stops at
+  `FORCECRAFT_AUDIT_MAX_BYTES` (default 256 MiB).
+- 16 MiB frame cap on send and receive, 4,096-connection RAII caps in the
+  server/proxy/broker, 1,800 s idle timeout, 64 MiB proxy cache-object ceiling,
+  TLS key permission warnings.
+- Quotas: per-file, per-user and per-depot limits, optional global spool
+  budget, persisted-part accounting and stale sweeps.
+- Metadata fallback is fail-closed; a schema-only first-save crash is treated
+  as fresh; a corrupt `state.json` with no verified snapshot refuses startup.
+- Legacy opens with no client are attributed from `have`/client Root or dropped.
+
+### Stability
+
+- Submit/shelve persist before success and fail stop if persistence fails.
+  Other mutating commands flush before `release` when the state lock is free;
+  a non-blocking fallback leaves the coalescing writer responsible.
+- Poisoned state/monitor locks recover instead of bricking later commands.
+- Upload keys are serialized; stale spools are pruned hourly and at startup.
+- Client downloads stream to a private temp file and rename; diffs are bounded
+  at 256 MiB; reconcile uses streaming MD5 so a large tracked file is not
+  labelled missing/delete.
+- Backup/restore bundles carry `metadata.db`, CAS blobs and manifests; the
+  backup script checks every DB-referenced blob (with a Python fallback when
+  `sqlite3` is absent) and uses private modes.
+
+### Scale
+
+- Save paths process dirty files/changes only; the blob manifest is generated
+  on checkpoint/verify/backup instead of every command.
+- `files`, `fstat`, `filelog`, `print`, `annotate`, `sizes`, `grep` and
+  `describe` clone only matching metadata for targeted patterns.
+- Quota projection returns immediately when all effective limits are zero.
+
+## Measured acceptance
+
+| Scenario | Result |
+|---|---|
+| 1,000 simultaneous read sessions | 0 errors, p99 0.19 ms, 992 threads, 46 MiB |
+| 1,000 mixed read/add sessions | 0 errors, p50 104 ms, p99 254 ms, 56 MiB |
+| Full 64-client profile (1 MiB seed) | 4.9k reads/s, 314 submits/s, 846 syncs/s, 63.8 MiB |
+| 1M-file metadata, subdirectory `files` | 119 ms (was 698 ms) |
+| 1M-file metadata, `add` / `submit` | 6 ms / 6 ms (was 196 ms / 2,123 ms) |
+| 1M-file metadata, peak RSS | 780 MiB (was 1,381 MiB) |
+| 4.5 GiB fcc submit/sync/print | 14 s / 1 s / 2 s, ~15 MiB server RSS, MD5 match |
+| 300 MiB reference p4 transfer after 16 MiB cap | checksum match |
+| Interrupted 800 MiB fcc upload | resumed from the stored offset, content match |
+
+## Residual risks and limits
+
+### Security
+
+- `security=0` is unauthenticated by design; any client can claim a user name.
+  The default loopback bind and `FORCECRAFT_SUPERUSER` warning are the guard.
+- A non-loopback bind still allows the first connected user to become the
+  bootstrap super at security 0. Set `FORCECRAFT_SUPERUSER` before exposing it.
+- `FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` intentionally restores remote
+  server-side workspace reads/writes; treat it as a shared-filesystem trust
+  decision, not a default.
+- Proxy/broker limits are global; there is no per-IP cap. A single host can
+  consume the connection budget.
+- Audit logging is local; there is no shipping, rotation or tamper protection
+  beyond the size cap and 0600 mode.
+- Client certificates are mapped at startup; there is no CRL/reload or
+  certificate revocation workflow.
+- Remote safe resolve (`-as`) still requires local workspace access; source
+  resolve (`-at`) is supported through the callback.
+
+### Stability / availability
+
+- If a mutating handler still holds the state lock when `send_release` runs,
+  the synchronous flush defers to the writer; a crash in that window can lose
+  the last command.
+- The proxy still buffers a cache miss up to `max_object` (default 1 GiB) even
+  though cached objects are now capped at 64 MiB.
+- Thread-per-connection remains; the 4,096 cap bounds it but stack/VM growth is
+  still linear.
+- Audit logging stops silently at its byte cap; operators need external
+  collection/rotation.
+- Thread/persistence failure is fail-stop for submit/shelve; other mutations
+  rely on the writer.
+
+### Scale
+
+- Loading 1M metadata records costs ~565 MiB before any bodies; bodies up to
+  64 KiB are still hydrated at startup, so millions of small files can use
+  gigabytes.
+- The global state write lock plus per-mutation fsync bounds write throughput
+  (~300–400 submits/s at 64 clients). Striped/row locks are deferred until a
+  persistent-session harness shows server saturation.
+- Full `files //depot/...` over 1M rows is inherently large (~3 s and a large
+  response); targeted queries are fast.
+- All bodies lazy/LRU is not implemented; this is the main remaining
+  scalability design item.
+
+### Very large transfers
+
+- Downloads cannot resume: the reference protocol is a server push with no
+  byte-range request. Uploads resume; interrupted downloads restart.
+- Text print/diff materialization is capped at 256 MiB; larger text revisions
+  are refused with a message. Binary transfers stream.
+- The client diff buffer is capped at 256 MiB; the GUI diff render is capped at
+  8 MiB by design.
+- A backup requires a fresh `admin checkpoint` so `blobs.manifest` is current;
+  copying multi-GiB blobs is bounded by disk, not by server memory.
+
+## Recommended next work
+
+1. Lazy-only body store with an LRU read cache (removes the 64 KiB startup
+   hydration and the largest remaining memory scaling factor).
+2. Per-IP connection limits and streaming proxy cache-miss bodies.
+3. Optional group commit / WAL tuning for write-heavy deployments, with an
+   explicit durability setting.
+4. Audit rotation/shipping and certificate-map reload/revocation.
+5. Run the mixed storm and full profile against a 1M-file repository.
