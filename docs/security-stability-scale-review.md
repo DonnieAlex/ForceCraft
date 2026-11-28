@@ -103,8 +103,9 @@ what remains.
 - `FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` intentionally restores remote
   server-side workspace reads/writes; treat it as a shared-filesystem trust
   decision, not a default.
-- Proxy/broker limits are global; there is no per-IP cap. A single host can
-  consume the connection budget.
+- Per-IP caps exist for the server, proxy and broker
+  (`FORCECRAFT_MAX_CONNECTIONS_PER_IP`, default 256, 0 disables). The global
+  budget remains the hard bound.
 - Audit logging is local; there is no shipping, rotation or tamper protection
   beyond the size cap and 0600 mode.
 - Client certificates are mapped at startup; there is no CRL/reload or
@@ -134,8 +135,9 @@ what remains.
   the last command. The flush retries briefly and reports a persistence failure
   to the client; if the lock stays busy the coalescing writer remains
   responsible (explicit submit/shelve are fail-stop).
-- The proxy still buffers a cache miss up to `max_object` (default 1 GiB) even
-  though cached objects are now capped at 64 MiB.
+- The proxy streams cache misses into a temp object and never buffers a body
+  above 64 MiB. Submit-side cache deposits still buffer up to 16 MiB per
+  submitting connection.
 - Thread-per-connection remains; the 4,096 cap bounds it but stack/VM growth is
   still linear.
 - Audit logging stops silently at its byte cap; operators need external
@@ -169,8 +171,7 @@ what remains.
 
 ## Recommended next work
 
-1. Per-IP connection limits and streaming proxy cache-miss bodies.
-3. Optional group commit / WAL tuning for write-heavy deployments, with an
+1. Optional group commit / WAL tuning for write-heavy deployments, with an
    explicit durability setting.
-4. Audit rotation/shipping and certificate-map reload/revocation.
-5. Run the mixed storm and full profile against a 1M-file repository.
+2. Audit rotation/shipping and certificate-map reload/revocation.
+3. Run the mixed storm and full profile against a 1M-file repository.
