@@ -1631,7 +1631,7 @@ fn handle_server_frame<'a>(
 
         // A cache hit is decided before forwarding OpenFile so the client sees
         // a normal OpenFile followed by local WriteFile frames.
-        let max_object = relay.config.max_size.unwrap_or(1 << 30);
+        let max_object = relay.config.max_size.unwrap_or(crate::cache::max_cache_object());
         let cached = if digest.is_empty() {
             None
         } else if relay
@@ -1710,7 +1710,7 @@ fn handle_server_frame<'a>(
                 .cache
                 .acquire_timeout(&digest, std::time::Duration::from_secs(10))
         };
-        let max_object = relay.config.max_size.unwrap_or(1 << 30);
+        let max_object = relay.config.max_size.unwrap_or(crate::cache::max_cache_object());
         if relay.cache.object_size(&digest).map_or(false, |size| size > max_object) {
             let _ = relay.cache.discard(&digest);
         }

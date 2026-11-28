@@ -44,12 +44,14 @@ what remains.
   cloning every file record first.
 - Remote accept-source resolve streams the source revision to a client that
   advertises `resolveCallback=1` (fcc/GUI); the client writes it locally.
-- `FORCECRAFT_AUDIT_LOG` records accepted mutating commands as JSON lines,
-  mode 0600, without field values/passwords, and stops at
-  `FORCECRAFT_AUDIT_MAX_BYTES` (default 256 MiB).
-- 16 MiB frame cap on send and receive, 4,096-connection RAII caps in the
-  server/proxy/broker, 1,800 s idle timeout, 64 MiB proxy cache-object ceiling,
-  TLS key permission warnings.
+- `FORCECRAFT_AUDIT_LOG` records mutating command attempts (after
+  authentication, before handler authorization) as JSON lines, mode 0600,
+  without field values/passwords, and rotates at
+  `FORCECRAFT_AUDIT_MAX_BYTES` into `FORCECRAFT_AUDIT_MAX_BACKUPS` files.
+- 16 MiB frame cap on send and receive, 4,096-connection RAII caps plus
+  per-IP caps in the server/proxy/broker, 1,800 s idle timeout, streamed proxy
+  cache hits with a configurable 8 GiB per-object policy, TLS key permission
+  warnings.
 - Quotas: per-file, per-user and per-depot limits, optional global spool
   budget, persisted-part accounting and stale sweeps.
 - Metadata fallback is fail-closed; a schema-only first-save crash is treated
@@ -64,8 +66,8 @@ what remains.
 - Poisoned state/monitor locks recover instead of bricking later commands.
 - Upload keys are serialized; stale spools are pruned hourly and at startup.
 - Client downloads stream to a private temp file and rename; diffs are bounded
-  at 256 MiB; reconcile uses streaming MD5 so a large tracked file is not
-  labelled missing/delete.
+  by `FORCECRAFT_MAX_DIFF_BYTES` (default 256 MiB); reconcile uses streaming MD5
+  so a large tracked file is not labelled missing/delete.
 - Backup/restore bundles carry `metadata.db`, CAS blobs and manifests; the
   backup script checks every DB-referenced blob (with a Python fallback when
   `sqlite3` is absent) and uses private modes.

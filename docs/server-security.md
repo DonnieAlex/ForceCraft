@@ -104,14 +104,17 @@ full server-side workspace behaviour.
 
 ## Connection and request limits
 
-- `FORCECRAFT_MAX_CONNECTIONS` (default 4096) caps concurrent connections. The
-  accept loop rejects excess sockets and logs the limit.
+- `FORCECRAFT_MAX_CONNECTIONS` (default 4096) caps concurrent connections and
+  `FORCECRAFT_MAX_CONNECTIONS_PER_IP` (default 256, 0 disables) caps one source
+  address in the server, proxy and broker. The accept loop rejects excess
+  sockets and logs the limit.
 - A single wire frame is capped at 16 MiB. Text output is emitted in 64 KiB
   UTF-8-safe `client-OutputText` frames; binary transfers are already chunked.
 - After the handshake the read timeout is 1800 seconds, so an idle client cannot
   pin a worker forever.
 - Text-oriented commands (diff, annotate, grep, text print) refuse to
-  materialize a body above 256 MiB and report the limit instead of OOMing.
+  materialize a body above `FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES` (default
+  256 MiB, 0 removes the ceiling) and report the limit instead of OOMing.
   `fcc`/GUI downloads stream to a private temp file and rename on close, so a
   multi-GiB sync does not grow client memory.
 
