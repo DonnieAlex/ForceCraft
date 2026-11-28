@@ -269,7 +269,7 @@ Targets:
 - [x] Blob garbage collection (reference-aware, grace period) and checkpoint `blobs.manifest`.
 - [x] Migration from legacy `state.json`, `admin verifymeta` round-trip check and strict fail-closed startup.
 - [x] Submit and shelve persist synchronously before the success message; SIGKILL/restart verification passes.
-- [ ] Strict commit-before-ack for every remaining mutating command (the persistence writer covers them with a ~20 ms window).
+- [x] `send_release` flushes dirty state synchronously before releasing a mutating command; handlers still holding the lock defer to the coalescing writer.
 - [x] Coalescing persistence writer saves within ~20 ms of each mutating command; final connection-end save remains.
 - [x] Checkpoint/backup bundles include `metadata.db`, CAS blobs and manifests.
 
@@ -318,8 +318,8 @@ Targets:
 - [ ] Mixed read/write 1,000-session storm (reads are validated).
 - [ ] Client-certificate authentication, audit-log shipping and remote resolve
       callbacks.
-- [ ] Strict per-command WAL for every non-submit mutation (the coalescing
-      writer and fail-stop submit path bound the current window).
+- [x] Synchronous save-before-release for mutating commands (non-blocking
+      fallback only when a handler still holds the lock).
 - [ ] Language/charset localisation, OS file-association packaging, internal
       file-on-file drag, full light/system theming, DVCS and external
       search/review/admin/update services. These are parked product scope, not

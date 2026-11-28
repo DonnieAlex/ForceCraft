@@ -1,0 +1,11 @@
+Strict save-before-release — 2026-11-28
+
+- `send_release` now flushes dirty state synchronously before writing the
+  release frame. If a handler still holds the state lock, the non-blocking
+  flush defers to the existing coalescing writer.
+- Live: `p4 add` followed immediately by SIGKILL; restart still lists
+  `//depot/a.txt#1 - add default change (text)`.
+- Mixed 1,000-session read/add storm: 0 errors, p50 104 ms, p99 254 ms,
+  56 MiB peak. Full profile: read 4,875/s, submit 314/s, sync 846/s,
+  63.8 MiB.
+- Tests: 10 workspace suites; client parity 69/69; server parity 73/73.

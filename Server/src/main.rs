@@ -404,6 +404,17 @@ struct ViewCtx {
 thread_local! {
     static VIEW_CTX: RefCell<ViewCtx> = RefCell::new(ViewCtx::default());
     static CLIENT_HOST: RefCell<String> = RefCell::new(String::new());
+    /// Root + state for a synchronous flush before `release`.
+    static PERSIST_CTX: RefCell<Option<(String, Arc<RwLock<State>>)>> = const { RefCell::new(None) };
+    static PERSIST_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn mark_persist_dirty() {
+    PERSIST_DIRTY.with(|dirty| dirty.set(true));
+}
+
+fn clear_persist_dirty() {
+    PERSIST_DIRTY.with(|dirty| dirty.set(false));
 }
 
 /// Map `path` from `src` pattern to `dst` pattern (supports `...` and `*`).
@@ -3664,21 +3675,54 @@ fn save_state(root: &str, state: &Arc<RwLock<State>>) {
 
 /// Persist state durably. The primary name routes to SQLite metadata; named
 /// checkpoints/journals remain JSON snapshots (including files) for now.
-fn save_state_to(root: &str, name: &str, state: &Arc<RwLock<State>>) -> std::io::Result<()> {
-    let mut state = state.write_ok();
-    store_blobs(root, &mut state)?;
-    trim_large_content(&mut state);
+fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<()> {
+    store_blobs(root, state)?;
+    trim_large_content(state);
     let dir = std::path::Path::new(root);
     if name == "state.json" {
-        metadata::save(root, &mut *state)?;
+        metadata::save(root, state)?;
         // The manifest is a backup aid, not part of the database commit. A
         // manifest write failure must not make a durable submit look failed.
-        if let Err(error) = write_blob_manifest(root, &*state) {
+        if let Err(error) = write_blob_manifest(root, state) {
             eprintln!("forcecraft: blob manifest update failed after save: {error}");
         }
         Ok(())
     } else {
-        store::save_named(dir, name, &*state)
+        store::save_named(dir, name, state)
+    }
+}
+
+fn save_state_to(root: &str, name: &str, state: &Arc<RwLock<State>>) -> std::io::Result<()> {
+    let mut state = state.write_ok();
+    persist_locked(root, name, &mut state)
+}
+
+/// Try to persist before a release without blocking a handler that still holds
+/// the state lock. Returns false when the lock is busy or the save failed; the
+/// coalescing writer then remains responsible.
+fn try_save_state(root: &str, state: &Arc<RwLock<State>>) -> bool {
+    let Ok(mut guard) = state.try_write() else {
+        return false;
+    };
+    match persist_locked(root, "state.json", &mut guard) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("forcecraft: synchronous save before release failed: {error}");
+            false
+        }
+    }
+}
+
+fn persist_before_release() {
+    if !PERSIST_DIRTY.with(|dirty| dirty.get()) {
+        return;
+    }
+    let context = PERSIST_CTX.with(|context| context.borrow().clone());
+    let Some((root, state)) = context else {
+        return;
+    };
+    if try_save_state(&root, &state) {
+        clear_persist_dirty();
     }
 }
 
@@ -4284,6 +4328,10 @@ fn handle_client<S: ClientIo + Send>(
     replica: bool,
 ) -> std::io::Result<()> {
     let started = Instant::now();
+    PERSIST_CTX.with(|context| {
+        *context.borrow_mut() = Some((root.to_string(), Arc::clone(state)));
+    });
+    PERSIST_DIRTY.with(|dirty| dirty.set(false));
     let mut fseq: u32 = 0;
     let mut submit: Option<Submit> = None;
     let mut shelve: Option<ShelveState> = None;
@@ -4671,6 +4719,7 @@ fn handle_client<S: ClientIo + Send>(
             matches!(fname.as_str(), "user-login" | "dm-Login") && !auth_ok;
         if !read_only && !login_without_auth {
             mutated = true;
+            mark_persist_dirty();
             let _ = persist.send(());
         }
 
@@ -12335,6 +12384,7 @@ fn handle_client<S: ClientIo + Send>(
                             );
                             std::process::exit(1);
                         }
+                        clear_persist_dirty();
                         send_message_line(
                             &mut stream,
                             "285220252",
@@ -12634,6 +12684,7 @@ fn handle_client<S: ClientIo + Send>(
                         );
                         std::process::exit(1);
                     }
+                    clear_persist_dirty();
                     let committed: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
                     let _ = run_triggers(state, change, &user, &client, &committed, "change-commit");
                     let change_str = format!("Change {}", change);
@@ -13160,6 +13211,7 @@ fn send(stream: &mut impl Write, msg: &Message) -> std::io::Result<()> {
 }
 
 fn send_release(stream: &mut impl Write) -> std::io::Result<()> {
+    persist_before_release();
     let mut m = Message::new();
     m.put("func", "release");
     send(stream, &m)

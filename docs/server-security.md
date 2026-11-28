@@ -143,10 +143,12 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   publishing a part another writer still holds.
 - Quota enforcement is described in `server-quotas.md`; fail-closed behavior is
   used for configured limits.
-- A submit or shelve is acknowledged only after the committed state is written.
-  If persistence fails, the client receives an error and the server fails stop
-  rather than allowing a later save to commit a change the client was told
-  failed.
+- Every mutating command attempts a synchronous save before its `release`
+  frame; if a handler still holds the state lock, the coalescing writer takes
+  over. A submit or shelve is acknowledged only after the committed state is
+  written. If persistence fails, the client receives an error and the server
+  fails stop rather than allowing a later save to commit a change the client
+  was told failed.
 - Checkpoint databases, backup bundles and manifest files are mode `0600`; the
   root is `0700`.
 
