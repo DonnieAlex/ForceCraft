@@ -6211,16 +6211,16 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let needle = if ignore_case { pattern.to_lowercase() } else { pattern.clone() };
-                let all_files = { state.read_ok().files.clone_inner() };
-                let mut paths: Vec<(String, FileRecord)> = all_files
-                    .into_iter()
-                    .filter(|(depot, _)| files.iter().any(|p| depot_matches(p, depot)))
-                    .collect();
-                paths.sort_by(|a, b| a.0.cmp(&b.0));
-                paths.retain(|(depot, _)| {
+                let mut paths: Vec<(String, FileRecord)> = {
                     let st = state.read_ok();
-                    has_read_access(&st, &user, depot)
-                });
+                    st.files
+                        .iter()
+                        .filter(|(depot, _)| files.iter().any(|p| depot_matches(p, depot)))
+                        .filter(|(depot, _)| has_read_access(&st, &user, depot))
+                        .map(|(depot, record)| (depot.clone(), record.without_content()))
+                        .collect()
+                };
+                paths.sort_by(|a, b| a.0.cmp(&b.0));
                 for (depot, rec) in paths {
                     let Some(text) = load_text_content(
                         root,
@@ -15809,7 +15809,17 @@ fn send_describe(
         }
     }
     send_output_text(stream, "Affected files ...\n\n")?;
-    let files = { state.read_ok().files.clone_inner() };
+    let files = {
+        let st = state.read_ok();
+        rec.files
+            .iter()
+            .filter_map(|depot| {
+                st.files
+                    .get(depot)
+                    .map(|record| (depot.clone(), record.without_content()))
+            })
+            .collect::<HashMap<String, FileRecord>>()
+    };
     let mut affected = rec.files.clone();
     affected.sort();
     for depot in &affected {
@@ -15847,7 +15857,17 @@ fn send_describe(
     if !short {
         send_output_text(stream, "\nDifferences ...\n")?;
     }
-    let files = { state.read_ok().files.clone_inner() };
+    let files = {
+        let st = state.read_ok();
+        affected
+            .iter()
+            .filter_map(|depot| {
+                st.files
+                    .get(depot)
+                    .map(|record| (depot.clone(), record.without_content()))
+            })
+            .collect::<HashMap<String, FileRecord>>()
+    };
     for depot in &affected {
         if short {
             break;
