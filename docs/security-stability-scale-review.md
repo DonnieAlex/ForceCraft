@@ -126,6 +126,12 @@ what remains.
   workspace is untouched, otherwise it accepts the workspace as the requested
   merge result. A server-side three-way merge with conflict markers is not
   implemented.
+- After repeated head moves on one open file, the reference lists a resolve
+  entry for each skipped revision; ForceCraft keeps one record pointing at the
+  latest source (resolving it covers the earlier ones).
+- `resolve -as` on a conflicting workspace reports a refusal; the reference
+  prints merge-chunk statistics followed by `resolve skipped`. Both leave the
+  conflict unresolved.
 - Legacy-open normalization attributes exact `(client, depot)` have records
   first, then sorted client roots, and logs ambiguous choices. Unattributable
   opens are dropped with per-entry logging; normalized opens are persisted at
