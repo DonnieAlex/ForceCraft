@@ -1,0 +1,22 @@
+Default authorization fix — 2026-11-28
+
+Before: an empty protections table at security=0 returned "super" for every
+user, so any connection could install triggers (sh -c as the server user) or
+run admin commands.
+
+After:
+  - Empty protections -> "none" (fail closed).
+  - First registered user seeds the reference default:
+      write user * * //...
+      super user <name> * //...
+  - FORCECRAFT_SUPERUSER chooses the super account when set.
+  - Default bind is 127.0.0.1; 0.0.0.0 must be explicit.
+
+Live (fresh loopback server, no env superuser):
+  p4 protect -o tail:
+      write user * * //...
+      super user u * //...
+  first user admin verifymeta: "Metadata verified: 43 top-level sections match."
+  second user files: readable
+  second user admin: rc 1, "You don't have permission for this operation."
+  startup log: listening on 127.0.0.1:20092

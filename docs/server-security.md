@@ -12,9 +12,12 @@ intentionally degrades for remote clients.
 - `security` follows the reference levels. `security=0` is explicitly
   unauthenticated and logs a startup warning; any client can claim a user name.
   Set `security>=2` or place the server behind a trusted network.
-- The first client to connect can become the super user when
-  `FORCECRAFT_SUPERUSER` is unset. Set it explicitly before exposing the port;
-  startup warns when it is missing on a non-loopback bind.
+- A fresh server seeds the reference default protection table on the first
+  registration: `write user * * //...` and `super user <first-user> * //...`.
+  Set `FORCECRAFT_SUPERUSER` before first start to choose the super account
+  deliberately. An empty table denies every operation; it never means "super
+  for everyone". The server binds to `127.0.0.1` by default and warns when a
+  non-loopback bind has no explicit super user.
 - Super/admin gates use `require_super`/`require_admin`. Commands that change
   protections, users, groups, depots, triggers, typemaps, quotas, checkpoints,
   journals and other server configuration are gated.

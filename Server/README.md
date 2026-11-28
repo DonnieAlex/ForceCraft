@@ -166,11 +166,14 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 
 ### Security settings
 
-- The first connected user becomes the initial super user. Set
-  `FORCECRAFT_SUPERUSER=<name>` before first start to choose explicitly. On a
-  non-loopback bind the server warns when this is unset, when `security` is
-  `0`, or when TLS is disabled.
-- Bind with `FORCECRAFT_BIND` (default `0.0.0.0`); behind a proxy use
+- The first registered user seeds the reference default protections table
+  (`write user * * //...` plus `super user <name> * //...`) and becomes super.
+  Set `FORCECRAFT_SUPERUSER=<name>` before first start to choose explicitly. An
+  empty protections table denies all access. On a non-loopback bind the server
+  warns when `FORCECRAFT_SUPERUSER` is unset, when `security` is `0`, or when
+  TLS is disabled.
+- Bind with `FORCECRAFT_BIND` (default `127.0.0.1`); set it to `0.0.0.0` only
+  when the server must be reachable directly. Behind a proxy keep
   `127.0.0.1`. Set `FORCECRAFT_ADVERTISE_ADDR=host:port` when the public
   address differs from the backend address.
 - Passwords are stored salted and stretched (SHA-256, 120k iterations) rather
@@ -194,9 +197,10 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   configured `FORCECRAFT_SUPERUSER`) may set an initial password without a
   ticket; unknown names cannot self-provision. Set
   `dm.user.setinitialpasswd=0` to disable the bootstrap entirely, and set
-  passwords **before** raising `security`. If `security` is already enabled
-  and no `FORCECRAFT_SUPERUSER` is configured, the first connection does not
-  become super; the empty table denies until an administrator sets it. An
+  passwords **before** raising `security`. The first registered user still
+  seeds the reference default table and becomes super; set
+  `FORCECRAFT_SUPERUSER` to choose that account deliberately. If the table is
+  later emptied, it denies every operation until a new table is installed. An
   invalid `security` value is reported and treated as level 0. The server warns about passwordless accounts on a
   non-loopback start. A server with no passwords is unreachable except through
   `FORCECRAFT_SUPERUSER` once initial password setting is disabled.
