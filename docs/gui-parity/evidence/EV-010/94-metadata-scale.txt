@@ -44,3 +44,15 @@ Remaining scale limits:
 - The global state write lock plus per-mutation fsync bounds write throughput
   (~300-400 submits/s at 64 clients in the full profile).
 - Per-IP limits and audit-log rotation are not implemented.
+
+Lazy-only bodies (2026-11-28):
+- Startup no longer reads any body. `hydrate_blobs` only fills size/digest.
+- In-memory bodies are trimmed after every save, so steady-state memory is
+  metadata plus the command's working set.
+- Text reads go through a byte/entry-bounded LRU (`FORCECRAFT_CONTENT_CACHE_BYTES`,
+  default 64 MiB; `..._ENTRIES`, default 100k; `..._ENTRY_BYTES`, default 1 MiB).
+
+200,001 rows with 5-byte bodies:
+  startup RSS 235 MiB (previous 242 MiB), first command 24 ms (was ~650 ms)
+2,000 rows sharing a 61,500-byte body (120 MiB of logical bodies):
+  startup RSS 10.7 MiB; print 5 ms cold, 3 ms cached; MD5 match

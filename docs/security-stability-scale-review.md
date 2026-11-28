@@ -145,16 +145,16 @@ what remains.
 
 ### Scale
 
-- Loading 1M metadata records costs ~565 MiB before any bodies; bodies up to
-  64 KiB are still hydrated at startup, so millions of small files can use
-  gigabytes.
+- Loading 1M metadata records costs ~565 MiB before any bodies. Bodies are no
+  longer hydrated at startup; a bounded read-through cache (default 64 MiB)
+  serves hot small bodies, so repository body size does not set baseline RSS.
 - The global state write lock plus per-mutation fsync bounds write throughput
   (~300–400 submits/s at 64 clients). Striped/row locks are deferred until a
   persistent-session harness shows server saturation.
 - Full `files //depot/...` over 1M rows is inherently large (~3 s and a large
   response); targeted queries are fast.
-- All bodies lazy/LRU is not implemented; this is the main remaining
-  scalability design item.
+- The read cache is per-process and unbounded in age (LRU by bytes/entries);
+  cache tuning is via `FORCECRAFT_CONTENT_CACHE_*`.
 
 ### Very large transfers
 
@@ -169,9 +169,7 @@ what remains.
 
 ## Recommended next work
 
-1. Lazy-only body store with an LRU read cache (removes the 64 KiB startup
-   hydration and the largest remaining memory scaling factor).
-2. Per-IP connection limits and streaming proxy cache-miss bodies.
+1. Per-IP connection limits and streaming proxy cache-miss bodies.
 3. Optional group commit / WAL tuning for write-heavy deployments, with an
    explicit durability setting.
 4. Audit rotation/shipping and certificate-map reload/revocation.

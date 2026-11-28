@@ -7,7 +7,7 @@ use forcecraft::protocol::{decode, encode, Message};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -73,10 +73,19 @@ impl<T> MutexExt<T> for Mutex<T> {
     }
 }
 
+/// Bodies at or below this size are read through the bounded content cache by
+/// text-oriented commands; larger bodies stream straight from the blob store.
+/// No body is hydrated at startup.
 const INLINE_CONTENT_LIMIT: u64 = 64 * 1024;
 /// Ceiling for commands that must materialize a whole text body (diff,
 /// annotate, grep, text print). Binary reads stream instead.
 const MAX_TEXT_MATERIALIZE: u64 = 256 * 1024 * 1024;
+/// Default byte budget for the lazy-body read cache. Entries are small bodies
+/// already stored in the content-addressed store; the cache only avoids
+/// repeated reads of hot files.
+const DEFAULT_CONTENT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_CONTENT_CACHE_ENTRIES: usize = 100_000;
+const DEFAULT_CONTENT_CACHE_ENTRY_BYTES: usize = 1024 * 1024;
 
 // A fixed challenge salt for password hashing. Keeping it constant means the
 // client's hashed password is deterministic, so we can store and compare it.
@@ -1528,12 +1537,8 @@ impl ContentSnapshot {
         if !blob.content_id.is_empty() {
             fill_blob_metadata(root, &blob.content_id, &mut size, &mut digest);
         }
-        let content = if size <= INLINE_CONTENT_LIMIT && !blob.content_id.is_empty() {
-            read_blob(root, &blob.content_id).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Self::from_parts(content, blob.content_id, size, digest)
+        let _ = root;
+        Self::from_parts(Vec::new(), blob.content_id, size, digest)
     }
 }
 
@@ -1960,12 +1965,8 @@ impl Spool {
         }
         self.remove_info();
         self.committed = true;
-        let content = if size <= INLINE_CONTENT_LIMIT {
-            read_blob(root, &id).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Ok(ContentSnapshot::from_parts(content, id, size, digest))
+        let _ = root;
+        Ok(ContentSnapshot::from_parts(Vec::new(), id, size, digest))
     }
 
     fn abort(mut self) {
@@ -3228,6 +3229,120 @@ fn write_blob(root: &str, data: &[u8]) -> std::io::Result<String> {
     Ok(id)
 }
 
+struct CachedBody {
+    data: Arc<Vec<u8>>,
+    tick: u64,
+}
+
+/// A byte-bounded LRU over immutable blob bodies. Blobs are content-addressed,
+/// so entries never need invalidation. The cache keeps repeated small reads
+/// (describe, diff, grep, text print) off the filesystem without reintroducing
+/// the unbounded startup hydration.
+struct ContentCache {
+    map: HashMap<String, CachedBody>,
+    order: VecDeque<(u64, String)>,
+    bytes: usize,
+    tick: u64,
+    max_bytes: usize,
+    max_entries: usize,
+    max_entry_bytes: usize,
+}
+
+impl ContentCache {
+    fn new() -> Self {
+        let env_usize = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(default)
+        };
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            tick: 0,
+            max_bytes: env_usize("FORCECRAFT_CONTENT_CACHE_BYTES", DEFAULT_CONTENT_CACHE_BYTES),
+            max_entries: env_usize(
+                "FORCECRAFT_CONTENT_CACHE_ENTRIES",
+                DEFAULT_CONTENT_CACHE_ENTRIES,
+            ),
+            max_entry_bytes: env_usize(
+                "FORCECRAFT_CONTENT_CACHE_ENTRY_BYTES",
+                DEFAULT_CONTENT_CACHE_ENTRY_BYTES,
+            ),
+        }
+    }
+
+    fn get(&mut self, id: &str) -> Option<Arc<Vec<u8>>> {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(entry) = self.map.get_mut(id) {
+            entry.tick = tick;
+            let data = Arc::clone(&entry.data);
+            self.order.push_back((tick, id.to_string()));
+            self.compact_order();
+            return Some(data);
+        }
+        None
+    }
+
+    fn put(&mut self, id: &str, data: &[u8]) {
+        if data.len() > self.max_entry_bytes || self.map.contains_key(id) {
+            return;
+        }
+        self.tick += 1;
+        let tick = self.tick;
+        self.bytes = self.bytes.saturating_add(data.len());
+        self.map.insert(
+            id.to_string(),
+            CachedBody {
+                data: Arc::new(data.to_vec()),
+                tick,
+            },
+        );
+        self.order.push_back((tick, id.to_string()));
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.bytes > self.max_bytes || self.map.len() > self.max_entries {
+            let Some((tick, id)) = self.order.pop_front() else {
+                break;
+            };
+            let current = self.map.get(&id).map(|entry| entry.tick == tick).unwrap_or(false);
+            if current {
+                if let Some(entry) = self.map.remove(&id) {
+                    self.bytes = self.bytes.saturating_sub(entry.data.len());
+                }
+            }
+        }
+        self.compact_order();
+    }
+
+    /// Order entries only exist to find the least-recently-used key; reads add
+    /// duplicates, so periodically rebuild from the live map.
+    fn compact_order(&mut self) {
+        let limit = self.map.len().saturating_mul(4).max(1024);
+        if self.order.len() <= limit {
+            return;
+        }
+        let mut live: Vec<(u64, String)> = self
+            .map
+            .iter()
+            .map(|(id, entry)| (entry.tick, id.clone()))
+            .collect();
+        live.sort_by_key(|(tick, _)| *tick);
+        self.order = live.into();
+    }
+}
+
+static CONTENT_CACHE: OnceLock<Mutex<ContentCache>> = OnceLock::new();
+
+fn content_cache() -> &'static Mutex<ContentCache> {
+    CONTENT_CACHE.get_or_init(|| Mutex::new(ContentCache::new()))
+}
+
 fn read_blob(root: &str, id: &str) -> std::io::Result<Vec<u8>> {
     let Some(path) = blob_path(root, id) else {
         return Err(std::io::Error::new(
@@ -3235,7 +3350,20 @@ fn read_blob(root: &str, id: &str) -> std::io::Result<Vec<u8>> {
             "invalid blob id",
         ));
     };
-    std::fs::read(path)
+    {
+        let mut cache = content_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(data) = cache.get(id) {
+            return Ok((*data).clone());
+        }
+    }
+    let data = std::fs::read(path)?;
+    let mut cache = content_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.put(id, &data);
+    Ok(data)
 }
 
 /// Move an in-memory body into the blob store (when present) and keep the
@@ -3267,8 +3395,8 @@ fn store_content_blob(
 }
 
 /// Move all in-memory revision/shelf/archive bodies into the blob store. The
-/// serialized state keeps only content ids, sizes and digests, so snapshots no
-/// longer grow with depot bytes.
+/// serialized state keeps only content ids, sizes and digests, so snapshots and
+/// steady-state memory no longer grow with depot bytes.
 fn store_blobs(root: &str, state: &mut State) -> std::io::Result<()> {
     for file in state.files.values_mut_untracked() {
         for revision in &mut file.revisions {
@@ -3432,16 +3560,15 @@ fn store_blobs_dirty(root: &str, state: &mut State) -> std::io::Result<()> {
 
 /// Save-path variant of `trim_large_content` for dirty files/changes only.
 fn trim_large_content_dirty(state: &mut State) {
-    let limit = INLINE_CONTENT_LIMIT;
     let file_keys: Vec<String> = state.files.dirty_keys().iter().cloned().collect();
     for key in file_keys {
         let Some(file) = state.files.get_mut(&key) else { continue };
         for revision in &mut file.revisions {
-            if revision.content.len() as u64 > limit && !revision.content_id.is_empty() {
+            if !revision.content.is_empty() && !revision.content_id.is_empty() {
                 revision.content = Vec::new();
             }
         }
-        if file.content.len() as u64 > limit && !file.content_id.is_empty() {
+        if !file.content.is_empty() && !file.content_id.is_empty() {
             file.content = Vec::new();
         }
     }
@@ -3449,41 +3576,40 @@ fn trim_large_content_dirty(state: &mut State) {
     for key in change_keys {
         let Some(change) = state.changes.get_mut(&key) else { continue };
         for shelved in &mut change.shelved {
-            if shelved.content.len() as u64 > limit && !shelved.content_id.is_empty() {
+            if !shelved.content.is_empty() && !shelved.content_id.is_empty() {
                 shelved.content = Vec::new();
             }
         }
     }
     for archive in &mut state.archives {
-        if archive.content.len() as u64 > limit && !archive.content_id.is_empty() {
+        if !archive.content.is_empty() && !archive.content_id.is_empty() {
             archive.content = Vec::new();
         }
     }
 }
 
-/// Drop large in-memory bodies after a save. Ids, sizes and digests remain, and
-/// the lazy read paths reopen the blob on demand.
+/// Drop in-memory bodies after a save. Ids, sizes and digests remain, and the
+/// lazy read paths/reopen the blob (through the bounded cache) on demand.
 fn trim_large_content(state: &mut State) {
-    let limit = INLINE_CONTENT_LIMIT;
     for file in state.files.values_mut_untracked() {
         for revision in &mut file.revisions {
-            if revision.content.len() as u64 > limit && !revision.content_id.is_empty() {
+            if !revision.content.is_empty() && !revision.content_id.is_empty() {
                 revision.content = Vec::new();
             }
         }
-        if file.content.len() as u64 > limit && !file.content_id.is_empty() {
+        if !file.content.is_empty() && !file.content_id.is_empty() {
             file.content = Vec::new();
         }
     }
     for change in state.changes.values_mut_untracked() {
         for shelved in &mut change.shelved {
-            if shelved.content.len() as u64 > limit && !shelved.content_id.is_empty() {
+            if !shelved.content.is_empty() && !shelved.content_id.is_empty() {
                 shelved.content = Vec::new();
             }
         }
     }
     for archive in &mut state.archives {
-        if archive.content.len() as u64 > limit && !archive.content_id.is_empty() {
+        if !archive.content.is_empty() && !archive.content_id.is_empty() {
             archive.content = Vec::new();
         }
     }
@@ -3513,14 +3639,8 @@ fn hydrate_entry(
                 *content_digest = value;
             }
         }
-        if metadata.len() <= INLINE_CONTENT_LIMIT {
-            match read_blob(root, content_id) {
-                Ok(data) => *content = data,
-                Err(error) => {
-                    eprintln!("forcecraft: missing blob {content_id} for {label}: {error}")
-                }
-            }
-        }
+        // Bodies stay lazy regardless of size. Small bodies are served through
+        // the bounded read cache, so startup memory is metadata-only.
     } else if !content.is_empty() {
         *content_size = content.len() as u64;
         if content_digest.is_empty() {
@@ -3529,9 +3649,10 @@ fn hydrate_entry(
     }
 }
 
-/// Reload small revision/shelf/archive bodies from the blob store after a
-/// snapshot load. Large bodies stay lazy; legacy snapshots that still contain
-/// inline content keep working.
+/// Fill size/digest metadata for lazy revision/shelf/archive bodies after a
+/// snapshot load. Bodies are never read here: small ones are served through the
+/// bounded content cache when a command needs them, and legacy snapshots that
+/// still contain inline content keep working.
 fn hydrate_blobs(root: &str, state: &mut State) {
     for file in state.files.values_mut_untracked() {
         for revision in &mut file.revisions {
@@ -3559,9 +3680,6 @@ fn hydrate_blobs(root: &str, state: &mut State) {
                 .find(|revision| revision.rev == file.head_rev)
                 .or_else(|| file.revisions.last())
             {
-                if head.content.len() as u64 <= INLINE_CONTENT_LIMIT {
-                    file.content = head.content.clone();
-                }
                 file.content_id = head.content_id.clone();
                 file.content_size = head.content_size;
                 file.content_digest = head.content_digest.clone();
@@ -18334,8 +18452,15 @@ mod storage_blob_tests {
         let mut loaded: State = serde_json::from_str(&json).unwrap();
         hydrate_blobs(&root_s, &mut loaded);
         let file = loaded.files.get("//depot/a.txt").unwrap();
-        assert_eq!(file.content, b"payload");
-        assert_eq!(file.revisions[0].content, b"payload");
+        assert!(file.content.is_empty());
+        assert_eq!(file.content_size, 7);
+        assert_eq!(file.content_digest, md5_hex(b"payload"));
+        assert_eq!(read_blob(&root_s, &file.content_id).unwrap(), b"payload");
+        assert!(file.revisions[0].content.is_empty());
+        assert_eq!(
+            read_blob(&root_s, &file.revisions[0].content_id).unwrap(),
+            b"payload"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -18353,9 +18478,10 @@ mod storage_blob_tests {
         assert_eq!(spool.sha_id(), sha256_hex(b"abcdef"));
 
         let snapshot = spool.commit(&root_s).unwrap();
-        assert_eq!(snapshot.content, b"abcdef");
+        assert!(snapshot.content.is_empty());
         assert_eq!(snapshot.content_size, 6);
         assert_eq!(snapshot.content_digest, md5_hex(b"abcdef"));
+        assert_eq!(read_blob(&root_s, &snapshot.content_id).unwrap(), b"abcdef");
         assert_eq!(snapshot.content_id, sha256_hex(b"abcdef"));
         assert!(blob_path(&root_s, &snapshot.content_id).unwrap().is_file());
         assert!(!temp_path.exists());
@@ -18419,8 +18545,9 @@ mod storage_blob_tests {
             assert_eq!(spool.digest_hex(), digest);
             let info_path = spool.info.clone().unwrap();
             let snapshot = spool.commit(&root_s).unwrap();
-            assert_eq!(snapshot.content, b"abcdef");
+            assert!(snapshot.content.is_empty());
             assert_eq!(snapshot.content_digest, digest);
+            assert_eq!(read_blob(&root_s, &snapshot.content_id).unwrap(), b"abcdef");
             assert!(!info_path.exists());
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -18443,7 +18570,8 @@ mod storage_blob_tests {
             assert_eq!(spool.size, 0);
             spool.append(b"xyz").unwrap();
             let snapshot = spool.commit(&root_s).unwrap();
-            assert_eq!(snapshot.content, b"xyz");
+            assert!(snapshot.content.is_empty());
+            assert_eq!(read_blob(&root_s, &snapshot.content_id).unwrap(), b"xyz");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -18480,7 +18608,8 @@ mod storage_blob_tests {
             assert_eq!(offset, 6);
             assert_eq!(spool.size, 6);
             let snapshot = spool.commit(&root_s).unwrap();
-            assert_eq!(snapshot.content, b"abcdef");
+            assert!(snapshot.content.is_empty());
+            assert_eq!(read_blob(&root_s, &snapshot.content_id).unwrap(), b"abcdef");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -18503,13 +18632,14 @@ mod storage_blob_tests {
             assert_eq!(spool.size, 0);
             spool.append(b"abcd").unwrap();
             let snapshot = spool.commit(&root_s).unwrap();
-            assert_eq!(snapshot.content, b"abcd");
+            assert!(snapshot.content.is_empty());
+            assert_eq!(read_blob(&root_s, &snapshot.content_id).unwrap(), b"abcd");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn hydration_keeps_large_blobs_lazy_and_loads_small_ones() {
+    fn hydration_keeps_all_blobs_lazy() {
         let root = scratch("hydrate-limit");
         let root_s = root.to_string_lossy().into_owned();
         let large = vec![0x41u8; (INLINE_CONTENT_LIMIT as usize) + 1];
@@ -18559,9 +18689,10 @@ mod storage_blob_tests {
         assert_eq!(large_rec.content_size, large.len() as u64);
         assert_eq!(large_rec.content_digest, md5_hex(&large));
         let small_rec = st.files.get("//depot/small.txt").unwrap();
-        assert_eq!(small_rec.content, small.as_slice());
+        assert!(small_rec.content.is_empty());
         assert_eq!(small_rec.content_size, small.len() as u64);
         assert_eq!(small_rec.content_digest, md5_hex(small));
+        assert_eq!(read_blob(&root_s, &small_rec.content_id).unwrap(), small);
 
         // Saving a lazy record preserves its metadata; content stays absent.
         store_blobs(&root_s, &mut st).unwrap();
@@ -19564,6 +19695,64 @@ mod resolve_tests {
         value.as_object_mut().unwrap().remove("resolves");
         let decoded: State = serde_json::from_value(value).unwrap();
         assert!(decoded.resolves.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod content_cache_tests {
+    use super::*;
+
+    fn cache(bytes: usize, entries: usize, entry: usize) -> ContentCache {
+        ContentCache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            tick: 0,
+            max_bytes: bytes,
+            max_entries: entries,
+            max_entry_bytes: entry,
+        }
+    }
+
+    #[test]
+    fn cache_evicts_least_recently_used_and_stays_bounded() {
+        let mut c = cache(12, 10, 64);
+        c.put("a", b"aaaa");
+        c.put("b", b"bbbb");
+        c.put("c", b"cccc");
+        assert_eq!(c.bytes, 12);
+        assert!(c.get("a").is_some());
+        c.put("d", b"dddd");
+        // b was the least recently used and the budget is 12 bytes.
+        assert!(c.get("b").is_none());
+        assert!(c.get("a").is_some());
+        assert!(c.get("c").is_some());
+        assert!(c.get("d").is_some());
+        assert!(c.bytes <= 12);
+    }
+
+    #[test]
+    fn cache_skips_entries_above_the_entry_cap() {
+        let mut c = cache(1024, 10, 4);
+        c.put("big", b"12345");
+        assert!(c.get("big").is_none());
+        assert_eq!(c.bytes, 0);
+        c.put("ok", b"1234");
+        assert!(c.get("ok").is_some());
+        // Re-putting an existing id must not double count.
+        c.put("ok", b"1234");
+        assert_eq!(c.bytes, 4);
+    }
+
+    #[test]
+    fn cache_entry_limit_evicts_oldest_keys() {
+        let mut c = cache(1024, 2, 64);
+        c.put("a", b"a");
+        c.put("b", b"b");
+        c.put("c", b"c");
+        assert!(c.get("a").is_none());
+        assert!(c.get("b").is_some());
+        assert!(c.get("c").is_some());
     }
 }
 
