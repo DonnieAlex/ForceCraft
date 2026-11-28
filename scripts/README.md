@@ -12,6 +12,25 @@
 
 Only one server process should own a given state directory.
 
+# Load harness
+
+`load-server.py` starts a fresh server, creates real client workspaces, seeds
+files, and runs concurrent read, submit and sync phases. It reports latency
+percentiles, throughput, error counts, peak RSS, CPU time and metadata rows.
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+scripts/load-server.py --profile quick
+scripts/load-server.py --profile full --out /tmp/load-p4
+scripts/load-server.py --profile full --client fcc --out /tmp/load-fcc
+```
+
+Published results and methodology are in
+[`docs/load-benchmarks.md`](../docs/load-benchmarks.md). Override phase sizes
+with `--clients`, `--reads`, `--read-concurrency`, `--submits`,
+`--submit-concurrency`, `--syncs`, `--sync-concurrency`, `--seed-files` and
+`--file-size`. The harness needs the official `p4` binary for workspace setup.
+
 # Metadata migration tooling
 
 `metadata-sqlite.py` is an offline schema/migration/benchmark tool for the

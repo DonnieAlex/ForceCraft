@@ -264,8 +264,10 @@ Targets (to be validated with a load harness):
 - [x] `admin verifymeta` round-trip check and strict fail-closed startup mode.
 - [x] CAS blob store for revisions/shelves/archives; streaming transfers remain.
 - [x] Blob garbage collection (reference-aware, grace period) and checkpoint `blobs.manifest`.
-- [ ] Migration and shadow verification (SQLite).
-- [ ] Durability: commit-before-release; checkpoint/backup.
+- [x] Migration from legacy `state.json`, `admin verifymeta` round-trip check and strict fail-closed startup.
+- [ ] Strict commit-before-ack journaling (the persistence writer leaves a small window).
+- [x] Coalescing persistence writer saves within ~20 ms of each mutating command; final connection-end save remains.
+- [x] Checkpoint/backup bundles include `metadata.db`, CAS blobs and manifests.
 
 ### M3 — Concurrency and large assets
 - [x] `Arc<RwLock<State>>` with shared read guards for query paths and exclusive write guards for mutations.
@@ -273,7 +275,7 @@ Targets (to be validated with a load harness):
 - [x] SQLite WAL validation: 4 concurrent submits + 60 parallel reads + 4 syncs, no busy errors, ~12 MiB RSS.
 - [x] Archive mirror hardlinks immutable blobs instead of copying multi-GiB bodies under the state lock.
 - [x] Spooled blobs are finalized/published before the state write lock, keeping bulk I/O out of the critical section.
-- [ ] Further concurrency work: striped/row locks and connection pooling if benchmarks demand it.
+- [ ] Further concurrency work: benchmarks are currently client-process-bound, so striped/row locks are deferred until a persistent-session harness shows server saturation.
 - [x] Inbound transfer chunks append correctly; 300 MiB sync/print verified.
 - [x] Chunked outbound sync/print (64 KiB frames) with `fileSize`; 300 MiB verified after restart.
 - [x] Spooled uploads and lazy blob hydration/streaming; 300 MiB transfers at ~9 MiB RSS.
@@ -285,7 +287,9 @@ Targets (to be validated with a load harness):
       and size guards, 4 MiB chunks, and 24-hour stale-part pruning. Downloads
       still restart from zero because the reference push protocol has no range
       request. See [`transfer-resume.md`](transfer-resume.md).
-- [ ] Load harness and published benchmarks.
+- [x] Repeatable load harness (`scripts/load-server.py`) and published benchmarks (read/submit/sync, RSS, CPU).
+- [x] Read paths clone metadata only and bodies over 64 KiB stay lazy in CAS; full profile peak RSS 64.5 MiB.
+- [x] Server `TCP_NODELAY` removes a ~40 ms per-command delayed-ACK penalty for `fcc`.
 - [ ] Replica-aware lock routing.
 
 ---

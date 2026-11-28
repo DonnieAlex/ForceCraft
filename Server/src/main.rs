@@ -27,7 +27,7 @@ const SERVER_VERSION_DATE: &str = "2026/11/22";
 /// Revision bodies up to this size are kept in memory for the text/diff paths.
 /// Larger bodies live only in the content-addressed blob store; the server
 /// keeps their id, size and p4 MD5 digest and streams them when needed.
-const INLINE_CONTENT_LIMIT: u64 = 8 * 1024 * 1024;
+const INLINE_CONTENT_LIMIT: u64 = 64 * 1024;
 
 // A fixed challenge salt for password hashing. Keeping it constant means the
 // client's hashed password is deterministic, so we can store and compare it.
@@ -107,6 +107,28 @@ struct FileRecord {
     content_digest: String,
     #[serde(default)]
     revisions: Vec<Revision>,
+}
+
+impl FileRecord {
+    /// Clone the record without its body. Read-only commands that only need
+    /// revision metadata must use this: cloning a full map with inline bodies
+    /// scales memory with repository size times concurrency.
+    fn without_content(&self) -> Self {
+        let mut copy = self.clone();
+        copy.content = Vec::new();
+        for revision in &mut copy.revisions {
+            revision.content = Vec::new();
+        }
+        copy
+    }
+}
+
+fn files_metadata(state: &State) -> HashMap<String, FileRecord> {
+    state
+        .files
+        .iter()
+        .map(|(depot, record)| (depot.clone(), record.without_content()))
+        .collect()
 }
 
 /// A submitted changelist (what `changes`/`describe` report).
@@ -2375,6 +2397,25 @@ fn run_server() -> std::io::Result<()> {
 
     // Shared state, loaded from disk if a previous run left one.
     let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
+
+    // A long-lived workspace (for example the GUI) can keep one connection open
+    // for hours. Persist shortly after every mutating command instead of only
+    // when the connection closes; the final save at connection end remains.
+    let (persist_tx, persist_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let root = root.clone();
+        let state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("forcecraft-persist".to_string())
+            .spawn(move || {
+                while persist_rx.recv().is_ok() {
+                    // Coalesce bursts from the same command or parallel clients.
+                    std::thread::sleep(Duration::from_millis(20));
+                    while persist_rx.try_recv().is_ok() {}
+                    save_state(&root, &state);
+                }
+            });
+    }
     // Deployment warnings: both of these are reference-compatible defaults that
     // are unsafe on a reachable interface.
     let loopback = bind_addr == "127.0.0.1"
@@ -2447,11 +2488,15 @@ fn run_server() -> std::io::Result<()> {
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
+                // Interactive commands exchange several small frames per
+                // request; Nagle plus delayed ACK can add ~40 ms per command.
+                let _ = stream.set_nodelay(true);
                 let peer = stream.peer_addr().ok();
                 let local = stream.local_addr().ok();
                 let root = root.clone();
                 let state = Arc::clone(&state);
                 let monitors = Arc::clone(&monitors);
+                let persist = persist_tx.clone();
                 conn_seq = conn_seq.wrapping_add(1);
                 let conn_id = std::process::id().wrapping_add(conn_seq);
                 match tls_config.clone() {
@@ -2465,9 +2510,11 @@ fn run_server() -> std::io::Result<()> {
                                 .spawn(move || {
                                     if let Err(e) = handle_client(
                                         tls_stream, peer, local, &root, &state, &monitors,
-                                        conn_id,
+                                        conn_id, &persist,
                                     ) {
-                                        eprintln!("forcecraft: connection error: {e}");
+                                        if !is_disconnect_error(&e) {
+                                            eprintln!("forcecraft: connection error: {e}");
+                                        }
                                     }
                                 });
                         }
@@ -2481,8 +2528,11 @@ fn run_server() -> std::io::Result<()> {
                             .spawn(move || {
                                 if let Err(e) = handle_client(
                                     stream, peer, local, &root, &state, &monitors, conn_id,
+                                    &persist,
                                 ) {
-                                    eprintln!("forcecraft: connection error: {e}");
+                                    if !is_disconnect_error(&e) {
+                                        eprintln!("forcecraft: connection error: {e}");
+                                    }
                                 }
                             });
                     }
@@ -3802,6 +3852,19 @@ fn program_label(prog: &str) -> &'static str {
     }
 }
 
+/// Ordinary clients close after `release2`; a broken pipe or reset is not a
+/// server error and should not pollute operational logs.
+fn is_disconnect_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
 fn handle_client<S: ClientIo + Send>(
     mut stream: S,
     peer: Option<std::net::SocketAddr>,
@@ -3810,6 +3873,7 @@ fn handle_client<S: ClientIo + Send>(
     state: &Arc<RwLock<State>>,
     monitors: &Arc<Mutex<Vec<MonProc>>>,
     conn_id: u32,
+    persist: &std::sync::mpsc::Sender<()>,
 ) -> std::io::Result<()> {
     let started = Instant::now();
     let mut fseq: u32 = 0;
@@ -4006,6 +4070,7 @@ fn handle_client<S: ClientIo + Send>(
         let fname = msg.func().unwrap_or("").to_string();
         if !message_is_read_only(&msg) {
             mutated = true;
+            let _ = persist.send(());
         }
         if !fname.is_empty()
             && fname != "protocol"
@@ -5530,7 +5595,7 @@ fn handle_client<S: ClientIo + Send>(
                         (
                             st.label_revs.clone_inner(),
                             st.labels.clone_inner(),
-                            st.files.clone_inner(),
+                            files_metadata(&st),
                             st.have.clone(),
                             st.have_rev.clone(),
                         )
@@ -5663,7 +5728,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let (files, have, have_rev) = {
                     let st = state.write().unwrap();
-                    (st.files.clone_inner(), st.have.clone(), st.have_rev.clone())
+                    (files_metadata(&st), st.have.clone(), st.have_rev.clone())
                 };
                 let mut list: Vec<(String, FileRecord)> = files
                     .into_iter()
@@ -11705,6 +11770,9 @@ fn handle_client<S: ClientIo + Send>(
                         st.counters.insert("change".to_string(), change.to_string());
                         st.counters.insert("maxCommitChange".to_string(), change.to_string());
                     }
+                    // The pre-handler signal may have fired before a large
+                    // spool was published; ask for one save after the commit.
+                    let _ = persist.send(());
                     let committed: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
                     let _ = run_triggers(state, change, &user, &client, &committed, "change-commit");
                     let change_str = format!("Change {}", change);
@@ -12146,6 +12214,10 @@ fn handle_client<S: ClientIo + Send>(
 
 fn message_is_read_only(msg: &Message) -> bool {
     let func = msg.func().unwrap_or("");
+    // Submit ACKs carry no state; a shelve ACK stores the shelf.
+    if func == "dm-SubmitFile" {
+        return msg.get_str("handle").as_deref() != Some("shelve");
+    }
     let args: Vec<String> = msg
         .args()
         .iter()
@@ -12157,7 +12229,11 @@ fn message_is_read_only(msg: &Message) -> bool {
 fn command_is_read_only(func: &str, args: &[String]) -> bool {
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
     match func {
-        "" | "protocol" | "client-Stats" | "release2" => true,
+        "" | "protocol" | "client-Stats" | "release2" | "flush1" | "flush2" => true,
+        // Transfer framing only advances spools; it does not mutate State.
+        "lbr-WriteFile" | "dm-LbrOpen" | "dm-ShelveOpen" | "dm-AbortCommand"
+        | "dm-ForsakeFile" | "lbr-ForsakeFile" | "dm-ReleaseFile" | "dm-OpenFile"
+        | "dm-TookFile" => true,
         "user-info" | "user-files" | "user-fstat" | "user-filelog" | "user-print"
         | "user-annotate" | "user-grep" | "user-opened" | "user-have" | "user-where"
         | "user-dirs" | "user-sizes" | "user-cstat" | "user-changes"
@@ -13422,7 +13498,7 @@ fn send_files(
             HashMap<String, FileRecord>,
         ) = {
             let st = state.read().unwrap();
-            (st.label_revs.clone_inner(), st.labels.clone_inner(), st.files.clone_inner())
+            (st.label_revs.clone_inner(), st.labels.clone_inner(), files_metadata(&st))
         };
         for pat in &patterns {
             let name = &pat[1..];
@@ -13473,7 +13549,10 @@ fn send_files(
         }
         return send_release(stream);
     }
-    let files = { state.read().unwrap().files.clone_inner() };
+    let files = {
+        let st = state.read().unwrap();
+        files_metadata(&st)
+    };
     let mut selected: Vec<(String, FileRecord)> = files
         .into_iter()
         .filter(|(depot, _)| {
@@ -13685,7 +13764,7 @@ fn send_fstat(
     let (files, opened, attributes, have, have_rev, clients) = {
         let st = state.read().unwrap();
         (
-            st.files.clone_inner(),
+            files_metadata(&st),
             st.opened.clone(),
             st.attributes.clone(),
             st.have.clone(),
@@ -14611,7 +14690,7 @@ fn send_print(
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     let (files, archives, attributes) = {
         let st = state.read().unwrap();
-        (st.files.clone_inner(), st.archives.clone(), st.attributes.clone())
+        (files_metadata(&st), st.archives.clone(), st.attributes.clone())
     };
     let trait_name = flag_value(&msg.args(), "-T").unwrap_or_default();
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
@@ -14792,7 +14871,10 @@ fn send_filelog(
     let limit = flag_value(&msg.args(), "-m")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
-    let files = { state.read().unwrap().files.clone_inner() };
+    let files = {
+        let st = state.read().unwrap();
+        files_metadata(&st)
+    };
     let changes = { state.read().unwrap().changes.clone() };
     let mut selected: Vec<(String, FileRecord)> = files
         .into_iter()
@@ -14844,7 +14926,10 @@ fn send_annotate(
     pattern: &str,
     user: &str,
 ) -> std::io::Result<()> {
-    let files = { state.read().unwrap().files.clone_inner() };
+    let files = {
+        let st = state.read().unwrap();
+        files_metadata(&st)
+    };
     let Some(rec) = files.get(pattern).cloned() else {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
@@ -15021,7 +15106,7 @@ fn send_opened(
                 .filter(|o| change_filter.map(|c| o.change == c).unwrap_or(true))
                 .cloned()
                 .collect(),
-            st.files.clone_inner(),
+            files_metadata(&st),
         )
     };
     opened.sort_by(|a, b| a.depot_file.cmp(&b.depot_file));
@@ -15110,7 +15195,10 @@ fn send_where(
     pattern: &str,
 ) -> std::io::Result<()> {
     let depot_pat = depot_for(cwd, pattern);
-    let files = { state.read().unwrap().files.clone_inner() };
+    let files = {
+        let st = state.read().unwrap();
+        files_metadata(&st)
+    };
     let mut selected: Vec<String> = files
         .keys()
         .filter(|d| depot_matches(&depot_pat, d) || basename(&depot_pat) == basename(d))
@@ -16008,7 +16096,10 @@ fn send_sizes(
         .collect();
     let summary = args.iter().any(|a| a == "-s");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let files = { state.read().unwrap().files.clone_inner() };
+    let files = {
+        let st = state.read().unwrap();
+        files_metadata(&st)
+    };
     let mut list: Vec<(String, FileRecord)> = files
         .into_iter()
         .filter(|(depot, _)| {

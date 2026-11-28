@@ -1,0 +1,100 @@
+# Server load benchmarks
+
+Status: repeatable harness + published numbers · 2026-11-28
+
+The harness is [`scripts/load-server.py`](../scripts/load-server.py). It starts
+a fresh server, creates real client workspaces, seeds content, and runs
+concurrent read, submit and sync phases through a real client binary. It records
+success/error counts, p50/p95/p99/max latencies, throughput, server peak RSS,
+CPU time and SQLite row counts, and writes both Markdown and JSON reports.
+
+This is an end-to-end CLI benchmark: every measured operation starts a client
+process, connects, runs the command and exits. It therefore includes client
+process startup and is **not** a pure protocol-throughput measurement. The
+server CPU time in every run is small (about 2 s for tens of thousands of
+operations), so the client process scheduler is usually the limiter.
+
+## Method
+
+- Linux x86_64, 32 logical CPUs, release build, tmpfs server root.
+- One user per `--users`, one dedicated workspace per client.
+- `read` rotates `files`, `fstat`, `print`, `changes -m 20` and `filelog`.
+- `submit` runs `add` + `submit` for a distinct file per task.
+- `sync -f` re-transfers a seeded file.
+- Percentiles are nearest-rank over successful command wall times.
+- `--profile quick` is a smoke run; `--profile full` is the published profile.
+- Metadata rows are read from `metadata.db` after the phases.
+
+Reproduce:
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+scripts/load-server.py --profile full --out /tmp/load-p4
+scripts/load-server.py --profile full --client fcc --out /tmp/load-fcc
+```
+
+## Full profile — 64 clients / 8 users / 1 MiB seed files
+
+### Official `p4` client
+
+| Phase | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Req/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| read (128 concurrent) | 2,000 | 0 | 19.5 | 59.6 | 73.0 | 107.2 | 4,518 |
+| submit (64 concurrent) | 64 | 0 | 106.7 | 141.3 | 146.1 | 149.2 | 399 |
+| sync (64 concurrent) | 128 | 0 | 41.7 | 74.9 | 87.8 | 88.0 | 1,019 |
+
+Peak RSS **64.6 MiB** · server CPU **2.23 s** · files 192, revisions 192,
+changes 65, have 381.
+
+### Clean-room `fcc` client
+
+| Phase | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Req/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| read (128 concurrent) | 2,000 | 0 | 18.3 | 46.4 | 79.4 | 104.3 | 5,118 |
+| submit (64 concurrent) | 64 | 0 | 93.1 | 123.0 | 126.7 | 126.9 | 452 |
+| sync (64 concurrent) | 128 | 0 | 43.1 | 64.2 | 75.1 | 76.1 | 1,067 |
+
+Peak RSS **53.7 MiB** · server CPU **2.28 s**.
+
+## Small-file profile — 4 KiB seed files
+
+| Client | Read concurrency | Read Req/s | Read p50 / p99 ms | Submit Req/s | Sync Req/s | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `p4` | 256 | 5,308 | 39.6 / 107.8 | 187 | 319 | 38.2 MiB |
+| `fcc` (quick, 8 clients) | 16 | 4,042 | 2.1 / 3.6 | 457 | 1,572 | 7.6 MiB |
+
+## What the first run exposed, and what changed
+
+The first full run peaked at **23 GiB** and 72 read req/s:
+
+1. **Read commands cloned the entire file map, including inline bodies.**
+   `files`, `fstat`, `print`, `filelog`, `annotate`, `opened`, `where`, labels
+   and size listings now clone metadata-only records; bodies are read from the
+   CAS blob for the one file that needs them. This cut the peak to **815 MiB**.
+2. **Bodies up to 8 MiB stayed inline in the authoritative state.** The inline
+   threshold is now **64 KiB**; larger bodies stay lazy in CAS, as the existing
+   large-asset path already handled. This cut the peak to **64.5 MiB** and
+   restored write throughput (saves no longer walk MiB-scale inline bodies).
+3. **The server did not set `TCP_NODELAY` on accepted sockets.** Every `fcc`
+   command paid a ~40 ms delayed-ACK penalty (42 ms vs 2 ms for `p4`). Setting
+   it on accept brought `fcc` to ~1 ms per command.
+4. **Routine client disconnects were logged as server errors.** Broken pipes,
+   resets and EOF now stay silent unless `FORCECRAFT_DEBUG` is set.
+
+## Durability and persistence
+
+Long-lived connections used to persist only when the connection closed. A
+coalescing persistence thread now saves within ~20 ms of each mutating command,
+and the final connection-end save remains. Upload/shelve transfer frames are
+classified as non-mutating so chunks do not trigger saves.
+
+## Limits of these numbers
+
+- 64 clients and 128–256 concurrent commands, not 1,000 concurrent
+  **sessions**. A persistent-connection harness is still needed for that target.
+- Every operation forks a client process; server CPU is ~2 s, so the client
+  scheduler and process startup bound the published throughput.
+- Metrics are single-host loopback; network RTT, TLS and real disk are not
+  included.
+- The harness covers read, submit and sync. Diff, resolve, integrate, shelve
+  storms and administrative bursts are not yet profiled.
