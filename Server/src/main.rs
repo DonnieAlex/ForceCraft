@@ -1764,7 +1764,8 @@ impl Spool {
 
     fn release_spool_bytes(&mut self) {
         if self.accounted {
-            SPOOL_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+            let current = SPOOL_BYTES.load(Ordering::Relaxed);
+            SPOOL_BYTES.fetch_sub(self.size.min(current), Ordering::Relaxed);
             self.accounted = false;
         }
     }
@@ -3528,17 +3529,21 @@ fn load_state(root: &str) -> State {
         && !env_flag("FORCECRAFT_METADATA_STRICT");
     if metadata_present {
         if let Err(error) = metadata::integrity(root) {
-            if !allow_json_fallback {
+            if metadata::is_pristine(root) {
+                // Schema created, no state written yet: a first-save crash
+                // window, not corruption.
+            } else if !allow_json_fallback {
                 eprintln!(
                     "forcecraft: metadata.db failed integrity check: {error}; \
                      refusing to start (set FORCECRAFT_METADATA_ALLOW_JSON_FALLBACK=1 to override)"
                 );
                 std::process::exit(1);
+            } else {
+                eprintln!(
+                    "forcecraft: metadata.db failed integrity check: {error}; \
+                     explicit override allows state.json fallback"
+                );
             }
-            eprintln!(
-                "forcecraft: metadata.db failed integrity check: {error}; \
-                 explicit override allows state.json fallback"
-            );
         }
     }
     if metadata_present {
@@ -4237,12 +4242,10 @@ fn handle_client<S: ClientIo + Send>(
     // A loopback peer is not proof of a local client: a broker or reverse
     // proxy on the same host also appears as 127.0.0.1. Server-side workspace
     // I/O is therefore an explicit deployment opt-in.
-    let allow_local_io = peer_loopback
-        && (env_flag("FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO")
-            || env_flag("FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO"));
+    let allow_local_io = (peer_loopback && env_flag("FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO"))
+        || env_flag("FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO");
     let allow_initial_password = peer_loopback
-        && (env_flag("FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP")
-            || env_flag("FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO"));
+        && env_flag("FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP");
     let mut auth_ok = false;
     let mut auth_user: Option<String> = None;
     let mut auth_failed = false;
@@ -4414,6 +4417,7 @@ fn handle_client<S: ClientIo + Send>(
                     workspace_func
                         && !client.is_empty()
                         && !cwd.is_empty()
+                        && (security_now == 0 || auth_ok || known_user)
                         && !st.clients.contains_key(&client),
                 )
             };
@@ -4424,6 +4428,8 @@ fn handle_client<S: ClientIo + Send>(
                         .entry(user.clone())
                         .or_insert_with(|| format!("{}@{}", user, client));
                     if st.bootstrap_super.is_none()
+                        && st.protects.trim().is_empty()
+                        && !st.protects_seeded
                         && configured_security(&st) == 0
                         && std::env::var("FORCECRAFT_SUPERUSER")
                             .map(|value| value.is_empty())
@@ -4598,7 +4604,12 @@ fn handle_client<S: ClientIo + Send>(
         // Only frames that survived authentication may mutate or wake the
         // persistence writer; otherwise an unauthenticated peer can force disk
         // I/O or a full-state save at connection end.
-        if !read_only {
+        // Login frames are exempt from authentication; do not let an
+        // unauthenticated peer mark state dirty or force a save. Successful
+        // ticket issuance is persisted by the authenticated crypto frame.
+        let login_without_auth =
+            matches!(fname.as_str(), "user-login" | "dm-Login") && !auth_ok;
+        if !read_only && !login_without_auth {
             mutated = true;
             let _ = persist.send(());
         }
@@ -6997,6 +7008,9 @@ fn handle_client<S: ClientIo + Send>(
             "server-ReconcileFile" => {
                 let path = msg.get_str("path").unwrap_or_default().to_string();
                 let status = msg.get_str("status").unwrap_or_default().to_string();
+                if !VIEW_CTX.with(|v| v.borrow().allows_local(&path, &cwd)) {
+                    continue;
+                }
                 reconcile_seen.push((path, status));
                 if !reconcile_seen.is_empty() && reconcile_seen.len() >= reconcile_expected {
                     send_reconcile_adds(&mut stream, &mut fseq, &cwd, &client)?;
@@ -7012,6 +7026,8 @@ fn handle_client<S: ClientIo + Send>(
                     adds.push(path.to_string());
                     i += 1;
                 }
+                adds.retain(|path| VIEW_CTX.with(|v| v.borrow().allows_local(path, &cwd)));
+                adds.truncate(10_000);
                 if clean_mode {
                     clean_mode = false;
                     for path in &adds {
@@ -7129,6 +7145,14 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     for path in &adds {
                         let depot = format!("//depot/{}", basename(path));
+                        if st
+                            .opened
+                            .get(path)
+                            .map(|o| !o.client.is_empty() && o.client != client)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
                         st.opened.insert(
                             path.clone(),
                             OpenedFile {
@@ -7236,6 +7260,17 @@ fn handle_client<S: ClientIo + Send>(
                 let from_depot = depot_for(&cwd, &from);
                 let to_depot = depot_for(&cwd, &to);
                 let local = local_for(&cwd, &to);
+                if !VIEW_CTX.with(|v| v.borrow().allows_local(&to, &cwd)) {
+                    let root = VIEW_CTX.with(|v| v.borrow().root.clone());
+                    send_message_line(
+                        &mut stream,
+                        "839061543",
+                        "Path '%path%' is not under client's root '%root%'.",
+                        &[("path", &to), ("root", &root)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue 'session;
+                }
                 let merge_type = {
                     let st = state.read_ok();
                     if !has_read_access(&st, &user, &from_depot)
@@ -7988,25 +8023,26 @@ fn handle_client<S: ClientIo + Send>(
                 for arg in args {
                     let local = local_for(&cwd, &arg);
                     let depot = depot_for(&cwd, &arg);
-                    if lock {
-                        let allowed = {
-                            let st = state.write_ok();
-                            has_write_access(&st, &user, &depot)
-                        };
-                        if !allowed {
-                            send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                            send_release(&mut stream)?;
-                            continue 'session;
-                        }
+                    let allowed = {
+                        let st = state.write_ok();
+                        has_write_access(&st, &user, &depot)
+                    };
+                    if !allowed {
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue 'session;
                     }
                     let opened = {
                         let mut st = state.write_ok();
                         match st.opened.get_mut(&local) {
-                            Some(o) => {
+                            Some(o)
+                                if (o.client.is_empty() || o.client == client)
+                                    && o.depot_file == depot =>
+                            {
                                 o.locked = lock;
                                 true
                             }
-                            None => false,
+                            _ => false,
                         }
                     };
                     if !opened {
@@ -12212,7 +12248,11 @@ fn handle_client<S: ClientIo + Send>(
                                 &[("error", &error.to_string())],
                             )?;
                             send_release(&mut stream)?;
-                            continue 'session;
+                            let _ = stream.flush();
+                            eprintln!(
+                                "forcecraft: shelve persistence failed: {error}; exiting"
+                            );
+                            std::process::exit(1);
                         }
                         send_message_line(
                             &mut stream,
@@ -12504,7 +12544,14 @@ fn handle_client<S: ClientIo + Send>(
                             &[("error", &error.to_string())],
                         )?;
                         send_release(&mut stream)?;
-                        continue 'session;
+                        let _ = stream.flush();
+                        // The in-memory commit cannot be rolled back cheaply.
+                        // Fail stop so a later save cannot quietly turn a
+                        // client-visible failure into a committed change.
+                        eprintln!(
+                            "forcecraft: submit persistence failed: {error}; exiting"
+                        );
+                        std::process::exit(1);
                     }
                     let committed: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
                     let _ = run_triggers(state, change, &user, &client, &committed, "change-commit");
@@ -13685,6 +13732,20 @@ fn write_workspace_content(
     }
 }
 
+/// True when `local` is inside the client workspace root. Resolve records carry
+/// a client-supplied path; never write a source revision outside that root.
+fn workspace_local_allowed(st: &State, client: &str, local: &str) -> bool {
+    let Some(spec) = st.clients.get(client) else {
+        return false;
+    };
+    let root = spec_field(spec, "Root").unwrap_or_default();
+    let root = root.trim().trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    local == root || local.starts_with(&format!("{root}/"))
+}
+
 /// Apply one accept decision to a server-owned resolve record.
 ///
 /// Accept-source writes the immutable source revision into the workspace file;
@@ -13721,6 +13782,18 @@ fn accept_resolve(
                         rec.source_rev
                     )
                 })?;
+            if !workspace_local_allowed(st, client, &rec.local) {
+                return Err(format!(
+                    "{} - resolve path is outside the client workspace.",
+                    rec.depot
+                ));
+            }
+            if !workspace_local_allowed(st, client, &rec.local) {
+                return Err(format!(
+                    "{} - resolve path is outside the client workspace.",
+                    rec.depot
+                ));
+            }
             write_workspace_content(&rec.local, root, source.content, source.content_id).map_err(
                 |error| format!("{} - cannot write workspace file: {}", rec.depot, error),
             )?;
@@ -14735,15 +14808,14 @@ fn send_fstat(
         let local = entry.local_file.clone();
         let want_size = extra_filter.is_some() && extra_wanted("fileSize");
         let want_digest = extra_filter.is_some() && extra_wanted("digest");
-        let (size, digest) = if (want_size || want_digest) && allow_local_io {
+        let local_meta = if (want_size || want_digest) && allow_local_io {
             std::fs::metadata(&local)
                 .ok()
                 .filter(|meta| meta.len() <= 16 * 1024 * 1024)
                 .and_then(|_| std::fs::read(&local).ok())
                 .map(|data| (data.len(), md5_hex(&data)))
-                .unwrap_or((0, String::new()))
         } else {
-            (0, String::new())
+            None
         };
         let report = opened_report(&opened, &clients, client, user, depot_path);
         let mut fields: Vec<(String, String)> = vec![
@@ -14769,11 +14841,13 @@ fn send_fstat(
             ),
             ("actionOwner".to_string(), user.to_string()),
         ];
-        if want_size {
-            fields.push(("fileSize".to_string(), size.to_string()));
-        }
-        if want_digest && !digest.is_empty() {
-            fields.push(("digest".to_string(), digest));
+        if let Some((size, digest)) = local_meta {
+            if want_size {
+                fields.push(("fileSize".to_string(), size.to_string()));
+            }
+            if want_digest && !digest.is_empty() {
+                fields.push(("digest".to_string(), digest));
+            }
         }
         if report.other_open > 0 {
             fields.push(("otherOpen".to_string(), report.other_open.to_string()));
@@ -16416,7 +16490,7 @@ fn is_super_user(st: &State, user: &str) -> bool {
             return true;
         }
     }
-    if st.bootstrap_super.as_deref() == Some(user) {
+    if st.protects.trim().is_empty() && st.bootstrap_super.as_deref() == Some(user) {
         return true;
     }
     matches!(protection_for(st, user, "//..."), Some("super"))
@@ -18177,6 +18251,12 @@ mod resolve_tests {
         st.files
             .insert("//depot/source.txt".to_string(), file_record(b"source head", 5));
         let local = temp_workspace("conflict", local_content);
+        if let Some(parent) = std::path::Path::new(&local).parent() {
+            st.clients.insert(
+                "ws1".to_string(),
+                format!("Client:\tws1\n\nRoot:\t{}\n", parent.display()),
+            );
+        }
         let created = create_resolve_if_conflict(
             &mut st,
             "ws1",
@@ -18443,6 +18523,10 @@ mod security_tests {
         st.bootstrap_super = Some("alice".to_string());
         assert!(is_super_user(&st, "alice"));
         assert!(!is_super_user(&st, "bob"));
+        // Installing a table revokes the hidden bootstrap identity.
+        st.protects = "super user bob * //...\n".to_string();
+        assert!(!is_super_user(&st, "alice"));
+        assert!(is_super_user(&st, "bob"));
 
         let mut secured = default_state();
         secured

@@ -36,7 +36,11 @@ intentionally degrades for remote clients.
 - Client names are not identities. A workspace whose `Owner` differs from the
   authenticated user is refused for non-super connections, client deletion
   checks the target owner, and `clients`/`opened -a` only list other workspaces
-  for super users.
+  for super users. Revert/reopen/lock/unlock also require the open to belong to
+  the session client, and merge/reconcile validate paths through the client
+  view before storing an open or resolve record.
+- The visible bootstrap super only applies while the protections table is empty;
+  installing a table revokes it.
 
 ## Workspace file I/O (local clients only)
 
@@ -102,10 +106,12 @@ full server-side workspace behaviour.
   accept loop rejects excess sockets and logs the limit.
 - A single wire frame is capped at 16 MiB. Text output is emitted in 64 KiB
   UTF-8-safe `client-OutputText` frames; binary transfers are already chunked.
-- After the handshake the read timeout is 300 seconds, so an idle client cannot
+- After the handshake the read timeout is 1800 seconds, so an idle client cannot
   pin a worker forever.
 - Text-oriented commands (diff, annotate, grep, text print) refuse to
   materialize a body above 256 MiB and report the limit instead of OOMing.
+  `fcc`/GUI downloads stream to a private temp file and rename on close, so a
+  multi-GiB sync does not grow client memory.
 
 ## Client workspace paths
 
@@ -138,7 +144,9 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
 - Quota enforcement is described in `server-quotas.md`; fail-closed behavior is
   used for configured limits.
 - A submit or shelve is acknowledged only after the committed state is written.
-  If persistence fails, the client receives an error instead of a success.
+  If persistence fails, the client receives an error and the server fails stop
+  rather than allowing a later save to commit a change the client was told
+  failed.
 - Checkpoint databases, backup bundles and manifest files are mode `0600`; the
   root is `0700`.
 

@@ -8,6 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Upload frames stay well below the protocol's 256 MiB frame limit.
 const UPLOAD_CHUNK: usize = 4 * 1024 * 1024;
@@ -58,6 +61,19 @@ struct Download {
     perms: String,
     data: Vec<u8>,
     diff_flags: Option<String>,
+    file: Option<fs::File>,
+    temp: Option<PathBuf>,
+    target: Option<PathBuf>,
+    bytes: u64,
+    rejected: bool,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if let Some(temp) = self.temp.take() {
+            let _ = fs::remove_file(temp);
+        }
+    }
 }
 
 pub struct Session<'a> {
@@ -72,6 +88,7 @@ pub struct Session<'a> {
     received: u64,
     tracked: Vec<String>,
 }
+
 
 impl<'a> Session<'a> {
     pub fn open(cfg: &'a Config, ui: &'a mut dyn Ui) -> Result<Self, String> {
@@ -386,6 +403,48 @@ impl<'a> Session<'a> {
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         let path = msg.get_str("path").unwrap_or("").to_string();
         let perms = msg.get_str("perms").unwrap_or("ro").to_string();
+        let target = self.safe_workspace_path(&path);
+        let mut file = None;
+        let mut temp = None;
+        let mut rejected = target.is_none();
+        if let Some(target_path) = target.as_ref() {
+            if target_path.is_dir() {
+                rejected = true;
+            } else if let Some(parent) = target_path.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    rejected = true;
+                } else {
+                    let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let temp_path = parent.join(format!(
+                        ".forcecraft-dl-{}-{seq}.part",
+                        std::process::id()
+                    ));
+                    let mut options = fs::OpenOptions::new();
+                    options.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        options.mode(0o600);
+                    }
+                    match options.open(&temp_path) {
+                        Ok(opened) => {
+                            file = Some(opened);
+                            temp = Some(temp_path);
+                        }
+                        Err(_) => rejected = true,
+                    }
+                }
+            } else {
+                rejected = true;
+            }
+        }
+        if rejected {
+            self.error = true;
+            self.ui.line(
+                &format!("fcc: refusing unsafe download path '{path}'"),
+                true,
+            );
+        }
         self.downloads.insert(
             handle,
             Download {
@@ -393,6 +452,11 @@ impl<'a> Session<'a> {
                 perms,
                 data: Vec::new(),
                 diff_flags: None,
+                file,
+                temp,
+                target,
+                bytes: 0,
+                rejected,
             },
         );
     }
@@ -400,28 +464,64 @@ impl<'a> Session<'a> {
     fn write_download(&mut self, msg: &Message) {
         let handle = msg.get_str("handle").unwrap_or("dl");
         if let (Some(dl), Some(data)) = (self.downloads.get_mut(handle), msg.get(b"data")) {
-            dl.data.extend_from_slice(data);
+            if dl.rejected {
+                return;
+            }
+            if let Some(file) = dl.file.as_mut() {
+                match file.write_all(data) {
+                    Ok(()) => dl.bytes += data.len() as u64,
+                    Err(error) => {
+                        dl.rejected = true;
+                        self.error = true;
+                        self.ui.line(
+                            &format!("fcc: write {}: {error}", dl.path),
+                            true,
+                        );
+                    }
+                }
+            } else {
+                // Diff bodies stay in memory; bound them rather than letting a
+                // hostile server exhaust the client.
+                const MAX_DIFF_BUFFER: usize = 256 * 1024 * 1024;
+                if dl.data.len().saturating_add(data.len()) > MAX_DIFF_BUFFER {
+                    dl.rejected = true;
+                    self.error = true;
+                    self.ui.line("fcc: diff output exceeds the 256 MiB limit", true);
+                } else {
+                    dl.data.extend_from_slice(data);
+                }
+            }
         }
     }
 
     fn close_download(&mut self, msg: &Message) -> Result<(), String> {
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
-        if let Some(dl) = self.downloads.remove(&handle) {
-            if let Some(path) = self.safe_workspace_path(&dl.path) {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("create {}: {e}", parent.display()))?;
-                    }
+        if let Some(mut dl) = self.downloads.remove(&handle) {
+            if dl.rejected {
+                if let Some(temp) = dl.temp.take() {
+                    let _ = fs::remove_file(temp);
                 }
-                // The destination may still be read-only from a previous sync.
-                if path.exists() {
-                    set_perms(&path, "rw");
+                return Ok(());
+            }
+            if let Some(target) = dl.target.clone() {
+                if let Some(file) = dl.file.take() {
+                    file.sync_all()
+                        .map_err(|e| format!("sync {}: {e}", target.display()))?;
                 }
-                fs::write(&path, &dl.data)
-                    .map_err(|e| format!("write {}: {e}", path.display()))?;
-                set_perms(&path, &dl.perms);
-                self.received += dl.data.len() as u64;
+                if target.exists() {
+                    set_perms(&target, "rw");
+                }
+                if let Some(temp) = dl.temp.take() {
+                    fs::rename(&temp, &target).map_err(|e| {
+                        let _ = fs::remove_file(&temp);
+                        format!("rename {}: {e}", target.display())
+                    })?;
+                } else {
+                    fs::write(&target, &dl.data)
+                        .map_err(|e| format!("write {}: {e}", target.display()))?;
+                }
+                set_perms(&target, &dl.perms);
+                self.received += dl.bytes.max(dl.data.len() as u64);
             } else {
                 self.error = true;
                 self.ui.line(
@@ -702,6 +802,11 @@ impl<'a> Session<'a> {
                 perms: "ro".to_string(),
                 data: Vec::new(),
                 diff_flags: Some(msg.get_str("diffFlags").unwrap_or("").to_string()),
+                file: None,
+                temp: None,
+                target: None,
+                bytes: 0,
+                rejected: false,
             },
         );
     }
@@ -735,15 +840,15 @@ impl<'a> Session<'a> {
         let path = msg.get_str("path").unwrap_or("").to_string();
         let digest = msg.get_str("digest").unwrap_or("").to_string();
         self.tracked.push(path.clone());
+        // Stream the digest: a large tracked file must not be reported as
+        // "missing", which the server would turn into a delete.
         let status = match self.safe_workspace_path(&path) {
-            Some(safe) if fs::metadata(&safe).map(|m| m.len() <= 16 * 1024 * 1024).unwrap_or(false) => {
-                match fs::read(&safe) {
-                    Ok(data) if md5_hex(&data) == digest => "same",
-                    Ok(_) => "modified",
-                    Err(_) => "missing",
-                }
-            }
-            _ => "missing",
+            Some(safe) => match md5_file(&safe) {
+                Ok((_, actual)) if actual == digest => "same",
+                Ok(_) => "modified",
+                Err(_) => "missing",
+            },
+            None => "missing",
         };
         let mut reply = Message::new();
         reply
