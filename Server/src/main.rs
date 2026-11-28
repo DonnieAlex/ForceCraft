@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::Deref;
 use std::time::Duration;
@@ -1323,10 +1323,30 @@ impl ContentSnapshot {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct UploadInfo {
+    digest: String,
+    #[serde(rename = "fileSize")]
+    file_size: u64,
+}
+
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(data)?;
+    file.flush()
+}
+
 /// A per-file upload spool. Chunks are written straight to a temp file under
 /// `<root>/tmp/` while MD5 and SHA-256 are updated incrementally; the temp file
-/// is atomically renamed into the blob store at commit. Dropping an uncommitted
-/// spool removes the temp file, so aborts and dropped connections cannot leak.
+/// is atomically renamed into the blob store at commit. Random `create` spools
+/// remove their temp file on drop; persistent resumable spools keep it.
 struct Spool {
     path: std::path::PathBuf,
     file: Option<File>,
@@ -1334,6 +1354,9 @@ struct Spool {
     md5: md5::Context,
     sha: Sha256,
     committed: bool,
+    limit: u64,
+    persist: bool,
+    info: Option<std::path::PathBuf>,
 }
 
 impl Spool {
@@ -1358,6 +1381,9 @@ impl Spool {
                         md5: md5::Context::new(),
                         sha: Sha256::new(),
                         committed: false,
+                        limit: 0,
+                        persist: false,
+                        info: None,
                     })
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1370,7 +1396,113 @@ impl Spool {
         ))
     }
 
+    /// Open a resumable upload spool. The part file is stable for a
+    /// `user + client + change + depot` key, so a reconnecting client can
+    /// continue where the server stopped. Returns the spool and its current
+    /// length (the resume offset).
+    fn open_upload(
+        root: &str,
+        key: &str,
+        digest: &str,
+        file_size: u64,
+        limit: u64,
+        resume: bool,
+    ) -> std::io::Result<(Self, u64)> {
+        let dir = std::path::Path::new(root).join("tmp");
+        std::fs::create_dir_all(&dir)?;
+        let stem = format!("upload-{}", sha256_hex(key.as_bytes()));
+        let path = dir.join(format!("{stem}.part"));
+        let info_path = dir.join(format!("{stem}.json"));
+
+        // Resume only when the caller supplied a digest, the sidecar matches it
+        // and the file size, and a newly configured limit still allows the
+        // already-received prefix. Reference clients never ask to resume.
+        let mut resumable = false;
+        if resume && !digest.is_empty() {
+            if let Ok(bytes) = std::fs::read(&info_path) {
+                if let Ok(info) = serde_json::from_slice::<UploadInfo>(&bytes) {
+                    if info.digest == digest && info.file_size == file_size {
+                        if let Ok(metadata) = std::fs::metadata(&path) {
+                            let length = metadata.len();
+                            resumable = (limit == 0 || length <= limit)
+                                && length <= file_size;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        if !resumable {
+            options.truncate(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+
+        let (size, md5, sha) = if resumable {
+            let length = file.metadata()?.len();
+            file.seek(SeekFrom::Start(0))?;
+            let mut md5 = md5::Context::new();
+            let mut sha = Sha256::new();
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut read_total = 0u64;
+            while read_total < length {
+                let want = (length - read_total).min(buffer.len() as u64) as usize;
+                let read = file.read(&mut buffer[..want])?;
+                if read == 0 {
+                    break;
+                }
+                md5.consume(&buffer[..read]);
+                sha.update(&buffer[..read]);
+                read_total += read as u64;
+            }
+            file.seek(SeekFrom::End(0))?;
+            (read_total, md5, sha)
+        } else {
+            let bytes = serde_json::to_vec(&UploadInfo {
+                digest: digest.to_string(),
+                file_size,
+            })
+            .map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+            })?;
+            write_private_file(&info_path, &bytes)?;
+            (0, md5::Context::new(), Sha256::new())
+        };
+
+        Ok((
+            Self {
+                path,
+                file: Some(file),
+                size,
+                md5,
+                sha,
+                committed: false,
+                limit,
+                persist: true,
+                info: Some(info_path),
+            },
+            size,
+        ))
+    }
+
     fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if self.limit > 0
+            && self.size.saturating_add(data.len() as u64) > self.limit
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!(
+                    "upload exceeds the maximum file size of {} bytes",
+                    self.limit
+                ),
+            ));
+        }
         let Some(file) = self.file.as_mut() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -1405,27 +1537,47 @@ impl Spool {
         Ok(())
     }
 
+    fn remove_info(&mut self) {
+        if let Some(info) = self.info.take() {
+            let _ = std::fs::remove_file(info);
+        }
+    }
+
     fn commit(mut self, root: &str) -> std::io::Result<ContentSnapshot> {
-        self.finalize()?;
+        if let Err(error) = self.finalize() {
+            self.remove_info();
+            return Err(error);
+        }
         let size = self.size;
         if size == 0 {
-            std::fs::remove_file(&self.path)?;
+            if let Err(error) = std::fs::remove_file(&self.path) {
+                self.remove_info();
+                return Err(error);
+            }
+            self.remove_info();
             self.committed = true;
             return Ok(ContentSnapshot::empty());
         }
         let digest = self.digest_hex();
         let id = self.sha_id();
         let Some(target) = blob_path(root, &id) else {
+            self.remove_info();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "invalid blob id",
             ));
         };
         if target.is_file() {
-            std::fs::remove_file(&self.path)?;
+            if let Err(error) = std::fs::remove_file(&self.path) {
+                self.remove_info();
+                return Err(error);
+            }
         } else {
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    self.remove_info();
+                    return Err(error);
+                }
             }
             match std::fs::rename(&self.path, &target) {
                 Ok(()) => sync_blob_dir(&target),
@@ -1433,13 +1585,18 @@ impl Spool {
                     // A concurrent writer may have published the same blob
                     // between the existence check and the rename.
                     if target.is_file() {
-                        std::fs::remove_file(&self.path)?;
+                        if let Err(error) = std::fs::remove_file(&self.path) {
+                            self.remove_info();
+                            return Err(error);
+                        }
                     } else {
+                        self.remove_info();
                         return Err(error);
                     }
                 }
             }
         }
+        self.remove_info();
         self.committed = true;
         let content = if size <= INLINE_CONTENT_LIMIT {
             read_blob(root, &id).unwrap_or_default()
@@ -1448,14 +1605,31 @@ impl Spool {
         };
         Ok(ContentSnapshot::from_parts(content, id, size, digest))
     }
+
+    fn abort(mut self) {
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+        self.remove_info();
+        self.committed = true;
+    }
 }
 
 impl Drop for Spool {
     fn drop(&mut self) {
         if !self.committed {
             drop(self.file.take());
-            let _ = std::fs::remove_file(&self.path);
+            if !self.persist {
+                let _ = std::fs::remove_file(&self.path);
+            }
         }
+        // Never remove the info sidecar in Drop: a persistent spool must stay
+        // resumable after a dropped connection.
+    }
+}
+
+fn abort_spools(spools: &mut HashMap<String, Spool>) {
+    for (_, spool) in spools.drain() {
+        spool.abort();
     }
 }
 
@@ -1471,6 +1645,43 @@ fn spool_entry<'a>(
             Ok(entry.insert(Spool::create(root)?))
         }
     }
+}
+
+/// Open the server-owned upload spool for one file. Returns the resume offset
+/// and whether the caller asked to resume (and therefore expects a reply).
+fn open_spool_for_upload(
+    spools: &mut HashMap<String, Spool>,
+    root: &str,
+    user: &str,
+    client: &str,
+    depot: &str,
+    msg: &Message,
+) -> std::io::Result<(u64, bool)> {
+    let resume = msg.get_str("resume").as_deref() == Some("1");
+    let digest = msg.get_str("digest").unwrap_or_default();
+    let file_size = msg
+        .get_str("fileSize")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let limit = match metadata::effective_limits(root, user, &depot_root(depot)) {
+        Ok(limits) => limits.max_file_size,
+        Err(error) => {
+            eprintln!(
+                "forcecraft: cannot read quota limits for {depot}: {error}; \
+                 continuing without a per-file limit"
+            );
+            0
+        }
+    };
+    // The default submit flow allocates a new change number on every attempt,
+    // so the number cannot be part of the resume key. User+client+depot is
+    // stable across retries; the whole-file digest and size guard the content.
+    let key = format!("{user}\x01{client}\x01{depot}");
+    spools.remove(depot);
+    let (spool, offset) =
+        Spool::open_upload(root, &key, digest, file_size, limit, resume)?;
+    spools.insert(depot.to_string(), spool);
+    Ok((offset, resume))
 }
 
 /// The depot root of a depot path: `//depot/a/b` -> `//depot`. Anything that
@@ -2400,12 +2611,42 @@ fn fill_blob_metadata(root: &str, id: &str, size: &mut u64, digest: &mut String)
 }
 
 /// Remove spool files left behind by an unclean shutdown. Live connections
-/// clean their own spools through `Drop`.
+/// clean their own spools through `Drop`; persistent uploads are removed here
+/// too because no connection can resume them across a restart.
 fn clean_stale_spools(root: &str) {
     let dir = std::path::Path::new(root).join("tmp");
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with("spool-") {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("spool-")
+            || (name.starts_with("upload-")
+                && (name.ends_with(".part") || name.ends_with(".json")))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Remove abandoned resumable uploads older than `max_age`. Called once per
+/// submit/shelve command, not per chunk.
+fn prune_stale_uploads(root: &str, max_age: Duration) {
+    let dir = std::path::Path::new(root).join("tmp");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("upload-")
+            || !(name.ends_with(".part") || name.ends_with(".json"))
+        {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else { continue };
+        let Ok(modified) = metadata.modified() else { continue };
+        let Ok(age) = SystemTime::now().duration_since(modified) else {
+            continue;
+        };
+        if age > max_age {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -6572,6 +6813,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-shelve" => {
+                prune_stale_uploads(root, Duration::from_secs(24 * 60 * 60));
                 let args = msg.args();
                 let change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
                 let delete = args.iter().any(|a| *a == b"-d".as_slice());
@@ -6672,6 +6914,7 @@ fn handle_client<S: ClientIo + Send>(
                         .put("write", "lbr-WriteFile")
                         .put("confirm", "dm-SubmitFile")
                         .put("decline", "lbr-ForsakeFile")
+                        .put("resumeSupported", "1")
                         .put("func", "client-SendFile");
                     send(&mut stream, &sf)?;
                     files.push((of.depot_file.clone(), of.local_file.clone()));
@@ -10754,6 +10997,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-submit" => {
+                prune_stale_uploads(root, Duration::from_secs(24 * 60 * 60));
                 let args = msg.args();
                 let desc = submit_description(&args);
                 let requested_change = flag_value(&args, "-c").and_then(|v| v.parse::<u32>().ok());
@@ -10941,6 +11185,7 @@ fn handle_client<S: ClientIo + Send>(
                         .put("write", "lbr-WriteFile")
                         .put("confirm", "dm-SubmitFile")
                         .put("decline", "lbr-ForsakeFile")
+                        .put("resumeSupported", "1")
                         .put("func", "client-SendFile");
                     send(&mut stream, &sf)?;
                     files.push((of.depot_file.clone(), of.local_file.clone()));
@@ -10966,9 +11211,26 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(s) = submit.as_mut() {
                     if let Some(path) = msg.get_str("path") {
                         s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
-                        if let Some(depot) = &s.current {
-                            s.spools.remove(depot);
-                            s.spools.insert(depot.clone(), Spool::create(root)?);
+                        if let Some(depot) = s.current.clone() {
+                            let (offset, resume) = open_spool_for_upload(
+                                &mut s.spools,
+                                root,
+                                &user,
+                                &client,
+                                &depot,
+                                &msg,
+                            )?;
+                            if resume {
+                                let mut reply = Message::new();
+                                reply
+                                    .put("path", path)
+                                    .put("offset", offset.to_string());
+                                if let Some(handle) = msg.get_str("handle") {
+                                    reply.put("handle", handle);
+                                }
+                                reply.put("func", "dm-LbrOpen");
+                                send(&mut stream, &reply)?;
+                            }
                         }
                     }
                 }
@@ -10978,9 +11240,26 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(s) = shelve.as_mut() {
                     if let Some(path) = msg.get_str("path") {
                         s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
-                        if let Some(depot) = &s.current {
-                            s.spools.remove(depot);
-                            s.spools.insert(depot.clone(), Spool::create(root)?);
+                        if let Some(depot) = s.current.clone() {
+                            let (offset, resume) = open_spool_for_upload(
+                                &mut s.spools,
+                                root,
+                                &user,
+                                &client,
+                                &depot,
+                                &msg,
+                            )?;
+                            if resume {
+                                let mut reply = Message::new();
+                                reply
+                                    .put("path", path)
+                                    .put("offset", offset.to_string());
+                                if let Some(handle) = msg.get_str("handle") {
+                                    reply.put("handle", handle);
+                                }
+                                reply.put("func", "dm-ShelveOpen");
+                                send(&mut stream, &reply)?;
+                            }
                         }
                     }
                 }
@@ -10988,16 +11267,84 @@ fn handle_client<S: ClientIo + Send>(
 
             "lbr-WriteFile" => {
                 let handle = msg.get_str("handle").unwrap_or_default();
-                if handle == "shelve" {
-                    if let Some(s) = shelve.as_mut() {
-                        if let (Some(depot), Some(data)) = (s.current.clone(), msg.get(b"data")) {
-                            spool_entry(&mut s.spools, root, &depot)?.append(data)?;
+                let append_result = if handle == "shelve" {
+                    match shelve.as_mut() {
+                        Some(s) => match (s.current.clone(), msg.get(b"data")) {
+                            (Some(depot), Some(data)) => {
+                                spool_entry(&mut s.spools, root, &depot)
+                                    .and_then(|spool| spool.append(data))
+                            }
+                            _ => Ok(()),
+                        },
+                        None => Ok(()),
+                    }
+                } else {
+                    match submit.as_mut() {
+                        Some(s) => match (s.current.clone(), msg.get(b"data")) {
+                            (Some(depot), Some(data)) => {
+                                spool_entry(&mut s.spools, root, &depot)
+                                    .and_then(|spool| spool.append(data))
+                            }
+                            _ => Ok(()),
+                        },
+                        None => Ok(()),
+                    }
+                };
+                if let Err(error) = append_result {
+                    if error.kind() != std::io::ErrorKind::FileTooLarge {
+                        return Err(error);
+                    }
+                    let shelving = handle == "shelve";
+                    let (path, limit) = if shelving {
+                        shelve
+                            .as_ref()
+                            .and_then(|s| {
+                                let depot = s.current.as_ref()?;
+                                let spool = s.spools.get(depot)?;
+                                let local = s
+                                    .files
+                                    .iter()
+                                    .find(|(d, _)| d == depot)
+                                    .map(|(_, l)| l.clone())
+                                    .unwrap_or_else(|| depot.clone());
+                                Some((local, spool.limit))
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        submit
+                            .as_ref()
+                            .and_then(|s| {
+                                let depot = s.current.as_ref()?;
+                                let spool = s.spools.get(depot)?;
+                                let local = s
+                                    .files
+                                    .iter()
+                                    .find(|(d, _)| d == depot)
+                                    .map(|(_, l)| l.clone())
+                                    .unwrap_or_else(|| depot.clone());
+                                Some((local, spool.limit))
+                            })
+                            .unwrap_or_default()
+                    };
+                    let limit_text = limit.to_string();
+                    let action = if shelving { "Shelve" } else { "Submit" };
+                    send_message_line(
+                        &mut stream,
+                        "819997122",
+                        &format!(
+                            "{action} failed: %path% is larger than the maximum file size of %limit% bytes."
+                        ),
+                        &[("path", path.as_str()), ("limit", limit_text.as_str())],
+                    )?;
+                    send_release(&mut stream)?;
+                    if shelving {
+                        if let Some(mut s) = shelve.take() {
+                            abort_spools(&mut s.spools);
                         }
+                    } else if let Some(mut s) = submit.take() {
+                        abort_spools(&mut s.spools);
                     }
-                } else if let Some(s) = submit.as_mut() {
-                    if let (Some(depot), Some(data)) = (s.current.clone(), msg.get(b"data")) {
-                        spool_entry(&mut s.spools, root, &depot)?.append(data)?;
-                    }
+                    continue 'session;
                 }
             }
 
@@ -11038,8 +11385,8 @@ fn handle_client<S: ClientIo + Send>(
                             }
                         }
                         if let Some(message) = violation {
-                            // Dropping the spools removes their temp files.
-                            drop(spools);
+                            // A rejected shelve must not leave resumable parts.
+                            abort_spools(&mut spools);
                             send_message_line(
                                 &mut stream,
                                 "819997121",
@@ -11125,9 +11472,11 @@ fn handle_client<S: ClientIo + Send>(
                             &[("message", &message)],
                         )?;
                         send_release(&mut stream)?;
-                        // Dropping the submit also drops uncommitted spools and
-                        // removes their temp files; a later frame cannot commit.
-                        submit = None;
+                        // A rejected submit must not leave resumable parts, and
+                        // a later frame cannot commit.
+                        if let Some(mut s) = submit.take() {
+                            abort_spools(&mut s.spools);
+                        }
                         continue 'session;
                     }
                     let token = new_token();
@@ -11318,8 +11667,8 @@ fn handle_client<S: ClientIo + Send>(
                             write_archive_snapshot(root, depot, &snapshot)?;
                         }
                         // Any spools not consumed by a file (defensive) are
-                        // dropped here, removing their temp files.
-                        drop(spools);
+                        // aborted here so no temporary parts remain.
+                        abort_spools(&mut spools);
                         let desc = if desc.is_empty() {
                             st.changes.get(&change).map(|c| c.description.clone()).unwrap_or_default()
                         } else {
@@ -11369,8 +11718,33 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-AbortCommand" => {
-                submit = None;
+                if let Some(mut s) = submit.take() {
+                    abort_spools(&mut s.spools);
+                }
+                if let Some(mut s) = shelve.take() {
+                    abort_spools(&mut s.spools);
+                }
                 send_release(&mut stream)?;
+            }
+
+            "dm-ForsakeFile" | "lbr-ForsakeFile" => {
+                let shelving = msg.get_str("handle").as_deref() == Some("shelve")
+                    || (submit.is_none() && shelve.is_some());
+                if shelving {
+                    if let Some(s) = shelve.as_mut() {
+                        if let Some(depot) = s.current.clone() {
+                            if let Some(spool) = s.spools.remove(&depot) {
+                                spool.abort();
+                            }
+                        }
+                    }
+                } else if let Some(s) = submit.as_mut() {
+                    if let Some(depot) = s.current.clone() {
+                        if let Some(spool) = s.spools.remove(&depot) {
+                            spool.abort();
+                        }
+                    }
+                }
             }
 
             "dm-TookFile" => {
@@ -11734,7 +12108,9 @@ fn handle_client<S: ClientIo + Send>(
                     .unwrap_or(false);
                 if should_release {
                     send_release(&mut stream)?;
-                    submit = None;
+                    if let Some(mut s) = submit.take() {
+                        abort_spools(&mut s.spools);
+                    }
                 }
             }
 
@@ -15999,6 +16375,116 @@ mod storage_blob_tests {
             temp_path
         };
         assert!(!temp_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_spool_resumes_after_reconnect() {
+        let root = scratch("upload-resume");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x011\x01//depot/a.bin";
+        let digest = md5_hex(b"abcdef");
+        {
+            let (mut spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 6, 0, false).unwrap();
+            assert_eq!(offset, 0);
+            spool.append(b"abc").unwrap();
+        }
+        {
+            let (mut spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 6, 0, true).unwrap();
+            assert_eq!(offset, 3);
+            assert_eq!(spool.size, 3);
+            spool.append(b"def").unwrap();
+            assert_eq!(spool.digest_hex(), digest);
+            let info_path = spool.info.clone().unwrap();
+            let snapshot = spool.commit(&root_s).unwrap();
+            assert_eq!(snapshot.content, b"abcdef");
+            assert_eq!(snapshot.content_digest, digest);
+            assert!(!info_path.exists());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_spool_restarts_when_digest_changes() {
+        let root = scratch("upload-restart");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x012\x01//depot/a.bin";
+        {
+            let (mut spool, _) =
+                Spool::open_upload(&root_s, key, &md5_hex(b"abc"), 3, 0, false).unwrap();
+            spool.append(b"abc").unwrap();
+        }
+        {
+            let (mut spool, offset) =
+                Spool::open_upload(&root_s, key, &md5_hex(b"xyz"), 3, 0, true).unwrap();
+            assert_eq!(offset, 0);
+            assert_eq!(spool.size, 0);
+            spool.append(b"xyz").unwrap();
+            let snapshot = spool.commit(&root_s).unwrap();
+            assert_eq!(snapshot.content, b"xyz");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_spool_enforces_limit_without_partial_write() {
+        let root = scratch("upload-limit");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x013\x01//depot/a.bin";
+        let (mut spool, _) =
+            Spool::open_upload(&root_s, key, &md5_hex(b"abcde"), 5, 4, false).unwrap();
+        spool.append(b"abc").unwrap();
+        let error = spool.append(b"de").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+        assert_eq!(spool.size, 3);
+        assert_eq!(std::fs::read(&spool.path).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_spool_resume_at_full_size_returns_offset() {
+        let root = scratch("upload-full");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x014\x01//depot/a.bin";
+        let digest = md5_hex(b"abcdef");
+        {
+            let (mut spool, _) =
+                Spool::open_upload(&root_s, key, &digest, 6, 0, false).unwrap();
+            spool.append(b"abcdef").unwrap();
+        }
+        {
+            let (mut spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 6, 0, true).unwrap();
+            assert_eq!(offset, 6);
+            assert_eq!(spool.size, 6);
+            let snapshot = spool.commit(&root_s).unwrap();
+            assert_eq!(snapshot.content, b"abcdef");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_spool_does_not_resume_an_over_limit_part() {
+        let root = scratch("upload-stale-limit");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x015\x01//depot/a.bin";
+        let digest = md5_hex(b"abcdef");
+        {
+            let (mut spool, _) =
+                Spool::open_upload(&root_s, key, &digest, 6, 0, false).unwrap();
+            spool.append(b"abcdef").unwrap();
+        }
+        {
+            let (mut spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 6, 4, true).unwrap();
+            assert_eq!(offset, 0);
+            assert_eq!(spool.size, 0);
+            spool.append(b"abcd").unwrap();
+            let snapshot = spool.commit(&root_s).unwrap();
+            assert_eq!(snapshot.content, b"abcd");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

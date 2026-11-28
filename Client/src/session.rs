@@ -4,10 +4,33 @@
 use crate::net::{self, Conn, ServerAddr, TicketStore, TrustStore};
 use crate::protocol::{decode, encode, Message};
 use crate::ui::Ui;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+/// Upload frames stay well below the protocol's 256 MiB frame limit.
+const UPLOAD_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Streaming MD5 of a whole file: size and uppercase digest without loading
+/// the body into memory.
+fn md5_file(path: &Path) -> Result<(u64, String), String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut context = md5::Context::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        context.consume(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((size, format!("{:X}", context.compute())))
+}
 
 pub struct Config {
     pub addr: ServerAddr,
@@ -43,6 +66,7 @@ pub struct Session<'a> {
     ticket: Option<String>,
     spec: Option<String>,
     downloads: HashMap<String, Download>,
+    deferred: VecDeque<Message>,
     error: bool,
     received: u64,
     tracked: Vec<String>,
@@ -71,6 +95,7 @@ impl<'a> Session<'a> {
             ticket,
             spec: None,
             downloads: HashMap::new(),
+            deferred: VecDeque::new(),
             error: false,
             received: 0,
             tracked: Vec::new(),
@@ -107,10 +132,13 @@ impl<'a> Session<'a> {
 
     fn drive(&mut self) -> Result<(), String> {
         loop {
-            let msg = match decode(&mut self.conn) {
-                Ok(Some(m)) => m,
-                Ok(None) => return Err("server closed the connection".to_string()),
-                Err(e) => return Err(format!("read from server: {e}")),
+            let msg = match self.deferred.pop_front() {
+                Some(msg) => msg,
+                None => match decode(&mut self.conn) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => return Err("server closed the connection".to_string()),
+                    Err(e) => return Err(format!("read from server: {e}")),
+                },
             };
             if self.cfg.verbose {
                 self.ui
@@ -462,16 +490,12 @@ impl<'a> Session<'a> {
         let open = msg.get_str("open").unwrap_or("dm-LbrOpen").to_string();
         let write = msg.get_str("write").unwrap_or("lbr-WriteFile").to_string();
         let confirm = msg.get_str("confirm").unwrap_or("dm-SubmitFile").to_string();
-        let data = match fs::read(&path) {
-            Ok(data) => data,
-            Err(e) => {
-                self.error = true;
-                self.ui.line(&format!("fcc: cannot read {path}: {e}"), true);
-                let mut abort = Message::new();
-                abort.put("func", "dm-AbortCommand");
-                self.send(&abort)?;
-                return Ok(());
-            }
+        // Only ask for an offset when the server explicitly advertises
+        // support. A reference server sends no reply and must not be waited on.
+        let resume_supported = msg.get_str("resumeSupported") == Some("1");
+        let (size, digest) = match md5_file(Path::new(&path)) {
+            Ok(value) => value,
+            Err(error) => return self.abort_unreadable(&path, &error),
         };
 
         let mut opened = Message::new();
@@ -486,21 +510,76 @@ impl<'a> Session<'a> {
             .put("open", open.as_str())
             .put("write", write.as_str())
             .put("confirm", confirm.as_str())
-            .put("decline", msg.get_str("decline").unwrap_or("lbr-ForsakeFile"))
-            .put("func", open.as_str());
+            .put("decline", msg.get_str("decline").unwrap_or("lbr-ForsakeFile"));
+        if resume_supported {
+            opened
+                .put("resume", "1")
+                .put("fileSize", size.to_string())
+                .put("digest", digest.as_str());
+        }
+        opened.put("func", open.as_str());
         self.send(&opened)?;
 
-        let mut body = Message::new();
-        body.put("data", data.as_slice())
-            .put("handle", handle.as_str())
-            .put("func", write.as_str());
-        self.send(&body)?;
+        let mut offset = 0u64;
+        if resume_supported {
+            let reply = self.read_open_reply()?;
+            offset = reply
+                .get_str("offset")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(size);
+        }
+
+        if size == 0 {
+            let mut body = Message::new();
+            body.put("data", b"".as_slice())
+                .put("handle", handle.as_str())
+                .put("func", write.as_str());
+            self.send(&body)?;
+        } else if offset < size {
+            let mut file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) => return self.abort_unreadable(&path, &error.to_string()),
+            };
+            if offset > 0 {
+                if let Err(error) = file.seek(SeekFrom::Start(offset)) {
+                    return self.abort_unreadable(&path, &error.to_string());
+                }
+            }
+            let mut remaining = size - offset;
+            let mut buffer = vec![0u8; UPLOAD_CHUNK];
+            while remaining > 0 {
+                let want = remaining.min(UPLOAD_CHUNK as u64) as usize;
+                let mut filled = 0usize;
+                while filled < want {
+                    match file.read(&mut buffer[filled..want]) {
+                        Ok(0) => break,
+                        Ok(read) => filled += read,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                            continue;
+                        }
+                        Err(error) => {
+                            return self.abort_unreadable(&path, &error.to_string());
+                        }
+                    }
+                }
+                if filled == 0 {
+                    break;
+                }
+                let mut body = Message::new();
+                body.put("data", &buffer[..filled])
+                    .put("handle", handle.as_str())
+                    .put("func", write.as_str());
+                self.send(&body)?;
+                remaining -= filled as u64;
+            }
+        }
 
         let mut done = Message::new();
         done.put("data", b"".as_slice())
             .put("path", path.as_str())
-            .put("fileSize", data.len().to_string())
-            .put("digest", md5_hex(&data))
+            .put("fileSize", size.to_string())
+            .put("digest", digest.as_str())
             .put("type", msg.get_str("type").unwrap_or("000"))
             .put("perms", msg.get_str("perms").unwrap_or("ro"))
             .put("handle", handle.as_str())
@@ -513,6 +592,57 @@ impl<'a> Session<'a> {
             .put("decline", msg.get_str("decline").unwrap_or("lbr-ForsakeFile"))
             .put("func", confirm.as_str());
         self.send(&done)
+    }
+
+    fn abort_unreadable(&mut self, path: &str, error: &str) -> Result<(), String> {
+        self.error = true;
+        self.ui
+            .line(&format!("fcc: cannot read {path}: {error}"), true);
+        let mut abort = Message::new();
+        abort.put("func", "dm-AbortCommand");
+        self.send(&abort)
+    }
+
+    /// Wait for the server's `dm-LbrOpen`/`dm-ShelveOpen` resume reply while
+    /// handling protocol chatter that may arrive first.
+    fn read_open_reply(&mut self) -> Result<Message, String> {
+        for _ in 0..10_000 {
+            let msg = match decode(&mut self.conn) {
+                Ok(Some(msg)) => msg,
+                Ok(None) => return Err("server closed the connection".to_string()),
+                Err(error) => return Err(format!("read from server: {error}")),
+            };
+            if self.cfg.verbose {
+                self.ui
+                    .debug(&format!("<- {}", msg.func().unwrap_or("(none)")));
+            }
+            let func = msg.func().unwrap_or("").to_string();
+            match func.as_str() {
+                "dm-LbrOpen" | "dm-ShelveOpen" => return Ok(msg),
+                "release" => return Err("server released the upload".to_string()),
+                "client-Message" => self.show_message(&msg),
+                "client-OutputText" | "client-OutputBinary" => {
+                    if let Some(data) = msg.get(b"data") {
+                        self.ui.text(data);
+                    }
+                }
+                "flush1" => self.answer_flush(&msg)?,
+                "flush2" | "client-Stats" => {}
+                // A multi-file submit sends every client-SendFile up front.
+                // Keep later files queued for drive instead of dropping them.
+                other if other.starts_with("client-") => {
+                    self.deferred.push_back(msg);
+                }
+                other => {
+                    if self.cfg.verbose {
+                        self.ui.debug(&format!(
+                            "fcc: ignoring {other} while awaiting upload offset"
+                        ));
+                    }
+                }
+            }
+        }
+        Err("no upload-open reply from server".to_string())
     }
 
     fn answer_ack(&mut self, msg: &Message) -> Result<(), String> {
@@ -1153,5 +1283,23 @@ mod tests {
     #[test]
     fn md5_matches_known_digest() {
         assert_eq!(md5_hex(b"hello\n"), "B1946AC92492D2347C6235B4D2611184");
+    }
+
+    #[test]
+    fn md5_file_matches_in_memory_digest() {
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-md5-file-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = vec![b'x'; 100_000];
+        std::fs::write(&path, &data).unwrap();
+        let (size, digest) = md5_file(&path).unwrap();
+        assert_eq!(size, data.len() as u64);
+        assert_eq!(digest, md5_hex(&data));
+        let _ = std::fs::remove_file(&path);
     }
 }

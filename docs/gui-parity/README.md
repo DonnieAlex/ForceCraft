@@ -350,3 +350,5 @@ had no prioritised row, or to current source that contradicts the roadmap's
 |---|---|
 | 2026-11-26 | Board created from roadmap P0/P1/P2 plus source-derived gaps; baseline `fe8c38a`. |
 | 2026-11-26 | Linked the independent `SOURCE-AUDIT.md`/CSV inventory as EV-011; folded the audit baseline facts into §2 and introduced the P0-0 safety gate (P0-0.1–P0-0.5), blocking P0-11 on P0-0.5. |
+
+- 2026-11-28: resumable uploads added in the shared client/server crates (GUI inherits via `forcecraft_client`): server-owned spools keyed by user+client+depot (the default submit flow allocates a new change number per attempt), 4 MiB chunks, offset replies, whole-file digest/size guards, abort/prune cleanup. Upload-only: downloads still restart because the reference push protocol has no range request. 4 MiB chunks also lift the 256 MiB single-frame upload ceiling for `fcc`/GUI. See [`../transfer-resume.md`](../transfer-resume.md).

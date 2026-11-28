@@ -61,10 +61,12 @@ Compatibility target: `p4` wire protocol and command semantics only.
 
 ### Large assets
 - Wire frame limit: `MAX_FRAME_SIZE = 256 MiB` (`Server/src/protocol.rs`).
-- Revisions are buffered in memory and serialised into JSON.
-- Client transfer sizes are currently advertised conservatively; there is no
-  chunked/resumable streaming pipeline or 64-bit asset budgeting.
-- This does **not** meet the tens-of-GiB requirement.
+- Revision bodies live in the CAS blob store; metadata is in SQLite.
+- Uploads use 4 MiB client chunks and server-owned resumable spools; downloads
+  stream in 64 KiB frames but cannot resume because the reference push protocol
+  has no range request. See [`transfer-resume.md`](transfer-resume.md).
+- Revision bodies live in the CAS blob store; the remaining tens-of-GiB concern
+  is metadata/concurrency scale rather than transfer framing.
 
 ### File types / locking
 - Base type + modifiers are stored per revision/open and reported by
@@ -279,7 +281,10 @@ Targets (to be validated with a load harness):
 - [x] Per-file maximum size plus per-user and per-depot 64-bit byte quotas,
       enforced before submit/commit mutation and on shelve (file size only).
       See [`server-quotas.md`](server-quotas.md).
-- [ ] Resumable transfers.
+- [x] Resumable transfers for uploads (submit/shelve), with whole-file digest
+      and size guards, 4 MiB chunks, and 24-hour stale-part pruning. Downloads
+      still restart from zero because the reference push protocol has no range
+      request. See [`transfer-resume.md`](transfer-resume.md).
 - [ ] Load harness and published benchmarks.
 - [ ] Replica-aware lock routing.
 
