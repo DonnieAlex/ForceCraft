@@ -31,6 +31,21 @@ with `--clients`, `--reads`, `--read-concurrency`, `--submits`,
 `--submit-concurrency`, `--syncs`, `--sync-concurrency`, `--seed-files` and
 `--file-size`. The harness needs the official `p4` binary for workspace setup.
 
+# Session storm
+
+`session-storm.sh` opens many simultaneous protocol connections from one
+process (via `fccload`) and reports command latency, errors, server peak RSS
+and peak thread count. It seeds one file so read commands are meaningful.
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+scripts/session-storm.sh --sessions 1000
+scripts/session-storm.sh --sessions 500 --iterations 10
+scripts/session-storm.sh --sessions 1000 --command user-fstat --arg //depot/seed.txt
+```
+
+Results are published in [`docs/load-benchmarks.md`](../docs/load-benchmarks.md).
+
 # Metadata migration tooling
 
 `metadata-sqlite.py` is an offline schema/migration/benchmark tool for the

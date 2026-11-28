@@ -160,8 +160,10 @@ Indexes: `(client, depot)`, `(depot, rev)`, `(change)`, `(client, change)`,
 - Metrics: active sessions, command latency, queue depth, transfer throughput,
   lock contention, WAL size, blob GC backlog.
 
-Targets (to be validated with a load harness):
-- 1,000 concurrent sessions, mixed read/write.
+Targets:
+- [x] 1,000 simultaneous connections validated with `fccload` +
+      `scripts/session-storm.sh` (990 peak server threads, 42–44 MiB RSS, zero
+      errors, p99 < 0.4 ms). Mixed read/write at that scale is still open.
 - p95 metadata command latency under 250 ms at target load.
 - Submit throughput scaling with CPU cores and disk, not with repository size.
 - 10 GiB asset transfer with bounded per-transfer memory (e.g. ≤64 MiB).

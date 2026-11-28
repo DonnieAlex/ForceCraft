@@ -9,6 +9,10 @@ license = "Apache-2.0"
 name = "fcc"
 path = "src/main.rs"
 
+[[bin]]
+name = "fccload"
+path = "src/bin/fccload.rs"
+
 # Wire framing, TLS (rustls/ring, no native OpenSSL), fingerprint pinning, and
 # password prompting. Nothing here links to the server crate.
 [dependencies]
@@ -17,3 +21,4 @@ md5 = "0.7"
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.10"
+serde_json = "1"

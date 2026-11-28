@@ -32,6 +32,7 @@ fn md5_file(path: &Path) -> Result<(u64, String), String> {
     Ok((size, format!("{:X}", context.compute())))
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub addr: ServerAddr,
     pub user: String,

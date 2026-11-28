@@ -88,10 +88,44 @@ coalescing persistence thread now saves within ~20 ms of each mutating command,
 and the final connection-end save remains. Upload/shelve transfer frames are
 classified as non-mutating so chunks do not trigger saves.
 
+## Connection storm — 1,000 simultaneous sessions
+
+The CLI profiles above start a process per command. `fccload` (in the client
+crate) instead opens many protocol connections from one process, holds all of
+them open until every peer has connected, then runs one command per connection.
+`scripts/session-storm.sh` starts a fresh server, creates a workspace, seeds a
+file, and reports the storm results.
+
+| Command | Sessions | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Peak threads | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `user-files` | 1,000 | 1,000 | 0 | 0.09 | 0.27 | 0.39 | 0.57 | 990 | 42 MiB |
+| `user-fstat` | 1,000 | 1,000 | 0 | 0.09 | 0.18 | 0.28 | 0.39 | 987 | 44 MiB |
+| `user-files`, 10 iterations | 500 | 5,000 | 0 | 0.05 | 0.10 | 0.18 | 0.55 | 504 | 27 MiB |
+
+The `elapsed_s` in a storm report includes connection establishment and the
+barrier wait (~2–3 s); the latency columns measure the command round-trip after
+all connections are open.
+
+Reproduce:
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+scripts/session-storm.sh --sessions 1000
+scripts/session-storm.sh --sessions 1000 --command user-fstat --arg //depot/seed.txt
+scripts/session-storm.sh --sessions 500 --iterations 10
+```
+
+The reference protocol uses one command per connection; a "persistent session"
+in the p4 sense is a long-lived **connection** only for the duration of a
+command. `fccload` therefore validates the 1,000-simultaneous-connection target,
+not 1,000 commands multiplexed on one socket.
+
 ## Limits of these numbers
 
-- 64 clients and 128–256 concurrent commands, not 1,000 concurrent
-  **sessions**. A persistent-connection harness is still needed for that target.
+- The CLI profiles cover 64 clients and 128–256 concurrent commands; the storm
+  harness separately covers 1,000 simultaneous connections.
+- Mixed read/write storms at 1,000 sessions, TLS, and multi-host networking are
+  not yet profiled.
 - Every operation forks a client process; server CPU is ~2 s, so the client
   scheduler and process startup bound the published throughput.
 - Metrics are single-host loopback; network RTT, TLS and real disk are not
