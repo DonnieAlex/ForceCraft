@@ -24,6 +24,16 @@ what remains.
 - Optional mutual TLS verifies a client CA and maps SHA-256 leaf fingerprints
   to users. A mapped certificate authenticates without a ticket and is bound to
   the claimed user. A configured-but-unreadable map refuses startup.
+- Pre-auth authentication frames cannot grow an unbounded deferred queue;
+  extra frames are rejected. Monitor rows are removed by an RAII guard on every
+  error/panic path. `crypto` is non-persistent, `fc-loadstate` audits only after
+  its secret check, and successful logins persist their tickets.
+- Server-side workspace paths are canonicalized and opened with `O_NOFOLLOW`;
+  `..` and symlink escapes are rejected.
+- Client downloads verify exact size and MD5 before replacing a file; concurrent
+  handles and per-handle diff memory are bounded, and CheckFile uses streaming
+  MD5. Audit files are opened `O_NOFOLLOW`, forced to regular files/0600, and
+  capped. A bad client-cert map refuses startup.
 - Remote accept-source resolve streams the source revision to a client that
   advertises `resolveCallback=1` (fcc/GUI); the client writes it locally.
 - `FORCECRAFT_AUDIT_LOG` records accepted mutating commands as JSON lines,
@@ -93,12 +103,24 @@ what remains.
   certificate revocation workflow.
 - Remote safe resolve (`-as`) still requires local workspace access; source
   resolve (`-at`) is supported through the callback.
+- Remote `-at` marks the record resolved before the client confirms the
+  download; a failed client write is not acknowledged back to the server.
+- Audit records are written before handler authorization/validation, so a
+  denied mutating command looks like an accepted attempt. There is no outcome
+  field yet.
+- Legacy-open normalization attributes by first `have`/Root match and drops
+  unattributable opens; duplicate roots remain ambiguous.
+- Replication (`fc-dumpstate`/`fc-loadstate`) uses a static shared secret with
+  no nonce/HMAC; run it over TLS and restrict access.
+- Client certificate mappings load at startup; no reload/CRL/revocation, and
+  client private-key file permissions are not checked.
 
 ### Stability / availability
 
 - If a mutating handler still holds the state lock when `send_release` runs,
   the synchronous flush defers to the writer; a crash in that window can lose
-  the last command.
+  the last command. A save failure during that flush is logged and the release
+  still goes out (explicit submit/shelve are fail-stop).
 - The proxy still buffers a cache miss up to `max_object` (default 1 GiB) even
   though cached objects are now capped at 64 MiB.
 - Thread-per-connection remains; the 4,096 cap bounds it but stack/VM growth is
