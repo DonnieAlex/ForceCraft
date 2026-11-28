@@ -419,24 +419,42 @@ impl<'a> Session<'a> {
                 if fs::create_dir_all(parent).is_err() {
                     rejected = true;
                 } else {
-                    let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let temp_path = parent.join(format!(
-                        ".forcecraft-dl-{}-{seq}.part",
-                        std::process::id()
-                    ));
-                    let mut options = fs::OpenOptions::new();
-                    options.write(true).create_new(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        options.mode(0o600);
-                    }
-                    match options.open(&temp_path) {
-                        Ok(opened) => {
-                            file = Some(opened);
-                            temp = Some(temp_path);
+                    let mut created = false;
+                    // Retry around stale temp names left by a killed process with
+                    // a recycled PID.
+                    for _ in 0..16 {
+                        let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let temp_path = parent.join(format!(
+                            ".forcecraft-dl-{}-{seq}.part",
+                            std::process::id()
+                        ));
+                        let mut options = fs::OpenOptions::new();
+                        options.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            options.mode(0o600);
                         }
-                        Err(_) => rejected = true,
+                        match options.open(&temp_path) {
+                            Ok(opened) => {
+                                file = Some(opened);
+                                temp = Some(temp_path);
+                                created = true;
+                                break;
+                            }
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                            {
+                                continue;
+                            }
+                            Err(_) => {
+                                rejected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !created && !rejected {
+                        rejected = true;
                     }
                 }
             } else {

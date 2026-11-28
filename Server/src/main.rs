@@ -442,7 +442,17 @@ fn audit_command(
             options.mode(0o600);
         }
         match options.open(&path) {
-            Ok(file) => Mutex::new(Some(file)),
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+                Mutex::new(Some(file))
+            }
             Err(error) => {
                 eprintln!("forcecraft: cannot open audit log {path}: {error}");
                 Mutex::new(None)
@@ -467,8 +477,18 @@ fn audit_command(
     if let Ok(line) = serde_json::to_string(&value) {
         if let Ok(mut guard) = slot.lock() {
             if let Some(file) = guard.as_mut() {
-                let _ = writeln!(file, "{line}");
-                let _ = file.flush();
+                let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(256 * 1024 * 1024);
+                let too_large = file
+                    .metadata()
+                    .map(|meta| meta.len() >= max)
+                    .unwrap_or(false);
+                if !too_large {
+                    let _ = writeln!(file, "{line}");
+                    let _ = file.flush();
+                }
             }
         }
     }
@@ -2547,11 +2567,14 @@ fn advertised_addr(local: &Option<std::net::SocketAddr>) -> String {
 /// Load a rustls server configuration from PEM cert/key files.
 /// Optional client-certificate fingerprint -> user map. Fingerprints are
 /// SHA-256 of the DER leaf certificate, with or without colons.
-fn load_client_cert_map() -> Option<Arc<HashMap<String, String>>> {
-    let path = std::env::var("FORCECRAFT_TLS_CLIENT_CERT_MAP")
+fn load_client_cert_map() -> std::io::Result<Option<Arc<HashMap<String, String>>>> {
+    let Some(path) = std::env::var("FORCECRAFT_TLS_CLIENT_CERT_MAP")
         .ok()
-        .filter(|value| !value.is_empty())?;
-    let text = std::fs::read_to_string(&path).ok()?;
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&path)?;
     let mut map = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -2565,7 +2588,13 @@ fn load_client_cert_map() -> Option<Arc<HashMap<String, String>>> {
             map.insert(fingerprint, user.to_string());
         }
     }
-    Some(Arc::new(map))
+    if map.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("client certificate map {path} has no valid fingerprint entries"),
+        ));
+    }
+    Ok(Some(Arc::new(map)))
 }
 
 fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfig>>> {
@@ -2873,7 +2902,7 @@ fn run_server() -> std::io::Result<()> {
                 prune_stale_uploads(&root, Duration::from_secs(24 * 60 * 60));
             });
     }
-    let client_cert_map = load_client_cert_map();
+    let client_cert_map = load_client_cert_map()?;
     let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
     let max_connections: usize = std::env::var("FORCECRAFT_MAX_CONNECTIONS")
         .ok()
