@@ -333,6 +333,11 @@ Targets:
       transport).
 - [ ] Further striped/row locking only if a persistent-session harness shows
       server saturation; current benchmarks are client-process-bound.
+- [ ] Lazy-only body store / LRU: bodies up to 64 KiB are still hydrated at
+      startup, so a repository with millions of small files can consume
+      gigabytes; the 1M empty-body test used 565 MiB of metadata alone.
+- [ ] Per-IP connection caps (the core/proxy/broker limits are global) and
+      audit-log rotation/shipping.
 
 ## 8. Acceptance and performance evidence
 

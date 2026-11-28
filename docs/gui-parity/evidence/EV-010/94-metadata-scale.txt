@@ -38,3 +38,9 @@ Changes:
 Checkpoint/backup/restore with the on-demand manifest was verified on a small
 root; the 1M test is metadata-only (empty bodies) and does not exercise blob
 copy throughput.
+
+Remaining scale limits:
+- Bodies <=64 KiB are hydrated at startup; 1M small files can use GBs.
+- The global state write lock plus per-mutation fsync bounds write throughput
+  (~300-400 submits/s at 64 clients in the full profile).
+- Per-IP limits and audit-log rotation are not implemented.
