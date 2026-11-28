@@ -172,18 +172,22 @@ if [[ -n $DB_SRC && $VERIFY -eq 1 ]]; then
     REFS="$DEST/.dbrefs"
     CHECK_DB="$DB_SRC"
     [[ -f "$DEST/metadata.db" ]] && CHECK_DB="$DEST/metadata.db"
+    extraction_ok=0
     if command -v sqlite3 >/dev/null 2>&1; then
+        extraction_ok=1
         sqlite3 "$CHECK_DB" \
             "SELECT content_id FROM files UNION SELECT content_id FROM revisions" \
-            >"$REFS" 2>/dev/null || true
+            >"$REFS" 2>/dev/null || extraction_ok=0
         sqlite3 "$CHECK_DB" \
             "SELECT json_extract(value,'\$.content_id') FROM changes, json_each(changes.body,'\$.shelved')" \
-            >>"$REFS" 2>/dev/null || true
+            >>"$REFS" 2>/dev/null || extraction_ok=0
         sqlite3 "$CHECK_DB" \
             "SELECT json_extract(body,'\$.content_id') FROM specs WHERE kind = 'undo_blobs'" \
-            >>"$REFS" 2>/dev/null || true
+            >>"$REFS" 2>/dev/null || extraction_ok=0
+        [[ $extraction_ok -eq 1 ]] && echo '__ok__' >>"$REFS"
     elif command -v python3 >/dev/null 2>&1; then
-        python3 - "$CHECK_DB" >"$REFS" 2>/dev/null <<'PY' || true
+        extraction_ok=1
+        python3 - "$CHECK_DB" >"$REFS" 2>/dev/null <<'PY' || extraction_ok=0
 import json, sqlite3, sys
 conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 ids = set()
@@ -209,12 +213,19 @@ for body, in conn.execute("SELECT body FROM specs WHERE kind = 'undo_blobs'"):
     except (ValueError, TypeError, AttributeError):
         pass
 print("\n".join(sorted(ids)))
+print("__ok__")
 PY
     else
-        echo "backup-server: warning: sqlite3/python3 unavailable; skipped DB blob-reference verification" >&2
+        echo "backup-server: sqlite3 or python3 is required for database blob-reference verification; use --no-verify to skip" >&2
+        exit 2
+    fi
+    if [[ $extraction_ok -ne 1 ]] || ! grep -qx '__ok__' "$REFS" 2>/dev/null; then
+        echo "backup-server: database blob-reference extraction failed" >&2
+        exit 1
     fi
     if [[ -s $REFS ]]; then
         while read -r id; do
+            [[ "$id" == "__ok__" ]] && continue
             [[ -n ${id:-} ]] || continue
             [[ $id =~ ^[0-9a-f]{64}$ ]] || {
                 echo "backup-server: malformed database blob id: $id" >&2

@@ -1364,12 +1364,18 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
             continue;
         }
         let state = Arc::clone(&state);
+        let log_state = Arc::clone(&state);
         let inbound_tls = inbound_tls.clone();
-        std::thread::spawn(move || {
-            if let Err(error) = accept_and_run(stream, inbound_tls, &state) {
-                state.log(&format!("connection error: {error}"));
-            }
-        });
+        if let Err(error) = std::thread::Builder::new()
+            .name("forcecraft-broker-conn".to_string())
+            .spawn(move || {
+                if let Err(error) = accept_and_run(stream, inbound_tls, &state) {
+                    state.log(&format!("connection error: {error}"));
+                }
+            })
+        {
+            log_state.log(&format!("cannot spawn connection thread: {error}"));
+        }
     }
     Ok(())
 }

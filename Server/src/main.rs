@@ -433,16 +433,26 @@ fn audit_command(
         Ok(value) if !value.is_empty() => value,
         _ => return,
     };
-    let slot = AUDIT_LOG.get_or_init(|| {
+    let slot = AUDIT_LOG.get_or_init(|| Mutex::new(None));
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(error) => error.into_inner(),
+    };
+    if guard.is_none() {
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         match options.open(&path) {
             Ok(file) => {
+                let regular = file.metadata().map(|meta| meta.file_type().is_file()).unwrap_or(false);
+                if !regular {
+                    eprintln!("forcecraft: audit log {path} is not a regular file");
+                    return;
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -451,14 +461,15 @@ fn audit_command(
                         std::fs::Permissions::from_mode(0o600),
                     );
                 }
-                Mutex::new(Some(file))
+                *guard = Some(file);
             }
             Err(error) => {
                 eprintln!("forcecraft: cannot open audit log {path}: {error}");
-                Mutex::new(None)
+                return;
             }
         }
-    });
+    }
+    let Some(file) = guard.as_mut() else { return };
     let args = msg
         .args()
         .iter()
@@ -468,28 +479,24 @@ fn audit_command(
     let args: String = args.chars().take(4096).collect();
     let value = serde_json::json!({
         "time": unix_now(),
-        "user": user,
-        "client": client,
+        "user": user.chars().take(256).collect::<String>(),
+        "client": client.chars().take(256).collect::<String>(),
         "func": func,
         "ip": peer.map(|addr| addr.ip().to_string()).unwrap_or_default(),
         "args": args,
     });
     if let Ok(line) = serde_json::to_string(&value) {
-        if let Ok(mut guard) = slot.lock() {
-            if let Some(file) = guard.as_mut() {
-                let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(256 * 1024 * 1024);
-                let too_large = file
-                    .metadata()
-                    .map(|meta| meta.len() >= max)
-                    .unwrap_or(false);
-                if !too_large {
-                    let _ = writeln!(file, "{line}");
-                    let _ = file.flush();
-                }
-            }
+        let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(256 * 1024 * 1024);
+        let too_large = file
+            .metadata()
+            .map(|meta| meta.len() >= max)
+            .unwrap_or(false);
+        if !too_large {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
         }
     }
 }
@@ -802,6 +809,20 @@ struct PropRecord {
 }
 
 /// An active server operation, shown by `p4 monitor`.
+/// Removes a monitor row even when the connection exits via an error or panic.
+struct MonitorCleanup {
+    conn_id: u32,
+    monitors: Arc<Mutex<Vec<MonProc>>>,
+}
+
+impl Drop for MonitorCleanup {
+    fn drop(&mut self) {
+        if let Ok(mut monitors) = self.monitors.lock() {
+            monitors.retain(|entry| entry.id != self.conn_id);
+        }
+    }
+}
+
 struct MonProc {
     id: u32,
     user: String,
@@ -4585,6 +4606,10 @@ fn handle_client<S: ClientIo + Send>(
     cert_map: Option<Arc<HashMap<String, String>>>,
 ) -> std::io::Result<()> {
     let started = Instant::now();
+    let _monitor_cleanup = MonitorCleanup {
+        conn_id,
+        monitors: Arc::clone(monitors),
+    };
     PERSIST_CTX.with(|context| {
         *context.borrow_mut() = Some((root.to_string(), Arc::clone(state)));
     });
@@ -4884,18 +4909,21 @@ fn handle_client<S: ClientIo + Send>(
             && fname != "client-Stats"
             && fname != "crypto"
         {
-            let argtext = msg
+            let argtext: String = msg
                 .args()
                 .iter()
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect::<Vec<_>>()
-                .join(" ");
+                .join(" ")
+                .chars()
+                .take(4096)
+                .collect();
             let mut mons = monitors.lock_ok();
             let entry = MonProc {
                 id: conn_id,
-                user: user.clone(),
-                client: client.clone(),
-                host: host.clone(),
+                user: user.chars().take(256).collect(),
+                client: client.chars().take(256).collect(),
+                host: host.chars().take(256).collect(),
                 func: fname.clone(),
                 args: argtext,
                 start: std::time::Instant::now(),
@@ -4992,7 +5020,17 @@ fn handle_client<S: ClientIo + Send>(
                         break;
                     }
                     "release2" => return Ok(()),
-                    _ => deferred.push(m),
+                    "flush1" | "flush2" | "client-Stats" => {}
+                    _ => {
+                        send_message_line(
+                            &mut stream,
+                            "805379873",
+                            "Unexpected message during authentication.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        return Ok(());
+                    }
                 }
             }
             continue;
@@ -5006,7 +5044,8 @@ fn handle_client<S: ClientIo + Send>(
         // ticket issuance is persisted by the authenticated crypto frame.
         let login_without_auth =
             matches!(fname.as_str(), "user-login" | "dm-Login") && !auth_ok;
-        if !read_only && !login_without_auth {
+        let auth_handshake = matches!(fname.as_str(), "crypto" | "fc-loadstate");
+        if !read_only && !login_without_auth && !auth_handshake {
             audit_command(&user, &client, &fname, &msg, peer);
             mutated = true;
             mark_persist_dirty();
@@ -5065,6 +5104,7 @@ fn handle_client<S: ClientIo + Send>(
                             );
                         }
                         save_state(root, state);
+                        audit_command(&user, &client, "fc-loadstate", &msg, peer);
                     }
                 }
                 send_release(&mut stream)?;
@@ -12163,6 +12203,10 @@ fn handle_client<S: ClientIo + Send>(
                             st.ticket_expiry.insert(user.clone(), expires);
                             st.ticket_checks.remove(&user);
                         }
+                        audit_command(&user, &client, "login", &msg, peer);
+                        mutated = true;
+                        mark_persist_dirty();
+                        let _ = persist.send(());
                         let mut sp = Message::new();
                         sp.put("serverAddress", server_addr.as_str())
                             .put("data", ticket.as_str())
@@ -13267,7 +13311,7 @@ fn handle_client<S: ClientIo + Send>(
                                 .get(&name)
                                 .and_then(|spec| spec_field(spec, "Owner"))
                                 .map(|owner| owner == user)
-                                .unwrap_or(true)
+                                .unwrap_or(false)
                     };
                     if !can_delete {
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -13496,7 +13540,6 @@ fn handle_client<S: ClientIo + Send>(
     }
 
     stream.finish();
-    monitors.lock_ok().retain(|m| m.id != conn_id);
     // Read-only commands must not rewrite the whole state snapshot. Unknown
     // commands are treated as mutating so persistence is never silently
     // skipped for a command this classifier does not know yet.
@@ -13524,7 +13567,8 @@ fn message_is_read_only(msg: &Message) -> bool {
 fn command_is_read_only(func: &str, args: &[String]) -> bool {
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
     match func {
-        "" | "protocol" | "client-Stats" | "release2" | "flush1" | "flush2" => true,
+        "" | "protocol" | "crypto" | "client-Crypto" | "client-Stats" | "release2"
+        | "flush1" | "flush2" => true,
         // Transfer framing only advances spools; it does not mutate State.
         "lbr-WriteFile" | "dm-LbrOpen" | "dm-ShelveOpen" | "dm-AbortCommand"
         | "dm-ForsakeFile" | "lbr-ForsakeFile" | "dm-ReleaseFile" | "dm-OpenFile"
@@ -14172,7 +14216,16 @@ fn write_workspace_file(local: &str, data: &[u8]) -> std::io::Result<()> {
             let _ = std::fs::set_permissions(path, perms);
         }
     }
-    std::fs::write(path, data)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut target = options.open(path)?;
+    std::io::Write::write_all(&mut target, data)?;
+    target.flush()?;
     if let Some(perms) = permissions {
         let _ = std::fs::set_permissions(path, perms);
     }
@@ -14201,11 +14254,14 @@ fn write_workspace_from_blob(local: &str, root: &str, id: &str) -> std::io::Resu
         }
     }
     let mut source = File::open(blob)?;
-    let mut target = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut target = options.open(path)?;
     std::io::copy(&mut source, &mut target)?;
     target.flush()?;
     target.sync_all()?;
@@ -14240,7 +14296,34 @@ fn workspace_local_allowed(st: &State, client: &str, local: &str) -> bool {
     if root.is_empty() {
         return false;
     }
-    local == root || local.starts_with(&format!("{root}/"))
+    let local_path = std::path::Path::new(local);
+    if local_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(root_path) = std::path::Path::new(root).canonicalize() else {
+        return false;
+    };
+    let target = if local_path.exists() {
+        match local_path.canonicalize() {
+            Ok(path) => path,
+            Err(_) => return false,
+        }
+    } else {
+        let Some(parent) = local_path.parent() else {
+            return false;
+        };
+        let Ok(parent) = parent.canonicalize() else {
+            return false;
+        };
+        let Some(name) = local_path.file_name() else {
+            return false;
+        };
+        parent.join(name)
+    };
+    target.starts_with(&root_path)
 }
 
 /// Apply one accept decision to a server-owned resolve record.
@@ -17062,7 +17145,10 @@ fn is_super_user(st: &State, user: &str) -> bool {
             return true;
         }
     }
-    if st.protects.trim().is_empty() && st.bootstrap_super.as_deref() == Some(user) {
+    if st.protects.trim().is_empty()
+        && configured_security(st) == 0
+        && st.bootstrap_super.as_deref() == Some(user)
+    {
         return true;
     }
     matches!(protection_for(st, user, "//..."), Some("super"))

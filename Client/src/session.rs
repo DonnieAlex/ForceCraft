@@ -66,6 +66,9 @@ struct Download {
     target: Option<PathBuf>,
     bytes: u64,
     rejected: bool,
+    expected_size: Option<u64>,
+    expected_digest: String,
+    md5: Option<md5::Context>,
 }
 
 impl Drop for Download {
@@ -405,10 +408,21 @@ impl<'a> Session<'a> {
     }
 
     fn open_download(&mut self, msg: &Message) {
+        if self.downloads.len() >= 64 {
+            self.error = true;
+            self.ui
+                .line("fcc: too many concurrent download handles", true);
+            return;
+        }
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         let path = msg.get_str("path").unwrap_or("").to_string();
         let perms = msg.get_str("perms").unwrap_or("ro").to_string();
         let target = self.safe_workspace_path(&path);
+        let expected_size = msg
+            .get_str("fileSize")
+            .or_else(|| msg.get_str("serverSize"))
+            .and_then(|value| value.parse::<u64>().ok());
+        let expected_digest = msg.get_str("digest").unwrap_or("").to_string();
         let mut file = None;
         let mut temp = None;
         let mut rejected = target.is_none();
@@ -461,6 +475,11 @@ impl<'a> Session<'a> {
                 rejected = true;
             }
         }
+        let md5 = if file.is_some() {
+            Some(md5::Context::new())
+        } else {
+            None
+        };
         if rejected {
             self.error = true;
             self.ui.line(
@@ -480,6 +499,9 @@ impl<'a> Session<'a> {
                 target,
                 bytes: 0,
                 rejected,
+                expected_size,
+                expected_digest,
+                md5,
             },
         );
     }
@@ -491,8 +513,26 @@ impl<'a> Session<'a> {
                 return;
             }
             if let Some(file) = dl.file.as_mut() {
+                if dl
+                    .expected_size
+                    .map(|expected| dl.bytes.saturating_add(data.len() as u64) > expected)
+                    .unwrap_or(false)
+                {
+                    dl.rejected = true;
+                    self.error = true;
+                    self.ui.line(
+                        &format!("fcc: {} exceeds the advertised size", dl.path),
+                        true,
+                    );
+                    return;
+                }
                 match file.write_all(data) {
-                    Ok(()) => dl.bytes += data.len() as u64,
+                    Ok(()) => {
+                        dl.bytes += data.len() as u64;
+                        if let Some(context) = dl.md5.as_mut() {
+                            context.consume(data);
+                        }
+                    }
                     Err(error) => {
                         dl.rejected = true;
                         self.error = true;
@@ -530,6 +570,36 @@ impl<'a> Session<'a> {
                 if let Some(file) = dl.file.take() {
                     file.sync_all()
                         .map_err(|e| format!("sync {}: {e}", target.display()))?;
+                }
+                let size_ok = dl
+                    .expected_size
+                    .map(|expected| dl.bytes == expected)
+                    .unwrap_or(true);
+                let digest_ok = if dl.expected_digest.is_empty() {
+                    true
+                } else {
+                    let actual = dl
+                        .md5
+                        .take()
+                        .map(|context| format!("{:X}", context.compute()))
+                        .unwrap_or_default();
+                    actual.eq_ignore_ascii_case(&dl.expected_digest)
+                };
+                if !size_ok || !digest_ok {
+                    if let Some(temp) = dl.temp.take() {
+                        let _ = fs::remove_file(temp);
+                    }
+                    self.error = true;
+                    self.ui.line(
+                        &format!(
+                            "fcc: download verification failed for {} (size {} / {})",
+                            target.display(),
+                            dl.bytes,
+                            dl.expected_size.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string())
+                        ),
+                        true,
+                    );
+                    return Ok(());
                 }
                 if target.exists() {
                     set_perms(&target, "rw");
@@ -577,12 +647,12 @@ impl<'a> Session<'a> {
 
         if confirm == "server-ReleaseFile" {
             let digest = msg.get_str("digest").unwrap_or("").to_string();
-            let local = self
-                .safe_workspace_path(&path)
-                .and_then(|safe| fs::read(safe).ok());
-            let status = match local {
-                Some(data) if md5_hex(&data) == digest => "same",
-                Some(_) => "modified",
+            let status = match self.safe_workspace_path(&path) {
+                Some(safe) => match md5_file(&safe) {
+                    Ok((_, actual)) if actual == digest => "same",
+                    Ok(_) => "modified",
+                    Err(_) => "missing",
+                },
                 None => "missing",
             };
             reply
@@ -830,6 +900,9 @@ impl<'a> Session<'a> {
                 target: None,
                 bytes: 0,
                 rejected: false,
+                expected_size: None,
+                expected_digest: String::new(),
+                md5: None,
             },
         );
     }
