@@ -1446,6 +1446,12 @@ fn login_backoff(user: &str, peer: Option<std::net::SocketAddr>) -> Option<u64> 
 fn record_login_failure(user: &str, peer: Option<std::net::SocketAddr>) {
     let key = login_key(user, peer);
     let mut failures = login_failures().lock_ok();
+    if failures.len() > 10_000 {
+        failures.retain(|_, (last, _)| last.elapsed().as_secs() < 3600);
+        if failures.len() > 10_000 {
+            failures.clear();
+        }
+    }
     let entry = failures
         .entry(key)
         .or_insert((Instant::now(), 0));
@@ -1626,6 +1632,11 @@ impl Spool {
             }
         }
 
+        let old_len = if resumable {
+            0
+        } else {
+            std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0)
+        };
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true);
         if !resumable {
@@ -1637,6 +1648,10 @@ impl Spool {
             options.mode(0o600);
         }
         let mut file = options.open(&path)?;
+        if old_len > 0 {
+            let current = SPOOL_BYTES.load(Ordering::Relaxed);
+            SPOOL_BYTES.fetch_sub(old_len.min(current), Ordering::Relaxed);
+        }
 
         let (size, md5, sha) = if resumable {
             let length = file.metadata()?.len();
@@ -1669,9 +1684,8 @@ impl Spool {
             (0, md5::Context::new(), Sha256::new())
         };
 
-        if size > 0 {
-            SPOOL_BYTES.fetch_add(size, Ordering::Relaxed);
-        }
+        // A resumed part was already charged by the writer that created it;
+        // do not double-count it.
         lock.armed = false;
         Ok((
             Self {
@@ -1748,6 +1762,13 @@ impl Spool {
         Ok(())
     }
 
+    fn release_spool_bytes(&mut self) {
+        if self.accounted {
+            SPOOL_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+            self.accounted = false;
+        }
+    }
+
     fn remove_info(&mut self) {
         if let Some(info) = self.info.take() {
             let _ = std::fs::remove_file(info);
@@ -1755,6 +1776,7 @@ impl Spool {
         if let Some(key) = self.lock_key.take() {
             upload_locks().lock_ok().remove(&key);
         }
+        self.release_spool_bytes();
     }
 
     fn commit(mut self, root: &str) -> std::io::Result<ContentSnapshot> {
@@ -1836,12 +1858,12 @@ impl Drop for Spool {
                 let _ = std::fs::remove_file(&self.path);
             }
         }
-        if self.accounted {
-            SPOOL_BYTES.fetch_sub(self.size, Ordering::Relaxed);
-            self.accounted = false;
+        // A persistent part stays on disk for resume and remains charged to
+        // the spool budget; commit/abort and the stale sweeper release it.
+        if !self.persist {
+            self.release_spool_bytes();
         }
-        // The part stays resumable after a dropped connection, but the writer
-        // lock must not outlive the connection.
+        // The writer lock must not outlive the connection.
         if let Some(key) = self.lock_key.take() {
             upload_locks().lock_ok().remove(&key);
         }
@@ -2712,6 +2734,16 @@ fn run_server() -> std::io::Result<()> {
             );
         }
     }
+    // Release abandoned persistent parts even when no submit/shelve arrives.
+    {
+        let root = root.clone();
+        let _ = std::thread::Builder::new()
+            .name("forcecraft-spool-sweep".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(3600));
+                prune_stale_uploads(&root, Duration::from_secs(24 * 60 * 60));
+            });
+    }
     let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
     let max_connections: usize = std::env::var("FORCECRAFT_MAX_CONNECTIONS")
         .ok()
@@ -2946,6 +2978,10 @@ fn prune_stale_uploads(root: &str, max_age: Duration) {
             continue;
         };
         if age > max_age {
+            if name.ends_with(".part") {
+                let current = SPOOL_BYTES.load(Ordering::Relaxed);
+                SPOOL_BYTES.fetch_sub(metadata.len().min(current), Ordering::Relaxed);
+            }
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -4238,7 +4274,7 @@ fn handle_client<S: ClientIo + Send>(
             Some(m) => m,
             None => match decode(&mut stream) {
                 Ok(Some(m)) => {
-                    let _ = stream.set_timeout(Some(Duration::from_secs(300)));
+                    let _ = stream.set_timeout(Some(Duration::from_secs(1800)));
                     if std::env::var("FORCECRAFT_DEBUG").is_ok() {
                         eprintln!("forcecraft[{}]: <- {:?}", conn_id, m.func());
                     }
@@ -4439,9 +4475,6 @@ fn handle_client<S: ClientIo + Send>(
             send_release(&mut stream)?;
             continue;
         }
-        if !read_only {
-            mutated = true;
-        }
         if !fname.is_empty()
             && fname != "protocol"
             && fname != "release2"
@@ -4562,9 +4595,11 @@ fn handle_client<S: ClientIo + Send>(
             continue;
         }
 
-        // Only frames that survived authentication may wake the persistence
-        // writer; otherwise an unauthenticated peer can force disk I/O.
+        // Only frames that survived authentication may mutate or wake the
+        // persistence writer; otherwise an unauthenticated peer can force disk
+        // I/O or a full-state save at connection end.
         if !read_only {
+            mutated = true;
             let _ = persist.send(());
         }
 

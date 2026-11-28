@@ -168,11 +168,16 @@ done < "$MANIFEST_SRC"
 # (files, revisions and shelves) is present in the bundle.
 if [[ -n $DB_SRC && $VERIFY -eq 1 ]] && command -v sqlite3 >/dev/null 2>&1; then
     REFS="$DEST/.dbrefs"
-    sqlite3 "$DB_SRC" \
+    CHECK_DB="$DB_SRC"
+    [[ -f "$DEST/metadata.db" ]] && CHECK_DB="$DEST/metadata.db"
+    sqlite3 "$CHECK_DB" \
         "SELECT content_id FROM files UNION SELECT content_id FROM revisions" \
         >"$REFS" 2>/dev/null || true
-    sqlite3 "$DB_SRC" \
+    sqlite3 "$CHECK_DB" \
         "SELECT json_extract(value,'\$.content_id') FROM changes, json_each(changes.body,'\$.shelved')" \
+        >>"$REFS" 2>/dev/null || true
+    sqlite3 "$CHECK_DB" \
+        "SELECT json_extract(body,'\$.content_id') FROM specs WHERE kind = 'undo_blobs'" \
         >>"$REFS" 2>/dev/null || true
     while read -r id; do
         [[ -n ${id:-} ]] || continue

@@ -145,16 +145,20 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
 ## Remaining resource and abuse controls
 
 - `FORCECRAFT_MAX_SPOOL_BYTES` optionally caps total in-progress upload bytes;
-  exceeding it aborts the submit/shelve with a clear retry message. Zero keeps
-  the historical unlimited behaviour.
+  persisted parts remain charged until commit/abort or the hourly 24-hour stale
+  sweeper, and a resumed part is not double-counted. Exceeding the budget aborts
+  the submit/shelve with a clear retry message. Zero keeps the historical
+  unlimited behaviour.
 - Login failures are counted per user+host; after five failures the server
-  applies an exponential delay (1–64 s) before another attempt. Account
-  existence is not disclosed beyond the existing reference messages.
+  applies an exponential delay (1–64 s) before another attempt. The failure map
+  is capped and pruned; account existence is not disclosed beyond the existing
+  reference messages.
 - Git graph output is bounded (`log -n 1000`, `rev-list --max-count=10000`) and
   a `cat-file` blob larger than the text materialization ceiling is refused
   before reading it.
-- Backups independently verify every blob id referenced by the SQLite database
-  (files, revisions and shelves), not just the server-generated manifest.
+- Backups independently verify every blob id referenced by the copied SQLite
+  snapshot (files, revisions, shelves and undo blobs), not just the
+  server-generated manifest.
 
 ## Review-2 hardening details
 
