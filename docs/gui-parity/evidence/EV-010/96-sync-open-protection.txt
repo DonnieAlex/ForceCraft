@@ -1,0 +1,31 @@
+Targeted sync and open-file protection — 2026-11-28
+
+Seeded 200,001 file rows (one head revision each) directly into metadata.db and
+ran the release server/client on loopback.
+
+  startup 200k rows (hydration included)   ~1.0 s, 242 MiB RSS
+  targeted `p4 sync //depot/dir0/f0.txt`   23-25 ms once startup finished
+  `p4 files //depot/dir0/...` (100 lines)  23 ms
+  `p4 files //depot/seed.txt`              17-18 ms
+  peak server RSS                          247 MiB
+
+The first command issued while startup hydration was still running appeared to
+take ~640 ms; repeated commands were 23-25 ms. Bodies <=64 KiB are still
+hydrated at startup (documented limit), so the first-connection latency is
+startup work, not the command.
+
+Behaviour fixed while testing this path:
+
+- `sync`/`sync -f` of a file the client has open no longer overwrites the
+  workspace copy. It prints
+    `//depot/f.txt#2 - is opened and not being changed`
+    `... //depot/f.txt - must resolve #2 before submitting`
+  records a resolve conflict with the opened base revision, and advances
+  `have`/`have_rev` to the new head (reference behaviour).
+- Safe resolve now compares the workspace against the recorded base revision,
+  not the head.
+- Remote `fcc resolve -at` streams the source revision and commits the
+  resolution only after the stream succeeds; a mixed sync (one open file plus
+  one new file) releases correctly.
+- Targeted sync filters file metadata under the state lock instead of cloning
+  the whole repository.

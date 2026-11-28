@@ -196,6 +196,16 @@ After the frame caps, streaming client downloads and dirty-save changes, a
 
 No temporary spool files remained; the MD5 matched before and after.
 
+## Targeted sync at 200k files
+
+With 200,001 file rows seeded (all bodies tiny and lazily stored), a targeted
+`p4 sync //depot/dir0/f0.txt` and a 100-line `p4 files //depot/dir0/...` each
+took ~23 ms once startup hydration finished; `p4 files` for one path was
+~18 ms. Startup reads every body <=64 KiB, so the first command issued during
+startup carries that cost. The sync path now filters metadata under the lock
+and never overwrites a file the client has open: it records a resolve conflict
+against the opened base revision and advances the have record to the new head.
+
 ## Limits of these numbers
 
 - The CLI profiles cover 64 clients and 128–256 concurrent commands; the storm
