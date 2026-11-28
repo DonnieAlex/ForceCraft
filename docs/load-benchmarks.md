@@ -182,6 +182,20 @@ immediately before a backup. Targeted read commands clone only matching records.
 Full 1M-line `files //depot/...` output remains inherently large (~3 s) because
 it emits every row.
 
+## Current large-asset re-test
+
+After the frame caps, streaming client downloads and dirty-save changes, a
+4,608 MiB binary was submitted, synced and printed with `fcc`:
+
+| Operation | Time | Notes |
+|---|---:|---|
+| add + submit | 14 s | 4 MiB chunks, spooled CAS publish |
+| sync -f | 1 s | tmpfs; 4,831,838,208 bytes, MD5 match |
+| print -q | 2 s | 64 KiB output frames |
+| server peak RSS | 15.2 MiB | across all three operations |
+
+No temporary spool files remained; the MD5 matched before and after.
+
 ## Limits of these numbers
 
 - The CLI profiles cover 64 clients and 128–256 concurrent commands; the storm
