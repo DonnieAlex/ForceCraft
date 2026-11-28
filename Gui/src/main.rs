@@ -429,8 +429,7 @@ const DASH_COLUMNS_MIN: usize = 2;
 const DASH_COLUMNS_MAX: usize = 5;
 const DASH_TILE_HEIGHT: f32 = 52.0;
 const DASH_TILE_GAP: f32 = 6.0;
-const DASH_RESOLVE_NOTE: &str =
-    "Not supported: the client core's user-resolve command is a stub and reports no unresolved files.";
+const DASH_RESOLVE_NOTE: &str = "No unresolved files were reported.";
 const DASH_MOTD_NOTE: &str = "Unavailable: this core exposes no Message of the Day command.";
 const DASH_WHATS_NEW_NOTE: &str =
     "Local only: opens the non-authoritative notes shipped with this build. No release-notes or \
@@ -2938,7 +2937,7 @@ impl DashWidget {
             DashWidget::Fixes => "user-fixes",
             DashWidget::Have => "user-have",
             DashWidget::OutOfSync => "user-have + user-files",
-            DashWidget::Resolve => "user-resolve (stub)",
+            DashWidget::Resolve => "user-resolve",
         }
     }
 
@@ -7561,8 +7560,8 @@ fn resolve_has_unsaved(window: &ResolveWindow) -> bool {
 }
 
 /// Parse one `resolve -n` / `resolved` record. The server implementations in
-/// this tree are stubs, but a compatible core prints lines beginning with the
-/// depot path, so this parser keeps the UI ready without fabricating records.
+/// the server prints a workspace path (or, from older builds, the depot path)
+/// followed by the incoming revision; this parser accepts either form.
 fn resolve_candidate_action(action: &str) -> bool {
     let action = action.to_ascii_lowercase();
     action.contains("branch")
@@ -29644,8 +29643,7 @@ impl App {
             None
         } else {
             Some(
-                "No unresolved files are known. This client core has no resolve-state \
-                 query; merge or integrate a file first."
+                "No unresolved files are known. Merge, integrate or sync a changed file first."
                     .to_string(),
             )
         }
@@ -29895,18 +29893,14 @@ impl App {
                     })
                     .collect();
                 self.resolve.preview_note = Some(format!(
-                    "The client core returned no resolve records; showing {count} resolved file(s) tracked in this session."
+                    "The server returned no resolve records; showing {count} resolved file(s) tracked in this session."
                 ));
-                self.resolve.core_unsupported = true;
+                self.resolve.core_unsupported = false;
             } else {
                 self.resolve.records.clear();
-                self.resolve.preview_note = Some(
-                    "No resolved files were returned. This client core does not expose a \
-                     resolve-record query (user-resolved is a stub), so the resolved list is \
-                     limited to this session."
-                        .to_string(),
-                );
-                self.resolve.core_unsupported = true;
+                self.resolve.preview_note =
+                    Some("No resolved files were returned.".to_string());
+                self.resolve.core_unsupported = false;
             }
         } else if !parsed.is_empty() {
             self.resolve.preview_note = Some(format!(
@@ -29925,20 +29919,15 @@ impl App {
                 self.resolve.records = self.resolve_candidate_records();
                 let count = self.resolve.records.len();
                 self.resolve.preview_note = Some(format!(
-                    "The client core returned no resolve records; listing {count} candidate file(s) \
-                     from the pending changelist. user-resolve is a stub in this server, so \
-                     per-file resolve state cannot be read back."
+                    "The server returned no resolve records; listing {count} candidate file(s) \
+                     from the pending changelist for a manual preview."
                 ));
-                self.resolve.core_unsupported = true;
+                self.resolve.core_unsupported = false;
             } else {
                 self.resolve.records.clear();
-                self.resolve.preview_note = Some(
-                    "No unresolved files were reported. This client core does not expose a \
-                     resolve-state query, so it cannot distinguish 'no conflicts' from \
-                     'not implemented'."
-                        .to_string(),
-                );
-                self.resolve.core_unsupported = true;
+                self.resolve.preview_note =
+                    Some("No unresolved files were reported.".to_string());
+                self.resolve.core_unsupported = false;
             }
         }
         self.resolve.selected = if self.resolve.records.is_empty() {
@@ -47391,8 +47380,8 @@ impl App {
                     if window.records.is_empty() {
                         ui.label(
                             RichText::new(
-                                "No unresolved files are listed. Preview with a compatible core, \
-                                 or open the Interactive page after selecting a file.",
+                                "No unresolved files are listed. Preview after merging, \
+                                 integrating or syncing a changed file.",
                             )
                             .color(TEXT_DIM),
                         );

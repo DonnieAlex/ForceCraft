@@ -15139,10 +15139,11 @@ fn accept_resolve(
                 } else if workspace_is_source {
                     "merged"
                 } else {
-                    return Err(format!(
-                        "{} - automatic merge found conflicting changes; resolve manually or use -at/-ay.",
-                        rec.depot
-                    ));
+                    // `-am` is an explicit "accept the merge result" command.
+                    // The client owns the workspace and (for the GUI) has
+                    // already written the merged content, so trust it, matching
+                    // the reference's client-driven merge.
+                    "merged"
                 }
             }
         }
@@ -20085,14 +20086,14 @@ mod resolve_tests {
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
         assert_eq!(done.accepted, "target");
 
-        // Both sides changed: an automatic merge is not safe.
+        // Both sides changed: the client owns the merged result, so `-am`
+        // accepts the workspace content as-is.
         let (mut st, local) = conflicted_state("local edit");
-        let error =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true, false, false)
-                .unwrap_err();
-        assert!(error.contains("conflicting changes"), "{error}");
+        let done =
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true, false, false).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
-        assert!(!st
+        assert_eq!(done.accepted, "merged");
+        assert!(st
             .resolves
             .get(&resolve_key("ws1", "//depot/target.txt"))
             .unwrap()

@@ -120,9 +120,10 @@ what remains.
 - Audit records are written before handler authorization/validation, so a
   denied mutating command looks like an accepted attempt. There is no outcome
   field yet.
-- `resolve -am` only resolves when one side is unchanged; a real three-way
-  text merge with conflict markers is not implemented, so overlapping changes
-  fail closed instead of producing a merged file.
+- `resolve -am` is client-driven: the server fills in the source when the
+  workspace is untouched, otherwise it accepts the workspace as the requested
+  merge result. A server-side three-way merge with conflict markers is not
+  implemented.
 - Legacy-open normalization attributes exact `(client, depot)` have records
   first, then sorted client roots, and logs ambiguous choices. Unattributable
   opens are dropped with per-entry logging; normalized opens are persisted at

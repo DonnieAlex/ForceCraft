@@ -24,9 +24,11 @@ Resolve output and automatic merge
 - `p4 resolved` prints `<local> - copy from|ignored //depot/file#rev`.
 - `p4 resolve -at`/`-ay` print the reference two lines
   (`<local> - vs <source>#rev`, `//client/rel - copy from|ignored <source>`).
-- `p4 resolve -am` now takes one side when it is safe (workspace still base ->
-  source; incoming unchanged -> keep workspace) and fails closed when both
-  sides changed instead of silently marking a conflicting file resolved.
+- `p4 resolve -am` writes the source when the workspace is still the base and
+  keeps the workspace when the incoming side is unchanged. Otherwise it accepts
+  the explicitly requested merged result (the client owns the workspace and the
+  GUI has already written the merged content), matching the reference's
+  client-driven merge.
 
 Other hardening
 - Legacy opens are attributed deterministically (exact have first, then sorted
