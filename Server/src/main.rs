@@ -558,7 +558,9 @@ fn refresh_view_ctx(state: &Arc<RwLock<State>>, client: &str, cwd: &str) {
     let root = spec
         .as_ref()
         .and_then(|s| spec_field(s, "Root"))
-        .unwrap_or_else(|| cwd.to_string());
+        .unwrap_or_else(|| cwd.to_string())
+        .trim_end_matches('/')
+        .to_string();
     let mut rules: Vec<ViewRule> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
     let stream = spec
@@ -4245,7 +4247,8 @@ fn handle_client<S: ClientIo + Send>(
     let allow_local_io = (peer_loopback && env_flag("FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO"))
         || env_flag("FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO");
     let allow_initial_password = peer_loopback
-        && env_flag("FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP");
+        && (env_flag("FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP")
+            || env_flag("FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO"));
     let mut auth_ok = false;
     let mut auth_user: Option<String> = None;
     let mut auth_failed = false;
@@ -4417,7 +4420,7 @@ fn handle_client<S: ClientIo + Send>(
                     workspace_func
                         && !client.is_empty()
                         && !cwd.is_empty()
-                        && (security_now == 0 || auth_ok || known_user)
+                        && (security_now == 0 || auth_ok)
                         && !st.clients.contains_key(&client),
                 )
             };
@@ -7008,9 +7011,8 @@ fn handle_client<S: ClientIo + Send>(
             "server-ReconcileFile" => {
                 let path = msg.get_str("path").unwrap_or_default().to_string();
                 let status = msg.get_str("status").unwrap_or_default().to_string();
-                if !VIEW_CTX.with(|v| v.borrow().allows_local(&path, &cwd)) {
-                    continue;
-                }
+                // Count every response so the expected total is reached; the
+                // later `have` join ignores paths outside this workspace.
                 reconcile_seen.push((path, status));
                 if !reconcile_seen.is_empty() && reconcile_seen.len() >= reconcile_expected {
                     send_reconcile_adds(&mut stream, &mut fseq, &cwd, &client)?;
@@ -7129,6 +7131,14 @@ fn handle_client<S: ClientIo + Send>(
                         let prefix = format!("{}\u{1}", client);
                         if let Some(depot) = st.have.iter().filter(|(k, _)| k.starts_with(&prefix)).find(|(_, l)| *l == local).map(|(k, _)| k[prefix.len()..].to_string()) {
                             let action = if status == "missing" || status == "deleted" { "delete" } else { "edit" };
+                            if st
+                                .opened
+                                .get(local)
+                                .map(|o| !o.client.is_empty() && o.client != client)
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
                             st.opened.insert(
                                 local.clone(),
                                 OpenedFile {
@@ -7260,7 +7270,9 @@ fn handle_client<S: ClientIo + Send>(
                 let from_depot = depot_for(&cwd, &from);
                 let to_depot = depot_for(&cwd, &to);
                 let local = local_for(&cwd, &to);
-                if !VIEW_CTX.with(|v| v.borrow().allows_local(&to, &cwd)) {
+                let in_view = VIEW_CTX.with(|v| v.borrow().allows_local(&to, &cwd));
+                let local_ok = { workspace_local_allowed(&state.read_ok(), &client, &local) };
+                if !in_view || !local_ok {
                     let root = VIEW_CTX.with(|v| v.borrow().root.clone());
                     send_message_line(
                         &mut stream,
@@ -8023,14 +8035,16 @@ fn handle_client<S: ClientIo + Send>(
                 for arg in args {
                     let local = local_for(&cwd, &arg);
                     let depot = depot_for(&cwd, &arg);
-                    let allowed = {
-                        let st = state.write_ok();
-                        has_write_access(&st, &user, &depot)
-                    };
-                    if !allowed {
-                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                        send_release(&mut stream)?;
-                        continue 'session;
+                    if lock {
+                        let allowed = {
+                            let st = state.write_ok();
+                            has_write_access(&st, &user, &depot)
+                        };
+                        if !allowed {
+                            send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                     }
                     let opened = {
                         let mut st = state.write_ok();
@@ -8165,6 +8179,16 @@ fn handle_client<S: ClientIo + Send>(
                 match source {
                     Some(source) => {
                         let local = local_for(&cwd, &to);
+                        if !workspace_local_allowed(&state.read_ok(), &client, &local) {
+                            send_message_line(
+                                &mut stream,
+                                "839061543",
+                                "Path '%path%' is not under client's root.",
+                                &[("path", &to)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         let resolve_action = if msg.func() == Some("user-copy") {
                             "integrate"
                         } else {
@@ -12241,13 +12265,13 @@ fn handle_client<S: ClientIo + Send>(
                         // Shelved content is durable before the client is told
                         // the shelf succeeded.
                         if let Err(error) = save_state_to(root, "state.json", state) {
-                            send_message_line(
+                            let _ = send_message_line(
                                 &mut stream,
                                 "819997150",
                                 "Shelve failed: the server could not persist the shelf: %error%",
                                 &[("error", &error.to_string())],
-                            )?;
-                            send_release(&mut stream)?;
+                            );
+                            let _ = send_release(&mut stream);
                             let _ = stream.flush();
                             eprintln!(
                                 "forcecraft: shelve persistence failed: {error}; exiting"
@@ -12537,13 +12561,13 @@ fn handle_client<S: ClientIo + Send>(
                     // told succeeded. If persistence fails, report it instead
                     // of claiming success.
                     if let Err(error) = save_state_to(root, "state.json", state) {
-                        send_message_line(
+                        let _ = send_message_line(
                             &mut stream,
                             "819997150",
                             "Submit failed: the server could not persist the change: %error%",
                             &[("error", &error.to_string())],
-                        )?;
-                        send_release(&mut stream)?;
+                        );
+                        let _ = send_release(&mut stream);
                         let _ = stream.flush();
                         // The in-memory commit cannot be rolled back cheaply.
                         // Fail stop so a later save cannot quietly turn a
@@ -13788,12 +13812,6 @@ fn accept_resolve(
                     rec.depot
                 ));
             }
-            if !workspace_local_allowed(st, client, &rec.local) {
-                return Err(format!(
-                    "{} - resolve path is outside the client workspace.",
-                    rec.depot
-                ));
-            }
             write_workspace_content(&rec.local, root, source.content, source.content_id).map_err(
                 |error| format!("{} - cannot write workspace file: {}", rec.depot, error),
             )?;
@@ -13805,6 +13823,12 @@ fn accept_resolve(
             if !allow_local_io {
                 return Err(format!(
                     "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
+                    rec.depot
+                ));
+            }
+            if !workspace_local_allowed(st, client, &rec.local) {
+                return Err(format!(
+                    "{} - resolve path is outside the client workspace.",
                     rec.depot
                 ));
             }

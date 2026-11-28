@@ -814,13 +814,26 @@ impl<'a> Session<'a> {
     fn write_diff(&mut self, msg: &Message) {
         let handle = msg.get_str("handle").unwrap_or("diff");
         if let (Some(dl), Some(data)) = (self.downloads.get_mut(handle), msg.get(b"data")) {
-            dl.data.extend_from_slice(data);
+            const MAX_DIFF_BUFFER: usize = 256 * 1024 * 1024;
+            if dl.rejected {
+                return;
+            }
+            if dl.data.len().saturating_add(data.len()) > MAX_DIFF_BUFFER {
+                dl.rejected = true;
+                self.error = true;
+                self.ui.line("fcc: diff output exceeds the 256 MiB limit", true);
+            } else {
+                dl.data.extend_from_slice(data);
+            }
         }
     }
 
     fn close_diff(&mut self, msg: &Message) {
         let handle = msg.get_str("handle").unwrap_or("diff").to_string();
         if let Some(dl) = self.downloads.remove(&handle) {
+            if dl.rejected {
+                return;
+            }
             let local = self
                 .safe_workspace_path(&dl.path)
                 .filter(|safe| fs::metadata(safe).map(|m| m.len() <= 16 * 1024 * 1024).unwrap_or(false))
