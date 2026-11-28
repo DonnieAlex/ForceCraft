@@ -89,6 +89,9 @@ trait ClientIo: Read + Write {
     fn peer_certificate(&self) -> Option<Vec<u8>> {
         None
     }
+    fn is_tls(&self) -> bool {
+        false
+    }
 }
 
 impl ClientIo for TcpStream {
@@ -114,6 +117,9 @@ impl ClientIo for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|cert| cert.as_ref().to_vec())
+    }
+    fn is_tls(&self) -> bool {
+        true
     }
 }
 
@@ -3903,7 +3909,11 @@ fn load_state(root: &str) -> State {
                 eprintln!("forcecraft: failed to migrate startup state to blobs: {error}");
             }
             trim_large_content(&mut state);
-            normalize_legacy_opens(&mut state);
+            if normalize_legacy_opens(&mut state) > 0 {
+                if let Err(error) = metadata::save(root, &mut state) {
+                    eprintln!("forcecraft: failed to persist normalized legacy opens: {error}");
+                }
+            }
             return state;
         }
         if metadata::is_pristine(root) {
@@ -3974,33 +3984,53 @@ fn save_state_to(root: &str, name: &str, state: &Arc<RwLock<State>>) -> std::io:
     persist_locked(root, name, &mut state)
 }
 
-/// Try to persist before a release without blocking a handler that still holds
-/// the state lock. Returns false when the lock is busy or the save failed; the
-/// coalescing writer then remains responsible.
-fn try_save_state(root: &str, state: &Arc<RwLock<State>>) -> bool {
-    let Ok(mut guard) = state.try_write() else {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersistResult {
+    Saved,
+    Busy,
+    Failed,
+}
+
+/// Try to persist before a release without deadlocking a handler that still
+/// holds the state lock.
+fn try_save_state(root: &str, state: &Arc<RwLock<State>>) -> PersistResult {
+    let mut guard = match state.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return PersistResult::Busy,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
     };
     match persist_locked(root, "state.json", &mut guard) {
-        Ok(()) => true,
+        Ok(()) => PersistResult::Saved,
         Err(error) => {
             eprintln!("forcecraft: synchronous save before release failed: {error}");
-            false
+            PersistResult::Failed
         }
     }
 }
 
-fn persist_before_release() {
+fn persist_before_release() -> PersistResult {
     if !PERSIST_DIRTY.with(|dirty| dirty.get()) {
-        return;
+        return PersistResult::Saved;
     }
     let context = PERSIST_CTX.with(|context| context.borrow().clone());
     let Some((root, state)) = context else {
-        return;
+        return PersistResult::Busy;
     };
-    if try_save_state(&root, &state) {
-        clear_persist_dirty();
+    let mut result = PersistResult::Busy;
+    for _ in 0..5 {
+        match try_save_state(&root, &state) {
+            PersistResult::Saved => {
+                clear_persist_dirty();
+                return PersistResult::Saved;
+            }
+            PersistResult::Failed => return PersistResult::Failed,
+            PersistResult::Busy => {
+                result = PersistResult::Busy;
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
     }
+    result
 }
 
 /// Render a label record in the same spec shape used by `p4 label -o`.
@@ -5054,6 +5084,11 @@ fn handle_client<S: ClientIo + Send>(
 
         match msg.func().unwrap_or("") {
             "fc-dumpstate" => {
+                if !stream.is_tls() && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
+                    send_message_line(&mut stream, "805379872", "Replication requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1).", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
                 let got = msg.get_str("secret").unwrap_or_default().to_string();
                 if expected.is_empty() {
@@ -5077,6 +5112,11 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "fc-loadstate" => {
+                if !stream.is_tls() && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
+                    send_message_line(&mut stream, "805379872", "Replication requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1).", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
                 let got = msg.get_str("secret").unwrap_or_default().to_string();
                 if expected.is_empty() {
@@ -13619,7 +13659,14 @@ fn send(stream: &mut impl Write, msg: &Message) -> std::io::Result<()> {
 }
 
 fn send_release(stream: &mut impl Write) -> std::io::Result<()> {
-    persist_before_release();
+    if persist_before_release() == PersistResult::Failed {
+        send_message_line(
+            stream,
+            "819997153",
+            "The command could not be persisted; reconnect and retry.",
+            &[],
+        )?;
+    }
     let mut m = Message::new();
     m.put("func", "release");
     send(stream, &m)
@@ -14292,7 +14339,13 @@ fn workspace_local_allowed(st: &State, client: &str, local: &str) -> bool {
         return false;
     };
     let root = spec_field(spec, "Root").unwrap_or_default();
-    let root = root.trim().trim_end_matches('/');
+    path_confined_to_root(root.trim(), local)
+}
+
+/// True when `local` is lexically inside `root` and its canonical parent is too.
+/// Rejects `..`, symlinked targets and paths that do not exist under the root.
+fn path_confined_to_root(root: &str, local: &str) -> bool {
+    let root = root.trim_end_matches('/');
     if root.is_empty() {
         return false;
     }
@@ -19231,6 +19284,26 @@ mod resolve_tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn workspace_paths_cannot_escape_the_client_root() {
+        let root = std::env::temp_dir().join(format!("fc-path-{}", random_hex(6)));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/file.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+        let root_s = root.to_string_lossy().to_string();
+        assert!(path_confined_to_root(
+            &root_s,
+            &format!("{root_s}/sub/file.txt")
+        ));
+        assert!(path_confined_to_root(&root_s, &format!("{root_s}/new.txt")));
+        assert!(!path_confined_to_root(&root_s, &format!("{root_s}/../escape")));
+        assert!(!path_confined_to_root(&root_s, "/etc/passwd"));
+        #[cfg(unix)]
+        assert!(!path_confined_to_root(&root_s, &format!("{root_s}/link/passwd")));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn login_backoff_starts_after_five_failures_and_clears() {
