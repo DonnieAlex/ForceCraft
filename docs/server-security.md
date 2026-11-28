@@ -12,12 +12,14 @@ intentionally degrades for remote clients.
 - `security` follows the reference levels. `security=0` is explicitly
   unauthenticated and logs a startup warning; any client can claim a user name.
   Set `security>=2` or place the server behind a trusted network.
-- A fresh server seeds the reference default protection table on the first
-  registration: `write user * * //...` and `super user <first-user> * //...`.
-  Set `FORCECRAFT_SUPERUSER` before first start to choose the super account
-  deliberately. An empty table denies every operation; it never means "super
-  for everyone". The server binds to `127.0.0.1` by default and warns when a
-  non-loopback bind has no explicit super user.
+- The reference leaves a fresh protections table empty. At `security=0` an
+  empty table allows ordinary read/write access (reference semantics) but does
+  **not** make every user super. The first registered account becomes a hidden
+  bootstrap super user; `FORCECRAFT_SUPERUSER` chooses that account explicitly.
+  The table itself stays empty, so `p4 protect -o` matches the reference. At
+  `security>=1` an empty table denies until an administrator installs one. The
+  server binds to `127.0.0.1` by default and warns when a non-loopback bind has
+  no explicit super user.
 - Super/admin gates use `require_super`/`require_admin`. Commands that change
   protections, users, groups, depots, triggers, typemaps, quotas, checkpoints,
   journals and other server configuration are gated.

@@ -166,12 +166,13 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 
 ### Security settings
 
-- The first registered user seeds the reference default protections table
-  (`write user * * //...` plus `super user <name> * //...`) and becomes super.
-  Set `FORCECRAFT_SUPERUSER=<name>` before first start to choose explicitly. An
-  empty protections table denies all access. On a non-loopback bind the server
-  warns when `FORCECRAFT_SUPERUSER` is unset, when `security` is `0`, or when
-  TLS is disabled.
+- At `security=0` an empty protections table allows ordinary access but does
+  not make every user super. The first registered account becomes a hidden
+  bootstrap super user; set `FORCECRAFT_SUPERUSER=<name>` before first start to
+  choose explicitly. The table stays empty, matching the reference. At
+  `security>=1` an empty table denies until an administrator installs one. On a
+  non-loopback bind the server warns when `FORCECRAFT_SUPERUSER` is unset, when
+  `security` is `0`, or when TLS is disabled.
 - Bind with `FORCECRAFT_BIND` (default `127.0.0.1`); set it to `0.0.0.0` only
   when the server must be reachable directly. Behind a proxy keep
   `127.0.0.1`. Set `FORCECRAFT_ADVERTISE_ADDR=host:port` when the public
@@ -197,10 +198,10 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   configured `FORCECRAFT_SUPERUSER`) may set an initial password without a
   ticket; unknown names cannot self-provision. Set
   `dm.user.setinitialpasswd=0` to disable the bootstrap entirely, and set
-  passwords **before** raising `security`. The first registered user still
-  seeds the reference default table and becomes super; set
-  `FORCECRAFT_SUPERUSER` to choose that account deliberately. If the table is
-  later emptied, it denies every operation until a new table is installed. An
+  passwords **before** raising `security`. The first registered user remains
+  the bootstrap super user; set `FORCECRAFT_SUPERUSER` to choose that account
+  deliberately. At `security>=1` an empty table denies every operation until a
+  new table is installed. An
   invalid `security` value is reported and treated as level 0. The server warns about passwordless accounts on a
   non-loopback start. A server with no passwords is unreachable except through
   `FORCECRAFT_SUPERUSER` once initial password setting is disabled.

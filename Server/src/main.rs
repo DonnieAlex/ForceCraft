@@ -1284,6 +1284,9 @@ struct State {
     streams: DirtyMap<String, StreamRecord>,
     #[serde(default)]
     servers: DirtyMap<String, ServerRecord>,
+    /// First local account that becomes super on an unsecured fresh server.
+    #[serde(default)]
+    bootstrap_super: Option<String>,
     #[serde(default)]
     typemap: String,
     #[serde(default)]
@@ -2606,6 +2609,23 @@ fn run_server() -> std::io::Result<()> {
 
     // Shared state, loaded from disk if a previous run left one.
     let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
+    {
+        let st = state.read_ok();
+        let env_super = std::env::var("FORCECRAFT_SUPERUSER")
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+        if st.protects.trim().is_empty()
+            && !st.users.is_empty()
+            && !st.protects_seeded
+            && !env_super
+        {
+            eprintln!(
+                "forcecraft: warning: the protections table is empty with existing users \
+                 and no super user is configured; set FORCECRAFT_SUPERUSER or install a \
+                 protections table for administrative access."
+            );
+        }
+    }
 
     // A long-lived workspace (for example the GUI) can keep one connection open
     // for hours. Persist shortly after every mutating command instead of only
@@ -2807,6 +2827,7 @@ fn default_state() -> State {
         depots: DirtyMap::new(),
         streams: DirtyMap::new(),
         servers: DirtyMap::new(),
+        bootstrap_super: None,
         typemap: String::new(),
         typemap_history: Vec::new(),
         triggers: String::new(),
@@ -4324,7 +4345,14 @@ fn handle_client<S: ClientIo + Send>(
                     st.users
                         .entry(user.clone())
                         .or_insert_with(|| format!("{}@{}", user, client));
-                    seed_default_protections(&mut st, &user);
+                    if st.bootstrap_super.is_none()
+                        && configured_security(&st) == 0
+                        && std::env::var("FORCECRAFT_SUPERUSER")
+                            .map(|value| value.is_empty())
+                            .unwrap_or(true)
+                    {
+                        st.bootstrap_super = Some(user.clone());
+                    }
                 }
                 if ensure_client {
                     st.clients.entry(client.clone()).or_insert_with(|| {
@@ -10379,11 +10407,19 @@ fn handle_client<S: ClientIo + Send>(
                         )?;
                         send_release(&mut stream)?;
                     }
-                    Some("stop") | Some("restart") => {
+                    Some("stop") => {
                         send_release(&mut stream)?;
                         let _ = stream.flush();
                         save_state(root, state);
                         std::process::exit(0);
+                    }
+                    Some("restart") => {
+                        send_release(&mut stream)?;
+                        let _ = stream.flush();
+                        save_state(root, state);
+                        // Non-zero so a systemd `Restart=on-failure` unit
+                        // actually restarts; `stop` above stays down.
+                        std::process::exit(75);
                     }
                     Some("quota") => {
                         let list = args.iter().any(|arg| arg.as_str() == "--list");
@@ -14997,7 +15033,8 @@ fn run_triggers(
                 "%depotFile%",
                 &shell_quote(files.first().map(|s| s.as_str()).unwrap_or("")),
             );
-        let output = std::process::Command::new("sh")
+        let shell = if cfg!(windows) { "sh" } else { "/bin/sh" };
+        let output = std::process::Command::new(shell)
             .arg("-c")
             .arg(&cmd)
             .env("P4USER", user)
@@ -16087,39 +16124,17 @@ fn permission_rank(mode: &str) -> Option<u8> {
 /// exclusionary mapping (`-//path`) lowers it for the lines above it. A later
 /// grant below the exclusion can restore access. `=read`/`=open`/`=write`
 /// exclusions lower only the named right and leave lesser levels intact.
-/// Seed the reference default protection table exactly once. The first user
-/// (or the configured `FORCECRAFT_SUPERUSER`) becomes super; everyone else may
-/// write the depot. Without this, an empty table now denies every operation.
-fn seed_default_protections(st: &mut State, first_user: &str) {
-    if st.protects_seeded || !st.protects.trim().is_empty() {
-        return;
-    }
-    let super_user = std::env::var("FORCECRAFT_SUPERUSER")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| first_user.to_string());
-    // A user name is a single token in the protection grammar. Never let a
-    // crafted name inject another rule.
-    let super_user: String = super_user
-        .chars()
-        .map(|ch| if ch.is_whitespace() || ch.is_control() { '_' } else { ch })
-        .collect();
-    if super_user.is_empty() {
-        st.protects = "write user * * //...\n".to_string();
-    } else {
-        st.protects = format!(
-            "write user * * //...\nsuper user {super_user} * //...\n"
-        );
-    }
-    st.protects_seeded = true;
-}
 
 fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> {
     if st.protects.trim().is_empty() {
-        // Fail closed. A fresh server seeds the reference default table on the
-        // first user registration; an operator who empties it later denies all
-        // access until a new table is installed.
-        return Some("none");
+        // Match the reference: at security 0 an empty table allows ordinary
+        // access but does not make every user super. With security enabled it
+        // denies until an administrator installs a table.
+        return Some(if configured_security(st) == 0 {
+            "write"
+        } else {
+            "none"
+        });
     }
     let mut level: u8 = 0;
     for line in st.protects.lines() {
@@ -16214,6 +16229,9 @@ fn is_super_user(st: &State, user: &str) -> bool {
         if !env.is_empty() && env == user {
             return true;
         }
+    }
+    if st.bootstrap_super.as_deref() == Some(user) {
+        return true;
     }
     matches!(protection_for(st, user, "//..."), Some("super"))
 }
@@ -18218,17 +18236,21 @@ mod security_tests {
     }
 
     #[test]
-    fn empty_protections_deny_and_first_user_seed_becomes_super() {
+    fn empty_protections_allow_write_but_only_bootstrap_is_super() {
         let mut st = default_state();
-        assert_eq!(protection_for(&st, "alice", "//depot/a"), Some("none"));
-        seed_default_protections(&mut st, "alice");
-        assert!(st.protects_seeded);
-        assert_eq!(protection_for(&st, "alice", "//depot/a"), Some("super"));
-        assert_eq!(protection_for(&st, "bob", "//depot/a"), Some("write"));
-        // A later registration must not reseed or change the super user.
-        seed_default_protections(&mut st, "bob");
-        assert_eq!(protection_for(&st, "alice", "//depot/a"), Some("super"));
-        assert_eq!(protection_for(&st, "bob", "//depot/a"), Some("write"));
+        assert_eq!(protection_for(&st, "alice", "//depot/a"), Some("write"));
+        assert!(has_write_access(&st, "alice", "//depot/a"));
+        assert!(!is_super_user(&st, "alice"));
+        st.bootstrap_super = Some("alice".to_string());
+        assert!(is_super_user(&st, "alice"));
+        assert!(!is_super_user(&st, "bob"));
+
+        let mut secured = default_state();
+        secured
+            .config
+            .insert("security".to_string(), "1".to_string());
+        assert_eq!(protection_for(&secured, "alice", "//depot/a"), Some("none"));
+        assert!(!has_write_access(&secured, "alice", "//depot/a"));
     }
 
     #[test]
@@ -18491,17 +18513,18 @@ mod security_tests {
     }
 
     #[test]
-    fn empty_protections_deny_until_seeded() {
-        // An unseeded table is fail-closed. The first registered user seeds the
-        // reference default table and becomes super.
+    fn empty_protections_follow_reference_security_level() {
         let st = default_state();
-        assert_eq!(protection_for(&st, "alice", "//depot/x"), Some("none"));
-        assert!(!has_read_access(&st, "alice", "//depot/x"));
+        assert_eq!(protection_for(&st, "alice", "//depot/x"), Some("write"));
+        assert!(has_read_access(&st, "alice", "//depot/x"));
+        assert!(!is_super_user(&st, "alice"));
 
-        let mut seeded = default_state();
-        seed_default_protections(&mut seeded, "alice");
-        assert_eq!(protection_for(&seeded, "alice", "//depot/x"), Some("super"));
-        assert!(has_read_access(&seeded, "bob", "//depot/x"));
+        let mut secured = default_state();
+        secured
+            .config
+            .insert("security".to_string(), "1".to_string());
+        assert_eq!(protection_for(&secured, "alice", "//depot/x"), Some("none"));
+        assert!(!has_read_access(&secured, "alice", "//depot/x"));
     }
 
     #[test]

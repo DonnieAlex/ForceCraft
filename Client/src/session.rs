@@ -810,6 +810,12 @@ fn safe_local_in(root: &Path, path: &str) -> Option<PathBuf> {
         return None;
     }
     let root = root.canonicalize().ok()?;
+    // If the target exists, canonicalize it so a symlink to an outside file is
+    // rejected rather than followed by write/delete/chmod.
+    if path.exists() {
+        let full = path.canonicalize().ok()?;
+        return full.starts_with(&root).then_some(full);
+    }
     // Canonicalize the nearest existing ancestor so symlinked intermediates
     // cannot escape the root.
     let mut ancestor = path.parent()?;
