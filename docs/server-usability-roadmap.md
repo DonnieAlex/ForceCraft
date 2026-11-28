@@ -259,7 +259,7 @@ Targets (to be validated with a load harness):
 - [x] Normalize `changes` and `opened` into dirty-tracked SQLite tables.
 - [x] Normalize `have`/`have_rev` into dirty-tracked SQLite rows.
 - [x] Normalize spec/admin maps/sets into a generic dirty-tracked `specs` table.
-- [ ] Shadow-verify the remaining scalar/list meta row before retiring JSON fallback.
+- [x] `admin verifymeta` round-trip check and strict fail-closed startup mode.
 - [x] CAS blob store for revisions/shelves/archives; streaming transfers remain.
 - [x] Blob garbage collection (reference-aware, grace period) and checkpoint `blobs.manifest`.
 - [ ] Migration and shadow verification (SQLite).

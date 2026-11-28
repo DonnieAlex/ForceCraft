@@ -2624,6 +2624,22 @@ fn mark_metadata_dirty(state: &mut State) {
 /// authoritative once it exists; otherwise the legacy `state.json` snapshot is
 /// loaded and migrated in place (the JSON files are left as read-only backup).
 fn load_state(root: &str) -> State {
+    if metadata::exists(root) {
+        if let Err(error) = metadata::integrity(root) {
+            if std::env::var("FORCECRAFT_METADATA_STRICT")
+                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+            {
+                eprintln!(
+                    "forcecraft: metadata.db failed strict integrity check: {error}; refusing to fall back to stale JSON"
+                );
+                std::process::exit(1);
+            }
+            eprintln!(
+                "forcecraft: metadata.db failed integrity check: {error}; falling back to state.json"
+            );
+        }
+    }
     if let Some(mut state) = metadata::load(root) {
         hydrate_blobs(root, &mut state);
         // Migrate any legacy inline bodies to the blob store and release large
@@ -9217,6 +9233,51 @@ fn handle_client<S: ClientIo + Send>(
                         )?;
                         send_release(&mut stream)?;
                     }
+                    Some("verifymeta") => {
+                        save_state(root, state);
+                        let current = {
+                            let st = state.read().unwrap();
+                            serde_json::to_value(&*st)
+                        };
+                        match (current, metadata::load(root)) {
+                            (Ok(current), Some(loaded)) => {
+                                let loaded = serde_json::to_value(&loaded);
+                                match loaded {
+                                    Ok(loaded) => {
+                                        let mut diffs = Vec::new();
+                                        if let (Some(a), Some(b)) = (current.as_object(), loaded.as_object()) {
+                                            let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+                                            keys.sort();
+                                            keys.dedup();
+                                            for key in keys {
+                                                if a.get(key) != b.get(key) {
+                                                    diffs.push(key.clone());
+                                                }
+                                            }
+                                        } else {
+                                            diffs.push("non-object state".to_string());
+                                        }
+                                        if diffs.is_empty() {
+                                            send_message_line(&mut stream, "301996902", "Metadata verified: %count% top-level sections match.", &[("count", &current.as_object().map(|o| o.len()).unwrap_or(0).to_string())])?;
+                                        } else {
+                                            let list = diffs.join(", ");
+                                            send_message_line(&mut stream, "301996903", "Metadata mismatch in: %fields%", &[("fields", &list)])?;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        send_message_line(&mut stream, "301996904", "Metadata verification failed serializing loaded state: %error%", &[("error", &error.to_string())])?;
+                                    }
+                                }
+                            }
+                            (Err(error), _) => {
+                                send_message_line(&mut stream, "301996904", "Metadata verification failed serializing state: %error%", &[("error", &error.to_string())])?;
+                            }
+                            (_, None) => {
+                                send_message_line(&mut stream, "301996905", "Metadata verification failed: metadata.db could not be loaded.", &[])?;
+                            }
+                        }
+                        send_release(&mut stream)?;
+                    }
                     Some("verifyblobs") => {
                         let name = args.get(1).cloned().unwrap_or_else(|| "blobs.manifest".to_string());
                         let path = std::path::Path::new(root).join(&name);
@@ -9241,7 +9302,7 @@ fn handle_client<S: ClientIo + Send>(
                         std::process::exit(0);
                     }
                     _ => {
-                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | gcblobs | verifyblobs | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile }'%", &[])?;
+                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | gcblobs | verifyblobs | verifymeta | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile }'%", &[])?;
                         send_release(&mut stream)?;
                     }
                 }

@@ -1,0 +1,8 @@
+SQLite shadow verification — 2026-11-28
+
+- `fcc admin verifymeta`: saves dirty state, reloads metadata.db, and compares
+  all top-level State sections. Result: "42 top-level sections match."
+- `FORCECRAFT_METADATA_STRICT=1`: SQLite quick_check + meta-row parse are
+  mandatory. A deliberately corrupted metadata.db exited with code 1 and
+  "refusing to fall back to stale JSON".
+- Non-strict mode retains the migration/fallback path.

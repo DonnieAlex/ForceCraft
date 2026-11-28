@@ -136,6 +136,37 @@ fn exists(root: &str) -> bool {
     db_path(root).exists()
 }
 
+pub fn exists(root: &str) -> bool {
+    db_path(root).is_file()
+}
+
+/// Quick integrity check plus a parseable meta row. Used by strict startup.
+pub fn integrity(root: &str) -> Result<(), String> {
+    if !exists(root) {
+        return Err("metadata.db is missing".to_string());
+    }
+    let conn = Connection::open(db_path(root)).map_err(|e| e.to_string())?;
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err(format!("SQLite quick_check failed: {check}"));
+    }
+    let body: Option<String> = conn
+        .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| row.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(body) = body else {
+        return Err("metadata.db has no state row".to_string());
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("state row is invalid JSON: {e}"))?;
+    if !value.is_object() {
+        return Err("state row is not a JSON object".to_string());
+    }
+    Ok(())
+}
+
 pub fn load(root: &str) -> Option<State> {
     let path = db_path(root);
     if !path.is_file() {
