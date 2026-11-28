@@ -431,6 +431,18 @@ fn connect_tls(addr: &ServerAddr, policy: TrustPolicy) -> Result<Link, String> {
     let client_key = std::env::var_os("FORCECRAFT_TLS_CLIENT_KEY").map(std::path::PathBuf::from);
     let config = match (client_cert, client_key) {
         (Some(cert_path), Some(key_path)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&key_path) {
+                    if meta.permissions().mode() & 0o077 != 0 {
+                        eprintln!(
+                            "fcc: warning: client private key {} is readable by other users",
+                            key_path.display()
+                        );
+                    }
+                }
+            }
             let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(
                 fs::File::open(&cert_path)
                     .map_err(|e| format!("open {}: {e}", cert_path.display()))?,

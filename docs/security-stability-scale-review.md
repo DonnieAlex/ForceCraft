@@ -33,7 +33,15 @@ what remains.
 - Client downloads verify exact size and MD5 before replacing a file; concurrent
   handles and per-handle diff memory are bounded, and CheckFile uses streaming
   MD5. Audit files are opened `O_NOFOLLOW`, forced to regular files/0600, and
-  capped. A bad client-cert map refuses startup.
+  capped. A bad client-cert map refuses startup. Client private keys that are
+  readable by other users produce a warning.
+- `sync` no longer overwrites a file the client has open. It reports "is opened
+  and not being changed", records a resolve conflict with the opened base
+  revision, and advances `have`/`have_rev` to the new head, matching the
+  reference workflow. Safe resolve compares the workspace against that recorded
+  base, not the head.
+- Targeted `sync` patterns filter metadata under the state lock instead of
+  cloning every file record first.
 - Remote accept-source resolve streams the source revision to a client that
   advertises `resolveCallback=1` (fcc/GUI); the client writes it locally.
 - `FORCECRAFT_AUDIT_LOG` records accepted mutating commands as JSON lines,
@@ -103,13 +111,17 @@ what remains.
   certificate revocation workflow.
 - Remote safe resolve (`-as`) still requires local workspace access; source
   resolve (`-at`) is supported through the callback.
-- Remote `-at` marks the record resolved before the client confirms the
-  download; a failed client write is not acknowledged back to the server.
+- Remote `-at` now marks the record resolved only after the source stream
+  completes, so a broken connection leaves it unresolved. A client-side disk
+  failure after a successful stream is not acknowledged back to the server; the
+  client's size/MD5 check rejects the file, and a later submit can still be
+  blocked by the recorded resolution.
 - Audit records are written before handler authorization/validation, so a
   denied mutating command looks like an accepted attempt. There is no outcome
   field yet.
 - Legacy-open normalization attributes by first `have`/Root match and drops
-  unattributable opens; duplicate roots remain ambiguous.
+  unattributable opens; duplicate roots remain ambiguous. Normalized opens are
+  persisted immediately after load.
 - Replication (`fc-dumpstate`/`fc-loadstate`) uses a static shared secret with
   no nonce/HMAC; run it over TLS and restrict access.
 - Client certificate mappings load at startup; no reload/CRL/revocation, and
@@ -119,8 +131,9 @@ what remains.
 
 - If a mutating handler still holds the state lock when `send_release` runs,
   the synchronous flush defers to the writer; a crash in that window can lose
-  the last command. A save failure during that flush is logged and the release
-  still goes out (explicit submit/shelve are fail-stop).
+  the last command. The flush retries briefly and reports a persistence failure
+  to the client; if the lock stays busy the coalescing writer remains
+  responsible (explicit submit/shelve are fail-stop).
 - The proxy still buffers a cache miss up to `max_object` (default 1 GiB) even
   though cached objects are now capped at 64 MiB.
 - Thread-per-connection remains; the 4,096 cap bounds it but stack/VM growth is

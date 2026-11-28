@@ -6559,6 +6559,44 @@ fn handle_client<S: ClientIo + Send>(
                         }
                         up_to_date = false;
                         let rev_str = format!("#{}", rv.rev);
+                        if !preview {
+                            let base_rev = have_rev.get(&hk).copied().unwrap_or(0);
+                            let kept = {
+                                let mut st = state.write_ok();
+                                let kept = sync_keeps_opened_file(
+                                    &mut st, &client, &local, &depot, rv.rev, base_rev,
+                                );
+                                if kept {
+                                    st.have.insert(hk.clone(), local.clone());
+                                    st.have_rev.insert(hk.clone(), rv.rev);
+                                }
+                                kept
+                            };
+                            if kept {
+                                if !quiet {
+                                    send_message_line(
+                                        &mut stream,
+                                        "402659753",
+                                        "%depotFile%%depotRev% - is opened and not being changed",
+                                        &[("depotFile", &depot), ("depotRev", &rev_str)],
+                                    )?;
+                                    send_message_line(
+                                        &mut stream,
+                                        "352327942",
+                                        "... %depotFile% - must resolve %depotRev% before submitting",
+                                        &[("depotFile", &depot), ("depotRev", &rev_str)],
+                                    )?;
+                                }
+                                continue;
+                            }
+                        } else {
+                            let mut st = state.write_ok();
+                            let base_rev = have_rev.get(&hk).copied().unwrap_or(0);
+                            if sync_keeps_opened_file(&mut st, &client, &local, &depot, rv.rev, base_rev)
+                            {
+                                continue;
+                            }
+                        }
                         if !quiet {
                             send_message_line(
                                 &mut stream,
@@ -6634,26 +6672,42 @@ fn handle_client<S: ClientIo + Send>(
                     let mut fl = Message::new();
                     fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                     send(&mut stream, &fl)?;
-                    if up_to_date || preview {
+                    if up_to_date || preview || sync_pending == 0 {
                         send_release(&mut stream)?;
                     }
                     continue;
                 }
+                // Filter metadata under the lock so a targeted sync does not
+                // clone every file record in a very large repository.
                 let (files, have, have_rev) = {
                     let st = state.write_ok();
-                    (files_metadata(&st), st.have.clone(), st.have_rev.clone())
+                    let files: HashMap<String, FileRecord> = st
+                        .files
+                        .iter()
+                        .filter(|(depot, _)| {
+                            patterns.is_empty()
+                                || patterns.iter().any(|p| {
+                                    depot_matches(p, depot)
+                                        || basename(p) == basename(depot)
+                                        || (p.contains('*') && depot_matches(p, depot))
+                                })
+                        })
+                        .map(|(depot, record)| (depot.clone(), record.without_content()))
+                        .collect();
+                    let mut have = DirtyMap::new();
+                    let mut have_rev = DirtyMap::new();
+                    for depot in files.keys() {
+                        let hk = have_key(&client, depot);
+                        if let Some(local) = st.have.get(&hk) {
+                            have.insert(hk.clone(), local.clone());
+                        }
+                        if let Some(rev) = st.have_rev.get(&hk) {
+                            have_rev.insert(hk, *rev);
+                        }
+                    }
+                    (files, have, have_rev)
                 };
-                let mut list: Vec<(String, FileRecord)> = files
-                    .into_iter()
-                    .filter(|(depot, _)| {
-                        patterns.is_empty()
-                            || patterns.iter().any(|p| {
-                                depot_matches(p, depot)
-                                    || basename(p) == basename(depot)
-                                    || (p.contains('*') && depot_matches(p, depot))
-                            })
-                    })
-                    .collect();
+                let mut list: Vec<(String, FileRecord)> = files.into_iter().collect();
                 list.sort_by(|a, b| a.0.cmp(&b.0));
                 if list.is_empty() && !patterns.is_empty() {
                     send_message_line(
@@ -6723,6 +6777,35 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     up_to_date = false;
                     let rev = format!("#{}", rec.head_rev);
+                    let base_rev = have_rev.get(&hk).copied().unwrap_or(0);
+                    let kept = {
+                        let mut st = state.write_ok();
+                        let kept = sync_keeps_opened_file(
+                            &mut st, &client, &local, &depot, rec.head_rev, base_rev,
+                        );
+                        if kept {
+                            st.have.insert(hk.clone(), local.clone());
+                            st.have_rev.insert(hk.clone(), rec.head_rev);
+                        }
+                        kept
+                    };
+                    if kept {
+                        if !quiet {
+                            send_message_line(
+                                &mut stream,
+                                "402659753",
+                                "%depotFile%%depotRev% - is opened and not being changed",
+                                &[("depotFile", &depot), ("depotRev", &rev)],
+                            )?;
+                            send_message_line(
+                                &mut stream,
+                                "352327942",
+                                "... %depotFile% - must resolve %depotRev% before submitting",
+                                &[("depotFile", &depot), ("depotRev", &rev)],
+                            )?;
+                        }
+                        continue;
+                    }
                     if !quiet {
                         send_message_line(
                             &mut stream,
@@ -6800,7 +6883,7 @@ fn handle_client<S: ClientIo + Send>(
                 let mut fl = Message::new();
                 fl.put("himark", "0").put("fseq", fseq.to_string()).put("func", "flush1");
                 send(&mut stream, &fl)?;
-                if up_to_date || preview {
+                if up_to_date || preview || sync_pending == 0 {
                     send_release(&mut stream)?;
                 }
             }
@@ -7757,6 +7840,7 @@ fn handle_client<S: ClientIo + Send>(
                             } else {
                                 None
                             };
+                            let defer_commit = remote_source.is_some();
                             let result = {
                                 let mut st = state.write_ok();
                                 accept_resolve(
@@ -7767,11 +7851,14 @@ fn handle_client<S: ClientIo + Send>(
                                     root,
                                     allow_local_io,
                                     msg.get_str("resolveCallback") == Some("1"),
+                                    defer_commit,
                                 )
                             };
                             match result {
                                 Ok(done) => {
-                                    if done.accepted == "source" {
+                                    let mut done = done;
+                                    let remote_stream = remote_source.is_some();
+                                    if done.accepted == "source" || remote_stream {
                                         if let Some((
                                             local,
                                             content,
@@ -7791,6 +7878,16 @@ fn handle_client<S: ClientIo + Send>(
                                                 &digest,
                                                 &file_type,
                                             )?;
+                                            let mut st = state.write_ok();
+                                            if let Some(record) = st
+                                                .resolves
+                                                .get_mut(&resolve_key(&client, &rec.depot))
+                                            {
+                                                record.resolved = true;
+                                                record.accepted = "source".to_string();
+                                            }
+                                            done.resolved = true;
+                                            done.accepted = "source".to_string();
                                         }
                                     }
                                     let line = format_resolve_result(&done);
@@ -14039,6 +14136,58 @@ fn upsert_resolve(st: &mut State, rec: ResolveRecord) -> bool {
     created
 }
 
+/// Sync must not overwrite a file that this client has open. Record the new
+/// head as a resolve conflict and leave the workspace bytes untouched, matching
+/// the reference "is opened and not being changed" workflow.
+///
+/// Returns true when the file was opened by this client and the caller must
+/// skip the download. The caller updates `have`/`have_rev` to the new head.
+fn sync_keeps_opened_file(
+    st: &mut State,
+    client: &str,
+    local: &str,
+    depot: &str,
+    head_rev: u32,
+    mut base_rev: u32,
+) -> bool {
+    let opened = st
+        .opened
+        .values()
+        .any(|open| open.client == client && open.depot_file == depot);
+    if !opened {
+        return false;
+    }
+    if head_rev != base_rev {
+        // Keep the oldest recorded base: after the first sync the have record
+        // already points at the head, but the workspace content is still the
+        // earlier base used by safe resolution.
+        let key = resolve_key(client, depot);
+        if let Some(prior) = st.resolves.get(&key) {
+            if prior.base_rev > 0 && prior.base_rev < base_rev {
+                base_rev = prior.base_rev;
+            }
+        }
+        upsert_resolve(
+            st,
+            ResolveRecord {
+                depot: depot.to_string(),
+                client: client.to_string(),
+                local: local.to_string(),
+                action: "sync".to_string(),
+                source_depot: depot.to_string(),
+                source_rev: head_rev,
+                target_rev: base_rev,
+                base_rev,
+                resolved: false,
+                accepted: String::new(),
+                created: unix_now(),
+                note: "file is open; sync left the workspace copy unchanged".to_string(),
+            },
+        );
+    }
+    true
+}
+
 /// Record a conflict for `target_depot` using the current source/target heads.
 fn record_resolve_conflict(
     st: &mut State,
@@ -14392,6 +14541,7 @@ fn accept_resolve(
     root: &str,
     allow_local_io: bool,
     remote_callback: bool,
+    defer_commit: bool,
 ) -> Result<ResolveRecord, String> {
     let key = resolve_key(client, depot);
     let Some(rec) = st.resolves.get(&key).cloned() else {
@@ -14444,11 +14594,29 @@ fn accept_resolve(
                     rec.depot
                 ));
             }
-            let target = st
-                .files
-                .get(&rec.depot)
-                .map(|file| (file.content.clone(), file.content_digest.clone()))
-                .ok_or_else(|| format!("{} - target file is no longer available.", rec.depot))?;
+            let Some(file) = st.files.get(&rec.depot) else {
+                return Err(format!("{} - target file is no longer available.", rec.depot));
+            };
+            let target = if rec.base_rev == 0 {
+                return Err(format!(
+                    "{} - no base revision is recorded; use -at or -ay explicitly.",
+                    rec.depot
+                ));
+            } else if rec.base_rev == file.head_rev {
+                (file.content.clone(), file.content_digest.clone())
+            } else {
+                let revision = file
+                    .revisions
+                    .iter()
+                    .find(|rev| rev.rev == rec.base_rev)
+                    .ok_or_else(|| {
+                        format!(
+                            "{}#{} - base revision is no longer available.",
+                            rec.depot, rec.base_rev
+                        )
+                    })?;
+                (revision.content.clone(), revision.content_digest.clone())
+            };
             let matches = if target.0.is_empty() && !target.1.is_empty() {
                 md5_file_hex(std::path::Path::new(&rec.local))
                     .map(|digest| digest == target.1)
@@ -14486,6 +14654,11 @@ fn accept_resolve(
         }
     };
     if let Some(record) = st.resolves.get_mut(&key) {
+        if defer_commit {
+            // The caller commits after the source download has been fully sent,
+            // so a broken stream leaves the record unresolved.
+            return Ok(record.clone());
+        }
         record.resolved = true;
         record.accepted = accepted.to_string();
         return Ok(record.clone());
@@ -19065,10 +19238,99 @@ mod resolve_tests {
             "",
             false,
             false,
+            false,
         )
         .unwrap_err();
         assert!(error.contains("local workspace access"));
         assert_eq!(std::fs::read_to_string(&clean).unwrap(), "target head");
+    }
+
+    #[test]
+    fn sync_leaves_opened_files_and_records_a_base_conflict() {
+        let mut st = default_state();
+        let depot = "//depot/target.txt";
+        let local = temp_workspace("syncconflict", "local edit");
+        let root = std::path::Path::new(&local)
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        st.clients.insert(
+            "ws1".to_string(),
+            format!("Client:\tws1\n\nRoot:\t{root}\n"),
+        );
+        let mut rec = file_record(b"head2", 2);
+        rec.revisions[0].rev = 1;
+        rec.revisions[0].content = b"base".to_vec();
+        rec.revisions.push(Revision {
+            rev: 2,
+            ..rec.revisions[0].clone()
+        });
+        rec.revisions[1].content = b"head2".to_vec();
+        st.files.insert(depot.to_string(), rec);
+        st.opened.insert(
+            local.clone(),
+            OpenedFile {
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: local.clone(),
+                change: 0,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            },
+        );
+        assert!(!sync_keeps_opened_file(
+            &mut st,
+            "ws1",
+            "/elsewhere",
+            "//depot/other.txt",
+            2,
+            1
+        ));
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 2, 1));
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
+        let record = st
+            .resolves
+            .get(&resolve_key("ws1", depot))
+            .cloned()
+            .expect("sync conflict");
+        assert_eq!(record.source_rev, 2);
+        assert_eq!(record.base_rev, 1);
+        assert_eq!(record.target_rev, 1);
+        assert!(!record.resolved);
+
+        // An already-current open needs no record.
+        let before = st.resolves.len();
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 2, 2));
+        assert_eq!(st.resolves.len(), before);
+
+        // Safe resolve compares against the recorded base, not the head.
+        let error = accept_resolve(
+            &mut st,
+            "ws1",
+            depot,
+            ResolveChoice::Safe,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("differs from target head"), "{error}");
+        std::fs::write(&local, "base").unwrap();
+        accept_resolve(
+            &mut st,
+            "ws1",
+            depot,
+            ResolveChoice::Safe,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "head2");
     }
 
     #[test]
@@ -19146,7 +19408,7 @@ mod resolve_tests {
     fn accept_source_writes_source_content_and_marks_resolved() {
         let (mut st, local) = conflicted_state("local edit");
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true, false).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true, false, false).unwrap();
 
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert!(done.resolved);
@@ -19169,14 +19431,14 @@ mod resolve_tests {
     fn accept_target_and_merged_leave_the_workspace_alone() {
         let (mut st, local) = conflicted_state("local edit");
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Target, "", true, false).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Target, "", true, false, false).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
         assert_eq!(done.accepted, "target");
 
         let (mut st, local) = conflicted_state("local edit");
         std::fs::write(&local, "merged by editor").unwrap();
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true, false).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true, false, false).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "merged by editor");
         assert_eq!(done.accepted, "merged");
     }
@@ -19184,7 +19446,7 @@ mod resolve_tests {
     #[test]
     fn safe_accept_writes_source_only_when_workspace_matches_target() {
         let (mut st, local) = conflicted_state("local edit");
-        let error = accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true, false)
+        let error = accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true, false, false)
             .unwrap_err();
         assert!(error.contains("resolve manually"));
         assert!(!st
@@ -19197,9 +19459,32 @@ mod resolve_tests {
         let (mut st, local) = conflicted_state("local edit");
         std::fs::write(&local, "target head").unwrap();
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true, false).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true, false, false).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert_eq!(done.accepted, "source");
+    }
+
+    #[test]
+    fn deferred_remote_source_resolve_commits_only_after_streaming() {
+        let (mut st, _local) = conflicted_state("local edit");
+        let key = resolve_key("ws1", "//depot/target.txt");
+        accept_resolve(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Source,
+            "",
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!st.resolves.get(&key).unwrap().resolved);
+        if let Some(record) = st.resolves.get_mut(&key) {
+            record.resolved = true;
+            record.accepted = "source".to_string();
+        }
+        assert!(st.resolves.get(&key).unwrap().resolved);
     }
 
     #[test]
@@ -19213,6 +19498,7 @@ mod resolve_tests {
             "",
             false,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(done.accepted, "source");
@@ -19233,7 +19519,7 @@ mod resolve_tests {
         }];
         assert_eq!(unresolved_for_submit(&st, "ws1", &opened).len(), 1);
 
-        accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true, false).unwrap();
+        accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true, false, false).unwrap();
         assert!(unresolved_for_submit(&st, "ws1", &opened).is_empty());
 
         // Unrelated records never block a submit.
