@@ -2264,6 +2264,12 @@ fn quota_for_sizes(
         }
     }
 
+    if per_root.iter().all(|(_, limits)| {
+        limits.max_file_size == 0 && limits.max_user_bytes == 0 && limits.max_depot_bytes == 0
+    }) {
+        return None;
+    }
+
     // File size: apply the strictest per-depot limit to every proposed file.
     let file_limits = metadata::Limits {
         max_file_size: strictest_file_size,
@@ -3286,6 +3292,72 @@ fn store_blobs(root: &str, state: &mut State) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Save-path variant of `store_blobs`: only dirty files/changes can have new
+/// inline bodies. Archives and undo migration remain small and are handled
+/// wholesale.
+fn store_blobs_dirty(root: &str, state: &mut State) -> std::io::Result<()> {
+    let file_keys: Vec<String> = state.files.dirty_keys().iter().cloned().collect();
+    for key in file_keys {
+        let Some(file) = state.files.get_mut(&key) else { continue };
+        for revision in &mut file.revisions {
+            store_content_blob(
+                root,
+                &mut revision.content,
+                &mut revision.content_id,
+                &mut revision.content_size,
+                &mut revision.content_digest,
+            )?;
+        }
+        store_content_blob(
+            root,
+            &mut file.content,
+            &mut file.content_id,
+            &mut file.content_size,
+            &mut file.content_digest,
+        )?;
+    }
+    let change_keys: Vec<u32> = state.changes.dirty_keys().iter().cloned().collect();
+    for key in change_keys {
+        let Some(change) = state.changes.get_mut(&key) else { continue };
+        for shelved in &mut change.shelved {
+            store_content_blob(
+                root,
+                &mut shelved.content,
+                &mut shelved.content_id,
+                &mut shelved.content_size,
+                &mut shelved.content_digest,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Save-path variant of `trim_large_content` for dirty files/changes only.
+fn trim_large_content_dirty(state: &mut State) {
+    let limit = INLINE_CONTENT_LIMIT;
+    let file_keys: Vec<String> = state.files.dirty_keys().iter().cloned().collect();
+    for key in file_keys {
+        let Some(file) = state.files.get_mut(&key) else { continue };
+        for revision in &mut file.revisions {
+            if revision.content.len() as u64 > limit && !revision.content_id.is_empty() {
+                revision.content = Vec::new();
+            }
+        }
+        if file.content.len() as u64 > limit && !file.content_id.is_empty() {
+            file.content = Vec::new();
+        }
+    }
+    let change_keys: Vec<u32> = state.changes.dirty_keys().iter().cloned().collect();
+    for key in change_keys {
+        let Some(change) = state.changes.get_mut(&key) else { continue };
+        for shelved in &mut change.shelved {
+            if shelved.content.len() as u64 > limit && !shelved.content_id.is_empty() {
+                shelved.content = Vec::new();
+            }
+        }
+    }
+}
+
 /// Drop large in-memory bodies after a save. Ids, sizes and digests remain, and
 /// the lazy read paths reopen the blob on demand.
 fn trim_large_content(state: &mut State) {
@@ -3787,16 +3859,13 @@ fn save_state(root: &str, state: &Arc<RwLock<State>>) {
 /// Persist state durably. The primary name routes to SQLite metadata; named
 /// checkpoints/journals remain JSON snapshots (including files) for now.
 fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<()> {
-    store_blobs(root, state)?;
-    trim_large_content(state);
+    store_blobs_dirty(root, state)?;
+    trim_large_content_dirty(state);
     let dir = std::path::Path::new(root);
     if name == "state.json" {
         metadata::save(root, state)?;
-        // The manifest is a backup aid, not part of the database commit. A
-        // manifest write failure must not make a durable submit look failed.
-        if let Err(error) = write_blob_manifest(root, state) {
-            eprintln!("forcecraft: blob manifest update failed after save: {error}");
-        }
+        // The manifest is generated on checkpoint/verify/backup, not on every
+        // save: scanning a million revisions per command is not viable.
         Ok(())
     } else {
         store::save_named(dir, name, state)
@@ -10893,8 +10962,15 @@ fn handle_client<S: ClientIo + Send>(
                             send_release(&mut stream)?;
                             continue 'session;
                         }
-                        let path = std::path::Path::new(root).join(&name);
-                        let manifest = std::fs::read_to_string(&path).unwrap_or_default();
+                        let manifest = if name == "blobs.manifest" {
+                            // The default manifest is generated on demand so a
+                            // long-running server never rewrites it per save.
+                            let st = state.read_ok();
+                            manifest_text(root, &st)
+                        } else {
+                            let path = std::path::Path::new(root).join(&name);
+                            std::fs::read_to_string(&path).unwrap_or_default()
+                        };
                         let (checked, missing, corrupt) = verify_blob_manifest(root, &manifest);
                         send_message_line(
                             &mut stream,
@@ -14763,23 +14839,22 @@ fn send_files(
         }
         return send_release(stream);
     }
-    let files = {
+    let mut selected: Vec<(String, FileRecord)> = {
         let st = state.read_ok();
-        files_metadata(&st)
+        st.files
+            .iter()
+            .filter(|(depot, _)| {
+                patterns.is_empty()
+                    || patterns
+                        .iter()
+                        .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+            })
+            .filter(|(depot, _)| has_list_access(&st, user, depot))
+            .map(|(depot, record)| (depot.clone(), record.without_content()))
+            .collect()
     };
-    let mut selected: Vec<(String, FileRecord)> = files
-        .into_iter()
-        .filter(|(depot, _)| {
-            patterns.is_empty()
-                || patterns.iter().any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
-        })
-        .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     let had_match = !selected.is_empty();
-    selected.retain(|(depot, _)| {
-        let st = state.read_ok();
-        has_list_access(&st, user, depot)
-    });
     selected.truncate(max);
     if selected.is_empty() {
         if had_match {
@@ -14978,8 +15053,17 @@ fn send_fstat(
         .any(|a| a.starts_with(b"-O") && a.contains(&b'a'));
     let (files, opened, attributes, have, have_rev, clients) = {
         let st = state.read_ok();
+        let files: HashMap<String, FileRecord> = st
+            .files
+            .iter()
+            .filter(|(depot, _)| {
+                depot_matches(pattern, depot) || basename(pattern) == basename(depot)
+            })
+            .filter(|(depot, _)| has_list_access(&st, user, depot))
+            .map(|(depot, record)| (depot.clone(), record.without_content()))
+            .collect();
         (
-            files_metadata(&st),
+            files,
             st.opened.clone(),
             st.attributes.clone(),
             st.have.clone(),
@@ -14987,15 +15071,8 @@ fn send_fstat(
             st.clients.clone_inner(),
         )
     };
-    let mut selected: Vec<(String, FileRecord)> = files
-        .into_iter()
-        .filter(|(depot, _)| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
-        .collect();
+    let mut selected: Vec<(String, FileRecord)> = files.into_iter().collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
-    selected.retain(|(depot, _)| {
-        let st = state.read_ok();
-        has_list_access(&st, user, depot)
-    });
     for (depot_path, rec) in &selected {
         let rel = depot_path.trim_start_matches("//depot/");
         let local = VIEW_CTX
@@ -16003,9 +16080,25 @@ fn send_print(
     let quiet = args.iter().any(|a| a == "-q");
     let all_revs = args.iter().any(|a| a == "-a");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    let labels_only = !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@'));
     let (files, archives, attributes) = {
         let st = state.read_ok();
-        (files_metadata(&st), st.archives.clone(), st.attributes.clone())
+        let files: HashMap<String, FileRecord> = st
+            .files
+            .iter()
+            .filter(|(depot, _)| {
+                labels_only
+                    || patterns.is_empty()
+                    || patterns.iter().any(|p| {
+                        let (path, _) = split_rev(p);
+                        depot_matches(path, depot)
+                            || basename(path) == basename(depot)
+                            || path == depot.as_str()
+                    })
+            })
+            .map(|(depot, record)| (depot.clone(), record.without_content()))
+            .collect();
+        (files, st.archives.clone(), st.attributes.clone())
     };
     let trait_name = flag_value(&msg.args(), "-T").unwrap_or_default();
     let mut selected: Vec<(String, FileRecord, Option<u32>)> = Vec::new();
@@ -16197,20 +16290,20 @@ fn send_filelog(
     let limit = flag_value(&msg.args(), "-m")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
-    let files = {
+    let (mut selected, changes) = {
         let st = state.read_ok();
-        files_metadata(&st)
+        let selected: Vec<(String, FileRecord)> = st
+            .files
+            .iter()
+            .filter(|(depot, _)| {
+                depot_matches(pattern, depot) || basename(pattern) == basename(depot)
+            })
+            .filter(|(depot, _)| has_list_access(&st, user, depot))
+            .map(|(depot, record)| (depot.clone(), record.without_content()))
+            .collect();
+        (selected, st.changes.clone())
     };
-    let changes = { state.read_ok().changes.clone() };
-    let mut selected: Vec<(String, FileRecord)> = files
-        .into_iter()
-        .filter(|(depot, _)| depot_matches(pattern, depot) || basename(pattern) == basename(depot))
-        .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
-    selected.retain(|(depot, _)| {
-        let st = state.read_ok();
-        has_list_access(&st, user, depot)
-    });
     if selected.is_empty() {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
@@ -16252,11 +16345,13 @@ fn send_annotate(
     pattern: &str,
     user: &str,
 ) -> std::io::Result<()> {
-    let files = {
+    let rec = {
         let st = state.read_ok();
-        files_metadata(&st)
+        st.files
+            .get(pattern)
+            .map(|record| record.without_content())
     };
-    let Some(rec) = files.get(pattern).cloned() else {
+    let Some(rec) = rec else {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
     };
@@ -17508,22 +17603,21 @@ fn send_sizes(
         .collect();
     let summary = args.iter().any(|a| a == "-s");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let files = {
+    let mut list: Vec<(String, FileRecord)> = {
         let st = state.read_ok();
-        files_metadata(&st)
+        st.files
+            .iter()
+            .filter(|(depot, _)| {
+                patterns.is_empty()
+                    || patterns
+                        .iter()
+                        .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+            })
+            .filter(|(depot, _)| has_list_access(&st, user, depot))
+            .map(|(depot, record)| (depot.clone(), record.without_content()))
+            .collect()
     };
-    let mut list: Vec<(String, FileRecord)> = files
-        .into_iter()
-        .filter(|(depot, _)| {
-            patterns.is_empty()
-                || patterns.iter().any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
-        })
-        .collect();
     list.sort_by(|a, b| a.0.cmp(&b.0));
-    list.retain(|(depot, _)| {
-        let st = state.read_ok();
-        has_list_access(&st, user, depot)
-    });
     if summary {
         let count = list.len().to_string();
         let total: u64 = list

@@ -163,6 +163,25 @@ The script reverts the created opens after the report. This is a write-open
 storm, not 1,000 concurrent submits; submit durability and throughput are
 covered by the full CLI profile.
 
+## Metadata scale — 1,000,000 files
+
+A direct 1M-row metadata test (empty bodies) measured the per-command scaling
+fixes:
+
+| Operation | Before | After |
+|---|---:|---:|
+| `files` subdirectory (10k rows) | 698 ms | 119 ms |
+| `add` | 196 ms | 6 ms |
+| `submit` | 2,123 ms | 6 ms |
+| Peak RSS | 1,381 MiB | 780 MiB |
+
+The save path now processes dirty files/changes only and no longer rewrites the
+full blob manifest per command. `blobs.manifest` is produced by
+`admin checkpoint` and on-demand by `admin verifyblobs`; run a checkpoint
+immediately before a backup. Targeted read commands clone only matching records.
+Full 1M-line `files //depot/...` output remains inherently large (~3 s) because
+it emits every row.
+
 ## Limits of these numbers
 
 - The CLI profiles cover 64 clients and 128–256 concurrent commands; the storm
