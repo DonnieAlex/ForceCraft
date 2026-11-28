@@ -784,6 +784,10 @@ impl<K, V> DirtyMap<K, V> {
     {
         self.inner.clone()
     }
+
+    fn into_values(self) -> std::collections::hash_map::IntoValues<K, V> {
+        self.inner.into_values()
+    }
 }
 
 impl<K, V> DirtyMap<K, V>
@@ -796,11 +800,16 @@ where
         self.inner.insert(key, value)
     }
 
-    fn remove(&mut self, key: &K) -> Option<V> {
+    fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q> + Clone,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        let removed_key = self.inner.get_key_value(key).map(|(k, _)| k.clone());
         let old = self.inner.remove(key);
-        if old.is_some() {
-            self.dirty.remove(key);
-            self.removed.insert(key.clone());
+        if let Some(removed_key) = removed_key {
+            self.dirty.remove(removed_key.borrow());
+            self.removed.insert(removed_key);
         }
         old
     }
@@ -865,6 +874,46 @@ where
     fn mark_all_dirty(&mut self) {
         self.dirty.extend(self.inner.keys().cloned());
     }
+
+    /// HashMap-style entry API that preserves dirty tracking. Only the vacant
+    /// path mutates the map, so only it marks the key dirty.
+    fn entry(&mut self, key: K) -> DirtyMapEntry<'_, K, V> {
+        DirtyMapEntry { map: self, key }
+    }
+}
+
+/// A pending lookup created by [`DirtyMap::entry`].
+struct DirtyMapEntry<'a, K, V> {
+    map: &'a mut DirtyMap<K, V>,
+    key: K,
+}
+
+impl<'a, K, V> DirtyMapEntry<'a, K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    fn or_insert_with(self, make: impl FnOnce() -> V) -> &'a mut V {
+        let DirtyMapEntry { map, key } = self;
+        // The caller receives a mutable reference, so the key may be mutated
+        // even on the occupied path: mark it dirty unconditionally.
+        map.removed.remove(&key);
+        map.dirty.insert(key.clone());
+        if !map.inner.contains_key(&key) {
+            map.inner.insert(key.clone(), make());
+        }
+        map.inner.get_mut(&key).expect("entry was just inserted")
+    }
+
+    fn or_insert(self, value: V) -> &'a mut V {
+        self.or_insert_with(|| value)
+    }
+
+    fn or_default(self) -> &'a mut V
+    where
+        V: Default,
+    {
+        self.or_insert_with(V::default)
+    }
 }
 
 impl<K, V> Default for DirtyMap<K, V> {
@@ -900,6 +949,15 @@ impl<K, V> IntoIterator for DirtyMap<K, V> {
     }
 }
 
+impl<'a, K, V> IntoIterator for &'a DirtyMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = std::collections::hash_map::Iter<'a, K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
 impl<K: Serialize + Eq + std::hash::Hash, V: Serialize> Serialize for DirtyMap<K, V> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -921,13 +979,172 @@ impl<'de, K: Deserialize<'de> + Eq + std::hash::Hash, V: Deserialize<'de>> Deser
     }
 }
 
-/// Shared server state. File/revision, change, opened-file and per-client have
-/// metadata live in `root/metadata.db`; the remaining fields are still persisted
-/// as one JSON row inside that database (and in JSON snapshots for named
-/// checkpoints/journals).
+/// A `HashSet` that remembers which members changed since the last durable
+/// flush, mirroring [`DirtyMap`] for set-valued state such as provisioned users
+/// and the undo-delete set.
+struct DirtySet<T> {
+    inner: HashSet<T>,
+    dirty: HashSet<T>,
+    removed: HashSet<T>,
+}
+
+impl<T> DirtySet<T> {
+    fn new() -> Self {
+        Self {
+            inner: HashSet::new(),
+            dirty: HashSet::new(),
+            removed: HashSet::new(),
+        }
+    }
+
+    /// Build a clean set around an existing plain set (used when loading).
+    fn from_inner(inner: HashSet<T>) -> Self {
+        Self {
+            inner,
+            dirty: HashSet::new(),
+            removed: HashSet::new(),
+        }
+    }
+
+    fn dirty_keys(&self) -> &HashSet<T> {
+        &self.dirty
+    }
+
+    fn removed_keys(&self) -> &HashSet<T> {
+        &self.removed
+    }
+
+    #[allow(dead_code)]
+    fn take_dirty(&mut self) -> HashSet<T> {
+        std::mem::take(&mut self.dirty)
+    }
+
+    #[allow(dead_code)]
+    fn take_removed(&mut self) -> HashSet<T> {
+        std::mem::take(&mut self.removed)
+    }
+
+    /// Forget all tracking after a successful commit.
+    fn clear_tracking(&mut self) {
+        self.dirty.clear();
+        self.removed.clear();
+    }
+
+    fn clone_inner(&self) -> HashSet<T>
+    where
+        T: Clone,
+    {
+        self.inner.clone()
+    }
+}
+
+impl<T> DirtySet<T>
+where
+    T: Eq + std::hash::Hash + Clone,
+{
+    fn insert(&mut self, value: T) -> bool {
+        self.removed.remove(&value);
+        self.dirty.insert(value.clone());
+        self.inner.insert(value)
+    }
+
+    fn remove<Q>(&mut self, value: &Q) -> bool
+    where
+        T: std::borrow::Borrow<Q> + Clone,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        let removed = self.inner.get(value).cloned();
+        let old = self.inner.remove(value);
+        if let Some(removed) = removed {
+            self.dirty.remove(removed.borrow());
+            self.removed.insert(removed);
+        }
+        old
+    }
+
+    /// Removing entries through `retain` queues precise deletes; surviving
+    /// members are not rewritten because this operation never mutates them.
+    #[allow(dead_code)]
+    fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let dropped: Vec<T> = self
+            .inner
+            .iter()
+            .filter(|value| !keep(*value))
+            .map(|value| (*value).clone())
+            .collect();
+        for value in dropped {
+            self.inner.remove(&value);
+            self.dirty.remove(&value);
+            self.removed.insert(value);
+        }
+    }
+
+    /// Mark every loaded member for a full rewrite (startup migration or a
+    /// format transition). Pending removals stay queued.
+    fn mark_all_dirty(&mut self) {
+        self.dirty.extend(self.inner.iter().cloned());
+    }
+}
+
+impl<T> Default for DirtySet<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> Clone for DirtySet<T> {
+    fn clone(&self) -> Self {
+        // Like `DirtyMap`, a clone is a clean read-only snapshot.
+        Self::from_inner(self.inner.clone())
+    }
+}
+
+impl<T> Deref for DirtySet<T> {
+    type Target = HashSet<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<'a, T> IntoIterator for &'a DirtySet<T> {
+    type Item = &'a T;
+    type IntoIter = std::collections::hash_set::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
+impl<T: Serialize + Eq + std::hash::Hash> Serialize for DirtySet<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.inner.serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de> + Eq + std::hash::Hash> Deserialize<'de> for DirtySet<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Legacy snapshots store these as JSON arrays; accept a sequence and
+        // build the set from it.
+        let items = Vec::<T>::deserialize(deserializer)?;
+        Ok(Self::from_inner(items.into_iter().collect()))
+    }
+}
+
+/// Shared server state. File/revision, change, opened-file, per-client have and
+/// every named entity map/set live in normalized `metadata.db` tables; only
+/// scalars and the remaining lists are persisted as one JSON row inside that
+/// database (and in JSON snapshots for named checkpoints/journals).
 #[derive(Serialize, Deserialize)]
 struct State {
-    clients: HashMap<String, String>,
+    #[serde(default)]
+    clients: DirtyMap<String, String>,
     #[serde(default)]
     files: DirtyMap<String, FileRecord>,
     #[serde(default)]
@@ -939,73 +1156,76 @@ struct State {
     #[serde(default)]
     have_rev: DirtyMap<String, u32>, // have_key(client, depot) -> synced revision
     #[serde(default)]
-    resolves: HashMap<String, ResolveRecord>, // have_key(client, depot) -> conflict
-    users: HashMap<String, String>, // user name -> email
+    resolves: DirtyMap<String, ResolveRecord>, // have_key(client, depot) -> conflict
     #[serde(default)]
-    provisioned_users: HashSet<String>, // created via `p4 user -i` or env super
-    counters: HashMap<String, String>,
-    passwords: HashMap<String, String>, // user name -> hashed password
+    users: DirtyMap<String, String>, // user name -> email
     #[serde(default)]
-    labels: HashMap<String, Vec<String>>, // label name -> depot files
+    provisioned_users: DirtySet<String>, // created via `p4 user -i` or env super
     #[serde(default)]
-    jobs: HashMap<String, JobRecord>,
+    counters: DirtyMap<String, String>,
     #[serde(default)]
-    fixes: HashMap<String, Vec<FixRecord>>, // job name -> fixes
+    passwords: DirtyMap<String, String>, // user name -> hashed password
     #[serde(default)]
-    branches: HashMap<String, BranchRecord>,
+    labels: DirtyMap<String, Vec<String>>, // label name -> depot files
     #[serde(default)]
-    label_specs: HashMap<String, LabelRecord>,
+    jobs: DirtyMap<String, JobRecord>,
     #[serde(default)]
-    user_specs: HashMap<String, UserRecord>,
+    fixes: DirtyMap<String, Vec<FixRecord>>, // job name -> fixes
     #[serde(default)]
-    groups: HashMap<String, GroupRecord>,
+    branches: DirtyMap<String, BranchRecord>,
+    #[serde(default)]
+    label_specs: DirtyMap<String, LabelRecord>,
+    #[serde(default)]
+    user_specs: DirtyMap<String, UserRecord>,
+    #[serde(default)]
+    groups: DirtyMap<String, GroupRecord>,
     #[serde(default)]
     protects: String,
     #[serde(default)]
     protects_seeded: bool,
     #[serde(default)]
-    config: HashMap<String, String>,
+    config: DirtyMap<String, String>,
     #[serde(default)]
-    tickets: HashMap<String, String>,
+    tickets: DirtyMap<String, String>,
     // Retained only for on-disk state compatibility. Authentication derives the
     // expected response from the ticket and the challenge sent on this
     // connection; it no longer trusts a response recorded at login.
     #[serde(default)]
-    ticket_checks: HashMap<String, String>,
+    ticket_checks: DirtyMap<String, String>,
     #[serde(default)]
-    ticket_expiry: HashMap<String, i64>, // user -> unix expiry
+    ticket_expiry: DirtyMap<String, i64>, // user -> unix expiry
     #[serde(default)]
-    depots: HashMap<String, DepotRecord>,
+    depots: DirtyMap<String, DepotRecord>,
     #[serde(default)]
-    streams: HashMap<String, StreamRecord>,
+    streams: DirtyMap<String, StreamRecord>,
     #[serde(default)]
-    servers: HashMap<String, ServerRecord>,
+    servers: DirtyMap<String, ServerRecord>,
     #[serde(default)]
     typemap: String,
     #[serde(default)]
     triggers: String,
     #[serde(default)]
-    repos: HashMap<String, RepoRecord>,
+    repos: DirtyMap<String, RepoRecord>,
     #[serde(default)]
-    keys: HashMap<String, String>,
+    keys: DirtyMap<String, String>,
     #[serde(default)]
     undo_content: HashMap<String, Vec<u8>>,
     #[serde(default)]
-    undo_blobs: HashMap<String, BlobRef>,
+    undo_blobs: DirtyMap<String, BlobRef>,
     #[serde(default)]
-    undo_delete: Vec<String>,
+    undo_delete: DirtySet<String>,
     #[serde(default)]
-    label_revs: HashMap<String, HashMap<String, u32>>,
+    label_revs: DirtyMap<String, HashMap<String, u32>>,
     #[serde(default)]
-    archived_clients: HashMap<String, ArchivedClient>,
+    archived_clients: DirtyMap<String, ArchivedClient>,
     #[serde(default)]
-    archived_labels: HashMap<String, ArchivedLabel>,
+    archived_labels: DirtyMap<String, ArchivedLabel>,
     #[serde(default)]
-    archived_streams: HashMap<String, ArchivedStream>,
+    archived_streams: DirtyMap<String, ArchivedStream>,
     #[serde(default)]
     properties: Vec<PropRecord>,
     #[serde(default)]
-    attributes: HashMap<String, HashMap<String, String>>, // depot -> name -> value
+    attributes: DirtyMap<String, HashMap<String, String>>, // depot -> name -> value
     #[serde(default)]
     archives: Vec<ArchiveEntry>,
     next_change: u32,
@@ -1751,52 +1971,52 @@ fn run_server() -> std::io::Result<()> {
 
 /// The initial server state.
 fn default_state() -> State {
-    let mut counters = HashMap::new();
+    let mut counters = DirtyMap::new();
     counters.insert("maxCommitChange".to_string(), "0".to_string());
     // Server-internal counters exposed by the reference server.
     counters.insert("graphDepotRefcountState".to_string(), "0".to_string());
     counters.insert("upgrade".to_string(), "58".to_string());
     State {
-        clients: HashMap::new(),
+        clients: DirtyMap::new(),
         files: DirtyMap::new(),
         changes: DirtyMap::new(),
         opened: DirtyMap::new(),
         have: DirtyMap::new(),
         have_rev: DirtyMap::new(),
-        resolves: HashMap::new(),
-        users: HashMap::new(),
-        provisioned_users: HashSet::new(),
+        resolves: DirtyMap::new(),
+        users: DirtyMap::new(),
+        provisioned_users: DirtySet::new(),
         counters,
-        passwords: HashMap::new(),
-        labels: HashMap::new(),
-        jobs: HashMap::new(),
-        fixes: HashMap::new(),
-        branches: HashMap::new(),
-        label_specs: HashMap::new(),
-        user_specs: HashMap::new(),
-        groups: HashMap::new(),
+        passwords: DirtyMap::new(),
+        labels: DirtyMap::new(),
+        jobs: DirtyMap::new(),
+        fixes: DirtyMap::new(),
+        branches: DirtyMap::new(),
+        label_specs: DirtyMap::new(),
+        user_specs: DirtyMap::new(),
+        groups: DirtyMap::new(),
         protects: String::new(),
         protects_seeded: false,
-        config: HashMap::new(),
-        tickets: HashMap::new(),
-        ticket_checks: HashMap::new(),
-        ticket_expiry: HashMap::new(),
-        depots: HashMap::new(),
-        streams: HashMap::new(),
-        servers: HashMap::new(),
+        config: DirtyMap::new(),
+        tickets: DirtyMap::new(),
+        ticket_checks: DirtyMap::new(),
+        ticket_expiry: DirtyMap::new(),
+        depots: DirtyMap::new(),
+        streams: DirtyMap::new(),
+        servers: DirtyMap::new(),
         typemap: String::new(),
         triggers: String::new(),
-        repos: HashMap::new(),
-        keys: HashMap::new(),
+        repos: DirtyMap::new(),
+        keys: DirtyMap::new(),
         undo_content: HashMap::new(),
-        undo_blobs: HashMap::new(),
-        undo_delete: Vec::new(),
-        label_revs: HashMap::new(),
-        archived_clients: HashMap::new(),
-        archived_labels: HashMap::new(),
-        archived_streams: HashMap::new(),
+        undo_blobs: DirtyMap::new(),
+        undo_delete: DirtySet::new(),
+        label_revs: DirtyMap::new(),
+        archived_clients: DirtyMap::new(),
+        archived_labels: DirtyMap::new(),
+        archived_streams: DirtyMap::new(),
         properties: Vec::new(),
-        attributes: HashMap::new(),
+        attributes: DirtyMap::new(),
         archives: Vec::new(),
         next_change: 1,
     }
@@ -2028,14 +2248,24 @@ fn store_blobs(root: &str, state: &mut State) -> std::io::Result<()> {
             content_digest: digest,
         });
     }
-    for blob in state.undo_blobs.values_mut() {
-        if !blob.content_id.is_empty() {
-            fill_blob_metadata(
-                root,
-                &blob.content_id,
-                &mut blob.content_size,
-                &mut blob.content_digest,
-            );
+    // Fill derived size/digest metadata from the blob without rewriting every
+    // undo row: only records whose metadata actually changes are marked dirty.
+    let undo_keys: Vec<String> = state.undo_blobs.keys().cloned().collect();
+    for key in undo_keys {
+        let Some(blob) = state.undo_blobs.get(&key) else {
+            continue;
+        };
+        if blob.content_id.is_empty() {
+            continue;
+        }
+        let mut size = blob.content_size;
+        let mut digest = blob.content_digest.clone();
+        fill_blob_metadata(root, &blob.content_id, &mut size, &mut digest);
+        if size != blob.content_size || digest != blob.content_digest {
+            if let Some(blob) = state.undo_blobs.get_mut(&key) {
+                blob.content_size = size;
+                blob.content_digest = digest;
+            }
         }
     }
     Ok(())
@@ -2359,6 +2589,35 @@ fn mark_metadata_dirty(state: &mut State) {
     state.opened.mark_all_dirty();
     state.have.mark_all_dirty();
     state.have_rev.mark_all_dirty();
+    state.resolves.mark_all_dirty();
+    state.clients.mark_all_dirty();
+    state.users.mark_all_dirty();
+    state.provisioned_users.mark_all_dirty();
+    state.counters.mark_all_dirty();
+    state.passwords.mark_all_dirty();
+    state.labels.mark_all_dirty();
+    state.jobs.mark_all_dirty();
+    state.fixes.mark_all_dirty();
+    state.branches.mark_all_dirty();
+    state.label_specs.mark_all_dirty();
+    state.user_specs.mark_all_dirty();
+    state.groups.mark_all_dirty();
+    state.config.mark_all_dirty();
+    state.tickets.mark_all_dirty();
+    state.ticket_checks.mark_all_dirty();
+    state.ticket_expiry.mark_all_dirty();
+    state.depots.mark_all_dirty();
+    state.streams.mark_all_dirty();
+    state.servers.mark_all_dirty();
+    state.repos.mark_all_dirty();
+    state.keys.mark_all_dirty();
+    state.label_revs.mark_all_dirty();
+    state.archived_clients.mark_all_dirty();
+    state.archived_labels.mark_all_dirty();
+    state.archived_streams.mark_all_dirty();
+    state.attributes.mark_all_dirty();
+    state.undo_blobs.mark_all_dirty();
+    state.undo_delete.mark_all_dirty();
 }
 
 /// Load persisted state, or a fresh one. The SQLite metadata store is
@@ -3888,7 +4147,7 @@ fn handle_client<S: ClientIo + Send>(
             "user-labels" => {
                 let args = msg.args();
                 if wants_unloaded_list(&args) {
-                    let archived = state.read().unwrap().archived_labels.clone();
+                    let archived = state.read().unwrap().archived_labels.clone_inner();
                     send_archived_labels(&mut stream, &archived)?;
                     send_release(&mut stream)?;
                     continue;
@@ -4698,8 +4957,8 @@ fn handle_client<S: ClientIo + Send>(
                     ) = {
                         let st = state.write().unwrap();
                         (
-                            st.label_revs.clone(),
-                            st.labels.clone(),
+                            st.label_revs.clone_inner(),
+                            st.labels.clone_inner(),
                             st.files.clone_inner(),
                             st.have.clone(),
                             st.have_rev.clone(),
@@ -7084,7 +7343,7 @@ fn handle_client<S: ClientIo + Send>(
                     HashMap<u32, ChangeRecord>,
                 ) = {
                     let st = state.read().unwrap();
-                    (st.jobs.clone(), st.fixes.clone(), st.changes.clone_inner())
+                    (st.jobs.clone_inner(), st.fixes.clone_inner(), st.changes.clone_inner())
                 };
                 let mut rows: Vec<(String, FixRecord, JobRecord)> = Vec::new();
                 for (job, list) in &fixes {
@@ -7651,7 +7910,7 @@ fn handle_client<S: ClientIo + Send>(
                             st.undo_content.remove(&depot);
                             st.undo_blobs.remove(&depot);
                             if !st.undo_delete.contains(&depot) {
-                                st.undo_delete.push(depot.clone());
+                                st.undo_delete.insert(depot.clone());
                             }
                         }
                         st.opened.insert(
@@ -9434,7 +9693,7 @@ fn handle_client<S: ClientIo + Send>(
             "user-streams" => {
                 let args = msg.args();
                 if wants_unloaded_list(&args) {
-                    let archived = state.read().unwrap().archived_streams.clone();
+                    let archived = state.read().unwrap().archived_streams.clone_inner();
                     send_archived_streams(&mut stream, &archived)?;
                     send_release(&mut stream)?;
                     continue;
@@ -10499,7 +10758,7 @@ fn handle_client<S: ClientIo + Send>(
             "user-clients" | "user-workspaces" => {
                 let args = msg.args();
                 if wants_unloaded_list(&args) {
-                    let archived = state.read().unwrap().archived_clients.clone();
+                    let archived = state.read().unwrap().archived_clients.clone_inner();
                     send_archived_clients(&mut stream, &archived)?;
                     send_release(&mut stream)?;
                     continue;
@@ -10556,9 +10815,9 @@ fn handle_client<S: ClientIo + Send>(
                 let (clients, labels, streams) = {
                     let st = state.read().unwrap();
                     (
-                        st.archived_clients.clone(),
-                        st.archived_labels.clone(),
-                        st.archived_streams.clone(),
+                        st.archived_clients.clone_inner(),
+                        st.archived_labels.clone_inner(),
+                        st.archived_streams.clone_inner(),
                     )
                 };
                 send_unloaded_entries(&mut stream, kind, &clients, &labels, &streams)?;
@@ -11424,7 +11683,17 @@ fn remove_resolves_for_opened(st: &mut State, client: &str, opened: &[OpenedFile
 
 /// Remove every resolve record belonging to one client (unload/delete).
 fn remove_resolves_for_client(st: &mut State, client: &str) {
-    st.resolves.retain(|_, rec| rec.client != client);
+    // Delete exactly this client's keys so the save does not rewrite every
+    // other resolve record.
+    let keys: Vec<String> = st
+        .resolves
+        .iter()
+        .filter(|(_, rec)| rec.client == client)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        st.resolves.remove(&key);
+    }
 }
 
 /// Remove open/have/resolve state for a client that is being deleted.
@@ -12130,7 +12399,7 @@ fn send_files(
             HashMap<String, FileRecord>,
         ) = {
             let st = state.read().unwrap();
-            (st.label_revs.clone(), st.labels.clone(), st.files.clone_inner())
+            (st.label_revs.clone_inner(), st.labels.clone_inner(), st.files.clone_inner())
         };
         for pat in &patterns {
             let name = &pat[1..];
@@ -12398,7 +12667,7 @@ fn send_fstat(
             st.attributes.clone(),
             st.have.clone(),
             st.have_rev.clone(),
-            st.clients.clone(),
+            st.clients.clone_inner(),
         )
     };
     let mut selected: Vec<(String, FileRecord)> = files
@@ -13312,7 +13581,7 @@ fn send_print(
     if !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@')) {
         let (label_revs, labels): (HashMap<String, HashMap<String, u32>>, HashMap<String, Vec<String>>) = {
             let st = state.read().unwrap();
-            (st.label_revs.clone(), st.labels.clone())
+            (st.label_revs.clone_inner(), st.labels.clone_inner())
         };
         for pat in &patterns {
             let name = &pat[1..];
@@ -14484,7 +14753,7 @@ fn send_users(
     }
     let (specs, implicit): (HashMap<String, UserRecord>, HashMap<String, String>) = {
         let st = state.read().unwrap();
-        (st.user_specs.clone(), st.users.clone())
+        (st.user_specs.clone_inner(), st.users.clone_inner())
     };
     let mut names: Vec<String> = specs.keys().cloned().collect();
     for n in implicit.keys() {

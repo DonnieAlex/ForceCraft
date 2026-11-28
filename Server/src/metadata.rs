@@ -1,19 +1,21 @@
 //! Authoritative SQLite metadata store.
 //!
-//! File/revision, change, opened-file and per-client have metadata live in
-//! normalized tables so a save writes only the entries a command touched.
-//! Everything else (clients, specs, counters, ...) is still serialized as one
-//! JSON value in `meta('state')`; that row is deliberately temporary and keeps
-//! the remaining cutover small. Content remains in the content-addressed blob
-//! store; the database stores only ids/sizes/digests (and change/opened bodies
-//! never carry content bytes, since shelved bodies are lazy blob references).
+//! File/revision, change, opened-file, per-client have and every named entity
+//! map/set (clients, users, specs, jobs, archives, ...) live in normalized
+//! tables so a save writes only the entries a command touched. Generic maps and
+//! sets use one `specs(kind, id, body)` row per entry, with `kind` equal to the
+//! `State` field name. Scalars and the few remaining list fields are serialized
+//! as one JSON value in `meta('state')`. Content remains in the content-addressed
+//! blob store; the database stores only ids/sizes/digests (and change/opened
+//! bodies never carry content bytes, since shelved bodies are lazy blob
+//! references).
 //!
 //! `state.json`/`state.json.prev` are read-only migration inputs after the
 //! cutover. Named checkpoints/journals continue to use JSON snapshots.
 
-use crate::{ChangeRecord, DirtyMap, FileRecord, OpenedFile, Revision, State};
+use crate::{ChangeRecord, DirtyMap, DirtySet, FileRecord, OpenedFile, Revision, State};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -72,6 +74,12 @@ CREATE INDEX IF NOT EXISTS have_depot ON have(depot);
 CREATE TABLE IF NOT EXISTS meta (
     key  TEXT PRIMARY KEY,
     body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS specs (
+    kind TEXT NOT NULL,
+    id   TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
 );
 ";
 
@@ -153,6 +161,44 @@ pub fn load(root: &str) -> Option<State> {
     }
 }
 
+/// Load one `specs` kind as a map. Each row's body is the JSON value for that
+/// id (for nested maps the body is the inner map object).
+fn load_spec_map<V: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    kind: &str,
+) -> io::Result<HashMap<String, V>> {
+    let mut stmt = conn
+        .prepare("SELECT id, body FROM specs WHERE kind = ?1")
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map(params![kind], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(io_err)?;
+    let mut values = HashMap::new();
+    for row in rows {
+        let (id, body) = row.map_err(io_err)?;
+        let value: V = serde_json::from_str(&body).map_err(io_err)?;
+        values.insert(id, value);
+    }
+    Ok(values)
+}
+
+/// Load one `specs` kind as a set of row ids.
+fn load_spec_set(conn: &Connection, kind: &str) -> io::Result<HashSet<String>> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM specs WHERE kind = ?1")
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map(params![kind], |row| row.get::<_, String>(0))
+        .map_err(io_err)?;
+    let mut values = HashSet::new();
+    for row in rows {
+        values.insert(row.map_err(io_err)?);
+    }
+    Ok(values)
+}
+
 fn load_from(path: &Path) -> io::Result<Option<State>> {
     let conn = Connection::open(path).map_err(io_err)?;
     // Repair/upgrade the schema before reading: a pre-cutover database has no
@@ -168,15 +214,78 @@ fn load_from(path: &Path) -> io::Result<Option<State>> {
     let Some(meta) = meta else {
         return Ok(None);
     };
-    // The JSON row intentionally omits `files`, `changes`, `opened`, `have` and
-    // `have_rev`; their `State` fields default empty. A pre-cutover database may
-    // still carry those maps inside this same JSON row, so keep them as
-    // migration input when the normalized tables are empty.
+    // The JSON row intentionally omits the normalized entity maps (files,
+    // changes, opened, have, specs, ...); their `State` fields default empty.
+    // A pre-cutover database may still carry those maps inside this same JSON
+    // row, so keep them as migration input when the normalized tables are empty.
     let mut state: State = serde_json::from_str(&meta).map_err(io_err)?;
     let legacy_changes = state.changes.clone_inner();
     let legacy_opened = state.opened.clone_inner();
     let legacy_have = state.have.clone_inner();
     let legacy_have_rev = state.have_rev.clone_inner();
+
+    // Restore generic spec maps/sets from `specs`. A kind with no rows is
+    // either genuinely empty or still embedded in the legacy meta row; when the
+    // legacy value is non-empty it becomes migration input and is queued for
+    // the next save.
+    macro_rules! restore_map {
+        ($field:ident, $kind:literal) => {{
+            let mut loaded = load_spec_map(&conn, $kind)?;
+            let legacy = state.$field.clone_inner();
+            let migrated = loaded.is_empty() && !legacy.is_empty();
+            if migrated {
+                loaded = legacy;
+            }
+            state.$field = DirtyMap::from_inner(loaded);
+            if migrated {
+                state.$field.mark_all_dirty();
+            }
+        }};
+    }
+    macro_rules! restore_set {
+        ($field:ident, $kind:literal) => {{
+            let mut loaded = load_spec_set(&conn, $kind)?;
+            let legacy: HashSet<String> = state.$field.clone_inner();
+            let migrated = loaded.is_empty() && !legacy.is_empty();
+            if migrated {
+                loaded = legacy;
+            }
+            state.$field = DirtySet::from_inner(loaded);
+            if migrated {
+                state.$field.mark_all_dirty();
+            }
+        }};
+    }
+
+    restore_map!(clients, "clients");
+    restore_map!(users, "users");
+    restore_set!(provisioned_users, "provisioned_users");
+    restore_map!(counters, "counters");
+    restore_map!(passwords, "passwords");
+    restore_map!(labels, "labels");
+    restore_map!(jobs, "jobs");
+    restore_map!(fixes, "fixes");
+    restore_map!(branches, "branches");
+    restore_map!(label_specs, "label_specs");
+    restore_map!(user_specs, "user_specs");
+    restore_map!(groups, "groups");
+    restore_map!(config, "config");
+    restore_map!(tickets, "tickets");
+    restore_map!(ticket_checks, "ticket_checks");
+    restore_map!(ticket_expiry, "ticket_expiry");
+    restore_map!(depots, "depots");
+    restore_map!(streams, "streams");
+    restore_map!(servers, "servers");
+    restore_map!(repos, "repos");
+    restore_map!(keys, "keys");
+    restore_map!(label_revs, "label_revs");
+    restore_map!(archived_clients, "archived_clients");
+    restore_map!(archived_labels, "archived_labels");
+    restore_map!(archived_streams, "archived_streams");
+    restore_map!(resolves, "resolves");
+    restore_map!(attributes, "attributes");
+    restore_map!(undo_blobs, "undo_blobs");
+    restore_set!(undo_delete, "undo_delete");
 
     let mut files: HashMap<String, FileRecord> = HashMap::new();
     {
@@ -481,13 +590,14 @@ pub struct SaveReport {
     pub changes: usize,
     pub opened: usize,
     pub have: usize,
+    pub specs: usize,
     /// Rows inserted/updated/deleted reported by SQLite for this transaction.
     pub sql_changes: usize,
 }
 
 /// Persist one transaction: the meta row, every dirty file/change/opened/have
-/// entry, and deletions for removed entities. Tracking is cleared only after the
-/// transaction commits.
+/// entry, every dirty generic spec, and deletions for removed entities.
+/// Tracking is cleared only after the transaction commits.
 pub fn save(root: &str, state: &mut State) -> io::Result<()> {
     save_reporting(root, state).map(|_| ())
 }
@@ -525,28 +635,91 @@ pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
     // Serialize the meta row without walking the (potentially large) entity
     // maps: temporarily take them out, serialize the remaining State, then
     // restore them with their dirty/removed sets intact.
-    let files = std::mem::take(&mut state.files);
-    let changes = std::mem::take(&mut state.changes);
-    let opened = std::mem::take(&mut state.opened);
-    let have = std::mem::take(&mut state.have);
-    let have_rev = std::mem::take(&mut state.have_rev);
-    let meta = (|| -> io::Result<String> {
-        let mut value = serde_json::to_value(&*state).map_err(io_err)?;
-        if let Some(object) = value.as_object_mut() {
-            object.remove("files");
-            object.remove("changes");
-            object.remove("opened");
-            object.remove("have");
-            object.remove("have_rev");
+    macro_rules! serialize_meta {
+        ($($field:ident),+ $(,)?) => {{
+            $(let $field = std::mem::take(&mut state.$field);)+
+            let serialized = serde_json::to_value(&*state).map_err(io_err);
+            $(state.$field = $field;)+
+            serialized
+        }};
+    }
+    let mut value = serialize_meta!(
+        files,
+        changes,
+        opened,
+        have,
+        have_rev,
+        resolves,
+        clients,
+        users,
+        provisioned_users,
+        counters,
+        passwords,
+        labels,
+        jobs,
+        fixes,
+        branches,
+        label_specs,
+        user_specs,
+        groups,
+        config,
+        tickets,
+        ticket_checks,
+        ticket_expiry,
+        depots,
+        streams,
+        servers,
+        repos,
+        keys,
+        label_revs,
+        archived_clients,
+        archived_labels,
+        archived_streams,
+        attributes,
+        undo_blobs,
+        undo_delete,
+    )?;
+    if let Some(object) = value.as_object_mut() {
+        for name in [
+            "files",
+            "changes",
+            "opened",
+            "have",
+            "have_rev",
+            "resolves",
+            "clients",
+            "users",
+            "provisioned_users",
+            "counters",
+            "passwords",
+            "labels",
+            "jobs",
+            "fixes",
+            "branches",
+            "label_specs",
+            "user_specs",
+            "groups",
+            "config",
+            "tickets",
+            "ticket_checks",
+            "ticket_expiry",
+            "depots",
+            "streams",
+            "servers",
+            "repos",
+            "keys",
+            "label_revs",
+            "archived_clients",
+            "archived_labels",
+            "archived_streams",
+            "attributes",
+            "undo_blobs",
+            "undo_delete",
+        ] {
+            object.remove(name);
         }
-        serde_json::to_string(&value).map_err(io_err)
-    })();
-    state.files = files;
-    state.changes = changes;
-    state.opened = opened;
-    state.have = have;
-    state.have_rev = have_rev;
-    let meta_json = meta?;
+    }
+    let meta_json = serde_json::to_string(&value).map_err(io_err)?;
     tx.execute(
         "INSERT OR REPLACE INTO meta(key, body) VALUES('state', ?1)",
         params![meta_json],
@@ -696,6 +869,81 @@ pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
         report.have += 1;
     }
 
+    // Generic spec maps/sets: one row per dirty key (upsert) or removed key
+    // (delete) in the same transaction as the core tables.
+    macro_rules! save_spec_map {
+        ($field:ident, $kind:literal) => {{
+            for key in state.$field.removed_keys() {
+                tx.execute(
+                    "DELETE FROM specs WHERE kind = ?1 AND id = ?2",
+                    params![$kind, key],
+                )
+                .map_err(io_err)?;
+            }
+            for key in state.$field.dirty_keys() {
+                let Some(value) = state.$field.get(key) else {
+                    continue;
+                };
+                let body = serde_json::to_string(value).map_err(io_err)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO specs(kind, id, body) VALUES(?1, ?2, ?3)",
+                    params![$kind, key, body],
+                )
+                .map_err(io_err)?;
+                report.specs += 1;
+            }
+        }};
+    }
+    macro_rules! save_spec_set {
+        ($field:ident, $kind:literal) => {{
+            for member in state.$field.removed_keys() {
+                tx.execute(
+                    "DELETE FROM specs WHERE kind = ?1 AND id = ?2",
+                    params![$kind, member],
+                )
+                .map_err(io_err)?;
+            }
+            for member in state.$field.dirty_keys() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO specs(kind, id, body) VALUES(?1, ?2, '')",
+                    params![$kind, member],
+                )
+                .map_err(io_err)?;
+                report.specs += 1;
+            }
+        }};
+    }
+
+    save_spec_map!(clients, "clients");
+    save_spec_map!(users, "users");
+    save_spec_set!(provisioned_users, "provisioned_users");
+    save_spec_map!(counters, "counters");
+    save_spec_map!(passwords, "passwords");
+    save_spec_map!(labels, "labels");
+    save_spec_map!(jobs, "jobs");
+    save_spec_map!(fixes, "fixes");
+    save_spec_map!(branches, "branches");
+    save_spec_map!(label_specs, "label_specs");
+    save_spec_map!(user_specs, "user_specs");
+    save_spec_map!(groups, "groups");
+    save_spec_map!(config, "config");
+    save_spec_map!(tickets, "tickets");
+    save_spec_map!(ticket_checks, "ticket_checks");
+    save_spec_map!(ticket_expiry, "ticket_expiry");
+    save_spec_map!(depots, "depots");
+    save_spec_map!(streams, "streams");
+    save_spec_map!(servers, "servers");
+    save_spec_map!(repos, "repos");
+    save_spec_map!(keys, "keys");
+    save_spec_map!(label_revs, "label_revs");
+    save_spec_map!(archived_clients, "archived_clients");
+    save_spec_map!(archived_labels, "archived_labels");
+    save_spec_map!(archived_streams, "archived_streams");
+    save_spec_map!(resolves, "resolves");
+    save_spec_map!(attributes, "attributes");
+    save_spec_map!(undo_blobs, "undo_blobs");
+    save_spec_set!(undo_delete, "undo_delete");
+
     tx.commit().map_err(io_err)?;
     report.sql_changes = conn.total_changes() as usize;
     secure_db_files(root);
@@ -704,6 +952,35 @@ pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
     state.opened.clear_tracking();
     state.have.clear_tracking();
     state.have_rev.clear_tracking();
+    state.resolves.clear_tracking();
+    state.clients.clear_tracking();
+    state.users.clear_tracking();
+    state.provisioned_users.clear_tracking();
+    state.counters.clear_tracking();
+    state.passwords.clear_tracking();
+    state.labels.clear_tracking();
+    state.jobs.clear_tracking();
+    state.fixes.clear_tracking();
+    state.branches.clear_tracking();
+    state.label_specs.clear_tracking();
+    state.user_specs.clear_tracking();
+    state.groups.clear_tracking();
+    state.config.clear_tracking();
+    state.tickets.clear_tracking();
+    state.ticket_checks.clear_tracking();
+    state.ticket_expiry.clear_tracking();
+    state.depots.clear_tracking();
+    state.streams.clear_tracking();
+    state.servers.clear_tracking();
+    state.repos.clear_tracking();
+    state.keys.clear_tracking();
+    state.label_revs.clear_tracking();
+    state.archived_clients.clear_tracking();
+    state.archived_labels.clear_tracking();
+    state.archived_streams.clear_tracking();
+    state.attributes.clear_tracking();
+    state.undo_blobs.clear_tracking();
+    state.undo_delete.clear_tracking();
     Ok(report)
 }
 
@@ -714,6 +991,35 @@ pub fn migrate_from_json(root: &str, state: &mut State) -> io::Result<()> {
     state.opened.mark_all_dirty();
     state.have.mark_all_dirty();
     state.have_rev.mark_all_dirty();
+    state.resolves.mark_all_dirty();
+    state.clients.mark_all_dirty();
+    state.users.mark_all_dirty();
+    state.provisioned_users.mark_all_dirty();
+    state.counters.mark_all_dirty();
+    state.passwords.mark_all_dirty();
+    state.labels.mark_all_dirty();
+    state.jobs.mark_all_dirty();
+    state.fixes.mark_all_dirty();
+    state.branches.mark_all_dirty();
+    state.label_specs.mark_all_dirty();
+    state.user_specs.mark_all_dirty();
+    state.groups.mark_all_dirty();
+    state.config.mark_all_dirty();
+    state.tickets.mark_all_dirty();
+    state.ticket_checks.mark_all_dirty();
+    state.ticket_expiry.mark_all_dirty();
+    state.depots.mark_all_dirty();
+    state.streams.mark_all_dirty();
+    state.servers.mark_all_dirty();
+    state.repos.mark_all_dirty();
+    state.keys.mark_all_dirty();
+    state.label_revs.mark_all_dirty();
+    state.archived_clients.mark_all_dirty();
+    state.archived_labels.mark_all_dirty();
+    state.archived_streams.mark_all_dirty();
+    state.attributes.mark_all_dirty();
+    state.undo_blobs.mark_all_dirty();
+    state.undo_delete.mark_all_dirty();
     save(root, state)
 }
 
@@ -1455,6 +1761,323 @@ mod tests {
         assert_eq!(loaded.have_rev.get(&key_rev), Some(&5));
         assert!(loaded.have.dirty_keys().is_empty());
         assert!(loaded.have_rev.dirty_keys().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dirty_set_tracks_mutations_and_clones_clean() {
+        let mut set: DirtySet<String> = DirtySet::new();
+        assert!(set.insert("a".to_string()));
+        assert!(set.insert("b".to_string()));
+        assert!(set.dirty_keys().contains("a"));
+        assert!(set.dirty_keys().contains("b"));
+
+        let clean = set.clone();
+        assert!(clean.dirty_keys().is_empty());
+        assert!(clean.removed_keys().is_empty());
+        assert!(clean.contains("a"));
+
+        assert!(set.remove("b"));
+        assert!(!set.dirty_keys().contains("b"));
+        assert!(set.removed_keys().contains("b"));
+        assert!(!set.contains("b"));
+
+        // Re-inserting cancels the pending delete.
+        set.insert("b".to_string());
+        assert!(!set.removed_keys().contains("b"));
+        assert!(set.dirty_keys().contains("b"));
+
+        // Retain removes precisely without dirtying survivors.
+        set.clear_tracking();
+        set.insert("keep".to_string());
+        set.insert("drop".to_string());
+        set.clear_tracking();
+        set.retain(|value| value == "keep");
+        assert!(set.contains("keep"));
+        assert!(!set.contains("drop"));
+        assert!(set.removed_keys().contains("drop"));
+        assert!(!set.dirty_keys().contains("keep"));
+
+        set.clear_tracking();
+        assert!(set.dirty_keys().is_empty());
+        assert!(set.removed_keys().is_empty());
+    }
+
+    #[test]
+    fn specs_maps_and_sets_roundtrip_update_and_remove() {
+        let root = scratch("specs-roundtrip");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state
+            .clients
+            .insert("ws".to_string(), "Client:\tws\n".to_string());
+        state
+            .labels
+            .insert("rel".to_string(), vec!["//depot/a.txt".to_string()]);
+        state.label_revs.insert(
+            "rel".to_string(),
+            HashMap::from([("//depot/a.txt".to_string(), 3u32)]),
+        );
+        state.attributes.insert(
+            "//depot".to_string(),
+            HashMap::from([("owner".to_string(), "alice".to_string())]),
+        );
+        state.provisioned_users.insert("alice".to_string());
+        state.undo_delete.insert("//depot/gone.txt".to_string());
+        state.counters.insert("change".to_string(), "5".to_string());
+
+        save(&root_s, &mut state).unwrap();
+        assert!(state.clients.dirty_keys().is_empty());
+        assert!(state.labels.dirty_keys().is_empty());
+        assert!(state.provisioned_users.dirty_keys().is_empty());
+        assert!(state.undo_delete.dirty_keys().is_empty());
+
+        let loaded = load(&root_s).expect("metadata db");
+        assert_eq!(
+            loaded.clients.get("ws").map(String::as_str),
+            Some("Client:\tws\n")
+        );
+        assert_eq!(
+            loaded.labels.get("rel"),
+            Some(&vec!["//depot/a.txt".to_string()])
+        );
+        assert_eq!(
+            loaded.label_revs.get("rel").and_then(|m| m.get("//depot/a.txt")),
+            Some(&3)
+        );
+        assert_eq!(
+            loaded
+                .attributes
+                .get("//depot")
+                .and_then(|m| m.get("owner"))
+                .map(String::as_str),
+            Some("alice")
+        );
+        assert!(loaded.provisioned_users.contains("alice"));
+        assert!(loaded.undo_delete.contains("//depot/gone.txt"));
+        assert_eq!(loaded.counters.get("change").map(String::as_str), Some("5"));
+        assert!(loaded.clients.dirty_keys().is_empty());
+        assert!(loaded.provisioned_users.dirty_keys().is_empty());
+
+        // Only the dirty map key is rewritten; removals delete precise rows.
+        let mut loaded = loaded;
+        loaded
+            .clients
+            .get_mut(&"ws".to_string())
+            .unwrap()
+            .push_str("updated");
+        loaded.labels.remove(&"rel".to_string());
+        loaded.provisioned_users.remove("alice");
+        let report = save_reporting(&root_s, &mut loaded).unwrap();
+        assert_eq!(report.specs, 1, "one upsert for the dirty client spec");
+        assert!(loaded.clients.dirty_keys().is_empty());
+        assert!(loaded.labels.removed_keys().is_empty());
+        assert!(loaded.provisioned_users.removed_keys().is_empty());
+
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let client_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM specs WHERE kind = 'clients'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(client_rows, 1);
+        let label_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM specs WHERE kind = 'labels'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(label_rows, 0);
+        let provisioned_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM specs WHERE kind = 'provisioned_users'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(provisioned_rows, 0);
+        // Nested maps keep one row whose body is the inner map object.
+        let label_rev_body: String = conn
+            .query_row(
+                "SELECT body FROM specs WHERE kind = 'label_revs' AND id = 'rel'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(label_rev_body.contains("//depot/a.txt"));
+        assert!(label_rev_body.contains("3"));
+
+        let reopened = load(&root_s).expect("after update");
+        assert!(reopened.clients["ws"].ends_with("updated"));
+        assert!(!reopened.labels.contains_key("rel"));
+        assert!(!reopened.provisioned_users.contains("alice"));
+        assert_eq!(
+            reopened
+                .label_revs
+                .get("rel")
+                .and_then(|m| m.get("//depot/a.txt")),
+            Some(&3)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_meta_row_specs_migrate_into_generic_rows() {
+        let root = scratch("legacy-specs");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut legacy = default_state();
+        legacy
+            .clients
+            .insert("ws".to_string(), "Client:\tws\n".to_string());
+        legacy
+            .users
+            .insert("alice".to_string(), "alice@example.com".to_string());
+        legacy
+            .labels
+            .insert("rel".to_string(), vec!["//depot/a.txt".to_string()]);
+        legacy.label_revs.insert(
+            "rel".to_string(),
+            HashMap::from([("//depot/a.txt".to_string(), 2u32)]),
+        );
+        legacy.attributes.insert(
+            "//depot".to_string(),
+            HashMap::from([("owner".to_string(), "alice".to_string())]),
+        );
+        legacy.provisioned_users.insert("alice".to_string());
+        legacy.undo_delete.insert("//depot/gone.txt".to_string());
+
+        // Previous cutover: only the meta table exists and the spec maps still
+        // live in the JSON row.
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, body TEXT NOT NULL);",
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&legacy).unwrap();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("files");
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, body) VALUES('state', ?1)",
+            params![serde_json::to_string(&value).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut loaded = load(&root_s).expect("legacy db");
+        assert_eq!(
+            loaded.clients.get("ws").map(String::as_str),
+            Some("Client:\tws\n")
+        );
+        assert_eq!(
+            loaded.users.get("alice").map(String::as_str),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            loaded.label_revs.get("rel").and_then(|m| m.get("//depot/a.txt")),
+            Some(&2)
+        );
+        assert!(loaded.provisioned_users.contains("alice"));
+        // Legacy values are queued for the next save.
+        assert!(loaded.clients.dirty_keys().contains("ws"));
+        assert!(loaded.label_revs.dirty_keys().contains("rel"));
+        assert!(loaded.provisioned_users.dirty_keys().contains("alice"));
+        assert!(loaded.undo_delete.dirty_keys().contains("//depot/gone.txt"));
+
+        let report = save_reporting(&root_s, &mut loaded).unwrap();
+        assert!(report.specs >= 7);
+
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        for (kind, expected) in [
+            ("clients", 1),
+            ("users", 1),
+            ("labels", 1),
+            ("label_revs", 1),
+            ("attributes", 1),
+            ("provisioned_users", 1),
+            ("undo_delete", 1),
+        ] {
+            let rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM specs WHERE kind = ?1",
+                    params![kind],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, expected, "kind {kind}");
+        }
+        let meta_body: String = conn
+            .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        for field in [
+            "clients",
+            "users",
+            "labels",
+            "label_revs",
+            "attributes",
+            "provisioned_users",
+            "undo_delete",
+        ] {
+            assert!(!meta_body.contains(&format!("\"{field}\"")), "meta keeps {field}");
+        }
+        drop(conn);
+
+        let reopened = load(&root_s).expect("migrated db");
+        assert_eq!(
+            reopened.clients.get("ws").map(String::as_str),
+            Some("Client:\tws\n")
+        );
+        assert!(reopened.provisioned_users.contains("alice"));
+        assert!(reopened.clients.dirty_keys().is_empty());
+        assert!(reopened.provisioned_users.dirty_keys().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_writes_only_dirty_spec_rows() {
+        const USERS: usize = 200;
+
+        let root = scratch("dirty-specs");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        for i in 0..USERS {
+            state
+                .users
+                .insert(format!("user{i:03}"), format!("user{i:03}@example.com"));
+        }
+        save(&root_s, &mut state).unwrap();
+        assert!(state.users.dirty_keys().is_empty());
+
+        state
+            .users
+            .get_mut(&"user007".to_string())
+            .unwrap()
+            .push_str(".new");
+        state.users.remove(&"user100".to_string());
+        let report = save_reporting(&root_s, &mut state).unwrap();
+        assert_eq!(report.specs, 1, "only the dirty user is upserted");
+        assert!(
+            report.sql_changes <= 5,
+            "save touched {} rows for one dirty spec",
+            report.sql_changes
+        );
+        assert!(state.users.dirty_keys().is_empty());
+        assert!(state.users.removed_keys().is_empty());
+
+        let loaded = load(&root_s).expect("spec store");
+        assert_eq!(loaded.users.len(), USERS - 1);
+        assert_eq!(
+            loaded.users.get("user007").map(String::as_str),
+            Some("user007@example.com.new")
+        );
+        assert!(!loaded.users.contains_key("user100"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
