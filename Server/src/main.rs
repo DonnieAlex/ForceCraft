@@ -3329,6 +3329,48 @@ fn store_blobs_dirty(root: &str, state: &mut State) -> std::io::Result<()> {
             )?;
         }
     }
+    for archive in &mut state.archives {
+        store_content_blob(
+            root,
+            &mut archive.content,
+            &mut archive.content_id,
+            &mut archive.content_size,
+            &mut archive.content_digest,
+        )?;
+    }
+    // Revert stores the previous body as undo content; migrate it to the blob
+    // store on the next save just like the full migration path.
+    let legacy = std::mem::take(&mut state.undo_content);
+    for (depot, mut content) in legacy {
+        if content.is_empty() {
+            continue;
+        }
+        let mut id = String::new();
+        let mut size = 0u64;
+        let mut digest = String::new();
+        store_content_blob(root, &mut content, &mut id, &mut size, &mut digest)?;
+        state.undo_blobs.entry(depot).or_insert(BlobRef {
+            content_id: id,
+            content_size: size,
+            content_digest: digest,
+        });
+    }
+    let undo_keys: Vec<String> = state.undo_blobs.keys().cloned().collect();
+    for key in undo_keys {
+        let Some(blob) = state.undo_blobs.get(&key) else { continue };
+        if blob.content_id.is_empty() {
+            continue;
+        }
+        let mut size = blob.content_size;
+        let mut digest = blob.content_digest.clone();
+        fill_blob_metadata(root, &blob.content_id, &mut size, &mut digest);
+        if size != blob.content_size || digest != blob.content_digest {
+            if let Some(blob) = state.undo_blobs.get_mut(&key) {
+                blob.content_size = size;
+                blob.content_digest = digest;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3354,6 +3396,11 @@ fn trim_large_content_dirty(state: &mut State) {
             if shelved.content.len() as u64 > limit && !shelved.content_id.is_empty() {
                 shelved.content = Vec::new();
             }
+        }
+    }
+    for archive in &mut state.archives {
+        if archive.content.len() as u64 > limit && !archive.content_id.is_empty() {
+            archive.content = Vec::new();
         }
     }
 }
@@ -18367,6 +18414,23 @@ mod stability_tests {
         );
         assert!(send(&mut out, &message).is_err());
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn dirty_save_migrates_undo_content_to_blobs() {
+        let root = std::env::temp_dir().join(format!("fc-dirty-undo-{}", random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let mut st = default_state();
+        st.undo_content
+            .insert("//depot/a.bin".to_string(), b"undo payload".to_vec());
+        store_blobs_dirty(&root_s, &mut st).unwrap();
+        assert!(st.undo_content.is_empty());
+        let blob = st.undo_blobs.get("//depot/a.bin").expect("undo blob");
+        assert!(!blob.content_id.is_empty());
+        assert_eq!(blob.content_size, 12);
+        assert!(blob_path(&root_s, &blob.content_id).unwrap().is_file());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
