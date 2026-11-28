@@ -1159,6 +1159,19 @@ impl<'de, T: Deserialize<'de> + Eq + std::hash::Hash> Deserialize<'de> for Dirty
     }
 }
 
+/// One accepted typemap change, retained for an auditable administrative trail.
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct TypemapAudit {
+    #[serde(default)]
+    time: i64,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    previous: String,
+    #[serde(default)]
+    next: String,
+}
+
 /// Shared server state. File/revision, change, opened-file, per-client have and
 /// every named entity map/set live in normalized `metadata.db` tables; only
 /// scalars and the remaining lists are persisted as one JSON row inside that
@@ -1224,6 +1237,8 @@ struct State {
     servers: DirtyMap<String, ServerRecord>,
     #[serde(default)]
     typemap: String,
+    #[serde(default)]
+    typemap_history: Vec<TypemapAudit>,
     #[serde(default)]
     triggers: String,
     #[serde(default)]
@@ -2580,6 +2595,7 @@ fn default_state() -> State {
         streams: DirtyMap::new(),
         servers: DirtyMap::new(),
         typemap: String::new(),
+        typemap_history: Vec::new(),
         triggers: String::new(),
         repos: DirtyMap::new(),
         keys: DirtyMap::new(),
@@ -8179,7 +8195,10 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
-                    state.write().unwrap().typemap = table;
+                    {
+                        let mut st = state.write().unwrap();
+                        record_typemap_change(&mut st, &user, table);
+                    }
                     send_message_line(&mut stream, "285219170", "%type% saved.", &[("type", "Typemap")])?;
                 }
                 send_release(&mut stream)?;
@@ -9900,6 +9919,84 @@ fn handle_client<S: ClientIo + Send>(
                         }
                         send_release(&mut stream)?;
                     }
+                    Some("typemaphistory") => {
+                        let args: Vec<String> = msg
+                            .args()
+                            .iter()
+                            .map(|a| String::from_utf8_lossy(a).into_owned())
+                            .collect();
+                        let _ = args;
+                        let selected = flag_value(&msg.args(), "-n")
+                            .and_then(|value| value.parse::<usize>().ok());
+                        let st = state.read().unwrap();
+                        if let Some(index) = selected {
+                            match st.typemap_history.get(index.saturating_sub(1)) {
+                                Some(entry) => {
+                                    send_message_line(
+                                        &mut stream,
+                                        "301997130",
+                                        "Typemap entry %index% by %user% at %date%.",
+                                        &[
+                                            ("index", &index.to_string()),
+                                            ("user", &entry.user),
+                                            ("date", &fmt_date_time(entry.time)),
+                                        ],
+                                    )?;
+                                    send_message_line(&mut stream, "301997131", "Previous:", &[])?;
+                                    for line in entry.previous.lines() {
+                                        send_message_line(
+                                            &mut stream,
+                                            "301997132",
+                                            "%line%",
+                                            &[("line", line)],
+                                        )?;
+                                    }
+                                    send_message_line(&mut stream, "301997133", "Current:", &[])?;
+                                    for line in entry.next.lines() {
+                                        send_message_line(
+                                            &mut stream,
+                                            "301997132",
+                                            "%line%",
+                                            &[("line", line)],
+                                        )?;
+                                    }
+                                }
+                                None => {
+                                    send_message_line(
+                                        &mut stream,
+                                        "301997134",
+                                        "No typemap history entry %index% (1-%count%).",
+                                        &[
+                                            ("index", &index.to_string()),
+                                            ("count", &st.typemap_history.len().to_string()),
+                                        ],
+                                    )?;
+                                }
+                            }
+                        } else {
+                            send_message_line(
+                                &mut stream,
+                                "301997135",
+                                "Typemap history: %count% entries.",
+                                &[("count", &st.typemap_history.len().to_string())],
+                            )?;
+                            for (index, entry) in st.typemap_history.iter().enumerate() {
+                                send_message_line(
+                                    &mut stream,
+                                    "301997136",
+                                    "%index% %date% %user%: %before% -> %after% lines",
+                                    &[
+                                        ("index", &(index + 1).to_string()),
+                                        ("date", &fmt_date_time(entry.time)),
+                                        ("user", &entry.user),
+                                        ("before", &entry.previous.lines().count().to_string()),
+                                        ("after", &entry.next.lines().count().to_string()),
+                                    ],
+                                )?;
+                            }
+                        }
+                        send_release(&mut stream)?;
+                    }
                     Some("verifyblobs") => {
                         let name = args.get(1).cloned().unwrap_or_else(|| "blobs.manifest".to_string());
                         let path = std::path::Path::new(root).join(&name);
@@ -10104,7 +10201,7 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                     }
                     _ => {
-                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | gcblobs | verifyblobs | verifymeta | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile | quota }'%", &[])?;
+                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | gcblobs | verifyblobs | verifymeta | typemaphistory | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile | quota }'%", &[])?;
                         send_release(&mut stream)?;
                     }
                 }
@@ -15736,6 +15833,25 @@ fn has_read_access(st: &State, user: &str, path: &str) -> bool {
 }
 
 /// Validate a TypeMap table before it replaces the server policy.
+/// Record a changed typemap, keeping a bounded audit trail. No entry is added
+/// when the submitted table is identical to the stored one.
+fn record_typemap_change(st: &mut State, user: &str, table: String) {
+    if st.typemap == table {
+        return;
+    }
+    st.typemap_history.push(TypemapAudit {
+        time: unix_now(),
+        user: user.to_string(),
+        previous: st.typemap.clone(),
+        next: table.clone(),
+    });
+    let excess = st.typemap_history.len().saturating_sub(50);
+    if excess > 0 {
+        st.typemap_history.drain(0..excess);
+    }
+    st.typemap = table;
+}
+
 fn validate_typemap_table(table: &str) -> Result<(), String> {
     const BASE_TYPES: &[&str] = &[
         "text", "binary", "symlink", "apple", "resource", "unicode", "utf8",
@@ -16860,6 +16976,23 @@ mod typemap_tests {
     #[test]
     fn comments_and_blank_lines_are_ignored() {
         assert!(validate_typemap_table("# note\n\n\tbinary //depot/....png").is_ok());
+    }
+
+    #[test]
+    fn typemap_history_records_changes_skips_identical_and_caps() {
+        let mut st = default_state();
+        record_typemap_change(&mut st, "alice", "binary //depot/....png".to_string());
+        assert_eq!(st.typemap, "binary //depot/....png");
+        assert_eq!(st.typemap_history.len(), 1);
+        assert_eq!(st.typemap_history[0].user, "alice");
+        assert_eq!(st.typemap_history[0].previous, "");
+        record_typemap_change(&mut st, "alice", "binary //depot/....png".to_string());
+        assert_eq!(st.typemap_history.len(), 1);
+        for index in 0..60 {
+            record_typemap_change(&mut st, "bob", format!("text //depot/.../f{index}.txt"));
+        }
+        assert_eq!(st.typemap_history.len(), 50);
+        assert_eq!(st.typemap_history.last().unwrap().next, "text //depot/.../f59.txt");
     }
 
     #[test]

@@ -251,7 +251,8 @@ Targets:
 - [ ] Read-only typemap viewer + “test path”.
 
 ### M1 — Typemap UI
-- [x] Full editor, validation, preview, import/export; audit history remains.
+- [x] Full editor, validation, preview, import/export.
+- [x] Bounded audit history of accepted typemap changes (`admin typemaphistory`, `-n N`), persisted across restarts.
 - [x] Server validation on `user-typemap -i` with line-number diagnostics; previous table preserved on failure.
 - [x] Acceptance: edit rows, test paths, save, reload; GUI save round-trip and
       effective types verified.
