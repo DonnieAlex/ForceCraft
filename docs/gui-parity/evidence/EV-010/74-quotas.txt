@@ -1,0 +1,17 @@
+Server quota enforcement — 2026-11-28
+
+Live (superuser admin, one client):
+  admin quota --user admin --max-file-size 100
+    6-byte add submit: success (rc 0)
+    200-byte add submit: "Submit failed: //depot/b.txt is 200 bytes; the
+      maximum file size is 100 bytes." (rc 1); file remained opened.
+  admin quota --user admin --max-bytes 150
+    next submit projected 211 bytes: "Submit failed: user 'admin' would use
+      211 bytes; the quota is 150 bytes." (rc 1)
+  admin quota --list shows the user and depot rows plus the defaults line.
+
+Implementation:
+  quotas(scope,id,max_file_size,max_bytes) in metadata.db (WAL, 0600).
+  Enforced before submit ACK and again under the write lock at commit;
+  shelve checks max file size only. Usage = head bytes attributed to the
+  head change author and to the depot root.

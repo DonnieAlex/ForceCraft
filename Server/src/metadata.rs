@@ -81,6 +81,13 @@ CREATE TABLE IF NOT EXISTS specs (
     body TEXT NOT NULL,
     PRIMARY KEY (kind, id)
 );
+CREATE TABLE IF NOT EXISTS quotas (
+    scope TEXT NOT NULL,
+    id TEXT NOT NULL,
+    max_file_size INTEGER NOT NULL DEFAULT 0,
+    max_bytes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (scope, id)
+);
 ";
 
 fn secure_db_files(root: &str) {
@@ -160,6 +167,194 @@ pub fn integrity(root: &str) -> Result<(), String> {
         return Err("state row is not a JSON object".to_string());
     }
     Ok(())
+}
+
+/// One quota row. `scope` is `"user"` or `"depot"`; a zero limit is unlimited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quota {
+    pub scope: String,
+    pub id: String,
+    pub max_file_size: u64,
+    pub max_bytes: u64,
+}
+
+/// Effective limits for one user/depot pair. Every field is a hard ceiling
+/// unless it is zero, which means unlimited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub max_file_size: u64,
+    pub max_user_bytes: u64,
+    pub max_depot_bytes: u64,
+}
+
+fn valid_quota_scope(scope: &str) -> io::Result<()> {
+    match scope {
+        "user" | "depot" => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "quota scope must be 'user' or 'depot'",
+        )),
+    }
+}
+
+fn env_u64(name: &str) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Env-var defaults, read at call time. Zero/unset means unlimited.
+pub fn default_limits() -> Limits {
+    Limits {
+        max_file_size: env_u64("FORCECRAFT_MAX_FILE_SIZE"),
+        max_user_bytes: env_u64("FORCECRAFT_USER_QUOTA"),
+        max_depot_bytes: env_u64("FORCECRAFT_DEPOT_QUOTA"),
+    }
+}
+
+/// `u64` values are stored in SQLite's signed 64-bit INTEGER; clamp rather than
+/// wrapping for absurd values.
+fn clamp_i64(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+fn row_u64(value: i64) -> u64 {
+    value.max(0) as u64
+}
+
+fn min_nonzero(a: u64, b: u64) -> u64 {
+    match (a, b) {
+        (0, value) | (value, 0) => value,
+        (left, right) => left.min(right),
+    }
+}
+
+/// Open an existing database, or `None` when this root has no metadata store.
+/// Opening runs the schema batch, so a pre-quota database gains the `quotas`
+/// table here.
+fn open_existing(root: &str) -> io::Result<Option<Connection>> {
+    if !db_path(root).is_file() {
+        return Ok(None);
+    }
+    open(root).map(Some)
+}
+
+/// Insert or replace one quota row.
+pub fn set_quota(
+    root: &str,
+    scope: &str,
+    id: &str,
+    max_file_size: u64,
+    max_bytes: u64,
+) -> io::Result<()> {
+    valid_quota_scope(scope)?;
+    if id.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "quota id must not be empty",
+        ));
+    }
+    let conn = open(root)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO quotas (scope, id, max_file_size, max_bytes) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![scope, id, clamp_i64(max_file_size), clamp_i64(max_bytes)],
+    )
+    .map_err(io_err)?;
+    secure_db_files(root);
+    Ok(())
+}
+
+/// Delete one quota row. Returns whether a row existed.
+pub fn remove_quota(root: &str, scope: &str, id: &str) -> io::Result<bool> {
+    valid_quota_scope(scope)?;
+    if id.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "quota id must not be empty",
+        ));
+    }
+    let Some(conn) = open_existing(root)? else {
+        return Ok(false);
+    };
+    let removed = conn
+        .execute(
+            "DELETE FROM quotas WHERE scope = ?1 AND id = ?2",
+            params![scope, id],
+        )
+        .map_err(io_err)?;
+    Ok(removed > 0)
+}
+
+fn quota_row(conn: &Connection, scope: &str, id: &str) -> io::Result<Option<(u64, u64)>> {
+    let row = conn
+        .query_row(
+            "SELECT max_file_size, max_bytes FROM quotas WHERE scope = ?1 AND id = ?2",
+            params![scope, id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(io_err)?;
+    Ok(row.map(|(file, bytes)| (row_u64(file), row_u64(bytes))))
+}
+
+/// All quota rows, ordered by scope then id.
+pub fn list_quotas(root: &str) -> io::Result<Vec<Quota>> {
+    let Some(conn) = open_existing(root)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT scope, id, max_file_size, max_bytes FROM quotas ORDER BY scope, id",
+        )
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(Quota {
+                scope: row.get::<_, String>(0)?,
+                id: row.get::<_, String>(1)?,
+                max_file_size: row_u64(row.get::<_, i64>(2)?),
+                max_bytes: row_u64(row.get::<_, i64>(3)?),
+            })
+        })
+        .map_err(io_err)?;
+    let mut quotas = Vec::new();
+    for row in rows {
+        quotas.push(row.map_err(io_err)?);
+    }
+    Ok(quotas)
+}
+
+/// Effective limits for a user and a depot root.
+///
+/// Env vars provide global defaults, a `user` row contributes its file-size
+/// and byte limits to the user total, and a `depot` row contributes its
+/// file-size limit and byte limit to that depot's total. File-size limits
+/// combine as the strictest non-zero value; byte limits combine the env default
+/// with the matching row only.
+pub fn effective_limits(root: &str, user: &str, depot: &str) -> io::Result<Limits> {
+    let defaults = default_limits();
+    let mut max_file_size = defaults.max_file_size;
+    let mut max_user_bytes = defaults.max_user_bytes;
+    let mut max_depot_bytes = defaults.max_depot_bytes;
+
+    if let Some(conn) = open_existing(root)? {
+        if let Some((file, bytes)) = quota_row(&conn, "user", user)? {
+            max_file_size = min_nonzero(max_file_size, file);
+            max_user_bytes = min_nonzero(max_user_bytes, bytes);
+        }
+        if let Some((file, bytes)) = quota_row(&conn, "depot", depot)? {
+            max_file_size = min_nonzero(max_file_size, file);
+            max_depot_bytes = min_nonzero(max_depot_bytes, bytes);
+        }
+    }
+
+    Ok(Limits {
+        max_file_size,
+        max_user_bytes,
+        max_depot_bytes,
+    })
 }
 
 pub fn load(root: &str) -> Option<State> {
@@ -2225,6 +2420,71 @@ mod tests {
         assert!(!meta_body.contains("\"opened\""));
         assert!(!meta_body.contains("\"have\""));
         assert!(!meta_body.contains("\"have_rev\""));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quotas_roundtrip_and_keep_db_permissions() {
+        let root = scratch("quotas");
+        let root_s = root.to_string_lossy().into_owned();
+
+        set_quota(&root_s, "user", "alice", 1024, 2048).unwrap();
+        set_quota(&root_s, "depot", "//depot", 0, 4096).unwrap();
+        set_quota(&root_s, "user", "bob", 512, 0).unwrap();
+
+        let rows = list_quotas(&root_s).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].scope, "depot");
+        assert_eq!(rows[0].id, "//depot");
+        assert_eq!(rows[0].max_file_size, 0);
+        assert_eq!(rows[0].max_bytes, 4096);
+        assert_eq!(rows[1].scope, "user");
+        assert_eq!(rows[1].id, "alice");
+        assert_eq!(rows[1].max_file_size, 1024);
+        assert_eq!(rows[1].max_bytes, 2048);
+        assert_eq!(rows[2].id, "bob");
+
+        // Env defaults are combined with the matching rows. Reading the
+        // expected default here keeps the assertion valid when the test
+        // environment defines the override variables.
+        let defaults = default_limits();
+        let limits = effective_limits(&root_s, "bob", "//depot").unwrap();
+        assert_eq!(
+            limits.max_file_size,
+            min_nonzero(defaults.max_file_size, 512)
+        );
+        assert_eq!(limits.max_user_bytes, defaults.max_user_bytes);
+        assert_eq!(
+            limits.max_depot_bytes,
+            min_nonzero(defaults.max_depot_bytes, 4096)
+        );
+
+        assert!(remove_quota(&root_s, "user", "alice").unwrap());
+        assert!(!remove_quota(&root_s, "user", "alice").unwrap());
+        assert_eq!(list_quotas(&root_s).unwrap().len(), 2);
+        assert!(set_quota(&root_s, "bogus", "x", 0, 0).is_err());
+        assert!(remove_quota(&root_s, "bogus", "x").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(db_path(&root_s))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // A database created before quotas existed gains the table on the next
+        // open instead of failing.
+        {
+            let conn = Connection::open(db_path(&root_s)).unwrap();
+            conn.execute_batch("DROP TABLE quotas").unwrap();
+        }
+        set_quota(&root_s, "user", "carol", 10, 20).unwrap();
+        assert_eq!(list_quotas(&root_s).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -276,7 +276,10 @@ Targets (to be validated with a load harness):
 - [x] Chunked outbound sync/print (64 KiB frames) with `fileSize`; 300 MiB verified after restart.
 - [x] Spooled uploads and lazy blob hydration/streaming; 300 MiB transfers at ~9 MiB RSS.
 - [x] Practical >4 GiB test: 4.5 GiB submit/sync/print at ~9 MiB RSS.
-- [ ] Resumable transfers and per-depot/user 64-bit quota enforcement.
+- [x] Per-file maximum size plus per-user and per-depot 64-bit byte quotas,
+      enforced before submit/commit mutation and on shelve (file size only).
+      See [`server-quotas.md`](server-quotas.md).
+- [ ] Resumable transfers.
 - [ ] Load harness and published benchmarks.
 - [ ] Replica-aware lock routing.
 

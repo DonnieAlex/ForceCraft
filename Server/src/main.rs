@@ -1473,6 +1473,320 @@ fn spool_entry<'a>(
     }
 }
 
+/// The depot root of a depot path: `//depot/a/b` -> `//depot`. Anything that
+/// is not a `//`-rooted path collapses to `//`.
+fn depot_root(path: &str) -> String {
+    let Some(rest) = path.strip_prefix("//") else {
+        return "//".to_string();
+    };
+    match rest.split('/').next() {
+        Some(name) if !name.is_empty() => format!("//{name}"),
+        _ => "//".to_string(),
+    }
+}
+
+/// The byte size of a file's head. Older/minimal records may carry content
+/// without a recorded `content_size`, so fall back to the in-memory body.
+fn file_head_size(record: &FileRecord) -> u64 {
+    if record.content_size > 0 {
+        record.content_size
+    } else {
+        record.content.len() as u64
+    }
+}
+
+/// Current committed bytes, attributed by depot root and by head-change author.
+struct UsageSnapshot {
+    depot: HashMap<String, u64>,
+    user: HashMap<String, u64>,
+}
+
+fn usage_snapshot(st: &State) -> UsageSnapshot {
+    let mut snapshot = UsageSnapshot {
+        depot: HashMap::new(),
+        user: HashMap::new(),
+    };
+    for (depot, head) in st.files.iter() {
+        let size = file_head_size(head);
+        let root = depot_root(depot);
+        let depot_total = snapshot.depot.entry(root).or_insert(0);
+        *depot_total = (*depot_total).saturating_add(size);
+
+        let user = st
+            .changes
+            .get(&head.head_change)
+            .map(|change| change.user.clone())
+            .unwrap_or_default();
+        let user_total = snapshot.user.entry(user).or_insert(0);
+        *user_total = (*user_total).saturating_add(size);
+    }
+    snapshot
+}
+
+/// Signed projection for one usage key. Size differences are evaluated in
+/// `i128` so no combination of `u64` values can overflow; a projection never
+/// goes below zero.
+struct QuotaPlan {
+    depot_delta: HashMap<String, i64>,
+    user_delta: HashMap<String, i64>,
+    max_file_size: u64,
+    max_user_bytes: u64,
+    max_depot_bytes: u64,
+}
+
+fn add_delta(delta: &mut HashMap<String, i64>, key: &str, amount: i128) {
+    let entry = delta.entry(key.to_string()).or_insert(0);
+    let value = (*entry as i128)
+        .saturating_add(amount)
+        .clamp(i64::MIN as i128, i64::MAX as i128);
+    *entry = value as i64;
+}
+
+fn projected_usage(base: u64, delta: i64) -> i128 {
+    (base as i128 + delta as i128).max(0)
+}
+
+/// Pure quota projection: check the proposed submit sizes against `limits`
+/// without mutating state. Returns a submit-failure message on the first
+/// violation, with max-file-size checked first, then depot totals, then user
+/// totals. Accepted sizes are per depot path and already reflect add/edit/
+/// delete semantics.
+fn quota_violation(
+    st: &State,
+    submit_user: &str,
+    files: &[(String, u64)],
+    limits: &metadata::Limits,
+) -> Option<String> {
+    let snapshot = usage_snapshot(st);
+    let mut plan = QuotaPlan {
+        depot_delta: HashMap::new(),
+        user_delta: HashMap::new(),
+        max_file_size: limits.max_file_size,
+        max_user_bytes: limits.max_user_bytes,
+        max_depot_bytes: limits.max_depot_bytes,
+    };
+
+    let mut seen = HashSet::new();
+    for (depot, new_size) in files {
+        // A path should occur once; ignore repeats rather than double-counting.
+        if !seen.insert(depot.as_str()) {
+            continue;
+        }
+        let new_size = *new_size;
+        if plan.max_file_size > 0 && new_size > plan.max_file_size {
+            return Some(format!(
+                "Submit failed: {} is {} bytes; the maximum file size is {} bytes.",
+                depot, new_size, plan.max_file_size
+            ));
+        }
+
+        let head = st.files.get(depot);
+        let old_size = head.map(file_head_size).unwrap_or(0);
+        let root = depot_root(depot);
+        add_delta(
+            &mut plan.depot_delta,
+            &root,
+            new_size as i128 - old_size as i128,
+        );
+
+        if old_size > 0 {
+            let old_user = head
+                .and_then(|record| st.changes.get(&record.head_change))
+                .map(|change| change.user.clone())
+                .unwrap_or_default();
+            add_delta(&mut plan.user_delta, &old_user, -(old_size as i128));
+        }
+        if new_size > 0 {
+            add_delta(&mut plan.user_delta, submit_user, new_size as i128);
+        }
+    }
+
+    let mut roots: Vec<&String> = plan.depot_delta.keys().collect();
+    roots.sort();
+    for root in roots {
+        if plan.max_depot_bytes == 0 {
+            continue;
+        }
+        let delta = plan.depot_delta.get(root).copied().unwrap_or(0);
+        let projected = projected_usage(snapshot.depot.get(root).copied().unwrap_or(0), delta);
+        if projected > plan.max_depot_bytes as i128 {
+            return Some(format!(
+                "Submit failed: depot {} would use {} bytes; the quota is {} bytes.",
+                root, projected, plan.max_depot_bytes
+            ));
+        }
+    }
+
+    let mut users: Vec<&String> = plan.user_delta.keys().collect();
+    users.sort();
+    for user in users {
+        if plan.max_user_bytes == 0 {
+            continue;
+        }
+        let delta = plan.user_delta.get(user).copied().unwrap_or(0);
+        let projected = projected_usage(snapshot.user.get(user).copied().unwrap_or(0), delta);
+        if projected > plan.max_user_bytes as i128 {
+            return Some(format!(
+                "Submit failed: user '{}' would use {} bytes; the quota is {} bytes.",
+                user, projected, plan.max_user_bytes
+            ));
+        }
+    }
+
+    None
+}
+
+/// Proposed content sizes for a submit: `(depot path, new size)`. Deletes and
+/// undo-deletes take zero bytes; otherwise a received spool wins, then the
+/// existing head size for edits/reopens, then zero for a new add.
+fn submitted_sizes(
+    st: &State,
+    files: &[(String, String)],
+    spools: &HashMap<String, Spool>,
+) -> Vec<(String, u64)> {
+    let sizes: HashMap<String, u64> = spools
+        .iter()
+        .map(|(depot, spool)| (depot.clone(), spool.size))
+        .collect();
+    submitted_sizes_from(st, files, &sizes)
+}
+
+/// Like [`submitted_sizes`] but takes finalized sizes, used by the commit-time
+/// quota re-check after spools have already been published.
+fn submitted_sizes_from(
+    st: &State,
+    files: &[(String, String)],
+    sizes: &HashMap<String, u64>,
+) -> Vec<(String, u64)> {
+    files
+        .iter()
+        .map(|(depot, local)| {
+            let action = st
+                .opened
+                .get(local)
+                .map(|opened| opened.action.as_str())
+                .unwrap_or("add");
+            let size = if action == "delete" || st.undo_delete.contains(depot) {
+                0
+            } else if let Some(size) = sizes.get(depot) {
+                *size
+            } else if action == "add" {
+                0
+            } else {
+                st.files.get(depot).map(file_head_size).unwrap_or(0)
+            };
+            (depot.clone(), size)
+        })
+        .collect()
+}
+
+fn min_nonzero_limit(a: u64, b: u64) -> u64 {
+    match (a, b) {
+        (0, value) | (value, 0) => value,
+        (left, right) => left.min(right),
+    }
+}
+
+fn quota_limit_text(value: u64) -> String {
+    if value == 0 {
+        "unlimited".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Enforce quotas for a set of proposed sizes. File-size limits use the
+/// strictest limit across every depot root touched by the submit; depot-byte
+/// limits are evaluated per root; the user total is independent of the depot.
+fn quota_for_sizes(
+    root: &str,
+    st: &State,
+    user: &str,
+    sizes: &[(String, u64)],
+) -> Option<String> {
+    if sizes.is_empty() {
+        return None;
+    }
+
+    let mut roots: Vec<String> = Vec::new();
+    for (depot, _) in sizes {
+        let group = depot_root(depot);
+        if !roots.contains(&group) {
+            roots.push(group);
+        }
+    }
+
+    let mut per_root: Vec<(String, metadata::Limits)> = Vec::with_capacity(roots.len());
+    let mut strictest_file_size = 0u64;
+    for depot in &roots {
+        match metadata::effective_limits(root, user, depot) {
+            Ok(limits) => {
+                strictest_file_size =
+                    min_nonzero_limit(strictest_file_size, limits.max_file_size);
+                per_root.push((depot.clone(), limits));
+            }
+            Err(_) => {
+                return Some("Submit failed: quota settings could not be read.".to_string());
+            }
+        }
+    }
+
+    // File size: apply the strictest per-depot limit to every proposed file.
+    let file_limits = metadata::Limits {
+        max_file_size: strictest_file_size,
+        max_user_bytes: 0,
+        max_depot_bytes: 0,
+    };
+    if let Some(message) = quota_violation(st, user, sizes, &file_limits) {
+        return Some(message);
+    }
+
+    // Depot bytes: each root is projected against its own effective quota.
+    for (depot, limits) in &per_root {
+        let subset: Vec<(String, u64)> = sizes
+            .iter()
+            .filter(|(path, _)| depot_root(path).as_str() == depot.as_str())
+            .cloned()
+            .collect();
+        let depot_limits = metadata::Limits {
+            max_file_size: 0,
+            max_user_bytes: 0,
+            max_depot_bytes: limits.max_depot_bytes,
+        };
+        if let Some(message) = quota_violation(st, user, &subset, &depot_limits) {
+            return Some(message);
+        }
+    }
+
+    // User bytes: the user row is shared by every depot root, so use the
+    // strictest effective value.
+    let user_limit = per_root
+        .iter()
+        .map(|(_, limits)| limits.max_user_bytes)
+        .fold(0u64, min_nonzero_limit);
+    let user_limits = metadata::Limits {
+        max_file_size: 0,
+        max_user_bytes: user_limit,
+        max_depot_bytes: 0,
+    };
+    if let Some(message) = quota_violation(st, user, sizes, &user_limits) {
+        return Some(message);
+    }
+
+    None
+}
+
+fn quota_for_submit(
+    root: &str,
+    st: &State,
+    user: &str,
+    files: &[(String, String)],
+    spools: &HashMap<String, Spool>,
+) -> Option<String> {
+    let sizes = submitted_sizes(st, files, spools);
+    quota_for_sizes(root, st, user, &sizes)
+}
+
 /// Compare secrets without an early-exit timing side channel.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -9301,8 +9615,188 @@ fn handle_client<S: ClientIo + Send>(
                         save_state(root, state);
                         std::process::exit(0);
                     }
+                    Some("quota") => {
+                        let list = args.iter().any(|arg| arg.as_str() == "--list");
+                        let delete = args.iter().any(|arg| arg.as_str() == "--delete");
+                        let user_target = text_flag_value(&args, "--user");
+                        let depot_target = text_flag_value(&args, "--depot");
+                        let max_file_size = match text_flag_value(&args, "--max-file-size") {
+                            Some(value) => match value.parse::<u64>() {
+                                Ok(bytes) => Some(bytes),
+                                Err(_) => {
+                                    send_message_line(
+                                        &mut stream,
+                                        "301997111",
+                                        "Invalid --max-file-size value '%value%'.",
+                                        &[("value", &value)],
+                                    )?;
+                                    send_release(&mut stream)?;
+                                    continue 'session;
+                                }
+                            },
+                            None => None,
+                        };
+                        let max_bytes = match text_flag_value(&args, "--max-bytes") {
+                            Some(value) => match value.parse::<u64>() {
+                                Ok(bytes) => Some(bytes),
+                                Err(_) => {
+                                    send_message_line(
+                                        &mut stream,
+                                        "301997111",
+                                        "Invalid --max-bytes value '%value%'.",
+                                        &[("value", &value)],
+                                    )?;
+                                    send_release(&mut stream)?;
+                                    continue 'session;
+                                }
+                            },
+                            None => None,
+                        };
+                        let usage = "Usage: admin quota { --list | --user <name> | --depot <path> } [--max-file-size <bytes>] [--max-bytes <bytes>] [--delete]";
+
+                        if list {
+                            if user_target.is_some()
+                                || depot_target.is_some()
+                                || delete
+                                || max_file_size.is_some()
+                                || max_bytes.is_some()
+                            {
+                                send_message_line(
+                                    &mut stream,
+                                    "301997110",
+                                    "%usage%",
+                                    &[("usage", usage)],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue 'session;
+                            }
+                            match metadata::list_quotas(root) {
+                                Ok(quotas) => {
+                                    for quota in quotas {
+                                        let line = format!(
+                                            "Quota {} '{}': max file size {}, max bytes {}.",
+                                            quota.scope,
+                                            quota.id,
+                                            quota_limit_text(quota.max_file_size),
+                                            quota_limit_text(quota.max_bytes)
+                                        );
+                                        send_message_line(
+                                            &mut stream,
+                                            "301997113",
+                                            "%line%",
+                                            &[("line", &line)],
+                                        )?;
+                                    }
+                                }
+                                Err(error) => {
+                                    send_message_line(
+                                        &mut stream,
+                                        "301997111",
+                                        "Quota list failed: %error%.",
+                                        &[("error", &error.to_string())],
+                                    )?;
+                                    send_release(&mut stream)?;
+                                    continue 'session;
+                                }
+                            }
+                            let defaults = metadata::default_limits();
+                            let line = format!(
+                                "Defaults: max file size {}, user bytes {}, depot bytes {}.",
+                                quota_limit_text(defaults.max_file_size),
+                                quota_limit_text(defaults.max_user_bytes),
+                                quota_limit_text(defaults.max_depot_bytes)
+                            );
+                            send_message_line(
+                                &mut stream,
+                                "301997114",
+                                "%line%",
+                                &[("line", &line)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+
+                        let (scope, id) = match (user_target, depot_target) {
+                            (Some(id), None) => ("user", id),
+                            (None, Some(id)) => ("depot", id),
+                            _ => {
+                                send_message_line(
+                                    &mut stream,
+                                    "301997110",
+                                    "%usage%",
+                                    &[("usage", usage)],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue 'session;
+                            }
+                        };
+
+                        if delete {
+                            match metadata::remove_quota(root, scope, &id) {
+                                Ok(true) => {
+                                    let line = format!("Quota {} '{}' removed.", scope, id);
+                                    send_message_line(
+                                        &mut stream,
+                                        "301997112",
+                                        "%line%",
+                                        &[("line", &line)],
+                                    )?;
+                                }
+                                Ok(false) => {
+                                    let line = format!("No quota is set for {} '{}'.", scope, id);
+                                    send_message_line(
+                                        &mut stream,
+                                        "301997112",
+                                        "%line%",
+                                        &[("line", &line)],
+                                    )?;
+                                }
+                                Err(error) => {
+                                    send_message_line(
+                                        &mut stream,
+                                        "301997111",
+                                        "Quota removal failed: %error%.",
+                                        &[("error", &error.to_string())],
+                                    )?;
+                                }
+                            }
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+
+                        // A set replaces both fields; omitted limits become
+                        // unlimited for that row (the env default still applies).
+                        let file_limit = max_file_size.unwrap_or(0);
+                        let byte_limit = max_bytes.unwrap_or(0);
+                        match metadata::set_quota(root, scope, &id, file_limit, byte_limit) {
+                            Ok(()) => {
+                                let line = format!(
+                                    "Quota {} '{}': max file size {}, max bytes {}.",
+                                    scope,
+                                    id,
+                                    quota_limit_text(file_limit),
+                                    quota_limit_text(byte_limit)
+                                );
+                                send_message_line(
+                                    &mut stream,
+                                    "301997112",
+                                    "%line%",
+                                    &[("line", &line)],
+                                )?;
+                            }
+                            Err(error) => {
+                                send_message_line(
+                                    &mut stream,
+                                    "301997111",
+                                    "Quota update failed: %error%.",
+                                    &[("error", &error.to_string())],
+                                )?;
+                            }
+                        }
+                        send_release(&mut stream)?;
+                    }
                     _ => {
-                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | gcblobs | verifyblobs | verifymeta | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile }'%", &[])?;
+                        send_message_line(&mut stream, "805379272", "Usage: %'admin { checkpoint | journal | gcblobs | verifyblobs | verifymeta | resetpassword | restart | stop | updatespecdepot | setldapusers | end-journal | sysinfo | resource-monitor | replica-filter-reconcile | quota }'%", &[])?;
                         send_release(&mut stream)?;
                     }
                 }
@@ -10518,6 +11012,43 @@ fn handle_client<S: ClientIo + Send>(
                 if done {
                     if let Some(mut s) = shelve.take() {
                         let mut spools = std::mem::take(&mut s.spools);
+                        // Shelves are not part of the submitted-byte total, but
+                        // each shelved body still has to satisfy the per-file
+                        // size limit.
+                        let mut violation = None;
+                        for (depot, _) in &s.files {
+                            let size = spools.get(depot).map(|spool| spool.size).unwrap_or(0);
+                            match metadata::effective_limits(root, &user, &depot_root(depot)) {
+                                Ok(limits) => {
+                                    if limits.max_file_size > 0 && size > limits.max_file_size {
+                                        violation = Some(format!(
+                                            "Shelve failed: {} is {} bytes; the maximum file size is {} bytes.",
+                                            depot, size, limits.max_file_size
+                                        ));
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    violation = Some(
+                                        "Shelve failed: quota settings could not be read."
+                                            .to_string(),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(message) = violation {
+                            // Dropping the spools removes their temp files.
+                            drop(spools);
+                            send_message_line(
+                                &mut stream,
+                                "819997121",
+                                "%message%",
+                                &[("message", &message)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         let mut shelved = Vec::new();
                         {
                             let st = state.read().unwrap();
@@ -10582,6 +11113,23 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 // Acknowledge only once, after every file has been received.
                 if let Some((change, checksum)) = commit {
+                    let violation = submit.as_ref().and_then(|s| {
+                        let st = state.read().unwrap();
+                        quota_for_submit(root, &st, &user, &s.files, &s.spools)
+                    });
+                    if let Some(message) = violation {
+                        send_message_line(
+                            &mut stream,
+                            "819997120",
+                            "%message%",
+                            &[("message", &message)],
+                        )?;
+                        send_release(&mut stream)?;
+                        // Dropping the submit also drops uncommitted spools and
+                        // removes their temp files; a later frame cannot commit.
+                        submit = None;
+                        continue 'session;
+                    }
                     let token = new_token();
                     let mut ack = Message::new();
                     ack.put("client", client.as_str())
@@ -10624,6 +11172,36 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     {
                         let mut st = state.write().unwrap();
+                        // Re-check under the write lock immediately before
+                        // mutating: a concurrent submit may have consumed quota
+                        // between the final ACK and this commit. The spools are
+                        // already published; an orphaned blob is acceptable
+                        // (garbage collection reclaims it).
+                        let mut expected_sizes: HashMap<String, u64> = committed_spools
+                            .iter()
+                            .map(|(depot, snapshot)| (depot.clone(), snapshot.content_size))
+                            .collect();
+                        for (depot, _) in &files {
+                            if st.undo_delete.contains(depot) {
+                                expected_sizes.insert(depot.clone(), 0);
+                            } else if let Some(data) = st.undo_content.get(depot) {
+                                expected_sizes.insert(depot.clone(), data.len() as u64);
+                            } else if let Some(blob) = st.undo_blobs.get(depot) {
+                                expected_sizes.insert(depot.clone(), blob.content_size);
+                            }
+                        }
+                        let sizes = submitted_sizes_from(&st, &files, &expected_sizes);
+                        if let Some(message) = quota_for_sizes(root, &st, &user, &sizes) {
+                            drop(st);
+                            send_message_line(
+                                &mut stream,
+                                "819997120",
+                                "%message%",
+                                &[("message", &message)],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         for (depot, local) in &files {
                             let opened = st.opened.get(local).cloned();
                             let mut action = opened
@@ -11990,6 +12568,14 @@ fn flag_value(args: &[&[u8]], flag: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+/// The value following a text flag in an already-decoded argument list.
+fn text_flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|arg| arg.as_str() == flag)
+        .and_then(|index| args.get(index + 1))
+        .cloned()
 }
 
 /// Extract the changelist description from `submit` arguments (`-d <desc>`).
@@ -15696,6 +16282,240 @@ mod typemap_tests {
         assert!(validate_typemap_table("binary //depot/....png\ntext //depot/....png")
             .unwrap_err()
             .contains("duplicates"));
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    fn limits(file: u64, user: u64, depot: u64) -> metadata::Limits {
+        metadata::Limits {
+            max_file_size: file,
+            max_user_bytes: user,
+            max_depot_bytes: depot,
+        }
+    }
+
+    fn head(size: u64, change: u32) -> FileRecord {
+        FileRecord {
+            head_rev: 1,
+            head_action: "edit".to_string(),
+            head_type: "text".to_string(),
+            head_change: change,
+            content_size: size,
+            ..Default::default()
+        }
+    }
+
+    fn change(number: u32, user: &str) -> ChangeRecord {
+        ChangeRecord {
+            number,
+            user: user.to_string(),
+            client: "ws".to_string(),
+            time: 0,
+            description: String::new(),
+            files: Vec::new(),
+            status: "submitted".to_string(),
+            shelved: Vec::new(),
+            unsubmitted: false,
+        }
+    }
+
+    fn opened(depot: &str, local: &str, action: &str) -> OpenedFile {
+        OpenedFile {
+            depot_file: depot.to_string(),
+            action: action.to_string(),
+            local_file: local.to_string(),
+            change: 0,
+            locked: false,
+            client: "ws".to_string(),
+            file_type: "text".to_string(),
+        }
+    }
+
+    #[test]
+    fn depot_root_parses_valid_and_invalid_paths() {
+        assert_eq!(depot_root("//depot/a.bin"), "//depot");
+        assert_eq!(depot_root("//depot"), "//depot");
+        assert_eq!(depot_root("//depot/x/y/z"), "//depot");
+        assert_eq!(depot_root("//depot/"), "//depot");
+        assert_eq!(depot_root("depot/a"), "//");
+        assert_eq!(depot_root(""), "//");
+        assert_eq!(depot_root("//"), "//");
+        assert_eq!(depot_root("///x"), "//");
+    }
+
+    #[test]
+    fn quota_violation_allows_under_all_limits() {
+        let st = default_state();
+        let files = vec![("//depot/new.bin".to_string(), 50u64)];
+        assert_eq!(
+            quota_violation(&st, "alice", &files, &limits(100, 1000, 1000)),
+            None
+        );
+    }
+
+    #[test]
+    fn quota_violation_rejects_oversized_file() {
+        let st = default_state();
+        let files = vec![("//depot/big.bin".to_string(), 20u64)];
+        let message = quota_violation(&st, "alice", &files, &limits(10, 100, 100)).unwrap();
+        assert!(message.contains("//depot/big.bin"));
+        assert!(message.contains("20 bytes"));
+        assert!(message.contains("10 bytes"));
+    }
+
+    #[test]
+    fn quota_violation_rejects_user_total() {
+        let mut st = default_state();
+        st.files.insert("//depot/a.bin".to_string(), head(60, 1));
+        st.changes.insert(1, change(1, "alice"));
+        let files = vec![("//depot/a.bin".to_string(), 120u64)];
+        let message = quota_violation(&st, "alice", &files, &limits(0, 100, 0)).unwrap();
+        assert!(message.contains("user 'alice'"));
+        assert!(message.contains("120 bytes"));
+    }
+
+    #[test]
+    fn quota_violation_rejects_depot_total() {
+        let mut st = default_state();
+        st.files.insert("//depot/a.bin".to_string(), head(80, 1));
+        st.changes.insert(1, change(1, "alice"));
+        let files = vec![("//depot/a.bin".to_string(), 130u64)];
+        let message = quota_violation(&st, "alice", &files, &limits(0, 0, 100)).unwrap();
+        assert!(message.contains("depot //depot"));
+        assert!(message.contains("130 bytes"));
+    }
+
+    #[test]
+    fn quota_violation_moves_attribution_between_users() {
+        let mut st = default_state();
+        st.files.insert("//depot/a.bin".to_string(), head(100, 1));
+        st.changes.insert(1, change(1, "alice"));
+        let files = vec![("//depot/a.bin".to_string(), 100u64)];
+
+        // Alice's usage drops to zero while Bob's rises to exactly the limit.
+        assert_eq!(
+            quota_violation(&st, "bob", &files, &limits(0, 100, 0)),
+            None
+        );
+
+        // One byte less and Bob no longer fits.
+        let message = quota_violation(&st, "bob", &files, &limits(0, 99, 0)).unwrap();
+        assert!(message.contains("user 'bob'"));
+        assert!(message.contains("100 bytes"));
+
+        // The old author's bytes really disappear. Alice has 200 bytes in two
+        // files; Bob replaces one with 5 bytes (moving 100 bytes away from
+        // Alice) and deletes the other. Both users fit under a 50-byte quota
+        // only when Alice's old attribution is removed.
+        let mut st = default_state();
+        st.files.insert("//depot/x".to_string(), head(100, 1));
+        st.files.insert("//depot/y".to_string(), head(100, 2));
+        st.changes.insert(1, change(1, "alice"));
+        st.changes.insert(2, change(2, "alice"));
+        let files = vec![
+            ("//depot/x".to_string(), 5u64),
+            ("//depot/y".to_string(), 0u64),
+        ];
+        assert_eq!(
+            quota_violation(&st, "bob", &files, &limits(0, 50, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn submitted_sizes_handles_add_edit_delete_and_missing_spools() {
+        let root = std::env::temp_dir().join(format!("fc-quota-spool-{}", random_hex(8)));
+        let root_s = root.to_string_lossy().into_owned();
+        let mut st = default_state();
+        st.files.insert("//depot/edit.txt".to_string(), head(5, 1));
+        st.files.insert("//depot/delete.txt".to_string(), head(9, 1));
+        st.files.insert("//depot/undo.txt".to_string(), head(4, 1));
+        st.undo_delete.insert("//depot/undo.txt".to_string());
+        st.opened.insert(
+            "/ws/edit.txt".to_string(),
+            opened("//depot/edit.txt", "/ws/edit.txt", "edit"),
+        );
+        st.opened.insert(
+            "/ws/add.txt".to_string(),
+            opened("//depot/add.txt", "/ws/add.txt", "add"),
+        );
+        st.opened.insert(
+            "/ws/add2.txt".to_string(),
+            opened("//depot/add2.txt", "/ws/add2.txt", "add"),
+        );
+        st.opened.insert(
+            "/ws/delete.txt".to_string(),
+            opened("//depot/delete.txt", "/ws/delete.txt", "delete"),
+        );
+        st.opened.insert(
+            "/ws/undo.txt".to_string(),
+            opened("//depot/undo.txt", "/ws/undo.txt", "edit"),
+        );
+
+        let mut spools = HashMap::new();
+        let mut add_spool = Spool::create(&root_s).unwrap();
+        add_spool.append(b"1234567").unwrap();
+        spools.insert("//depot/add.txt".to_string(), add_spool);
+        let mut delete_spool = Spool::create(&root_s).unwrap();
+        delete_spool.append(b"0123456789").unwrap();
+        spools.insert("//depot/delete.txt".to_string(), delete_spool);
+
+        let files = vec![
+            ("//depot/edit.txt".to_string(), "/ws/edit.txt".to_string()),
+            ("//depot/add.txt".to_string(), "/ws/add.txt".to_string()),
+            ("//depot/add2.txt".to_string(), "/ws/add2.txt".to_string()),
+            (
+                "//depot/delete.txt".to_string(),
+                "/ws/delete.txt".to_string(),
+            ),
+            ("//depot/undo.txt".to_string(), "/ws/undo.txt".to_string()),
+        ];
+        assert_eq!(
+            submitted_sizes(&st, &files, &spools),
+            vec![
+                ("//depot/edit.txt".to_string(), 5),
+                ("//depot/add.txt".to_string(), 7),
+                ("//depot/add2.txt".to_string(), 0),
+                ("//depot/delete.txt".to_string(), 0),
+                ("//depot/undo.txt".to_string(), 0),
+            ]
+        );
+
+        drop(spools);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quota_for_sizes_uses_per_depot_limits() {
+        let defaults = metadata::default_limits();
+        if defaults != metadata::Limits::default() {
+            // Environment overrides would change the projection; the direct
+            // quota_violation tests cover the arithmetic without them.
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("fc-quota-depots-{}", random_hex(8)));
+        let root_s = root.to_string_lossy().into_owned();
+        metadata::set_quota(&root_s, "depot", "//depot-a", 0, 1000).unwrap();
+        metadata::set_quota(&root_s, "depot", "//depot-b", 0, 100).unwrap();
+
+        let st = default_state();
+        let allowed = vec![
+            ("//depot-a/x".to_string(), 500u64),
+            ("//depot-b/y".to_string(), 50u64),
+        ];
+        assert_eq!(quota_for_sizes(&root_s, &st, "alice", &allowed), None);
+
+        let rejected = vec![
+            ("//depot-a/x".to_string(), 500u64),
+            ("//depot-b/y".to_string(), 200u64),
+        ];
+        let message = quota_for_sizes(&root_s, &st, "alice", &rejected).unwrap();
+        assert!(message.contains("depot //depot-b"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
