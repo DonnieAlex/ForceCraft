@@ -131,11 +131,6 @@ fn open(root: &str) -> io::Result<Connection> {
 /// Load the authoritative metadata store, or `None` when it does not exist (or
 /// cannot be read). The caller falls back to the legacy JSON snapshot and
 /// migrates it.
-#[cfg(test)]
-fn exists(root: &str) -> bool {
-    db_path(root).exists()
-}
-
 pub fn exists(root: &str) -> bool {
     db_path(root).is_file()
 }
