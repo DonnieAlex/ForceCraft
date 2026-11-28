@@ -60,7 +60,7 @@ Those strings are isolated (for example `Server/src/spec_help.rs`) and marked co
 | P1 | 17 / 17 | 0 | P1-8 docking live-verified (tear/dock/restart). |
 | P2 | 5 full + 3 partial | 5 blocked | Blocked: DVCS, admin tool, review/search service, theming (palette refactor), update/analytics. Partial: P2-9 dates (language/charset), P2-12 Open With + Unix single-instance (OS associations), P2-13 menus/double-click + local OS drop (internal file-on-file drag). |
 
-Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (90 evidence items). Client parity: 69/69. Server parity: 73/73 against the local reference `p4d`. Workspace tests: 10 suites (server 113 tests, client 28).
+Acceptance evidence: `docs/gui-parity/evidence/EV-010/` (90 evidence items). Client parity: 69/69. Server parity: 79/79 against the local reference `p4d`. Workspace tests: 10 suites (server 185 tests, client 28).
 
 ## 1. Purpose and rules of engagement
 

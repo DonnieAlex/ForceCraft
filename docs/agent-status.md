@@ -754,6 +754,6 @@ settings and log architecture.
   - `client`, `label`, `branch`, `job`, `depot`, `user`, `group` forms use the
     reference comment blocks; stored client specs are re-laid out with the
     reference blank-line rule; group `Timeout: 43200` and list separation match.
-- **Measured result.** `scripts/parity-server.sh` → **73/73**, exit 0;
+- **Measured result.** `scripts/parity-server.sh` → **79/79**, exit 0;
   `scripts/parity-client.sh` → **69/69**, exit 0; `cargo test -p forcecraft`
   → 90 tests (56 + 34) passing.

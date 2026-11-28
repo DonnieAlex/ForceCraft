@@ -6807,6 +6807,18 @@ fn handle_client<S: ClientIo + Send>(
                         if current {
                             continue;
                         }
+                        // A forced sync of an open file that already tracks the
+                        // head changes nothing; the reference reports it as
+                        // up-to-date instead of re-reporting the conflict.
+                        let opened_at_head = {
+                            let st = state.read_ok();
+                            st.opened.values().any(|open| {
+                                open.client == client && open.depot_file == depot
+                            }) && have_rev.get(&hk) == Some(&rv.rev)
+                        };
+                        if opened_at_head {
+                            continue;
+                        }
                         up_to_date = false;
                         let rev_str = format!("#{}", rv.rev);
                         if !preview {
@@ -7023,6 +7035,18 @@ fn handle_client<S: ClientIo + Send>(
                         && have.contains_key(&hk)
                         && have_rev.get(&hk) == Some(&rec.head_rev);
                     if current {
+                        continue;
+                    }
+                    // A forced sync of an open file that already tracks the
+                    // head changes nothing; the reference reports it as
+                    // up-to-date instead of re-reporting the conflict.
+                    let opened_at_head = {
+                        let st = state.read_ok();
+                        st.opened.values().any(|open| {
+                            open.client == client && open.depot_file == depot
+                        }) && have_rev.get(&hk) == Some(&rec.head_rev)
+                    };
+                    if opened_at_head {
                         continue;
                     }
                     up_to_date = false;
@@ -8023,7 +8047,7 @@ fn handle_client<S: ClientIo + Send>(
                     } else {
                         for rec in records {
                             let line = format_resolve_preview(&rec);
-                            send_message_line(&mut stream, "352393926", "%line%", &[("line", &line)])?;
+                            send_message_line(&mut stream, "402659753", "%line%", &[("line", &line)])?;
                         }
                     }
                 } else {
@@ -8140,8 +8164,15 @@ fn handle_client<S: ClientIo + Send>(
                                             done.accepted = "source".to_string();
                                         }
                                     }
-                                    let line = format_resolve_result(&done);
-                                    send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
+                                    let root = VIEW_CTX.with(|v| v.borrow().root.clone());
+                                    for line in format_resolve_result_lines(&done, &root) {
+                                        send_message_line(
+                                            &mut stream,
+                                            "318773565",
+                                            "%line%",
+                                            &[("line", &line)],
+                                        )?;
+                                    }
                                 }
                                 Err(message) => {
                                     send_message_line(&mut stream, "839061543", "%line%", &[("line", &message)])?;
@@ -14540,22 +14571,58 @@ fn resolve_records_for(
 /// `resolve -n` preview: starts with the depot path, names the action as
 /// "merging", and includes the source depot path for the GUI parser.
 fn format_resolve_preview(rec: &ResolveRecord) -> String {
-    let rev = rec.target_rev.max(1);
-    if rec.source_depot.is_empty() {
-        format!("{}#{} - merging ({})", rec.depot, rev, rec.action)
+    // The reference prints the workspace path followed by the incoming
+    // revision, e.g. `/ws/f.txt - merging //depot/f.txt#2`.
+    let target = if rec.local.is_empty() { &rec.depot } else { &rec.local };
+    let source = if rec.source_depot.is_empty() {
+        &rec.depot
     } else {
-        format!(
-            "{}#{} - merging {}#{} ({})",
-            rec.depot,
-            rev,
-            rec.source_depot,
-            rec.source_rev.max(1),
-            rec.action
-        )
-    }
+        &rec.source_depot
+    };
+    format!("{} - merging {}#{}", target, source, rec.source_rev.max(1))
 }
 
-/// Resolved-result line: the GUI only requires a leading depot path and `#rev`.
+/// Accepted-resolve output, matching the reference's two lines:
+/// `/ws/f.txt - vs //depot/f.txt#2` and `//w/f.txt - copy from //depot/f.txt`.
+fn format_resolve_result_lines(rec: &ResolveRecord, root: &str) -> Vec<String> {
+    let source = if rec.source_depot.is_empty() {
+        rec.depot.as_str()
+    } else {
+        rec.source_depot.as_str()
+    };
+    let local = if rec.local.is_empty() {
+        rec.depot.clone()
+    } else {
+        rec.local.clone()
+    };
+    let root = root.trim_end_matches('/');
+    let relative = if root.is_empty() {
+        basename(&local).to_string()
+    } else {
+        local
+            .strip_prefix(&format!("{root}/"))
+            .map(str::to_string)
+            .unwrap_or_else(|| basename(&local).to_string())
+    };
+    let client_path = if rec.client.is_empty() {
+        local.clone()
+    } else {
+        format!("//{}/{}", rec.client, relative)
+    };
+    let action = match rec.accepted.as_str() {
+        "source" => "copy from",
+        "target" => "ignored",
+        "merged" => "merge from",
+        _ => "resolved from",
+    };
+    vec![
+        format!("{} - vs {}#{}", local, source, rec.source_rev.max(1)),
+        format!("{} - {} {}", client_path, action, source),
+    ]
+}
+
+/// Resolved-result line used by `p4 resolved`; the GUI only requires a leading
+/// depot path and `#rev`.
 fn format_resolve_result(rec: &ResolveRecord) -> String {
     let rev = rec.target_rev.max(1);
     format!("{}#{} - resolved ({})", rec.depot, rev, rec.accepted)
@@ -15673,15 +15740,22 @@ fn send_fstat(
     msg: &Message,
     allow_local_io: bool,
 ) -> std::io::Result<()> {
-    if !valid_depot_pattern(pattern) {
-        send_message_line(
-            stream,
-            "838998116",
-            "%path% - must refer to client '%client%' or a depot.",
-            &[("path", pattern), ("client", client)],
-        )?;
-        return send_release(stream);
-    }
+    let pattern = if valid_depot_pattern(pattern) {
+        pattern.to_string()
+    } else {
+        match VIEW_CTX.with(|v| v.borrow().local_to_depot(pattern, cwd)) {
+            Some(depot) => depot,
+            None => {
+                send_message_line(
+                    stream,
+                    "838998116",
+                    "%path% - must refer to client '%client%' or a depot.",
+                    &[("path", pattern), ("client", client)],
+                )?;
+                return send_release(stream);
+            }
+        }
+    };
     let show_attrs = msg
         .args()
         .iter()
@@ -15692,7 +15766,7 @@ fn send_fstat(
             .files
             .iter()
             .filter(|(depot, _)| {
-                depot_matches(pattern, depot) || basename(pattern) == basename(depot)
+                depot_matches(&pattern, depot) || basename(&pattern) == basename(depot)
             })
             .filter(|(depot, _)| has_list_access(&st, user, depot))
             .map(|(depot, record)| (depot.clone(), record.without_content()))
@@ -15830,9 +15904,9 @@ fn send_fstat(
         .filter(|o| o.client.is_empty() || o.client == client)
         .filter(|o| !existing.contains(&o.depot_file))
         .filter(|o| {
-            depot_matches(pattern, &o.depot_file)
-                || basename(pattern) == basename(&o.depot_file)
-                || basename(pattern) == basename(&o.local_file)
+            depot_matches(&pattern, &o.depot_file)
+                || basename(&pattern) == basename(&o.depot_file)
+                || basename(&pattern) == basename(&o.local_file)
         })
         .cloned()
         .collect();
@@ -19616,9 +19690,8 @@ mod resolve_tests {
         assert!(!rec.resolved);
 
         let preview = format_resolve_preview(&rec);
-        assert!(preview.starts_with("//depot/target.txt#2"));
-        assert!(preview.contains("merging"));
-        assert!(preview.contains("//depot/source.txt#5"));
+        assert!(preview.starts_with(&rec.local));
+        assert!(preview.contains(" - merging //depot/source.txt#5"));
 
         // A repeated integrate still reports a conflict so source bytes are
         // not written, but updates the existing record instead of duplicating.
@@ -19679,6 +19752,15 @@ mod resolve_tests {
         let result = format_resolve_result(&done);
         assert!(result.starts_with("//depot/target.txt#2"));
         assert!(result.contains("resolved"));
+        let lines = format_resolve_result_lines(&done, "");
+        assert_eq!(
+            lines[0],
+            format!("{} - vs //depot/source.txt#5", done.local)
+        );
+        assert_eq!(
+            lines[1],
+            "//ws1/file.txt - copy from //depot/source.txt"
+        );
 
         let stored = st
             .resolves

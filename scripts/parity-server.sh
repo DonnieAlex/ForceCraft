@@ -372,12 +372,10 @@ workspace_for() {
 # capture SIDE PREFIX [ARGS...]
 # Runs the official p4 client in that side's workspace and environment, saving
 # stdout, stderr, and the exit status as PREFIX.stdout/.stderr/.rc.
-capture() {
-    local side=$1 prefix=$2
-    shift 2
-    local ws
+capture_in() {
+    local side=$1 ws=$2 prefix=$3
+    shift 3
     local -a env_array=()
-    ws=$(workspace_for "$side")
     while IFS= read -r -d '' item; do
         env_array+=("$item")
     done < <(client_env_for "$side")
@@ -390,6 +388,14 @@ capture() {
             >"$prefix.stdout" 2>"$prefix.stderr"
     fi
     printf '%s\n' "$?" >"$prefix.rc"
+}
+
+capture() {
+    local side=$1
+    shift
+    local ws
+    ws=$(workspace_for "$side")
+    capture_in "$side" "$ws" "$@"
 }
 
 # capture_stdin SIDE PREFIX SPEC_FILE [ARGS...]
@@ -605,6 +611,21 @@ require_setup() {
     shift 2
     prefix=$CAP/setup-$side-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')
     capture "$side" "$prefix" "$@"
+    local rc
+    rc=$(cat "$prefix.rc")
+    if [[ $rc -ne 0 ]]; then
+        echo "parity-server: setup failed on $side: $label (exit $rc)" >&2
+        show_capture "$prefix" >&2
+        exit 2
+    fi
+}
+
+# require_setup_in SIDE CWD LABEL [ARGS...]
+require_setup_in() {
+    local side=$1 ws=$2 label=$3 prefix
+    shift 3
+    prefix=$CAP/setup-$side-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')
+    capture_in "$side" "$ws" "$prefix" "$@"
     local rc
     rc=$(cat "$prefix.rc")
     if [[ $rc -ne 0 ]]; then
@@ -908,6 +929,57 @@ run_case_keep "opened (locked)" opened
 run_case_keep "unlock file.txt" unlock file.txt
 run_case_keep "revert file.txt" revert file.txt
 run_case_keep "sync (after revert)" sync
+
+# ---------------------------------------------------------------------------
+# Sync must not overwrite an open file. A second client submits a new head,
+# then the main client syncs while its copy is open.
+# ---------------------------------------------------------------------------
+
+P4D_WS2=$SANDBOX/p4d-workspace2
+FC_WS2=$SANDBOX/fc-workspace2
+mkdir -p "$P4D_WS2" "$FC_WS2"
+CLIENT2=parity2
+
+make_client2_spec() {
+    local root=$1 client=$2 out=$3
+    {
+        printf 'Client:\t%s\n' "$client"
+        printf 'Owner:\t%s\n' "$PARITY_USER"
+        printf 'Root:\t%s\n' "$root"
+        printf 'Options:\tnoallwrite noclobber nocompress unlocked nomodtime normdir\n'
+        printf 'SubmitOptions:\tsubmitunchanged\n'
+        printf 'LineEnd:\tlocal\n'
+        printf 'View:\n'
+        printf '\t//depot/... //%s/...\n' "$client"
+    } >"$out"
+}
+
+p4d_client2_spec=$SANDBOX/p4d-client2.spec
+fc_client2_spec=$SANDBOX/fc-client2.spec
+make_client2_spec "$P4D_WS2" "$CLIENT2" "$p4d_client2_spec"
+make_client2_spec "$FC_WS2" "$CLIENT2" "$fc_client2_spec"
+
+require_setup_stdin p4d "client2 spec" "$p4d_client2_spec" -c "$CLIENT2" client -i
+require_setup_stdin fc "client2 spec" "$fc_client2_spec" -c "$CLIENT2" client -i
+require_setup_in p4d "$P4D_WS2" "client2 sync" -c "$CLIENT2" sync '//depot/file.txt'
+require_setup_in fc "$FC_WS2" "client2 sync" -c "$CLIENT2" sync '//depot/file.txt'
+require_setup_in p4d "$P4D_WS2" "client2 edit" -c "$CLIENT2" edit file.txt
+require_setup_in fc "$FC_WS2" "client2 edit" -c "$CLIENT2" edit file.txt
+printf 'alpha\nBETA\ngamma\ndelta\nfrom second client\n' >"$P4D_WS2/file.txt"
+printf 'alpha\nBETA\ngamma\ndelta\nfrom second client\n' >"$FC_WS2/file.txt"
+require_setup_in p4d "$P4D_WS2" "client2 submit" -c "$CLIENT2" submit -d "open-file sync head"
+require_setup_in fc "$FC_WS2" "client2 submit" -c "$CLIENT2" submit -d "open-file sync head"
+
+require_setup p4d "open edit before sync" edit file.txt
+require_setup fc "open edit before sync" edit file.txt
+printf 'mine\n' >"$P4D_WS/file.txt"
+printf 'mine\n' >"$FC_WS/file.txt"
+run_case_keep "sync (open file)" sync '//depot/file.txt'
+run_case_keep "fstat (open after sync)" fstat -T depotFile,haveRev,headRev file.txt
+run_case_keep "resolve -n (open after sync)" resolve -n
+run_case_keep "sync -f (open file)" sync -f '//depot/file.txt'
+run_case_keep "opened (after open sync)" opened
+run_case_keep "revert (after open sync)" revert file.txt
 
 # ---------------------------------------------------------------------------
 # Summary

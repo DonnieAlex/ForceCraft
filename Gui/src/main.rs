@@ -7576,19 +7576,34 @@ fn resolve_candidate_action(action: &str) -> bool {
 fn parse_resolve_record_line(line: &str) -> Option<ResolveRecord> {
     let raw = line.trim();
     let lower = raw.to_ascii_lowercase();
+    // The reference prints the workspace path first ("/ws/f.txt - merging
+    // //depot/f.txt#2"); this server historically printed the depot path.
+    // Accept both, keeping the first token as the path used for later
+    // resolve commands (the server matches either the depot or the local path).
+    let looks_like_resolve = raw.starts_with("//")
+        || (raw.starts_with('/') && lower.contains(" - "));
     if raw.is_empty()
-        || !raw.starts_with("//")
+        || !looks_like_resolve
         || lower.contains("no file(s) to resolve")
         || lower.contains("no file(s) resolved")
     {
         return None;
     }
     let token = raw.split_whitespace().next()?;
-    let depot = token.split('#').next()?.to_string();
+    let (depot, rest) = if raw.starts_with("//") {
+        (
+            token.split('#').next()?.to_string(),
+            raw[token.len()..].trim().to_string(),
+        )
+    } else {
+        let remainder = raw[token.len()..].trim();
+        let remainder = remainder.strip_prefix('-').unwrap_or(remainder).trim();
+        (token.to_string(), remainder.to_string())
+    };
     if depot.is_empty() {
         return None;
     }
-    let rest = raw[token.len()..].trim();
+    let rest = rest.as_str();
     let source = rest
         .split_whitespace()
         .find(|part| part.starts_with("//"))
@@ -7622,7 +7637,7 @@ fn parse_resolve_record_line(line: &str) -> Option<ResolveRecord> {
 
 fn parse_resolve_result_line(line: &str) -> Option<(String, String)> {
     let raw = line.trim();
-    if !raw.starts_with("//") {
+    if !raw.starts_with('/') {
         return None;
     }
     let depot = raw

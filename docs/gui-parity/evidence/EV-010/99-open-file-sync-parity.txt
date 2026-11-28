@@ -1,0 +1,35 @@
+Open-file sync parity — 2026-11-28
+
+The server matrix grew from 73 to 79 compared cases. The new scenario uses a
+second client (`parity2`, separate workspace) to submit a new head while the
+main client has the file open, then compares:
+
+  sync (open file)              //depot/file.txt#4 - is opened and not being changed
+                                ... //depot/file.txt - must resolve #4 before submitting
+  fstat (open after sync)       haveRev advanced to 4, headRev 4
+  resolve -n                    /ws/file.txt - merging //depot/file.txt#4
+  sync -f (open file)           //depot/file.txt - file(s) up-to-date.
+  opened (after open sync)      //depot/file.txt#4 - edit default change (text)
+  revert (after open sync)      //depot/file.txt#4 - was edit, reverted
+
+Fixes made while adding the cases:
+
+- A forced sync of an open file that already tracks the head is reported as
+  up-to-date, matching the reference, instead of re-reporting the conflict.
+- `fstat <local path>` now resolves the path through the client view instead of
+  failing with "must refer to client or a depot".
+- `resolve -n` prints the reference form `<local> - merging <source>#<rev>`
+  (no action suffix, no leading "..."), and GUI parsing accepts both the
+  local-path and legacy depot-first forms.
+- Accepted resolves print the reference's two lines:
+    /ws/f.txt - vs //depot/f.txt#2
+    //w/f.txt - copy from //depot/f.txt
+  `-ay` prints `ignored`, `-am` prints `merge from`.
+- Safe resolve uses the recorded open base revision, so two head moves while a
+  file stays open still leave the original base for `-as`.
+
+Manual checks with the official client and server-side workspace I/O enabled:
+  -at modified open: -as refuses, -at writes the head, submit succeeds
+  -as unmodified open: accepts and writes the head
+  -as after two head moves: still accepts against the original base
+  -ay: keeps the workspace copy and records the target decision

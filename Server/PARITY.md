@@ -7,20 +7,20 @@ the official reference server (`p4d`), with both servers driven by the official
 
 ## Result at a glance
 
-Run on **2026-11-28** on Linux x86_64 after the SQLite, quota and resumable
-upload work (the 2026-11-25 result below was also 73/73):
+Run on **2026-11-28** on Linux x86_64 after the SQLite, quota, lazy-body and
+open-file sync work (the 2026-11-25 result below was also 73/73; the open-file sync cases bring the current matrix to 79):
 
 | Item | Value |
 |---|---|
 | Reference server | official `p4d` `P4D/LINUX26X86_64/2025.2/2882317` |
 | Reference client | `p4` build 2025.2/2882317 (2026/01/27) |
 | Subject | ForceCraft `ForceCraft/LINUX26X86_64/0.1.0` (2026/11/22) |
-| Compared cases | **73** |
-| Matched | **73** |
+| Compared cases | **79** |
+| Matched | **79** |
 | Known divergences | **0** |
-| Script exit status | **1** (as required on divergence) |
+| Script exit status | **0** |
 
-**All 73 compared cases match** byte-for-byte after environment normalization.
+**All 79 compared cases match** byte-for-byte after environment normalization.
 The default `fstat` field set now matches the reference; ForceCraft's
 `fileSize`/`digest` extensions are returned only when `-T` requests them
 (the GUI asks for them explicitly). The harness also normalizes epoch
@@ -50,7 +50,7 @@ The recorded result was confirmed with `scripts/parity-server.sh --timeout 20`,
 passing `P4D_BIN` for `p4d` because it was not on `PATH` in this environment;
 `p4` resolved from `PATH` (the same 2025.2/2882317 release). A `--keep` run was
 used to inspect the remaining diffs. The confirmation run produced the same
-73/0/73 split.
+79/0/79 split.
 
 ## Scope and methodology
 
@@ -208,7 +208,7 @@ difference and is not smoothed over.
 
 ## Actual per-command results
 
-All 73 cases ran against both servers. **No case is "not applicable"** in this
+All 79 cases ran against both servers. **No case is "not applicable"** in this
 run: every command executed with the same arguments and state on both sides.
 The status below is from the run recorded at the top of this file.
 
@@ -287,6 +287,28 @@ The status below is from the run recorded at the top of this file.
 | 71 | `unlock file.txt` | match | — |
 | 72 | `revert file.txt` | match | — |
 | 73 | `sync (after revert)` | match | — |
+| 74 | `sync (open file)` | match | — |
+| 75 | `fstat (open after sync)` | match | — |
+| 76 | `resolve -n (open after sync)` | match | — |
+| 77 | `sync -f (open file)` | match | — |
+| 78 | `opened (after open sync)` | match | — |
+| 79 | `revert (after open sync)` | match | — |
+
+### Open-file sync scenario
+
+A second client (`parity2`, its own workspace) submits a new head while the
+main client has the same file open. The matrix then compares:
+
+- the sync messages (`is opened and not being changed` / `must resolve`),
+- `fstat -T depotFile,haveRev,headRev` (the have record advances to the new head),
+- `resolve -n` (workspace path plus the incoming revision),
+- a forced sync of the already-current open file (reported up-to-date),
+- `opened` and `revert` afterwards.
+
+The accept decisions (`-at`/`-ay`) are not in this harness because ForceCraft
+needs the explicit local-workspace opt-in for the official client's
+server-side write; they were checked manually and now print the reference's
+two lines (`<local> - vs <source>#rev`, `//client/rel - copy from|ignored <source>`).
 
 ## Resolved differences (historical record, 2026-11-25)
 
@@ -380,7 +402,7 @@ comment/formatting divergence.
 | Plan phase | Exercised here | Notes |
 |---|---|---|
 | [Phase 0 — Foundation](PLAN.md#phase-0--foundation-done) | `info`, `depots`, client spec, `clients`, two-revision history | Mostly matches; `spec client` is D5. |
-| [Phase 1 — Read commands](PLAN.md#phase-1--read-commands-done) | inventory, history, content, workspace, specs, config, negatives | 73 matches; no open divergences. |
+| [Phase 1 — Read commands](PLAN.md#phase-1--read-commands-done) | inventory, history, content, workspace, specs, config, negatives | 79 matches; no open divergences. |
 | [Phase 2 — Workspace lifecycle](PLAN.md#phase-2--workspace-lifecycle-done) | `add`, `edit`, two setup `submit`s; later `add`/`submit`/`lock`/`revert`/`sync` | Setup output is not compared; the later write flow is. |
 | [Phase 3 — Authentication & security](PLAN.md#phase-3--authentication--security-done) | default `protects` read | match; no login/tickets/TLS/installed protection table in this matrix. |
 | [Phase 4 — Branching, labels, jobs](PLAN.md#phase-4--branching-labels-jobs-done) | empty lists, label/branch/job templates | Labels/branches match; job template D6; no creation/integration. |
@@ -413,7 +435,7 @@ comment/formatting divergence.
   empty `opened`/`opened -a`, binary `print`, `print -a`, `filelog -m`,
   `fstat -T`, `spec stream`, missing change, and missing file now match; do not
   drop those cases from the matrix when editing the harness.
-- **Do not treat 73/73 as overall parity.** This matrix is deliberately narrow:
+- **Do not treat 79/79 as overall parity.** This matrix is deliberately narrow:
   one user, one workspace, fresh defaults, three changes, and a small set of
   mutations.
 - **Keep the reference version pinned** in the run record above. A different
