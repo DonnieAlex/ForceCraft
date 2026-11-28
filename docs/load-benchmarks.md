@@ -56,6 +56,20 @@ changes 65, have 381.
 
 Peak RSS **53.7 MiB** · server CPU **2.28 s**.
 
+### Durable submit
+
+A submit is now acknowledged only after the committed state is written. On the
+same full profile this costs about 6 ms p50 and ~14% submit throughput:
+
+| Phase | Count | Errors | p50 ms | p95 ms | p99 ms | Req/s |
+|---|---:|---:|---:|---:|---:|---:|
+| read | 2,000 | 0 | 21.2 | 50.8 | 68.8 | 4,644 |
+| submit | 64 | 0 | 112.7 | 158.4 | 171.5 | 342 |
+| sync | 128 | 0 | 38.4 | 71.7 | 81.2 | 975 |
+
+Peak RSS **55.3 MiB**. A SIGKILL immediately after a successful submit and a
+restart still lists the change and prints its content.
+
 ## Small-file profile — 4 KiB seed files
 
 | Client | Read concurrency | Read Req/s | Read p50 / p99 ms | Submit Req/s | Sync Req/s | Peak RSS |

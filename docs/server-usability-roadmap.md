@@ -268,7 +268,8 @@ Targets:
 - [x] CAS blob store for revisions/shelves/archives; streaming transfers remain.
 - [x] Blob garbage collection (reference-aware, grace period) and checkpoint `blobs.manifest`.
 - [x] Migration from legacy `state.json`, `admin verifymeta` round-trip check and strict fail-closed startup.
-- [ ] Strict commit-before-ack journaling (the persistence writer leaves a small window).
+- [x] Submit and shelve persist synchronously before the success message; SIGKILL/restart verification passes.
+- [ ] Strict commit-before-ack for every remaining mutating command (the persistence writer covers them with a ~20 ms window).
 - [x] Coalescing persistence writer saves within ~20 ms of each mutating command; final connection-end save remains.
 - [x] Checkpoint/backup bundles include `metadata.db`, CAS blobs and manifests.
 

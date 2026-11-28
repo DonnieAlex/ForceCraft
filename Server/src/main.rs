@@ -11589,6 +11589,9 @@ fn handle_client<S: ClientIo + Send>(
                                 rec.files = s.files.iter().map(|(d, _)| d.clone()).collect();
                             }
                         }
+                        // Shelved content is durable before the client is told
+                        // the shelf succeeded.
+                        save_state(root, state);
                         send_message_line(
                             &mut stream,
                             "285220252",
@@ -11867,8 +11870,10 @@ fn handle_client<S: ClientIo + Send>(
                         st.counters.insert("change".to_string(), change.to_string());
                         st.counters.insert("maxCommitChange".to_string(), change.to_string());
                     }
-                    // The pre-handler signal may have fired before a large
-                    // spool was published; ask for one save after the commit.
+                    // A submit is acknowledged only after the committed state
+                    // is durable; a crash must not lose a change the client was
+                    // told succeeded.
+                    save_state(root, state);
                     let _ = persist.send(());
                     let committed: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
                     let _ = run_triggers(state, change, &user, &client, &committed, "change-commit");
