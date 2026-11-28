@@ -1,0 +1,15 @@
+Remote accept-source resolve — 2026-11-28
+
+- fcc `user-resolve` now advertises `resolveCallback=1`.
+- For a non-loopback client with server-side workspace I/O disabled, `-at`
+  (accept source/theirs) records the decision and streams the source revision to
+  the client as a normal `client-OpenFile`/`WriteFile`/`CloseFile` download. The
+  client writes it inside its workspace; the server never touches the path.
+- `-as` (safe) still requires local workspace access because it must compare the
+  workspace body; `-ay`/`-am` only record the decision.
+- Reference clients that do not advertise the callback keep the previous
+  fail-closed behaviour.
+- Live: server bound 0.0.0.0, client connected at 192.168.1.104; merge conflict
+  on //depot/target.txt; remote `fcc resolve -at` printed "resolved (source)",
+  wrote "SOURCE REMOTE" locally, and submit published that content.
+- Tests: server 115; client 24+4; parity pending after this change.

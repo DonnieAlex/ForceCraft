@@ -308,16 +308,15 @@ Targets:
       opt-in. See [`server-security.md`](server-security.md).
 - [x] Remote integrate/merge force an explicit resolve; remote `revert -a`
       keeps files open; remote accept-source/safe resolve is refused.
-- [ ] Client-certificate authentication, per-command audit log shipping and
-      remote resolve callbacks.
+- [x] Remote accept-source resolve callback (fcc/GUI downloads the source revision and writes it client-side).
+- [ ] Client-certificate authentication and per-command audit-log shipping.
 
 ### Remaining after the hardening passes
 
 - [ ] Proxy/broker connection and buffer caps (the core server has a 4,096
       connection guard and 16 MiB frame cap).
 - [ ] Mixed read/write 1,000-session storm (reads are validated).
-- [ ] Client-certificate authentication, audit-log shipping and remote resolve
-      callbacks.
+- [ ] Client-certificate authentication and audit-log shipping.
 - [x] Synchronous save-before-release for mutating commands (non-blocking
       fallback only when a handler still holds the lock).
 - [ ] Language/charset localisation, OS file-association packaging, internal

@@ -7343,6 +7343,50 @@ fn handle_client<S: ClientIo + Send>(
                         }
                     } else {
                         for rec in records {
+                            let remote_source = if matches!(choice, Some(ResolveChoice::Source))
+                                && !allow_local_io
+                                && msg.get_str("resolveCallback") == Some("1")
+                            {
+                                let st = state.read_ok();
+                                st.resolves
+                                    .get(&resolve_key(&client, &rec.depot))
+                                    .and_then(|resolve| {
+                                        if !workspace_local_allowed(&st, &client, &resolve.local) {
+                                            return None;
+                                        }
+                                        let source = st.files.get(&resolve.source_depot)?;
+                                        let (content, content_id, size, digest) =
+                                            if source.head_rev == resolve.source_rev {
+                                                (
+                                                    source.content.clone(),
+                                                    source.content_id.clone(),
+                                                    source.content_size,
+                                                    source.content_digest.clone(),
+                                                )
+                                            } else {
+                                                let revision = source
+                                                    .revisions
+                                                    .iter()
+                                                    .find(|rev| rev.rev == resolve.source_rev)?;
+                                                (
+                                                    revision.content.clone(),
+                                                    revision.content_id.clone(),
+                                                    revision.content_size,
+                                                    revision.content_digest.clone(),
+                                                )
+                                            };
+                                        Some((
+                                            resolve.local.clone(),
+                                            content,
+                                            content_id,
+                                            size,
+                                            digest,
+                                            source.head_type.clone(),
+                                        ))
+                                    })
+                            } else {
+                                None
+                            };
                             let result = {
                                 let mut st = state.write_ok();
                                 accept_resolve(
@@ -7352,10 +7396,33 @@ fn handle_client<S: ClientIo + Send>(
                                     choice.unwrap_or(ResolveChoice::Safe),
                                     root,
                                     allow_local_io,
+                                    msg.get_str("resolveCallback") == Some("1"),
                                 )
                             };
                             match result {
                                 Ok(done) => {
+                                    if done.accepted == "source" {
+                                        if let Some((
+                                            local,
+                                            content,
+                                            content_id,
+                                            size,
+                                            digest,
+                                            file_type,
+                                        )) = remote_source
+                                        {
+                                            send_resolve_download(
+                                                &mut stream,
+                                                root,
+                                                &local,
+                                                &content,
+                                                &content_id,
+                                                size,
+                                                &digest,
+                                                &file_type,
+                                            )?;
+                                        }
+                                    }
                                     let line = format_resolve_result(&done);
                                     send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
                                 }
@@ -13891,6 +13958,7 @@ fn accept_resolve(
     choice: ResolveChoice,
     root: &str,
     allow_local_io: bool,
+    remote_callback: bool,
 ) -> Result<ResolveRecord, String> {
     let key = resolve_key(client, depot);
     let Some(rec) = st.resolves.get(&key).cloned() else {
@@ -13898,7 +13966,7 @@ fn accept_resolve(
     };
     let accepted = match choice {
         ResolveChoice::Source => {
-            if !allow_local_io {
+            if !allow_local_io && !remote_callback {
                 return Err(format!(
                     "{} - accepting the source requires local workspace access; sync the source revision and resolve in the workspace.",
                     rec.depot
@@ -13921,9 +13989,11 @@ fn accept_resolve(
                     rec.depot
                 ));
             }
-            write_workspace_content(&rec.local, root, source.content, source.content_id).map_err(
-                |error| format!("{} - cannot write workspace file: {}", rec.depot, error),
-            )?;
+            if allow_local_io {
+                write_workspace_content(&rec.local, root, source.content, source.content_id).map_err(
+                    |error| format!("{} - cannot write workspace file: {}", rec.depot, error),
+                )?;
+            }
             "source"
         }
         ResolveChoice::Target => "target",
@@ -15625,6 +15695,39 @@ fn send_file_chunks_from_blob(
 
 /// Send a body through `client-WriteFile`, reopening the blob when the body is
 /// lazy. Small/in-memory bodies keep the existing chunking behaviour.
+/// Send a resolved source revision to the client as a normal file download.
+/// Used when the server cannot touch a remote workspace but the client has
+/// advertised `resolveCallback=1`.
+fn send_resolve_download(
+    stream: &mut impl Write,
+    root: &str,
+    local: &str,
+    content: &[u8],
+    content_id: &str,
+    size: u64,
+    digest: &str,
+    file_type: &str,
+) -> std::io::Result<()> {
+    let mut open = Message::new();
+    open.put("path", local)
+        .put("perms", "rw")
+        .put("type", wire_file_type(file_type))
+        .put("serverSize", size.to_string())
+        .put("fileSize", size.to_string())
+        .put("digest", digest)
+        .put("handle", "resolve")
+        .put("func", "client-OpenFile");
+    send(stream, &open)?;
+    send_content_file_chunks(stream, "resolve", root, content, content_id)?;
+    let mut close = Message::new();
+    close
+        .put("data", "")
+        .put("commit", "")
+        .put("handle", "resolve")
+        .put("func", "client-CloseFile");
+    send(stream, &close)
+}
+
 fn send_content_file_chunks(
     stream: &mut impl Write,
     handle: &str,
@@ -18470,6 +18573,7 @@ mod resolve_tests {
             ResolveChoice::Source,
             "",
             false,
+            false,
         )
         .unwrap_err();
         assert!(error.contains("local workspace access"));
@@ -18551,7 +18655,7 @@ mod resolve_tests {
     fn accept_source_writes_source_content_and_marks_resolved() {
         let (mut st, local) = conflicted_state("local edit");
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true, false).unwrap();
 
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert!(done.resolved);
@@ -18574,14 +18678,14 @@ mod resolve_tests {
     fn accept_target_and_merged_leave_the_workspace_alone() {
         let (mut st, local) = conflicted_state("local edit");
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Target, "", true).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Target, "", true, false).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
         assert_eq!(done.accepted, "target");
 
         let (mut st, local) = conflicted_state("local edit");
         std::fs::write(&local, "merged by editor").unwrap();
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true, false).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "merged by editor");
         assert_eq!(done.accepted, "merged");
     }
@@ -18589,7 +18693,7 @@ mod resolve_tests {
     #[test]
     fn safe_accept_writes_source_only_when_workspace_matches_target() {
         let (mut st, local) = conflicted_state("local edit");
-        let error = accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true)
+        let error = accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true, false)
             .unwrap_err();
         assert!(error.contains("resolve manually"));
         assert!(!st
@@ -18602,9 +18706,26 @@ mod resolve_tests {
         let (mut st, local) = conflicted_state("local edit");
         std::fs::write(&local, "target head").unwrap();
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true).unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true, false).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert_eq!(done.accepted, "source");
+    }
+
+    #[test]
+    fn remote_source_resolve_records_without_server_side_write() {
+        let (mut st, local) = conflicted_state("local edit");
+        let done = accept_resolve(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Source,
+            "",
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(done.accepted, "source");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
     }
 
     #[test]
@@ -18621,7 +18742,7 @@ mod resolve_tests {
         }];
         assert_eq!(unresolved_for_submit(&st, "ws1", &opened).len(), 1);
 
-        accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true).unwrap();
+        accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true, false).unwrap();
         assert!(unresolved_for_submit(&st, "ws1", &opened).is_empty());
 
         // Unrelated records never block a submit.

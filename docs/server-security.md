@@ -74,9 +74,11 @@ For remote clients without the override:
   is always created instead of risking a clobber.
 - `revert -a` keeps files open when it cannot compare workspace content, rather
   than reverting unseen edits.
-- `resolve -as` (accept source) and safe resolve are refused with a message
-  telling the client to sync/fetch the revision and resolve locally. Explicit
-  `-at`, `-ay` and `-am` record the decision without touching a local file.
+- `-at` (accept source/theirs) streams the source revision to a client that
+  advertises `resolveCallback=1` (fcc/GUI), which writes it inside its own
+  workspace; the server never touches the path. `-ay` and `-am` record the
+  decision only. Safe resolve (`-as`) is refused remotely because it must compare
+  the workspace body; sync/fetch and resolve locally instead.
 
 For trusted shared-filesystem deployments (client and server on the same host,
 or a shared root), set `FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` to restore the

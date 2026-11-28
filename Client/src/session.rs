@@ -139,6 +139,11 @@ impl<'a> Session<'a> {
             .put("clientCase", "0")
             .put("func", func);
 
+        if func == "user-resolve" {
+            // Ask the server to stream accepted-source content back as a
+            // normal download instead of writing a local path server-side.
+            cmd.put("resolveCallback", "1");
+        }
         self.send(&cmd)?;
         self.drive()?;
 
