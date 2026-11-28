@@ -152,9 +152,11 @@ what remains.
 
 ### Scale
 
-- Loading 1M metadata records costs ~565 MiB before any bodies. Bodies are no
-  longer hydrated at startup; a bounded read-through cache (default 64 MiB)
-  serves hot small bodies, so repository body size does not set baseline RSS.
+- Loading 1M rows with realistic content ids/sizes/digests costs ~1.3 GiB
+  before any bodies (the earlier 565 MiB seed was metadata-light). Bodies are
+  not hydrated at startup; a bounded read-through cache (default 64 MiB) serves
+  hot small bodies, so repository body size does not set baseline RSS. The next
+  step is indexed/lazy revision metadata instead of whole-map loading.
 - The global state write lock plus per-commit fsync bounds write throughput
   (~300–400 submits/s at 64 clients). `FORCECRAFT_SYNC=normal` trades recent-
   commit durability for WAL throughput; group commit and striped locks are
