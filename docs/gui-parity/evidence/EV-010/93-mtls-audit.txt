@@ -1,0 +1,20 @@
+Mutual TLS and audit log — 2026-11-28
+
+Mutual TLS:
+- Server: FORCECRAFT_TLS_CLIENT_CA=<ca.pem> enables client-certificate
+  verification; FORCECRAFT_TLS_CLIENT_CERT_MAP maps SHA-256 DER fingerprints
+  (with/without colons) to users.
+- Client: FORCECRAFT_TLS_CLIENT_CERT / FORCECRAFT_TLS_CLIENT_KEY.
+- A mapped certificate authenticates the connection without a ticket and is
+  bound to the claimed user. Live (security=1, loopback TLS):
+    alice + client cert: info rc 0, no password/ticket
+    no client cert: TLS CertificateRequired (rc 1)
+    alice cert claiming bob: rejected
+- Unmapped certificates still fall back to the normal ticket challenge.
+
+Audit:
+- FORCECRAFT_AUDIT_LOG=<path> appends one JSON line per accepted mutating
+  command: time, user, client, func, peer IP, positional args (truncated 4 KiB).
+  Field values (passwords) are never logged. File mode 0600.
+- Live add/submit produced 5 lines (user-client, dm-UpdateClientSpec, user-add,
+  user-submit, dm-CommitSubmit); no password/ticket text.

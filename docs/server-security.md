@@ -199,6 +199,19 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
 - A blob-manifest write failure after a committed database save is logged, not
   reported as a failed submit.
 
+## Mutual TLS and audit logging
+
+- `FORCECRAFT_TLS_CLIENT_CA=<ca.pem>` requires a client certificate signed by
+  that CA. `FORCECRAFT_TLS_CLIENT_CERT_MAP=<file>` maps SHA-256 DER fingerprints
+  (with or without colons) to users; a mapped certificate binds the connection
+  to that user and satisfies the ticket challenge. An unmapped certificate falls
+  back to tickets. Clients send a certificate with
+  `FORCECRAFT_TLS_CLIENT_CERT` and `FORCECRAFT_TLS_CLIENT_KEY`.
+- `FORCECRAFT_AUDIT_LOG=<path>` appends one JSON line per accepted mutating
+  command (time, user, client, func, peer IP, positional args truncated to
+  4 KiB). The file is created `0600`; field values such as passwords are never
+  logged. Ship it with an external collector if central retention is required.
+
 ## Triggers and monitors
 
 Trigger commands are administrator-authored and run through `sh -c` with the

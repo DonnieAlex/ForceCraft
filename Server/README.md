@@ -183,6 +183,13 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   of a local client when a broker or reverse proxy is in front; do not enable
   these behind a forwarder. Without them, remote-safe fstat/resolve behavior is
   used and passwords must be set locally first.
+- Mutual TLS is optional: set `FORCECRAFT_TLS_CLIENT_CA` to a client CA and
+  `FORCECRAFT_TLS_CLIENT_CERT_MAP` to a fingerprint→user file. `fcc`/GUI send
+  a client certificate from `FORCECRAFT_TLS_CLIENT_CERT` and
+  `FORCECRAFT_TLS_CLIENT_KEY`.
+- `FORCECRAFT_AUDIT_LOG` appends one JSON line per accepted mutating command
+  (no field values, so no passwords). It is created `0600`; external shipping
+  is left to a log collector.
 - Passwords are stored salted and stretched (SHA-256, 120k iterations) rather
   than as reusable material; legacy records are upgraded on the next successful
   login. Comparisons are constant-time.

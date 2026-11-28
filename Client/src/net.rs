@@ -424,10 +424,36 @@ fn connect_tls(addr: &ServerAddr, policy: TrustPolicy) -> Result<Link, String> {
         expected,
         accept_any,
     });
-    let config = ClientConfig::builder()
+    let builder = ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier);
+    let client_cert = std::env::var_os("FORCECRAFT_TLS_CLIENT_CERT").map(std::path::PathBuf::from);
+    let client_key = std::env::var_os("FORCECRAFT_TLS_CLIENT_KEY").map(std::path::PathBuf::from);
+    let config = match (client_cert, client_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(
+                fs::File::open(&cert_path)
+                    .map_err(|e| format!("open {}: {e}", cert_path.display()))?,
+            ))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("read client certificate: {e}"))?;
+            let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
+                fs::File::open(&key_path)
+                    .map_err(|e| format!("open {}: {e}", key_path.display()))?,
+            ))
+            .map_err(|e| format!("read client key: {e}"))?
+            .ok_or_else(|| format!("no private key in {}", key_path.display()))?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("client certificate: {e}"))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(
+                "set both FORCECRAFT_TLS_CLIENT_CERT and FORCECRAFT_TLS_CLIENT_KEY".to_string(),
+            )
+        }
+    };
 
     let name = ServerName::try_from(addr.host.clone())
         .map_err(|_| format!("invalid TLS server name '{}'", addr.host))?;

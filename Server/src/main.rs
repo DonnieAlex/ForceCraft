@@ -86,6 +86,9 @@ const PASSWORD_MANGLE: &str = "A1B2C3D4E5F60718293A4B5C6D7E8F90";
 trait ClientIo: Read + Write {
     fn finish(&mut self);
     fn set_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn peer_certificate(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 impl ClientIo for TcpStream {
@@ -105,6 +108,12 @@ impl ClientIo for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
     }
     fn set_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.sock.set_read_timeout(timeout)
+    }
+    fn peer_certificate(&self) -> Option<Vec<u8>> {
+        self.conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| cert.as_ref().to_vec())
     }
 }
 
@@ -407,6 +416,62 @@ thread_local! {
     /// Root + state for a synchronous flush before `release`.
     static PERSIST_CTX: RefCell<Option<(String, Arc<RwLock<State>>)>> = const { RefCell::new(None) };
     static PERSIST_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static AUDIT_LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+/// Append one JSON line for an accepted mutating command. Only positional
+/// arguments are recorded, never field values (passwords live in fields).
+fn audit_command(
+    user: &str,
+    client: &str,
+    func: &str,
+    msg: &Message,
+    peer: Option<std::net::SocketAddr>,
+) {
+    let path = match std::env::var("FORCECRAFT_AUDIT_LOG") {
+        Ok(value) if !value.is_empty() => value,
+        _ => return,
+    };
+    let slot = AUDIT_LOG.get_or_init(|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => Mutex::new(Some(file)),
+            Err(error) => {
+                eprintln!("forcecraft: cannot open audit log {path}: {error}");
+                Mutex::new(None)
+            }
+        }
+    });
+    let args = msg
+        .args()
+        .iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let args: String = args.chars().take(4096).collect();
+    let value = serde_json::json!({
+        "time": unix_now(),
+        "user": user,
+        "client": client,
+        "func": func,
+        "ip": peer.map(|addr| addr.ip().to_string()).unwrap_or_default(),
+        "args": args,
+    });
+    if let Ok(line) = serde_json::to_string(&value) {
+        if let Ok(mut guard) = slot.lock() {
+            if let Some(file) = guard.as_mut() {
+                let _ = writeln!(file, "{line}");
+                let _ = file.flush();
+            }
+        }
+    }
 }
 
 fn mark_persist_dirty() {
@@ -2474,6 +2539,29 @@ fn advertised_addr(local: &Option<std::net::SocketAddr>) -> String {
 }
 
 /// Load a rustls server configuration from PEM cert/key files.
+/// Optional client-certificate fingerprint -> user map. Fingerprints are
+/// SHA-256 of the DER leaf certificate, with or without colons.
+fn load_client_cert_map() -> Option<Arc<HashMap<String, String>>> {
+    let path = std::env::var("FORCECRAFT_TLS_CLIENT_CERT_MAP")
+        .ok()
+        .filter(|value| !value.is_empty())?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let fingerprint = parts.next().unwrap_or("").replace(':', "").to_ascii_lowercase();
+        let user = parts.next().unwrap_or("");
+        if fingerprint.len() == 64 && !user.is_empty() {
+            map.insert(fingerprint, user.to_string());
+        }
+    }
+    Some(Arc::new(map))
+}
+
 fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfig>>> {
     let cert_env = std::env::var("FORCECRAFT_SSL_CERT").ok().filter(|v| !v.is_empty());
     let key_env = std::env::var("FORCECRAFT_SSL_KEY").ok().filter(|v| !v.is_empty());
@@ -2516,10 +2604,31 @@ fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfi
                 format!("no private key found in {key_path}"),
             )
         })?;
-    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let client_ca = std::env::var("FORCECRAFT_TLS_CLIENT_CA")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let builder = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12]);
+    let config = if let Some(ca_path) = client_ca {
+        let cas = rustls_pemfile::certs(&mut BufReader::new(File::open(&ca_path)?))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in cas {
+            roots.add(cert).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+            })?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+    }
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     eprintln!("forcecraft: TLS enabled (cert {cert_path}, key {key_path})");
     Ok(Some(Arc::new(config)))
 }
@@ -2758,6 +2867,7 @@ fn run_server() -> std::io::Result<()> {
                 prune_stale_uploads(&root, Duration::from_secs(24 * 60 * 60));
             });
     }
+    let client_cert_map = load_client_cert_map();
     let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
     let max_connections: usize = std::env::var("FORCECRAFT_MAX_CONNECTIONS")
         .ok()
@@ -2779,6 +2889,7 @@ fn run_server() -> std::io::Result<()> {
                 let state = Arc::clone(&state);
                 let monitors = Arc::clone(&monitors);
                 let persist = persist_tx.clone();
+                let cert_map = client_cert_map.clone();
                 let Some(guard) = acquire_connection(&active_connections, max_connections)
                 else {
                     eprintln!(
@@ -2802,7 +2913,7 @@ fn run_server() -> std::io::Result<()> {
                                     let _guard = guard;
                                     if let Err(e) = handle_client(
                                         tls_stream, peer, local, &root, &state, &monitors,
-                                        conn_id, &persist, replica,
+                                        conn_id, &persist, replica, cert_map,
                                     ) {
                                         if !is_disconnect_error(&e) {
                                             eprintln!("forcecraft: connection error: {e}");
@@ -2821,7 +2932,7 @@ fn run_server() -> std::io::Result<()> {
                                 let _guard = guard;
                                 if let Err(e) = handle_client(
                                     stream, peer, local, &root, &state, &monitors, conn_id,
-                                    &persist, replica,
+                                    &persist, replica, cert_map,
                                 ) {
                                     if !is_disconnect_error(&e) {
                                         eprintln!("forcecraft: connection error: {e}");
@@ -4326,6 +4437,7 @@ fn handle_client<S: ClientIo + Send>(
     conn_id: u32,
     persist: &std::sync::mpsc::Sender<()>,
     replica: bool,
+    cert_map: Option<Arc<HashMap<String, String>>>,
 ) -> std::io::Result<()> {
     let started = Instant::now();
     PERSIST_CTX.with(|context| {
@@ -4379,6 +4491,8 @@ fn handle_client<S: ClientIo + Send>(
     let mut cwd = String::new();
     let mut prog = String::new();
 
+    let mut certificate_user: Option<String> = None;
+    let mut certificate_checked = false;
     let mut mutated = false;
     'session: loop {
         let msg = match deferred.pop() {
@@ -4420,6 +4534,16 @@ fn handle_client<S: ClientIo + Send>(
                 }
             },
         };
+
+        if !certificate_checked {
+            certificate_checked = true;
+            // The TLS handshake completes while the first frame is read.
+            certificate_user = stream.peer_certificate().and_then(|der| {
+                cert_map.as_ref().and_then(|map| {
+                    map.get(&sha256_hex(&der).to_ascii_lowercase()).cloned()
+                })
+            });
+        }
 
         // Authenticated connections are bound to the user that answered the
         // challenge; a later frame cannot claim another identity.
@@ -4475,6 +4599,26 @@ fn handle_client<S: ClientIo + Send>(
                 )?;
                 send_release(&mut stream)?;
                 continue;
+            }
+        }
+
+        if let Some(cert_user) = certificate_user.as_deref() {
+            if user.is_empty() {
+                user = cert_user.to_string();
+            }
+            if user != cert_user {
+                send_message_line(
+                    &mut stream,
+                    "805705769",
+                    "Client certificate identity '%cert%' does not match user '%user%'.",
+                    &[("cert", cert_user), ("user", &user)],
+                )?;
+                send_release(&mut stream)?;
+                continue;
+            }
+            if !auth_ok {
+                auth_ok = true;
+                auth_user = Some(cert_user.to_string());
             }
         }
 
@@ -4718,6 +4862,7 @@ fn handle_client<S: ClientIo + Send>(
         let login_without_auth =
             matches!(fname.as_str(), "user-login" | "dm-Login") && !auth_ok;
         if !read_only && !login_without_auth {
+            audit_command(&user, &client, &fname, &msg, peer);
             mutated = true;
             mark_persist_dirty();
             let _ = persist.send(());
