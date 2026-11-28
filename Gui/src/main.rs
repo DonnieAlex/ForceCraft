@@ -18,7 +18,9 @@ use forcecraft_client::net;
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10711,7 +10713,7 @@ fn read_typemap_file(path: &str) -> Result<String, String> {
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("Could not open '{path}': {error}"))?;
     let mut bytes = Vec::new();
-    file.by_ref()
+    std::io::Read::by_ref(&mut file)
         .take(TYPEMAP_IO_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Could not read '{path}': {error}"))?;
@@ -14116,6 +14118,8 @@ fn load_double_click_action(
 }
 
 struct App {
+    /// Messages from a second launch of the desktop client.
+    instance_rx: Option<Receiver<String>>,
     server: String,
     user: String,
     client: String,
@@ -14456,6 +14460,10 @@ struct App {
     context_menu_prefs: [ContextMenuPref; MENU_OBJECT_TYPE_COUNT],
     /// Per-object double-click action; `Default` keeps the built-in handler.
     doubleclick_actions: [DoubleClickAction; MENU_OBJECT_TYPE_COUNT],
+    /// Whether local files dropped onto the window are inspected/added.
+    drag_drop_enabled: bool,
+    /// One-shot acceptance hook for a synthetic local drop.
+    drop_hook_done: bool,
     /// Last object type selected on the Context Menus preferences page.
     pref_context_object: usize,
     new_workspace_open: bool,
@@ -16149,7 +16157,7 @@ fn draw_html_document(ui: &mut egui::Ui, doc: &HtmlDoc) {
 }
 
 impl App {
-    fn new(ctx: egui::Context) -> Self {
+    fn new(ctx: egui::Context, instance_rx: Option<Receiver<String>>) -> Self {
         install_fonts(&ctx);
         configure_style(&ctx);
         egui_extras::install_image_loaders(&ctx);
@@ -16203,6 +16211,7 @@ impl App {
         }
         let (thumb_tx, thumb_rx) = channel();
         let mut app = Self {
+            instance_rx,
             server: setting(
                 "server",
                 std::env::var("P4PORT").unwrap_or_else(|_| "localhost:1666".to_string()),
@@ -16522,6 +16531,11 @@ impl App {
             doubleclick_actions: std::array::from_fn(|index| {
                 load_double_click_action(&settings, MENU_OBJECT_TYPES[index])
             }),
+            drag_drop_enabled: settings
+                .get("ui.dragdrop.enabled")
+                .map(|value| value != "0")
+                .unwrap_or(true),
+            drop_hook_done: false,
             pref_context_object: 0,
             new_workspace_open: false,
             nw_name: String::new(),
@@ -18107,6 +18121,10 @@ impl App {
                 self.doubleclick_actions[kind.index()].key().to_string(),
             );
         }
+        values.insert(
+            "ui.dragdrop.enabled".to_string(),
+            if self.drag_drop_enabled { "1" } else { "0" }.to_string(),
+        );
         values.insert(
             "ui.display.date_format".to_string(),
             self.pref_dates.key().to_string(),
@@ -53677,6 +53695,57 @@ impl App {
         }
     }
 
+    /// Handle local files dropped from the desktop. Tracked files are selected
+    /// in the Files view; untracked files are queued for a single `add`. The
+    /// internal file-on-file drag gestures remain unsupported because the
+    /// tables use custom click-only hit testing.
+    fn handle_dropped_files(&mut self, dropped: Vec<egui::DroppedFile>) {
+        if self.busy.is_some() {
+            self.status = "Busy; drop files again when the current command finishes.".to_string();
+            return;
+        }
+        let mut add_paths: Vec<String> = Vec::new();
+        let mut select: Option<String> = None;
+        let mut rejected = 0usize;
+        for file in dropped {
+            let Some(path) = file.path else { continue };
+            if path.is_dir() {
+                rejected += 1;
+                continue;
+            }
+            let local = path.to_string_lossy().into_owned();
+            let Some(depot) = self.depot_path_for_local(&local) else {
+                rejected += 1;
+                continue;
+            };
+            let tracked = self.files.iter().any(|entry| entry.depot == depot)
+                || self.pending.iter().any(|entry| entry.depot == depot);
+            if tracked {
+                if select.is_none() {
+                    select = Some(depot);
+                }
+            } else {
+                add_paths.push(local);
+            }
+        }
+        if let Some(depot) = select.clone() {
+            self.select_tab(MainTab::Files);
+            if let Some(index) = self.files.iter().position(|entry| entry.depot == depot) {
+                self.selected_row[MainTab::Files.index()] = Some(index);
+            }
+            self.status = format!("Selected dropped file {depot}.");
+        }
+        if !add_paths.is_empty() {
+            let count = add_paths.len();
+            self.start(Job::Add, "user-add", add_paths);
+            self.status = format!("Adding {count} dropped file(s).");
+        } else if rejected > 0 && select.is_none() {
+            self.status = format!(
+                "Ignored {rejected} dropped item(s) outside the workspace or not a file."
+            );
+        }
+    }
+
     fn preferences_dialog(&mut self, ctx: &egui::Context) {
         if !self.preferences_open {
             return;
@@ -53933,39 +54002,46 @@ impl App {
         ui.add_space(8.0);
         ui.label(
             RichText::new(
-                "File-on-file drag and drop is not available in this build. The table and tree \
-                 are custom-rendered with manual hit testing and a click-only gesture; adding a \
-                 drag source would replace that gesture and risk changing selection, so no drag \
-                 feedback or drop target is shown.",
+                "Local files dropped from the desktop are inspected against the current \
+                 workspace. A tracked file is selected in the Files view; an untracked file is \
+                 queued for add. Directories and paths outside the workspace are ignored.",
             )
             .color(TEXT_DIM),
         );
-        ui.add_space(8.0);
+        ui.add_space(10.0);
+        if ui
+            .checkbox(
+                &mut self.drag_drop_enabled,
+                "Enable local file drop onto the workspace",
+            )
+            .changed()
+        {
+            self.persist_settings();
+        }
+        ui.add_space(12.0);
         ui.label(
             RichText::new(
-                "File-to-changelist moves, directory integration and the reference \
-                 DiffOnFileDragAndDrop / MoveOnFileDragAndDrop / IntegrateOnDirDragAndDrop \
-                 options are therefore not implemented. No drag operation can change server \
-                 state.",
+                "File-on-file drag (diff, move-to-changelist, directory integrate) is still \
+                 unavailable: the tables and tree use custom click-only hit testing, so an \
+                 internal drag source would replace that gesture. No internal drag changes \
+                 server state.",
             )
             .color(TEXT_DIM),
         );
-        ui.add_space(12.0);
-        let mut diff_on_drop = false;
-        let mut move_on_drop = false;
-        let mut integrate_on_drop = false;
+        ui.add_space(10.0);
+        let mut disabled = false;
         ui.add_enabled(
             false,
-            egui::Checkbox::new(&mut diff_on_drop, "Diff two files dropped on each other"),
+            egui::Checkbox::new(&mut disabled, "Diff two files dropped on each other"),
         );
         ui.add_enabled(
             false,
-            egui::Checkbox::new(&mut move_on_drop, "Move open files to the changelist dropped on"),
+            egui::Checkbox::new(&mut disabled, "Move open files to the changelist dropped on"),
         );
         ui.add_enabled(
             false,
             egui::Checkbox::new(
-                &mut integrate_on_drop,
+                &mut disabled,
                 "Enable integration on directory-to-directory drag and drop",
             ),
         );
@@ -63778,6 +63854,31 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.instance_rx {
+            while let Ok(message) = rx.try_recv() {
+                if message.trim() == "focus" {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+        }
+        if self.drag_drop_enabled {
+            let mut dropped: Vec<egui::DroppedFile> =
+                ctx.input(|input| input.raw.dropped_files.clone());
+            // Acceptance hook: inject one synthetic local drop on the first
+            // frame. Inert unless the variable is set.
+            if !self.drop_hook_done {
+                self.drop_hook_done = true;
+                if let Ok(path) = std::env::var("FORCECRAFT_GUI_DROP") {
+                    dropped.push(egui::DroppedFile {
+                        path: Some(std::path::PathBuf::from(path)),
+                        ..Default::default()
+                    });
+                }
+            }
+            if !dropped.is_empty() {
+                self.handle_dropped_files(dropped);
+            }
+        }
         // Development/acceptance hook: capture the rendered frame to a PPM file
         // so a headless-ish run can record what the UI actually shows. This is
         // inert unless FORCECRAFT_GUI_SCREENSHOT names an output path.
@@ -64179,7 +64280,75 @@ impl eframe::App for App {
     }
 }
 
+#[cfg(unix)]
+fn instance_socket_path() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("FORCECRAFT_GUI_SOCKET") {
+        return std::path::PathBuf::from(path);
+    }
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_string());
+    let user: String = user
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("forcecraft-gui-{user}.sock"))
+}
+
+#[cfg(unix)]
+fn notify_existing_instance(path: &std::path::Path) -> bool {
+    match UnixStream::connect(path) {
+        Ok(mut stream) => {
+            let _ = stream.write_all(b"focus\n");
+            let _ = stream.flush();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
+fn start_instance_listener(
+    path: std::path::PathBuf,
+) -> std::io::Result<Receiver<String>> {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = UnixListener::bind(&path)?;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("forcecraft-instance".to_string())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut line = String::new();
+                if BufReader::new(stream).read_line(&mut line).is_ok() {
+                    let line = line.trim().to_string();
+                    if !line.is_empty() {
+                        let _ = tx.send(line);
+                    }
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
 fn main() -> eframe::Result<()> {
+    // Single instance policy: a second launch focuses the existing window and
+    // exits. If the socket is stale or cannot be created, start a new window.
+    #[cfg(unix)]
+    let instance_rx = {
+        let path = instance_socket_path();
+        if notify_existing_instance(&path) {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&path);
+        start_instance_listener(path).ok()
+    };
+    #[cfg(not(unix))]
+    let instance_rx: Option<Receiver<String>> = None;
+
     // Window geometry is applied before the native window is created so the
     // first frame already has the restored size. Position is not persisted
     // (Wayland compositors may ignore it); this is best effort.
@@ -64200,7 +64369,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ForceCraft",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc.egui_ctx.clone(), instance_rx)))),
     )
 }
 

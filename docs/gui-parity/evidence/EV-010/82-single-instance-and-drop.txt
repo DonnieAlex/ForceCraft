@@ -1,0 +1,19 @@
+Single instance and local file drop — 2026-11-28
+
+Single instance (Linux):
+  first launch created $XDG_RUNTIME_DIR/forcecraft-gui-<user>.sock (mode 0600)
+  second launch exited rc 0 in ~2 ms
+  only one forcecraft-gui process remained; the socket listener stays live
+
+Local file drop:
+  started a server with client w rooted at the workspace
+  launched the GUI from the workspace with FORCECRAFT_GUI_DROP=<ws>/drop.txt
+  after the injection: p4 opened showed
+    //depot/drop.txt#1 - add default change (text)
+  tracked drops select the file in Files; untracked drops queue one user-add
+  directories and paths outside the workspace are ignored with a status line
+
+Preference:
+  Preferences -> Drag and Drop has "Enable local file drop onto the workspace",
+  persisted as ui.dragdrop.enabled. Internal file-on-file diff/move/integrate
+  remains unavailable because tables/tree use click-only hit testing.
