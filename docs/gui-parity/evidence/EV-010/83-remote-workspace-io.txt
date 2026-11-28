@@ -1,0 +1,12 @@
+Remote workspace I/O hardening — 2026-11-28
+
+- Added a per-connection allow_local_io gate:
+  loopback peer OR FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1.
+- fstat extras no longer stat/read a client path for a remote connection, so a
+  forged open cannot turn the server into a file size/MD5 oracle.
+- accept-source and safe resolve refuse remote connections instead of writing a
+  client-supplied local path; integrate forces a resolve record when the
+  workspace cannot be inspected; revert -a keeps files open.
+- Loopback behaviour and all existing resolve tests are unchanged.
+- New unit test: remote workspace never inspects or writes local files.
+- Control/limitation summary: docs/server-security.md.

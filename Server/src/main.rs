@@ -3915,6 +3915,14 @@ fn handle_client<S: ClientIo + Send>(
     let mut revert_waiting = false;
     let mut revert_restored = 0usize;
     let mut revert_targets: HashMap<String, (String, String)> = HashMap::new(); // local -> (depot, action)
+    // Workspace paths belong to the client. The server may touch them only for
+    // a local (loopback) client; a remote client must not turn the server into
+    // a file oracle or an arbitrary-path writer. The env override exists for
+    // trusted shared-filesystem deployments.
+    let allow_local_io = peer.map(|addr| addr.ip().is_loopback()).unwrap_or(true)
+        || std::env::var("FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO")
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
     let mut auth_ok = false;
     let mut auth_user: Option<String> = None;
     let mut auth_failed = false;
@@ -4493,7 +4501,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     index += 1;
                 }
-                send_fstat(&mut stream, state, &client, &cwd, &user, &pattern, &msg)?;
+                send_fstat(&mut stream, state, &client, &cwd, &user, &pattern, &msg, allow_local_io)?;
             }
 
             "user-cstat" => {
@@ -6359,7 +6367,7 @@ fn handle_client<S: ClientIo + Send>(
                         // `revert -a` leaves files whose workspace content differs
                         // from the depot revision open.
                         let local_path = std::path::Path::new(&local);
-                        let changed = if !local_path.is_file() {
+                        let changed = if !allow_local_io || !local_path.is_file() {
                             true
                         } else if action == "add" || action == "branch" || action == "move/add" || action == "delete" {
                             true
@@ -6810,6 +6818,7 @@ fn handle_client<S: ClientIo + Send>(
                                     &rec.depot,
                                     choice.unwrap_or(ResolveChoice::Safe),
                                     root,
+                                    allow_local_io,
                                 )
                             };
                             match result {
@@ -7702,6 +7711,7 @@ fn handle_client<S: ClientIo + Send>(
                                 &to_depot,
                                 &from_depot,
                                 resolve_action,
+                                allow_local_io,
                             )
                         };
                         if conflict {
@@ -12708,10 +12718,20 @@ fn load_text_content(
 /// This is true when the target file exists and the workspace copy differs
 /// from the target head, or when the file is open for edit and its local
 /// content has diverged (including a missing workspace file).
-fn target_blocks_integrate(st: &State, local: &str, target_depot: &str) -> bool {
+fn target_blocks_integrate(
+    st: &State,
+    local: &str,
+    target_depot: &str,
+    allow_local_io: bool,
+) -> bool {
     let Some(target) = st.files.get(target_depot) else {
         return false;
     };
+    if !allow_local_io {
+        // A remote workspace cannot be inspected; require an explicit resolve
+        // rather than risk clobbering local edits.
+        return true;
+    }
     let local_data = std::fs::read(local).ok();
     let differs = match local_data.as_deref() {
         Some(data) => !bytes_match_content(data, &target.content, &target.content_digest),
@@ -12808,8 +12828,9 @@ fn create_resolve_if_conflict(
     target_depot: &str,
     source_depot: &str,
     action: &str,
+    allow_local_io: bool,
 ) -> bool {
-    if !target_blocks_integrate(st, local, target_depot) {
+    if !target_blocks_integrate(st, local, target_depot, allow_local_io) {
         return false;
     }
     record_resolve_conflict(
@@ -13050,6 +13071,7 @@ fn accept_resolve(
     depot: &str,
     choice: ResolveChoice,
     root: &str,
+    allow_local_io: bool,
 ) -> Result<ResolveRecord, String> {
     let key = resolve_key(client, depot);
     let Some(rec) = st.resolves.get(&key).cloned() else {
@@ -13057,6 +13079,12 @@ fn accept_resolve(
     };
     let accepted = match choice {
         ResolveChoice::Source => {
+            if !allow_local_io {
+                return Err(format!(
+                    "{} - accepting the source requires local workspace access; sync the source revision and resolve in the workspace.",
+                    rec.depot
+                ));
+            }
             let source = st
                 .files
                 .get(&rec.source_depot)
@@ -13076,6 +13104,12 @@ fn accept_resolve(
         ResolveChoice::Target => "target",
         ResolveChoice::Merged => "merged",
         ResolveChoice::Safe => {
+            if !allow_local_io {
+                return Err(format!(
+                    "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
+                    rec.depot
+                ));
+            }
             let target = st
                 .files
                 .get(&rec.depot)
@@ -13881,6 +13915,7 @@ fn send_fstat(
     user: &str,
     pattern: &str,
     msg: &Message,
+    allow_local_io: bool,
 ) -> std::io::Result<()> {
     if !valid_depot_pattern(pattern) {
         send_message_line(
@@ -14075,7 +14110,7 @@ fn send_fstat(
         let local = entry.local_file.clone();
         let want_size = extra_filter.is_some() && extra_wanted("fileSize");
         let want_digest = extra_filter.is_some() && extra_wanted("digest");
-        let (size, digest) = if want_size || want_digest {
+        let (size, digest) = if (want_size || want_digest) && allow_local_io {
             std::fs::metadata(&local)
                 .ok()
                 .filter(|meta| meta.len() <= 16 * 1024 * 1024)
@@ -17333,9 +17368,43 @@ mod resolve_tests {
             "//depot/target.txt",
             "//depot/source.txt",
             "branch",
+            true,
         );
         assert!(created);
         (st, local)
+    }
+
+    #[test]
+    fn remote_workspace_never_inspects_or_writes_local_files() {
+        let mut st = default_state();
+        st.files
+            .insert("//depot/target.txt".to_string(), file_record(b"target head", 2));
+        st.files
+            .insert("//depot/source.txt".to_string(), file_record(b"source head", 5));
+        let clean = temp_workspace("remote", "target head");
+        // Without local I/O the server cannot prove the workspace is clean, so
+        // it records a conflict instead of writing source bytes.
+        assert!(create_resolve_if_conflict(
+            &mut st,
+            "ws1",
+            &clean,
+            "//depot/target.txt",
+            "//depot/source.txt",
+            "branch",
+            false,
+        ));
+        assert_eq!(st.resolves.len(), 1);
+        let error = accept_resolve(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Source,
+            "",
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("local workspace access"));
+        assert_eq!(std::fs::read_to_string(&clean).unwrap(), "target head");
     }
 
     #[test]
@@ -17371,6 +17440,7 @@ mod resolve_tests {
             "//depot/target.txt",
             "//depot/source.txt",
             "branch",
+            true,
         ));
         assert_eq!(st.resolves.len(), 1);
     }
@@ -17391,6 +17461,7 @@ mod resolve_tests {
             "//depot/target.txt",
             "//depot/source.txt",
             "branch",
+            true,
         ));
         assert!(st.resolves.is_empty());
 
@@ -17402,6 +17473,7 @@ mod resolve_tests {
             "//depot/new-target.txt",
             "//depot/source.txt",
             "branch",
+            true,
         ));
         assert!(st.resolves.is_empty());
     }
@@ -17410,7 +17482,7 @@ mod resolve_tests {
     fn accept_source_writes_source_content_and_marks_resolved() {
         let (mut st, local) = conflicted_state("local edit");
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "").unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true).unwrap();
 
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert!(done.resolved);
@@ -17433,14 +17505,14 @@ mod resolve_tests {
     fn accept_target_and_merged_leave_the_workspace_alone() {
         let (mut st, local) = conflicted_state("local edit");
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Target, "").unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Target, "", true).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
         assert_eq!(done.accepted, "target");
 
         let (mut st, local) = conflicted_state("local edit");
         std::fs::write(&local, "merged by editor").unwrap();
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "").unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "merged by editor");
         assert_eq!(done.accepted, "merged");
     }
@@ -17448,7 +17520,7 @@ mod resolve_tests {
     #[test]
     fn safe_accept_writes_source_only_when_workspace_matches_target() {
         let (mut st, local) = conflicted_state("local edit");
-        let error = accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "")
+        let error = accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true)
             .unwrap_err();
         assert!(error.contains("resolve manually"));
         assert!(!st
@@ -17461,7 +17533,7 @@ mod resolve_tests {
         let (mut st, local) = conflicted_state("local edit");
         std::fs::write(&local, "target head").unwrap();
         let done =
-            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "").unwrap();
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Safe, "", true).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert_eq!(done.accepted, "source");
     }
@@ -17480,7 +17552,7 @@ mod resolve_tests {
         }];
         assert_eq!(unresolved_for_submit(&st, "ws1", &opened).len(), 1);
 
-        accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "").unwrap();
+        accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Source, "", true).unwrap();
         assert!(unresolved_for_submit(&st, "ws1", &opened).is_empty());
 
         // Unrelated records never block a submit.

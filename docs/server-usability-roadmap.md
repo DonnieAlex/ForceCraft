@@ -299,6 +299,17 @@ Targets:
 
 ---
 
+### Security hardening
+
+- [x] Remote connections cannot read or write client workspace paths. Loopback
+      keeps full server-side resolve/fstat behaviour;
+      `FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` is the explicit shared-filesystem
+      opt-in. See [`server-security.md`](server-security.md).
+- [x] Remote integrate/merge force an explicit resolve; remote `revert -a`
+      keeps files open; remote accept-source/safe resolve is refused.
+- [ ] Client-certificate authentication, per-command audit log shipping and
+      remote resolve callbacks.
+
 ## 8. Acceptance and performance evidence
 
 - Concurrency: repeatable harness with N readers/writers/submitters; publish
