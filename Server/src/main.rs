@@ -1410,6 +1410,63 @@ impl ContentSnapshot {
 }
 
 static UPLOAD_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static LOGIN_FAILURES: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
+
+fn login_failures() -> &'static Mutex<HashMap<String, (Instant, u32)>> {
+    LOGIN_FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn login_key(user: &str, peer: Option<std::net::SocketAddr>) -> String {
+    format!(
+        "{user}\0{}",
+        peer.map(|addr| addr.ip().to_string()).unwrap_or_default()
+    )
+}
+
+/// Return the remaining backoff after repeated failures for this user/host.
+fn login_backoff(user: &str, peer: Option<std::net::SocketAddr>) -> Option<u64> {
+    let key = login_key(user, peer);
+    let failures = login_failures().lock_ok();
+    let (last, count) = failures.get(&key)?;
+    if *count < 5 {
+        return None;
+    }
+    let delay = 2u64.pow((*count - 5).min(6));
+    let elapsed = last.elapsed().as_secs();
+    if elapsed >= delay {
+        None
+    } else {
+        Some(delay - elapsed)
+    }
+}
+
+fn record_login_failure(user: &str, peer: Option<std::net::SocketAddr>) {
+    let key = login_key(user, peer);
+    let mut failures = login_failures().lock_ok();
+    let entry = failures
+        .entry(key)
+        .or_insert((Instant::now(), 0));
+    entry.0 = Instant::now();
+    entry.1 = entry.1.saturating_add(1);
+}
+
+fn clear_login_failures(user: &str, peer: Option<std::net::SocketAddr>) {
+    login_failures().lock_ok().remove(&login_key(user, peer));
+}
+
+static SPOOL_BYTES: AtomicU64 = AtomicU64::new(0);
+static SPOOL_BUDGET: OnceLock<u64> = OnceLock::new();
+
+/// Optional global in-progress upload budget (`FORCECRAFT_MAX_SPOOL_BYTES`).
+/// Zero keeps the historical unlimited behaviour.
+fn spool_budget() -> u64 {
+    *SPOOL_BUDGET.get_or_init(|| {
+        std::env::var("FORCECRAFT_MAX_SPOOL_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
 
 fn upload_locks() -> &'static Mutex<HashSet<String>> {
     UPLOAD_LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -1487,6 +1544,7 @@ struct Spool {
     persist: bool,
     info: Option<std::path::PathBuf>,
     lock_key: Option<String>,
+    accounted: bool,
 }
 
 impl Spool {
@@ -1515,6 +1573,7 @@ impl Spool {
                         persist: false,
                         info: None,
                         lock_key: None,
+                        accounted: false,
                     })
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1607,6 +1666,9 @@ impl Spool {
             (0, md5::Context::new(), Sha256::new())
         };
 
+        if size > 0 {
+            SPOOL_BYTES.fetch_add(size, Ordering::Relaxed);
+        }
         lock.armed = false;
         Ok((
             Self {
@@ -1620,12 +1682,22 @@ impl Spool {
                 persist: true,
                 info: Some(info_path),
                 lock_key: Some(key.to_string()),
+                accounted: size > 0,
             },
             size,
         ))
     }
 
     fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let budget = spool_budget();
+        if budget > 0
+            && SPOOL_BYTES.load(Ordering::Relaxed).saturating_add(data.len() as u64) > budget
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "server upload spool budget exhausted",
+            ));
+        }
         if self.limit > 0
             && self.size.saturating_add(data.len() as u64) > self.limit
         {
@@ -1645,6 +1717,8 @@ impl Spool {
         };
         file.write_all(data)?;
         self.size += data.len() as u64;
+        SPOOL_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.accounted = true;
         self.md5.consume(data);
         self.sha.update(data);
         Ok(())
@@ -1758,6 +1832,10 @@ impl Drop for Spool {
             if !self.persist {
                 let _ = std::fs::remove_file(&self.path);
             }
+        }
+        if self.accounted {
+            SPOOL_BYTES.fetch_sub(self.size, Ordering::Relaxed);
+            self.accounted = false;
         }
         // The part stays resumable after a dropped connection, but the writer
         // lock must not outlive the connection.
@@ -4293,7 +4371,6 @@ fn handle_client<S: ClientIo + Send>(
         }
         if !read_only {
             mutated = true;
-            let _ = persist.send(());
         }
         if !fname.is_empty()
             && fname != "protocol"
@@ -4415,6 +4492,12 @@ fn handle_client<S: ClientIo + Send>(
                 }
             }
             continue;
+        }
+
+        // Only frames that survived authentication may wake the persistence
+        // writer; otherwise an unauthenticated peer can force disk I/O.
+        if !read_only {
+            let _ = persist.send(());
         }
 
         match msg.func().unwrap_or("") {
@@ -10627,9 +10710,9 @@ fn handle_client<S: ClientIo + Send>(
                             let mut cmd = std::process::Command::new("git");
                             cmd.arg(format!("--git-dir={}", gitdir));
                             if sub == "rev-list" {
-                                cmd.args(["rev-list", &refname]);
+                                cmd.args(["rev-list", "--max-count=10000", &refname]);
                             } else {
-                                cmd.args(["log", "--pretty=format:%H %an %ae %at %s", &refname]);
+                                cmd.args(["log", "-n", "1000", "--pretty=format:%H %an %ae %at %s", &refname]);
                             }
                             if let Ok(out) = cmd.output() {
                                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -10655,6 +10738,30 @@ fn handle_client<S: ClientIo + Send>(
                             )?;
                             send_release(&mut stream)?;
                             continue;
+                        }
+                        if !is_type {
+                            let size = std::process::Command::new("git")
+                                .arg(format!("--git-dir={}", gitdir))
+                                .args(["cat-file", "-s", &sha])
+                                .output()
+                                .ok()
+                                .and_then(|out| {
+                                    String::from_utf8_lossy(&out.stdout)
+                                        .trim()
+                                        .parse::<u64>()
+                                        .ok()
+                                })
+                                .unwrap_or(0);
+                            if size > MAX_TEXT_MATERIALIZE {
+                                send_message_line(
+                                    &mut stream,
+                                    "824262809",
+                                    "Blob %sha% is too large to materialize (%size% bytes).",
+                                    &[("sha", &sha), ("size", &size.to_string())],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
                         }
                         let out = std::process::Command::new("git")
                             .arg(format!("--git-dir={}", gitdir))
@@ -11329,14 +11436,26 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "dm-Login" => {
+                if let Some(seconds) = login_backoff(&user, peer) {
+                    send_message_line(
+                        &mut stream,
+                        "819997170",
+                        "Too many failed login attempts; try again in %seconds% seconds.",
+                        &[("seconds", &seconds.to_string())],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let data = msg.get_str("data").unwrap_or_default().to_string();
                 let stored = { state.write_ok().passwords.get(&user).cloned() };
                 match stored {
                     None => {
+                        record_login_failure(&user, peer);
                         send_message_line(&mut stream, "805379379", "Password must be set before access can be granted.", &[])?;
                         send_release(&mut stream)?;
                     }
                     Some(p) if verify_password(&p, &data) => {
+                        clear_login_failures(&user, peer);
                         // Upgrade legacy plaintext/hash records on successful login.
                         let needs_upgrade = !p.starts_with("fc1$");
                         let server_addr = local
@@ -11378,6 +11497,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     Some(_) => {
+                        record_login_failure(&user, peer);
                         send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
                         send_release(&mut stream)?;
                     }
@@ -11395,6 +11515,7 @@ fn handle_client<S: ClientIo + Send>(
                     if token.is_empty()
                         || !validate_ticket_response(state, &user, &token, &challenge, &daddr)
                     {
+                        record_login_failure(&user, peer);
                         send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
                         send_release(&mut stream)?;
                     } else {
@@ -11765,6 +11886,27 @@ fn handle_client<S: ClientIo + Send>(
                     }
                 };
                 if let Err(error) = append_result {
+                    if error.kind() == std::io::ErrorKind::StorageFull {
+                        let shelving = handle == "shelve";
+                        let action = if shelving { "Shelve" } else { "Submit" };
+                        send_message_line(
+                            &mut stream,
+                            "819997152",
+                            &format!(
+                                "{action} failed: the server upload spool budget is exhausted; retry later or raise FORCECRAFT_MAX_SPOOL_BYTES."
+                            ),
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        if shelving {
+                            if let Some(mut s) = shelve.take() {
+                                abort_spools(&mut s.spools);
+                            }
+                        } else if let Some(mut s) = submit.take() {
+                            abort_spools(&mut s.spools);
+                        }
+                        continue 'session;
+                    }
                     if error.kind() != std::io::ErrorKind::FileTooLarge {
                         return Err(error);
                     }
@@ -18060,6 +18202,20 @@ mod resolve_tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    #[test]
+    fn login_backoff_starts_after_five_failures_and_clears() {
+        let peer: Option<std::net::SocketAddr> = Some("127.0.0.1:12345".parse().unwrap());
+        let user = format!("backoff-{}", random_hex(4));
+        for _ in 0..4 {
+            record_login_failure(&user, peer);
+            assert!(login_backoff(&user, peer).is_none());
+        }
+        record_login_failure(&user, peer);
+        assert!(login_backoff(&user, peer).is_some());
+        clear_login_failures(&user, peer);
+        assert!(login_backoff(&user, peer).is_none());
+    }
 
     #[test]
     fn empty_protections_deny_and_first_user_seed_becomes_super() {

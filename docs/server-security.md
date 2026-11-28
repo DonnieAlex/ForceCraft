@@ -133,6 +133,20 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
 - Checkpoint databases, backup bundles and manifest files are mode `0600`; the
   root is `0700`.
 
+## Remaining resource and abuse controls
+
+- `FORCECRAFT_MAX_SPOOL_BYTES` optionally caps total in-progress upload bytes;
+  exceeding it aborts the submit/shelve with a clear retry message. Zero keeps
+  the historical unlimited behaviour.
+- Login failures are counted per user+host; after five failures the server
+  applies an exponential delay (1–64 s) before another attempt. Account
+  existence is not disclosed beyond the existing reference messages.
+- Git graph output is bounded (`log -n 1000`, `rev-list --max-count=10000`) and
+  a `cat-file` blob larger than the text materialization ceiling is refused
+  before reading it.
+- Backups independently verify every blob id referenced by the SQLite database
+  (files, revisions and shelves), not just the server-generated manifest.
+
 ## Triggers and monitors
 
 Trigger commands are administrator-authored and run through `sh -c` with the

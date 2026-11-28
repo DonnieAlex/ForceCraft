@@ -1,0 +1,14 @@
+Security follow-up — 2026-11-28
+
+- FORCECRAFT_MAX_SPOOL_BYTES caps total in-progress upload bytes. Live: 2 KiB
+  submit with a 1,000-byte budget failed with
+  "the server upload spool budget is exhausted"; no blob/change was created.
+- Login backoff: five failures for a user+host start an exponential 1-64 s
+  delay; successful login clears the counter (unit-tested).
+- Git log/rev-list are bounded; cat-file refuses a blob above the 256 MiB text
+  ceiling before reading it.
+- Backup script verifies every blob id referenced by files/revisions/shelves in
+  the database exists in the bundle; bundle dir 0700, DB/manifest/info 0600.
+- Persistence signaling moved after authentication so an unauthenticated peer
+  cannot force disk writes.
+- Workspace tests: 10 suites ok; client parity 69/69; server parity 73/73.
