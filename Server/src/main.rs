@@ -2398,17 +2398,30 @@ fn run_server() -> std::io::Result<()> {
     let root = std::env::var("FORCECRAFT_ROOT").unwrap_or_else(|_| "/tmp/forcecraft-root".to_string());
 
     let bind_addr = std::env::var("FORCECRAFT_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
+    // A replica may answer reads from its local snapshot but must never make a
+    // write or lock decision locally; the commit server owns those.
+    let replica = std::env::var("FORCECRAFT_REPLICA")
+        .or_else(|_| std::env::var("FORCECRAFT_READ_ONLY"))
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let listener = TcpListener::bind((bind_addr.as_str(), port.parse::<u16>().unwrap_or(1666)))?;
     let tls_config = load_tls_config(&root)?;
     set_blob_root(&root);
     clean_stale_spools(&root);
     eprintln!(
-        "forcecraft: listening on {}:{} (root {}{})",
+        "forcecraft: listening on {}:{} (root {}{}{})",
         bind_addr,
         port,
         root,
-        if tls_config.is_some() { ", TLS" } else { "" }
+        if tls_config.is_some() { ", TLS" } else { "" },
+        if replica { ", read-only replica" } else { "" }
     );
+    if replica {
+        eprintln!(
+            "forcecraft: replica mode: writes and lock decisions are rejected; \
+             route them to the commit server (for example through forcecraft-broker)"
+        );
+    }
 
     // Shared state, loaded from disk if a previous run left one.
     let state: Arc<RwLock<State>> = Arc::new(RwLock::new(load_state(&root)));
@@ -2525,7 +2538,7 @@ fn run_server() -> std::io::Result<()> {
                                 .spawn(move || {
                                     if let Err(e) = handle_client(
                                         tls_stream, peer, local, &root, &state, &monitors,
-                                        conn_id, &persist,
+                                        conn_id, &persist, replica,
                                     ) {
                                         if !is_disconnect_error(&e) {
                                             eprintln!("forcecraft: connection error: {e}");
@@ -2543,7 +2556,7 @@ fn run_server() -> std::io::Result<()> {
                             .spawn(move || {
                                 if let Err(e) = handle_client(
                                     stream, peer, local, &root, &state, &monitors, conn_id,
-                                    &persist,
+                                    &persist, replica,
                                 ) {
                                     if !is_disconnect_error(&e) {
                                         eprintln!("forcecraft: connection error: {e}");
@@ -3890,6 +3903,7 @@ fn handle_client<S: ClientIo + Send>(
     monitors: &Arc<Mutex<Vec<MonProc>>>,
     conn_id: u32,
     persist: &std::sync::mpsc::Sender<()>,
+    replica: bool,
 ) -> std::io::Result<()> {
     let started = Instant::now();
     let mut fseq: u32 = 0;
@@ -4084,7 +4098,25 @@ fn handle_client<S: ClientIo + Send>(
             configured_security(&st)
         };
         let fname = msg.func().unwrap_or("").to_string();
-        if !message_is_read_only(&msg) {
+        let read_only = message_is_read_only(&msg);
+        // Authentication handshakes are local to the replica and do not change
+        // depot content or locks, so they remain available in replica mode.
+        let replica_allowed = read_only
+            || matches!(
+                fname.as_str(),
+                "user-login" | "dm-Login" | "user-logout" | "crypto" | "client-Crypto"
+            );
+        if replica && !replica_allowed {
+            send_message_line(
+                &mut stream,
+                "819997140",
+                "This server is a read-only replica; %command% requires the commit server.",
+                &[("command", &fname)],
+            )?;
+            send_release(&mut stream)?;
+            continue;
+        }
+        if !read_only {
             mutated = true;
             let _ = persist.send(());
         }
@@ -12336,7 +12368,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         "lbr-WriteFile" | "dm-LbrOpen" | "dm-ShelveOpen" | "dm-AbortCommand"
         | "dm-ForsakeFile" | "lbr-ForsakeFile" | "dm-ReleaseFile" | "dm-OpenFile"
         | "dm-TookFile" => true,
-        "user-info" | "user-files" | "user-fstat" | "user-filelog" | "user-print"
+        "user-info" | "user-discover" | "user-files" | "user-fstat" | "user-filelog" | "user-print"
         | "user-annotate" | "user-grep" | "user-opened" | "user-have" | "user-where"
         | "user-dirs" | "user-sizes" | "user-cstat" | "user-changes"
         | "user-changelists" | "user-describe" | "user-diff" | "user-diff2"

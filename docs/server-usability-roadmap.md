@@ -294,7 +294,8 @@ Targets:
 - [x] Repeatable load harness (`scripts/load-server.py`) and published benchmarks (read/submit/sync, RSS, CPU).
 - [x] Read paths clone metadata only and bodies over 64 KiB stay lazy in CAS; full profile peak RSS 64.5 MiB.
 - [x] Server `TCP_NODELAY` removes a ~40 ms per-command delayed-ACK penalty for `fcc`.
-- [ ] Replica-aware lock routing.
+- [x] Read-only replica mode (`FORCECRAFT_REPLICA=1`): reads only, writes/locks rejected, no local open/lock records; broker routes write commands to the commit server. See [`server-replication.md`](server-replication.md).
+- [ ] Transparent in-server replication/lock forwarding (blocked on a replication transport; not implemented).
 
 ---
 
