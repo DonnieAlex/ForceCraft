@@ -106,10 +106,12 @@ what remains.
 - Per-IP caps exist for the server, proxy and broker
   (`FORCECRAFT_MAX_CONNECTIONS_PER_IP`, default 256, 0 disables). The global
   budget remains the hard bound.
-- Audit logging is local; there is no shipping, rotation or tamper protection
-  beyond the size cap and 0600 mode.
-- Client certificates are mapped at startup; there is no CRL/reload or
-  certificate revocation workflow.
+- Audit logging rotates at a byte cap into numbered backups
+  (`FORCECRAFT_AUDIT_MAX_BACKUPS`, default 4) and remains 0600. Shipping and
+  tamper protection are still external responsibilities.
+- Client certificate mappings reload on new connections every few seconds when
+  the map file changes, and a bad reload keeps the last good map. Revocation is
+  removing the fingerprint; there is no CRL/OCSP workflow.
 - Remote safe resolve (`-as`) still requires local workspace access; source
   resolve (`-at`) is supported through the callback.
 - Remote `-at` now marks the record resolved only after the source stream
@@ -173,5 +175,4 @@ what remains.
 
 1. Optional group commit / WAL tuning for write-heavy deployments, with an
    explicit durability setting.
-2. Audit rotation/shipping and certificate-map reload/revocation.
-3. Run the mixed storm and full profile against a 1M-file repository.
+2. Run the mixed storm and full profile against a 1M-file repository.

@@ -437,6 +437,44 @@ static AUDIT_LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 
 /// Append one JSON line for an accepted mutating command. Only positional
 /// arguments are recorded, never field values (passwords live in fields).
+fn open_audit_file(path: &str) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata().map(|meta| meta.file_type().is_file()).unwrap_or(false) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+/// Shift the audit log through `backups` numbered files so the active log can
+/// keep accepting records instead of going silent at the size cap.
+fn rotate_audit_log(path: &str, backups: usize) {
+    for index in (1..backups).rev() {
+        let from = format!("{path}.{index}");
+        let to = format!("{path}.{}", index + 1);
+        let _ = std::fs::rename(from, to);
+    }
+    if backups > 0 {
+        let _ = std::fs::rename(path, format!("{path}.1"));
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn audit_command(
     user: &str,
     client: &str,
@@ -454,37 +492,14 @@ fn audit_command(
         Err(error) => error.into_inner(),
     };
     if guard.is_none() {
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        match options.open(&path) {
-            Ok(file) => {
-                let regular = file.metadata().map(|meta| meta.file_type().is_file()).unwrap_or(false);
-                if !regular {
-                    eprintln!("forcecraft: audit log {path} is not a regular file");
-                    return;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
-                }
-                *guard = Some(file);
-            }
+        match open_audit_file(&path) {
+            Ok(file) => *guard = Some(file),
             Err(error) => {
                 eprintln!("forcecraft: cannot open audit log {path}: {error}");
                 return;
             }
         }
     }
-    let Some(file) = guard.as_mut() else { return };
     let args = msg
         .args()
         .iter()
@@ -500,20 +515,35 @@ fn audit_command(
         "ip": peer.map(|addr| addr.ip().to_string()).unwrap_or_default(),
         "args": args,
     });
-    if let Ok(line) = serde_json::to_string(&value) {
-        let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(256 * 1024 * 1024);
-        let too_large = file
-            .metadata()
-            .map(|meta| meta.len() >= max)
-            .unwrap_or(false);
-        if !too_large {
-            let _ = writeln!(file, "{line}");
-            let _ = file.flush();
+    let Ok(line) = serde_json::to_string(&value) else {
+        return;
+    };
+    let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(256 * 1024 * 1024);
+    let backups = std::env::var("FORCECRAFT_AUDIT_MAX_BACKUPS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4);
+    let needs_rotation = guard
+        .as_ref()
+        .and_then(|file| file.metadata().ok())
+        .map(|meta| meta.len() >= max)
+        .unwrap_or(false);
+    if needs_rotation {
+        rotate_audit_log(&path, backups);
+        match open_audit_file(&path) {
+            Ok(file) => *guard = Some(file),
+            Err(error) => {
+                eprintln!("forcecraft: cannot reopen audit log {path}: {error}");
+                return;
+            }
         }
     }
+    let Some(file) = guard.as_mut() else { return };
+    let _ = writeln!(file, "{line}");
+    let _ = file.flush();
 }
 
 fn mark_persist_dirty() {
@@ -2593,16 +2623,27 @@ fn advertised_addr(local: &Option<std::net::SocketAddr>) -> String {
 }
 
 /// Load a rustls server configuration from PEM cert/key files.
-/// Optional client-certificate fingerprint -> user map. Fingerprints are
-/// SHA-256 of the DER leaf certificate, with or without colons.
-fn load_client_cert_map() -> std::io::Result<Option<Arc<HashMap<String, String>>>> {
-    let Some(path) = std::env::var("FORCECRAFT_TLS_CLIENT_CERT_MAP")
-        .ok()
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
-    };
-    let text = std::fs::read_to_string(&path)?;
+/// Optional client-certificate fingerprint -> user map.
+///
+/// Fingerprints are SHA-256 of the DER leaf certificate, with or without
+/// colons. The file is checked for changes on new connections (rate limited)
+/// so a revoked fingerprint can be removed without restarting the server. A
+/// failed reload keeps the previous working map instead of silently disabling
+/// client-certificate authentication.
+struct ClientCertMap {
+    path: std::path::PathBuf,
+    inner: Mutex<CertMapInner>,
+}
+
+struct CertMapInner {
+    map: Arc<HashMap<String, String>>,
+    modified: Option<SystemTime>,
+    len: u64,
+    checked: Instant,
+}
+
+fn parse_client_cert_map(path: &std::path::Path) -> std::io::Result<Arc<HashMap<String, String>>> {
+    let text = std::fs::read_to_string(path)?;
     let mut map = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -2619,10 +2660,89 @@ fn load_client_cert_map() -> std::io::Result<Option<Arc<HashMap<String, String>>
     if map.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("client certificate map {path} has no valid fingerprint entries"),
+            format!("client certificate map {} has no valid fingerprint entries", path.display()),
         ));
     }
-    Ok(Some(Arc::new(map)))
+    Ok(Arc::new(map))
+}
+
+impl ClientCertMap {
+    fn from_env() -> std::io::Result<Option<Arc<Self>>> {
+        let Some(path) = std::env::var("FORCECRAFT_TLS_CLIENT_CERT_MAP")
+            .ok()
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(None);
+        };
+        let path = std::path::PathBuf::from(path);
+        let meta = std::fs::metadata(&path)?;
+        let map = parse_client_cert_map(&path)?;
+        Ok(Some(Arc::new(Self {
+            path,
+            inner: Mutex::new(CertMapInner {
+                map,
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                checked: Instant::now(),
+            }),
+        })))
+    }
+
+    fn current(&self) -> Arc<HashMap<String, String>> {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(error) => error.into_inner(),
+        };
+        if inner.checked.elapsed() < Duration::from_secs(5) {
+            return Arc::clone(&inner.map);
+        }
+        inner.checked = Instant::now();
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return Arc::clone(&inner.map);
+        };
+        let modified = meta.modified().ok();
+        if modified == inner.modified && meta.len() == inner.len {
+            return Arc::clone(&inner.map);
+        }
+        match parse_client_cert_map(&self.path) {
+            Ok(map) => {
+                inner.map = map;
+                inner.modified = modified;
+                inner.len = meta.len();
+            }
+            Err(error) => {
+                eprintln!(
+                    "forcecraft: cannot reload client certificate map {}: {error}; keeping the previous map",
+                    self.path.display()
+                );
+            }
+        }
+        Arc::clone(&inner.map)
+    }
+
+    #[cfg(test)]
+    fn from_env_for_test(path: &std::path::Path) -> std::io::Result<Arc<Self>> {
+        let meta = std::fs::metadata(path)?;
+        let map = parse_client_cert_map(path)?;
+        Ok(Arc::new(Self {
+            path: path.to_path_buf(),
+            inner: Mutex::new(CertMapInner {
+                map,
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                checked: Instant::now(),
+            }),
+        }))
+    }
+
+    #[cfg(test)]
+    fn force_reload(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.checked = Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now);
+        }
+    }
 }
 
 fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfig>>> {
@@ -2930,7 +3050,7 @@ fn run_server() -> std::io::Result<()> {
                 prune_stale_uploads(&root, Duration::from_secs(24 * 60 * 60));
             });
     }
-    let client_cert_map = load_client_cert_map()?;
+    let client_cert_map = ClientCertMap::from_env()?;
     let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
     let max_connections: usize = std::env::var("FORCECRAFT_MAX_CONNECTIONS")
         .ok()
@@ -4764,7 +4884,7 @@ fn handle_client<S: ClientIo + Send>(
     conn_id: u32,
     persist: &std::sync::mpsc::Sender<()>,
     replica: bool,
-    cert_map: Option<Arc<HashMap<String, String>>>,
+    cert_map: Option<Arc<ClientCertMap>>,
 ) -> std::io::Result<()> {
     let started = Instant::now();
     let _monitor_cleanup = MonitorCleanup {
@@ -4870,9 +4990,8 @@ fn handle_client<S: ClientIo + Send>(
             certificate_checked = true;
             // The TLS handshake completes while the first frame is read.
             certificate_user = stream.peer_certificate().and_then(|der| {
-                cert_map.as_ref().and_then(|map| {
-                    map.get(&sha256_hex(&der).to_ascii_lowercase()).cloned()
-                })
+                let map = cert_map.as_ref()?.current();
+                map.get(&sha256_hex(&der).to_ascii_lowercase()).cloned()
             });
         }
 
@@ -19708,6 +19827,49 @@ mod resolve_tests {
         value.as_object_mut().unwrap().remove("resolves");
         let decoded: State = serde_json::from_value(value).unwrap();
         assert!(decoded.resolves.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cert_map_tests {
+    use super::*;
+
+    fn map_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "fc-certmap-{tag}-{}-{}.txt",
+            std::process::id(),
+            random_hex(4)
+        ))
+    }
+
+    #[test]
+    fn cert_map_reloads_and_keeps_the_last_good_entries() {
+        let path = map_path("reload");
+        let first = format!("{} alice\n", "aa".repeat(32));
+        std::fs::write(&path, first).unwrap();
+        let map = ClientCertMap::from_env_for_test(&path).unwrap();
+        assert_eq!(
+            map.current().get(&"aa".repeat(32)).map(String::as_str),
+            Some("alice")
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        let second = format!("{} bob\n", "bb".repeat(32));
+        std::fs::write(&path, second).unwrap();
+        map.force_reload();
+        let current = map.current();
+        assert_eq!(current.get(&"bb".repeat(32)).map(String::as_str), Some("bob"));
+        assert!(current.get(&"aa".repeat(32)).is_none());
+
+        // A corrupt or truncated replacement must not disable the old map.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, "not a fingerprint\n").unwrap();
+        map.force_reload();
+        assert_eq!(
+            map.current().get(&"bb".repeat(32)).map(String::as_str),
+            Some("bob")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
 

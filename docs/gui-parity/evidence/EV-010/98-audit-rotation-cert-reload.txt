@@ -1,0 +1,23 @@
+Audit rotation and certificate-map reload — 2026-11-28
+
+Audit rotation
+- The active log rotates at `FORCECRAFT_AUDIT_MAX_BYTES` (default 256 MiB)
+  into `audit.log.1`, shifting up to `FORCECRAFT_AUDIT_MAX_BACKUPS` (default 4).
+  `0` deletes the old file instead of keeping a backup.
+- Rotated files keep mode 0600; the active file is reopened O_NOFOLLOW and must
+  remain a regular file.
+- Live test with max 200 bytes / 2 backups: current log held the newest record,
+  `audit.log.1` and `.2` existed, all 0600; no records were dropped after the
+  cap.
+- External shipping/tamper protection is still out of scope.
+
+Client certificate map reload
+- `FORCECRAFT_TLS_CLIENT_CERT_MAP` is re-read at most every 5 seconds when a
+  new connection presents a certificate and the file's mtime/size changed.
+- A successful reload swaps the fingerprint->user map atomically.
+- A malformed or empty replacement keeps the previous map and logs an error.
+- Unit test: reload sees a new user, then a corrupt file leaves the last good
+  map in place.
+- Revocation is "remove the fingerprint and let the map reload"; there is no
+  CRL/OCSP or short-lived-certificate workflow. Removing the file is not a
+  supported way to disable mTLS; restart without the env var to do that.
