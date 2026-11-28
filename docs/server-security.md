@@ -25,6 +25,15 @@ intentionally degrades for remote clients.
   connection challenge, not against a client-supplied replay value.
 - Protections, ownership checks and `+l` exclusive locks are enforced in the
   handlers that open, edit, delete, move, integrate and submit.
+- Initial-password bootstrap is loopback-only. A remote client cannot claim the
+  super/provisioned account and set its first password. For a trusted
+  remote-bootstrap workflow set
+  `FORCECRAFT_ALLOW_REMOTE_INITIAL_PASSWORD=1`; otherwise set passwords from
+  the server host before exposing the port.
+- Client names are not identities. A workspace whose `Owner` differs from the
+  authenticated user is refused for non-super connections, client deletion
+  checks the target owner, and `clients`/`opened -a` only list other workspaces
+  for super users.
 
 ## Workspace file I/O (local clients only)
 
@@ -77,6 +86,52 @@ full server-side workspace behaviour.
 - Quotas are checked before the submit ACK and again under the write lock before
   mutation; the alternate revision paths that are not checked are listed in
   `server-quotas.md`.
+
+## Connection and request limits
+
+- `FORCECRAFT_MAX_CONNECTIONS` (default 4096) caps concurrent connections. The
+  accept loop rejects excess sockets and logs the limit.
+- A single wire frame is capped at 16 MiB. Text output is emitted in 64 KiB
+  UTF-8-safe `client-OutputText` frames; binary transfers are already chunked.
+- After the handshake the read timeout is 300 seconds, so an idle client cannot
+  pin a worker forever.
+- Text-oriented commands (diff, annotate, grep, text print) refuse to
+  materialize a body above 256 MiB and report the limit instead of OOMing.
+
+## Client workspace paths
+
+The `fcc`/GUI client refuses server-supplied paths outside the declared
+workspace root. The check canonicalizes the nearest existing ancestor, rejects
+`..`, and applies to downloads, writes, deletes, chmod, hashes and uploads. A
+compromised or plaintext server cannot use the client to read or overwrite
+arbitrary local files.
+
+## Metadata authority and fallback
+
+An existing `metadata.db` is authoritative. If it fails the integrity check or
+cannot be loaded, the server refuses to start; it does not silently migrate a
+stale `state.json` over newer rows. `FORCECRAFT_METADATA_ALLOW_JSON_FALLBACK=1`
+is an explicit recovery override. A `state.json` checksum sidecar must match
+when present; a mismatch is rejected, never rewritten.
+
+## Protection matching
+
+Protection paths use segment-aware matching: `*` matches within one path
+component, `...` matches zero or more components, and a trailing `...` remains
+recursive. A grant such as `//depot/public/*` therefore does not cover
+`//depot/public/secret/file`.
+
+## Spools, quotas and submit durability
+
+- Resumable upload keys are serialized with an in-process lock; a concurrent
+  writer for the same user/client/depot is rejected instead of interleaving or
+  publishing a part another writer still holds.
+- Quota enforcement is described in `server-quotas.md`; fail-closed behavior is
+  used for configured limits.
+- A submit or shelve is acknowledged only after the committed state is written.
+  If persistence fails, the client receives an error instead of a success.
+- Checkpoint databases, backup bundles and manifest files are mode `0600`; the
+  root is `0700`.
 
 ## Triggers and monitors
 

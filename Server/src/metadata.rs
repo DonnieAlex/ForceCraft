@@ -121,6 +121,11 @@ fn io_err(error: impl std::fmt::Display) -> io::Error {
 /// matching the old fsync-per-save behaviour.
 fn open(root: &str) -> io::Result<Connection> {
     std::fs::create_dir_all(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+    }
     let conn = Connection::open(db_path(root)).map_err(io_err)?;
     secure_db_files(root);
     conn.busy_timeout(Duration::from_secs(30)).map_err(io_err)?;
@@ -440,6 +445,7 @@ fn load_from(path: &Path) -> io::Result<Option<State>> {
     // A pre-cutover database may still carry those maps inside this same JSON
     // row, so keep them as migration input when the normalized tables are empty.
     let mut state: State = serde_json::from_str(&meta).map_err(io_err)?;
+    let legacy_files = state.files.clone_inner();
     let legacy_changes = state.changes.clone_inner();
     let legacy_opened = state.opened.clone_inner();
     let legacy_have = state.have.clone_inner();
@@ -614,7 +620,14 @@ fn load_from(path: &Path) -> io::Result<Option<State>> {
         }
     }
 
+    let migrated_files = files.is_empty() && !legacy_files.is_empty();
+    if migrated_files {
+        files = legacy_files;
+    }
     state.files = DirtyMap::from_inner(files);
+    if migrated_files {
+        state.files.mark_all_dirty();
+    }
 
     let mut changes: HashMap<u32, ChangeRecord> = HashMap::new();
     {
@@ -1263,6 +1276,14 @@ pub fn checkpoint(root: &str, destination: &Path) -> io::Result<()> {
     // the current WAL contents.
     conn.execute("VACUUM INTO ?1", params![destination])
         .map_err(io_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            destination,
+            std::fs::Permissions::from_mode(0o600),
+        );
+    }
     Ok(())
 }
 
@@ -1282,6 +1303,41 @@ pub fn blob_ids_from_db(path: &Path) -> BTreeSet<String> {
         for id in rows.flatten() {
             if !id.is_empty() {
                 ids.insert(id);
+            }
+        }
+    }
+    // Shelved bodies are lazy references inside the change JSON, not rows in
+    // `files`/`revisions`; include them so a checkpoint-only shelf survives GC.
+    if let Ok(mut stmt) = conn.prepare("SELECT body FROM changes") {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            for body in rows.flatten() {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(shelved) = value.get("shelved").and_then(|v| v.as_array()) {
+                        for entry in shelved {
+                            if let Some(id) = entry.get("content_id").and_then(|v| v.as_str()) {
+                                if !id.is_empty() {
+                                    ids.insert(id.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Undo blobs are also lazy references kept in the specs table.
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT body FROM specs WHERE kind = 'undo_blobs'")
+    {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            for body in rows.flatten() {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(id) = value.get("content_id").and_then(|v| v.as_str()) {
+                        if !id.is_empty() {
+                            ids.insert(id.to_string());
+                        }
+                    }
+                }
             }
         }
     }

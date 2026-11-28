@@ -13,7 +13,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::Deref;
 use std::time::Duration;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -74,6 +74,9 @@ impl<T> MutexExt<T> for Mutex<T> {
 }
 
 const INLINE_CONTENT_LIMIT: u64 = 64 * 1024;
+/// Ceiling for commands that must materialize a whole text body (diff,
+/// annotate, grep, text print). Binary reads stream instead.
+const MAX_TEXT_MATERIALIZE: u64 = 256 * 1024 * 1024;
 
 // A fixed challenge salt for password hashing. Keeping it constant means the
 // client's hashed password is deterministic, so we can store and compare it.
@@ -1406,6 +1409,49 @@ impl ContentSnapshot {
     }
 }
 
+static UPLOAD_LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn upload_locks() -> &'static Mutex<HashSet<String>> {
+    UPLOAD_LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Serializes writers for one resumable upload key. The part file is stable, so
+/// two concurrent connections must not append to the same inode or publish it
+/// while another writer still holds it.
+struct UploadLock {
+    key: String,
+    armed: bool,
+}
+
+impl UploadLock {
+    fn acquire(key: &str) -> std::io::Result<Self> {
+        let mut held = upload_locks().lock_ok();
+        if !held.insert(key.to_string()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "an upload for this file is already in progress",
+            ));
+        }
+        Ok(Self {
+            key: key.to_string(),
+            armed: true,
+        })
+    }
+
+    fn release(&mut self) {
+        if self.armed {
+            upload_locks().lock_ok().remove(&self.key);
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for UploadLock {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct UploadInfo {
     digest: String,
@@ -1440,6 +1486,7 @@ struct Spool {
     limit: u64,
     persist: bool,
     info: Option<std::path::PathBuf>,
+    lock_key: Option<String>,
 }
 
 impl Spool {
@@ -1467,6 +1514,7 @@ impl Spool {
                         limit: 0,
                         persist: false,
                         info: None,
+                        lock_key: None,
                     })
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1491,6 +1539,7 @@ impl Spool {
         limit: u64,
         resume: bool,
     ) -> std::io::Result<(Self, u64)> {
+        let mut lock = UploadLock::acquire(key)?;
         let dir = std::path::Path::new(root).join("tmp");
         std::fs::create_dir_all(&dir)?;
         let stem = format!("upload-{}", sha256_hex(key.as_bytes()));
@@ -1558,6 +1607,7 @@ impl Spool {
             (0, md5::Context::new(), Sha256::new())
         };
 
+        lock.armed = false;
         Ok((
             Self {
                 path,
@@ -1569,6 +1619,7 @@ impl Spool {
                 limit,
                 persist: true,
                 info: Some(info_path),
+                lock_key: Some(key.to_string()),
             },
             size,
         ))
@@ -1623,6 +1674,9 @@ impl Spool {
     fn remove_info(&mut self) {
         if let Some(info) = self.info.take() {
             let _ = std::fs::remove_file(info);
+        }
+        if let Some(key) = self.lock_key.take() {
+            upload_locks().lock_ok().remove(&key);
         }
     }
 
@@ -1705,8 +1759,11 @@ impl Drop for Spool {
                 let _ = std::fs::remove_file(&self.path);
             }
         }
-        // Never remove the info sidecar in Drop: a persistent spool must stay
-        // resumable after a dropped connection.
+        // The part stays resumable after a dropped connection, but the writer
+        // lock must not outlive the connection.
+        if let Some(key) = self.lock_key.take() {
+            upload_locks().lock_ok().remove(&key);
+        }
     }
 }
 
@@ -2558,6 +2615,12 @@ fn run_server() -> std::io::Result<()> {
         }
     }
     let monitors: Arc<Mutex<Vec<MonProc>>> = Arc::new(Mutex::new(Vec::new()));
+    let max_connections: usize = std::env::var("FORCECRAFT_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(4096);
+    let active_connections = Arc::new(AtomicUsize::new(0));
     let mut conn_seq: u32 = 0;
 
     for conn in listener.incoming() {
@@ -2572,6 +2635,16 @@ fn run_server() -> std::io::Result<()> {
                 let state = Arc::clone(&state);
                 let monitors = Arc::clone(&monitors);
                 let persist = persist_tx.clone();
+                let active = Arc::clone(&active_connections);
+                if active.fetch_add(1, Ordering::SeqCst) >= max_connections {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    eprintln!(
+                        "forcecraft: connection limit {} reached; rejecting {:?}",
+                        max_connections, peer
+                    );
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    continue;
+                }
                 conn_seq = conn_seq.wrapping_add(1);
                 let conn_id = std::process::id().wrapping_add(conn_seq);
                 match tls_config.clone() {
@@ -2591,6 +2664,7 @@ fn run_server() -> std::io::Result<()> {
                                             eprintln!("forcecraft: connection error: {e}");
                                         }
                                     }
+                                    active.fetch_sub(1, Ordering::SeqCst);
                                 });
                         }
                         Err(e) => eprintln!("forcecraft: TLS setup error: {e}"),
@@ -2608,6 +2682,7 @@ fn run_server() -> std::io::Result<()> {
                                     if !is_disconnect_error(&e) {
                                         eprintln!("forcecraft: connection error: {e}");
                                     }
+                                    active.fetch_sub(1, Ordering::SeqCst);
                                 }
                             });
                     }
@@ -3304,32 +3379,53 @@ fn mark_metadata_dirty(state: &mut State) {
 /// Load persisted state, or a fresh one. The SQLite metadata store is
 /// authoritative once it exists; otherwise the legacy `state.json` snapshot is
 /// loaded and migrated in place (the JSON files are left as read-only backup).
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 fn load_state(root: &str) -> State {
-    if metadata::exists(root) {
+    let metadata_present = metadata::exists(root);
+    // An existing SQLite store is authoritative. Falling back to a stale JSON
+    // snapshot after a transient read failure can roll back authenticated
+    // state, protections, tickets and changes. Require an explicit override.
+    let allow_json_fallback = env_flag("FORCECRAFT_METADATA_ALLOW_JSON_FALLBACK")
+        && !env_flag("FORCECRAFT_METADATA_STRICT");
+    if metadata_present {
         if let Err(error) = metadata::integrity(root) {
-            if std::env::var("FORCECRAFT_METADATA_STRICT")
-                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-            {
+            if !allow_json_fallback {
                 eprintln!(
-                    "forcecraft: metadata.db failed strict integrity check: {error}; refusing to fall back to stale JSON"
+                    "forcecraft: metadata.db failed integrity check: {error}; \
+                     refusing to start (set FORCECRAFT_METADATA_ALLOW_JSON_FALLBACK=1 to override)"
                 );
                 std::process::exit(1);
             }
             eprintln!(
-                "forcecraft: metadata.db failed integrity check: {error}; falling back to state.json"
+                "forcecraft: metadata.db failed integrity check: {error}; \
+                 explicit override allows state.json fallback"
             );
         }
     }
-    if let Some(mut state) = metadata::load(root) {
-        hydrate_blobs(root, &mut state);
-        // Migrate any legacy inline bodies to the blob store and release large
-        // ones before the server starts serving requests.
-        if let Err(error) = store_blobs(root, &mut state) {
-            eprintln!("forcecraft: failed to migrate startup state to blobs: {error}");
+    if metadata_present {
+        if let Some(mut state) = metadata::load(root) {
+            hydrate_blobs(root, &mut state);
+            // Migrate any legacy inline bodies to the blob store and release
+            // large ones before the server starts serving requests.
+            if let Err(error) = store_blobs(root, &mut state) {
+                eprintln!("forcecraft: failed to migrate startup state to blobs: {error}");
+            }
+            trim_large_content(&mut state);
+            return state;
         }
-        trim_large_content(&mut state);
-        return state;
+        if !allow_json_fallback {
+            eprintln!(
+                "forcecraft: metadata.db could not be loaded; refusing to fall back to \
+                 state.json (set FORCECRAFT_METADATA_ALLOW_JSON_FALLBACK=1 to override)"
+            );
+            std::process::exit(1);
+        }
+        eprintln!("forcecraft: metadata.db could not be loaded; explicit override uses state.json");
     }
     if let Some(mut state) = store::load::<State>(std::path::Path::new(root)) {
         hydrate_blobs(root, &mut state);
@@ -4001,7 +4097,7 @@ fn handle_client<S: ClientIo + Send>(
             Some(m) => m,
             None => match decode(&mut stream) {
                 Ok(Some(m)) => {
-                    let _ = stream.set_timeout(None);
+                    let _ = stream.set_timeout(Some(Duration::from_secs(300)));
                     if std::env::var("FORCECRAFT_DEBUG").is_ok() {
                         eprintln!("forcecraft[{}]: <- {:?}", conn_id, m.func());
                     }
@@ -4068,6 +4164,29 @@ fn handle_client<S: ClientIo + Send>(
         ] {
             if let Some(v) = msg.get_str(key) {
                 *slot = v.to_string();
+            }
+        }
+
+        // A client name is not an identity. Refuse to operate on a workspace
+        // owned by another user unless this connection is super.
+        if !client.is_empty() && !user.is_empty() {
+            let owner_conflict = {
+                let st = state.read_ok();
+                st.clients
+                    .get(&client)
+                    .and_then(|spec| spec_field(spec, "Owner"))
+                    .filter(|owner| !owner.is_empty() && owner != &user)
+                    .map(|owner| (owner, is_super_user(&st, &user)))
+            };
+            if let Some((owner, false)) = owner_conflict {
+                send_message_line(
+                    &mut stream,
+                    "805705769",
+                    "Client '%client%' is owned by '%owner%'.",
+                    &[("client", &client), ("owner", &owner)],
+                )?;
+                send_release(&mut stream)?;
+                continue;
             }
         }
 
@@ -4236,7 +4355,11 @@ fn handle_client<S: ClientIo + Send>(
             let env_super = std::env::var("FORCECRAFT_SUPERUSER")
                 .map(|value| value == user)
                 .unwrap_or(false);
+            let remote_bootstrap = std::env::var("FORCECRAFT_ALLOW_REMOTE_INITIAL_PASSWORD")
+                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
             enabled
+                && (allow_local_io || remote_bootstrap)
                 && st.passwords.get(&user).is_none()
                 && (st.provisioned_users.contains(&user) || env_super)
         };
@@ -5594,7 +5717,7 @@ fn handle_client<S: ClientIo + Send>(
                 send_annotate(&mut stream, state, root, &pattern, &user)?;
             }
 
-            "user-opened" => send_opened(&mut stream, state, &client, &msg)?,
+            "user-opened" => send_opened(&mut stream, state, &client, &user, &msg)?,
 
             "user-have" => send_have(&mut stream, state, &client)?,
 
@@ -6398,18 +6521,30 @@ fn handle_client<S: ClientIo + Send>(
                 let mut touched = false;
                 for target in targets {
                     let local = local_for(&cwd, &target);
-                    let depot = {
-                        let st = state.write_ok();
-                        st.opened
-                            .get(&local)
+                    let (opened_entry, rec) = {
+                        let st = state.read_ok();
+                        let opened_entry = st.opened.get(&local).cloned();
+                        let depot = opened_entry
+                            .as_ref()
                             .map(|o| o.depot_file.clone())
-                            .unwrap_or_else(|| depot_for(&cwd, &target))
+                            .unwrap_or_else(|| depot_for(&cwd, &target));
+                        (opened_entry, st.files.get(&depot).cloned())
                     };
-                    let action = {
-                        let st = state.write_ok();
-                        st.opened.get(&local).map(|o| o.action.clone()).unwrap_or_else(|| "edit".to_string())
+                    let Some(opened_entry) = opened_entry else {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "%path% - file(s) not opened on this client.",
+                            &[("path", &target)],
+                        )?;
+                        continue;
                     };
-                    let rec = { state.write_ok().files.get(&depot).cloned() };
+                    let depot = opened_entry.depot_file.clone();
+                    if !has_read_access(&state.read_ok(), &user, &depot) {
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        continue;
+                    }
+                    let action = opened_entry.action.clone();
                     let rev = rec.as_ref().map(|r| format!("#{}", r.head_rev)).unwrap_or_else(|| "#none".to_string());
                     if unchanged_only {
                         // `revert -a` leaves files whose workspace content differs
@@ -6530,6 +6665,11 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some((depot, action)) = target {
                     let rec = { state.write_ok().files.get(&depot).cloned() };
                     if let Some(rec) = rec {
+                        if !has_read_access(&state.read_ok(), &user, &depot) {
+                            send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         let status = msg.get_str("status").unwrap_or_default().to_string();
                         let rev = rec.head_rev;
                         send_message_line(
@@ -6892,7 +7032,15 @@ fn handle_client<S: ClientIo + Send>(
                 let to_depot = depot_for(&cwd, &to);
                 let local = local_for(&cwd, &to);
                 let merge_type = {
-                    let st = state.write_ok();
+                    let st = state.read_ok();
+                    if !has_read_access(&st, &user, &from_depot)
+                        || !has_open_access(&st, &user, &to_depot)
+                    {
+                        drop(st);
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     st.files
                         .get(&from_depot)
                         .map(|rec| rec.head_type.clone())
@@ -7035,7 +7183,7 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let (opened, exists) = {
+                let (opened, change_ok) = {
                     let st = state.write_ok();
                     let opened: Vec<OpenedFile> = st
                         .opened
@@ -7043,14 +7191,20 @@ fn handle_client<S: ClientIo + Send>(
                         .filter(|o| o.change == n && (o.client.is_empty() || o.client == client))
                         .cloned()
                         .collect();
-                    (opened, st.changes.contains_key(&n))
+                    let ok = st.changes.get(&n).map_or(false, |change| {
+                        (change.user == user || is_super_user(&st, &user))
+                            && (change.status.is_empty()
+                                || change.status == "pending"
+                                || change.status == "shelved")
+                    });
+                    (opened, ok)
                 };
-                if !exists {
+                if !change_ok {
                     send_message_line(
                         &mut stream,
-                        "554768749",
-                        "[%argc% - no|No] such changelist.",
-                        &[("argc", &n.to_string())],
+                        "805379467",
+                        "Change %change% does not exist or is not owned by %user%.",
+                        &[("change", &n.to_string()), ("user", &user)],
                     )?;
                     send_release(&mut stream)?;
                     continue;
@@ -7280,6 +7434,27 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 };
+                if let Some(requested) = change_arg {
+                    let allowed = {
+                        let st = state.read_ok();
+                        st.changes.get(&requested).map_or(false, |change| {
+                            (change.user == user || is_super_user(&st, &user))
+                                && (change.status.is_empty()
+                                    || change.status == "pending"
+                                    || change.status == "shelved")
+                        })
+                    };
+                    if !allowed {
+                        send_message_line(
+                            &mut stream,
+                            "805379467",
+                            "Change %change% does not exist or is not owned by %user%.",
+                            &[("change", &requested.to_string()), ("user", &user)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                }
                 let new_change = change_arg.unwrap_or(of.change);
                 if new_change == of.change && type_arg.is_empty() {
                     send_message_line(
@@ -7433,6 +7608,11 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 };
+                if !has_read_access(&state.read_ok(), &user, &depot) {
+                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 let rev = format!("#{}", rec.head_rev);
                 if unified {
                     let d1 = fmt_diff_date(rec.head_time);
@@ -8854,7 +9034,9 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 {
                     let st = state.write_ok();
-                    if !plan.iter().all(|(_, to, _, _)| has_open_access(&st, &user, to)) {
+                    if !plan.iter().all(|(from, to, _, _)| {
+                        has_read_access(&st, &user, from) && has_open_access(&st, &user, to)
+                    }) {
                         drop(st);
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
                         send_release(&mut stream)?;
@@ -10089,6 +10271,16 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     Some("verifyblobs") => {
                         let name = args.get(1).cloned().unwrap_or_else(|| "blobs.manifest".to_string());
+                        let valid_name = (name == "blobs.manifest"
+                            || (name.starts_with("checkpoint.") && name.ends_with(".blobs")))
+                            && !name.contains('/')
+                            && !name.contains('\\')
+                            && name != "..";
+                        if !valid_name {
+                            send_message_line(&mut stream, "301996902", "Invalid manifest name '%name%'.", &[("name", &name)])?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         let path = std::path::Path::new(root).join(&name);
                         let manifest = std::fs::read_to_string(&path).unwrap_or_default();
                         let (checked, missing, corrupt) = verify_blob_manifest(root, &manifest);
@@ -11464,14 +11656,29 @@ fn handle_client<S: ClientIo + Send>(
                     if let Some(path) = msg.get_str("path") {
                         s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
                         if let Some(depot) = s.current.clone() {
-                            let (offset, resume) = open_spool_for_upload(
+                            let (offset, resume) = match open_spool_for_upload(
                                 &mut s.spools,
                                 root,
                                 &user,
                                 &client,
                                 &depot,
                                 &msg,
-                            )?;
+                            ) {
+                                Ok(value) => value,
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                                {
+                                    send_message_line(
+                                        &mut stream,
+                                        "819997151",
+                                        "Upload already in progress for this file; retry after the other submit/shelve finishes.",
+                                        &[],
+                                    )?;
+                                    send_release(&mut stream)?;
+                                    continue 'session;
+                                }
+                                Err(error) => return Err(error),
+                            };
                             if resume {
                                 let mut reply = Message::new();
                                 reply
@@ -11493,14 +11700,29 @@ fn handle_client<S: ClientIo + Send>(
                     if let Some(path) = msg.get_str("path") {
                         s.current = s.files.iter().find(|(_, l)| l == path).map(|(d, _)| d.clone());
                         if let Some(depot) = s.current.clone() {
-                            let (offset, resume) = open_spool_for_upload(
+                            let (offset, resume) = match open_spool_for_upload(
                                 &mut s.spools,
                                 root,
                                 &user,
                                 &client,
                                 &depot,
                                 &msg,
-                            )?;
+                            ) {
+                                Ok(value) => value,
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                                {
+                                    send_message_line(
+                                        &mut stream,
+                                        "819997151",
+                                        "Upload already in progress for this file; retry after the other submit/shelve finishes.",
+                                        &[],
+                                    )?;
+                                    send_release(&mut stream)?;
+                                    continue 'session;
+                                }
+                                Err(error) => return Err(error),
+                            };
                             if resume {
                                 let mut reply = Message::new();
                                 reply
@@ -11681,7 +11903,16 @@ fn handle_client<S: ClientIo + Send>(
                         }
                         // Shelved content is durable before the client is told
                         // the shelf succeeded.
-                        save_state(root, state);
+                        if let Err(error) = save_state_to(root, "state.json", state) {
+                            send_message_line(
+                                &mut stream,
+                                "819997150",
+                                "Shelve failed: the server could not persist the shelf: %error%",
+                                &[("error", &error.to_string())],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         send_message_line(
                             &mut stream,
                             "285220252",
@@ -11962,9 +12193,18 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     // A submit is acknowledged only after the committed state
                     // is durable; a crash must not lose a change the client was
-                    // told succeeded.
-                    save_state(root, state);
-                    let _ = persist.send(());
+                    // told succeeded. If persistence fails, report it instead
+                    // of claiming success.
+                    if let Err(error) = save_state_to(root, "state.json", state) {
+                        send_message_line(
+                            &mut stream,
+                            "819997150",
+                            "Submit failed: the server could not persist the change: %error%",
+                            &[("error", &error.to_string())],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     let committed: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
                     let _ = run_triggers(state, change, &user, &client, &committed, "change-commit");
                     let change_str = format!("Change {}", change);
@@ -12039,6 +12279,10 @@ fn handle_client<S: ClientIo + Send>(
                 let user_filter = flag_value(&args, "-u");
                 let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
                 let (_, date) = utc_now();
+                let show_all = {
+                    let st = state.read_ok();
+                    is_super_user(&st, &user)
+                };
                 let clients = { state.read_ok().clients.clone() };
                 let mut names: Vec<String> = clients.keys().cloned().collect();
                 names.sort();
@@ -12046,6 +12290,9 @@ fn handle_client<S: ClientIo + Send>(
                 for name in names {
                     let spec = &clients[&name];
                     let owner = spec_field(spec, "Owner").unwrap_or_default();
+                    if !show_all && owner != user {
+                        continue;
+                    }
                     if let Some(uf) = &user_filter {
                         if &owner != uf {
                             continue;
@@ -12168,7 +12415,19 @@ fn handle_client<S: ClientIo + Send>(
                     send(&mut stream, &fl)?;
                 } else if args.iter().any(|a| *a == b"-d".as_slice()) {
                     let name = last_nonflag_arg(&msg).unwrap_or_else(|| client.clone());
-                    if name != client && !require_super(&mut stream, state, &user)? {
+                    let can_delete = {
+                        let st = state.read_ok();
+                        is_super_user(&st, &user)
+                            || st
+                                .clients
+                                .get(&name)
+                                .and_then(|spec| spec_field(spec, "Owner"))
+                                .map(|owner| owner == user)
+                                .unwrap_or(true)
+                    };
+                    if !can_delete {
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
                         continue;
                     }
                     let force = args.iter().any(|a| *a == b"-f".as_slice());
@@ -12447,7 +12706,10 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         }
         "user-config" | "user-configure" => args.first().map(String::as_str) == Some("show"),
         "user-monitor" => args.first().map(String::as_str) == Some("show"),
-        "user-key" => !has("-i") && !has("-d") && !has("-u") && !has("-f"),
+        "user-key" => {
+            let positional = args.iter().filter(|arg| !arg.starts_with('-')).count();
+            positional < 2 && !has("-d")
+        }
         "user-property" => has("-l"),
         _ => false,
     }
@@ -12750,6 +13012,9 @@ fn load_text_content(
         return Some(String::from_utf8_lossy(content).into_owned());
     }
     if binary && content_size > INLINE_CONTENT_LIMIT {
+        return None;
+    }
+    if content_size > MAX_TEXT_MATERIALIZE {
         return None;
     }
     match read_blob(root, content_id) {
@@ -14497,9 +14762,27 @@ fn spec_field(data: &str, key: &str) -> Option<String> {
 }
 
 fn send_output_text(stream: &mut impl Write, text: &str) -> std::io::Result<()> {
-    let mut m = Message::new();
-    m.put("data", text).put("func", "client-OutputText");
-    send(stream, &m)
+    const TEXT_CHUNK: usize = 64 * 1024;
+    if text.is_empty() {
+        let mut m = Message::new();
+        m.put("data", "").put("func", "client-OutputText");
+        return send(stream, &m);
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let mut end = (start + TEXT_CHUNK).min(bytes.len());
+        // Never split a UTF-8 code point across frames.
+        while end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        let mut m = Message::new();
+        m.put("data", &bytes[start..end])
+            .put("func", "client-OutputText");
+        send(stream, &m)?;
+        start = end;
+    }
+    Ok(())
 }
 
 /// Send a raw file-content chunk. The official client expects binary revisions
@@ -15054,6 +15337,17 @@ fn send_print(
                 }
             } else if !revision.content.is_empty() || revision.content_id.is_empty() {
                 send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
+            } else if revision.content_size > MAX_TEXT_MATERIALIZE {
+                send_message_line(
+                    stream,
+                    "819997160",
+                    "%depotFile%%depotRev% is too large to print as text (%size% bytes); sync it or print a binary revision.",
+                    &[
+                        ("depotFile", &depot),
+                        ("depotRev", &rev),
+                        ("size", &revision.content_size.to_string()),
+                    ],
+                )?;
             } else {
                 // Large text is rare and the text output path needs a string.
                 // Documented exception: this is the only print path that loads
@@ -15299,9 +15593,14 @@ fn send_opened(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
     client: &str,
+    user: &str,
     msg: &Message,
 ) -> std::io::Result<()> {
-    let all = msg.args().iter().any(|a| *a == b"-a".as_slice());
+    let all = msg.args().iter().any(|a| *a == b"-a".as_slice())
+        && {
+            let st = state.read_ok();
+            is_super_user(&st, user)
+        };
     let client_filter = flag_value(&msg.args(), "-C");
     let change_filter = msg
         .args()
@@ -15702,7 +16001,7 @@ fn protection_for<'a>(st: &'a State, user: &str, path: &str) -> Option<&'a str> 
             Some(pat) => (pat, true),
             None => (raw, false),
         };
-        if !depot_matches(pat, path) {
+        if !depot_matches_strict(pat, path) {
             continue;
         }
         let mode_exclusion = match mode.strip_prefix('-') {
@@ -16090,6 +16389,58 @@ fn typemap_lookup(table: &str, depot: &str) -> Option<String> {
 }
 
 /// Match a depot path against a simple depot pattern (`...` and `*`).
+/// Protection wildcards are path-segment aware: `*` never crosses `/`, while a
+/// trailing `...` remains recursive. Keep this separate from the looser file
+/// pattern matcher so protections cannot over-grant nested paths.
+fn depot_matches_strict(pattern: &str, path: &str) -> bool {
+    fn component_matches(pattern: &str, value: &str) -> bool {
+        if pattern == value {
+            return true;
+        }
+        if !pattern.contains('*') {
+            return false;
+        }
+        let mut rest = value;
+        for (index, part) in pattern.split('*').enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            if index == 0 {
+                if !rest.starts_with(part) {
+                    return false;
+                }
+                rest = &rest[part.len()..];
+            } else if let Some(position) = rest.find(part) {
+                rest = &rest[position + part.len()..];
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn walk(pattern: &[&str], path: &[&str]) -> bool {
+        if pattern.is_empty() {
+            return path.is_empty();
+        }
+        if pattern[0] == "..." {
+            // `...` matches zero or more whole path components.
+            if walk(&pattern[1..], path) {
+                return true;
+            }
+            return !path.is_empty() && walk(pattern, &path[1..]);
+        }
+        if path.is_empty() {
+            return false;
+        }
+        component_matches(pattern[0], path[0]) && walk(&pattern[1..], &path[1..])
+    }
+
+    let pattern_parts: Vec<&str> = pattern.split('/').collect();
+    let path_parts: Vec<&str> = path.split('/').collect();
+    walk(&pattern_parts, &path_parts)
+}
+
 fn depot_matches(pattern: &str, path: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix("...") {
         return path.starts_with(prefix);
@@ -17111,6 +17462,16 @@ mod stability_tests {
     use super::*;
 
     #[test]
+    fn upload_locks_are_exclusive_per_key() {
+        let first = UploadLock::acquire("u\x01c\x01//depot/f").unwrap();
+        assert!(UploadLock::acquire("u\x01c\x01//depot/f").is_err());
+        let other = UploadLock::acquire("u\x01c\x01//depot/g").unwrap();
+        drop(other);
+        drop(first);
+        assert!(UploadLock::acquire("u\x01c\x01//depot/f").is_ok());
+    }
+
+    #[test]
     fn poisoned_locks_recover_instead_of_panicking() {
         let lock = RwLock::new(0u32);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -17985,6 +18346,19 @@ mod security_tests {
         seed_default_protections(&mut seeded, "alice");
         assert_eq!(protection_for(&seeded, "alice", "//depot/x"), Some("super"));
         assert!(has_read_access(&seeded, "bob", "//depot/x"));
+    }
+
+    #[test]
+    fn protection_star_does_not_cross_directories() {
+        let st = protected("write user bob * //depot/public/*\n");
+        assert!(has_write_access(&st, "bob", "//depot/public/a.txt"));
+        assert!(!has_write_access(
+            &st,
+            "bob",
+            "//depot/public/secret/a.txt"
+        ));
+        let st = protected("read user bob * //depot/.../*.txt\n");
+        assert!(has_read_access(&st, "bob", "//depot/a/b/c.txt"));
     }
 
     #[test]

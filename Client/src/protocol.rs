@@ -19,7 +19,7 @@
 use std::io::{self, Read};
 
 /// Refuse absurd frames before allocating from a possibly hostile peer.
-pub const MAX_FRAME_SIZE: usize = 256 * 1024 * 1024;
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 /// One RPC message: ordered key/value pairs. Empty keys are positional args.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

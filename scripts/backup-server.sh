@@ -103,6 +103,7 @@ if [[ -e $DEST && -n $(ls -A "$DEST" 2>/dev/null) && $FORCE -eq 0 ]]; then
 fi
 
 mkdir -p "$DEST/blobs"
+chmod 700 "$DEST" "$DEST/blobs"
 
 if [[ -n $DB_SRC ]]; then
     if command -v sqlite3 >/dev/null 2>&1; then
@@ -113,17 +114,23 @@ if [[ -n $DB_SRC ]]; then
         [[ -f "$DB_SRC-wal" ]] && cp -p "$DB_SRC-wal" "$DEST/metadata.db-wal"
         [[ -f "$DB_SRC-shm" ]] && cp -p "$DB_SRC-shm" "$DEST/metadata.db-shm"
     fi
+    chmod 600 "$DEST/metadata.db"
+    [[ -f "$DEST/metadata.db-wal" ]] && chmod 600 "$DEST/metadata.db-wal"
+    [[ -f "$DEST/metadata.db-shm" ]] && chmod 600 "$DEST/metadata.db-shm"
 fi
 
 if [[ -n $STATE_SRC ]]; then
     cp -p "$STATE_SRC" "$DEST/state.json"
     [[ -f $STATE_SRC.md5 ]] && cp -p "$STATE_SRC.md5" "$DEST/state.json.md5"
+    chmod 600 "$DEST/state.json"
+    [[ -f "$DEST/state.json.md5" ]] && chmod 600 "$DEST/state.json.md5"
 fi
 if [[ -n $PREV_SRC && -f $PREV_SRC ]]; then
     cp -p "$PREV_SRC" "$DEST/state.json.prev"
     [[ -f $PREV_SRC.md5 ]] && cp -p "$PREV_SRC.md5" "$DEST/state.json.prev.md5"
 fi
 cp -p "$MANIFEST_SRC" "$DEST/blobs.manifest"
+chmod 600 "$DEST/blobs.manifest"
 
 copied=0
 bytes=0

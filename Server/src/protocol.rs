@@ -23,7 +23,7 @@
 use std::io::{self, Read};
 
 /// Hard cap on a single wire frame to prevent unauthenticated memory exhaustion.
-pub const MAX_FRAME_SIZE: usize = 256 * 1024 * 1024;
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 /// One RPC message: an ordered list of key/value pairs.
 ///

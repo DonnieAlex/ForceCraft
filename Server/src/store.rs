@@ -34,8 +34,17 @@ fn md5_path(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{name}.md5"))
 }
 
-fn parse_snapshot<T: DeserializeOwned>(path: &Path) -> Option<T> {
+fn parse_snapshot<T: DeserializeOwned>(path: &Path, sidecar: &Path) -> Option<T> {
     let bytes = fs::read(path).ok()?;
+    // A present sidecar is an integrity gate. A missing sidecar is accepted for
+    // legacy snapshots, but a mismatch is never silently rewritten.
+    if sidecar.exists() && !sidecar_matches(sidecar, &bytes) {
+        eprintln!(
+            "forcecraft: ignoring {} because its checksum sidecar does not match",
+            path.display()
+        );
+        return None;
+    }
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -53,14 +62,10 @@ fn sidecar_matches(path: &Path, bytes: &[u8]) -> bool {
 pub fn load<T: DeserializeOwned>(root: &Path) -> Option<T> {
     let primary = snapshot_path(root, "state.json");
     let previous = snapshot_path(root, "state.json.prev");
-    if let Some(value) = parse_snapshot::<T>(&primary) {
-        // Reconcile a missing/stale sidecar; the JSON parse is authoritative.
-        if !sidecar_matches(&md5_path(root, "state.json"), &fs::read(&primary).unwrap_or_default()) {
-            let _ = write_sidecar(root, "state.json", &fs::read(&primary).unwrap_or_default());
-        }
+    if let Some(value) = parse_snapshot::<T>(&primary, &md5_path(root, "state.json")) {
         return Some(value);
     }
-    parse_snapshot::<T>(&previous)
+    parse_snapshot::<T>(&previous, &md5_path(root, "state.json.prev"))
 }
 
 fn write_sidecar(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -199,6 +204,24 @@ mod tests {
         save_primary(&root, &doc).unwrap();
         let _ = fs::remove_file(root.join("state.json.md5"));
         assert_eq!(load::<Doc>(&root), Some(doc));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mismatched_sidecar_is_rejected_without_rewriting_it() {
+        let root = scratch("bad-sidecar");
+        let first = Doc { value: "first".into(), count: 1 };
+        let second = Doc { value: "second".into(), count: 2 };
+        save_primary(&root, &first).unwrap();
+        save_primary(&root, &second).unwrap();
+        let sidecar_before = fs::read_to_string(root.join("state.json.md5")).unwrap();
+        let tampered = Doc { value: "tampered".into(), count: 3 };
+        fs::write(root.join("state.json"), serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert_eq!(load::<Doc>(&root), Some(first));
+        assert_eq!(
+            fs::read_to_string(root.join("state.json.md5")).unwrap(),
+            sidecar_before
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

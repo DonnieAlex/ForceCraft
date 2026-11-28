@@ -1,0 +1,29 @@
+Security hardening pass — 2026-11-28
+
+Default authorization:
+  empty protections deny; first user seeds reference defaults
+  (write user * * //...; super user <first> * //...); bind 127.0.0.1.
+
+Ownership and reads:
+  client Owner must match the authenticated user (non-super);
+  client delete checks the target owner; clients/opened -a filter for non-super.
+  diff/revert/populate/merge now require read access; revert requires an open.
+  shelve/reopen require an owned pending/shelved change.
+
+Remote safety:
+  server-side workspace reads/writes are loopback-only; remote fstat/resolve
+  degrades safely; initial-password bootstrap is loopback-only.
+  cli/fcc rejects server paths outside the workspace root.
+
+Limits and integrity:
+  16 MiB frames, 4096 connections, 300 s idle timeout, 256 MiB text cap.
+  upload keys are serialized; submit/shelve persist before success.
+  metadata.db failure refuses startup unless explicitly overridden.
+  protection * is segment-aware; checkpoints/backups are 0600 and root 0700.
+
+Verification:
+  109 server unit tests + client tests pass (workspace: 10 ok suites).
+  client parity 69/69; server parity 73/73.
+  live: second user denied admin; v client denied to u; u reopen/shelve of v
+  change denied; cross-user populate/merge denied; 300 MiB p4 transfer after
+  the 16 MiB frame cap; 20 MiB text print matches MD5.

@@ -378,6 +378,10 @@ impl<'a> Session<'a> {
         self.send(&reply)
     }
 
+    fn safe_workspace_path(&self, path: &str) -> Option<PathBuf> {
+        safe_local_in(Path::new(&self.cfg.cwd), path)
+    }
+
     fn open_download(&mut self, msg: &Message) {
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         let path = msg.get_str("path").unwrap_or("").to_string();
@@ -403,7 +407,7 @@ impl<'a> Session<'a> {
     fn close_download(&mut self, msg: &Message) -> Result<(), String> {
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         if let Some(dl) = self.downloads.remove(&handle) {
-            if let Some(path) = safe_local(&dl.path) {
+            if let Some(path) = self.safe_workspace_path(&dl.path) {
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
                         fs::create_dir_all(parent)
@@ -430,14 +434,14 @@ impl<'a> Session<'a> {
     }
 
     fn delete_local(&mut self, msg: &Message) {
-        if let Some(path) = msg.get_str("path").and_then(safe_local) {
+        if let Some(path) = msg.get_str("path").and_then(|p| self.safe_workspace_path(p)) {
             let _ = fs::remove_file(path);
         }
     }
 
     fn chmod_local(&mut self, msg: &Message) {
         if let (Some(path), Some(perms)) = (msg.get_str("path"), msg.get_str("perms")) {
-            if let Some(path) = safe_local(path) {
+            if let Some(path) = self.safe_workspace_path(path) {
                 set_perms(&path, perms);
             }
         }
@@ -450,7 +454,9 @@ impl<'a> Session<'a> {
 
         if confirm == "server-ReleaseFile" {
             let digest = msg.get_str("digest").unwrap_or("").to_string();
-            let local = fs::read(&path).ok();
+            let local = self
+                .safe_workspace_path(&path)
+                .and_then(|safe| fs::read(safe).ok());
             let status = match local {
                 Some(data) if md5_hex(&data) == digest => "same",
                 Some(_) => "modified",
@@ -494,7 +500,17 @@ impl<'a> Session<'a> {
         // Only ask for an offset when the server explicitly advertises
         // support. A reference server sends no reply and must not be waited on.
         let resume_supported = msg.get_str("resumeSupported") == Some("1");
-        let (size, digest) = match md5_file(Path::new(&path)) {
+        let Some(safe_path) = self.safe_workspace_path(&path) else {
+            self.error = true;
+            self.ui.line(
+                &format!("fcc: refusing path outside the workspace: {path}"),
+                true,
+            );
+            let mut abort = Message::new();
+            abort.put("func", "dm-AbortCommand");
+            return self.send(&abort);
+        };
+        let (size, digest) = match md5_file(&safe_path) {
             Ok(value) => value,
             Err(error) => return self.abort_unreadable(&path, &error),
         };
@@ -538,7 +554,7 @@ impl<'a> Session<'a> {
                 .put("func", write.as_str());
             self.send(&body)?;
         } else if offset < size {
-            let mut file = match fs::File::open(&path) {
+            let mut file = match fs::File::open(&safe_path) {
                 Ok(file) => file,
                 Err(error) => return self.abort_unreadable(&path, &error.to_string()),
             };
@@ -779,7 +795,10 @@ pub fn md5_hex(data: &[u8]) -> String {
         .collect()
 }
 
-fn safe_local(path: &str) -> Option<PathBuf> {
+/// Resolve a server-supplied path only when it stays inside the workspace
+/// root. This blocks a malicious/compromised server from writing, deleting,
+/// chmodding, hashing or uploading arbitrary local files.
+fn safe_local_in(root: &Path, path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return None;
@@ -790,7 +809,19 @@ fn safe_local(path: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    Some(path.to_path_buf())
+    let root = root.canonicalize().ok()?;
+    // Canonicalize the nearest existing ancestor so symlinked intermediates
+    // cannot escape the root.
+    let mut ancestor = path.parent()?;
+    while !ancestor.exists() {
+        ancestor = ancestor.parent()?;
+    }
+    let ancestor = ancestor.canonicalize().ok()?;
+    if !ancestor.starts_with(&root) {
+        return None;
+    }
+    let relative = path.strip_prefix(&ancestor).ok()?;
+    Some(ancestor.join(relative))
 }
 
 fn set_perms(path: &Path, perms: &str) {
@@ -1284,6 +1315,25 @@ mod tests {
     #[test]
     fn md5_matches_known_digest() {
         assert_eq!(md5_hex(b"hello\n"), "B1946AC92492D2347C6235B4D2611184");
+    }
+
+    #[test]
+    fn server_paths_outside_the_workspace_are_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "forcecraft-safe-path-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let inside = root.join("file.txt");
+        std::fs::write(&inside, b"x").unwrap();
+        assert!(safe_local_in(&root, inside.to_str().unwrap()).is_some());
+        assert!(safe_local_in(&root, "/etc/passwd").is_none());
+        assert!(safe_local_in(
+            &root,
+            root.join("../escape.txt").to_str().unwrap()
+        )
+        .is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
