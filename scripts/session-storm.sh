@@ -12,6 +12,7 @@
 # Examples:
 #   scripts/session-storm.sh --sessions 1000
 #   scripts/session-storm.sh --sessions 500 --iterations 10
+#   scripts/session-storm.sh --sessions 1000 --mixed
 #   scripts/session-storm.sh --command user-fstat --arg //depot/a.txt
 #
 # Environment: SERVER_BIN, FCCLOAD, PARITY_TMPDIR.
@@ -30,6 +31,7 @@ SESSIONS=1000
 ITERATIONS=1
 COMMAND=user-files
 CLIENT=storm
+MIXED=0
 COMMAND_ARGS=("//depot/...")
 ARGS_SET=0
 KEEP=0
@@ -41,6 +43,7 @@ while (($#)); do
         --iterations) shift; ITERATIONS=${1:-} ;;
         --command) shift; COMMAND=${1:-} ;;
         --client) shift; CLIENT=${1:-} ;;
+        --mixed) MIXED=1 ;;
         --arg)
             shift
             if [[ $ARGS_SET -eq 0 ]]; then COMMAND_ARGS=(); ARGS_SET=1; fi
@@ -183,10 +186,12 @@ HOME="$HOME_DIR" P4PORT="127.0.0.1:$PORT" P4USER=load P4CONFIG="$HOME_DIR/none" 
     timeout "$TIMEOUT" "$FCCLOAD" \
         --server "127.0.0.1:$PORT" \
         --user load \
+        --cwd "$WS" \
         --sessions "$SESSIONS" \
         --iterations "$ITERATIONS" \
         --command "$COMMAND" \
         --client "$CLIENT" \
+        $([[ $MIXED -eq 1 ]] && echo --mixed) \
         "${LOAD_ARGS[@]}" \
         --out "$OUT"
 RC=$?
@@ -198,7 +203,7 @@ CHANGES=$(sqlite3 "$ROOT/metadata.db" 'select count(*) from changes;' 2>/dev/nul
 CLIENTS=$(sqlite3 "$ROOT/metadata.db" "select count(*) from specs where kind='clients';" 2>/dev/null || echo "?")
 
 echo
-echo "session-storm: sessions=$SESSIONS iterations=$ITERATIONS command=$COMMAND"
+echo "session-storm: sessions=$SESSIONS iterations=$ITERATIONS command=$COMMAND$([[ $MIXED -eq 1 ]] && echo ' (mixed read/add)')"
 echo "session-storm: fccload exit=$RC server peak RSS=$((PEAK_RSS / 1024)) MiB"
 echo "session-storm: server threads=$THREADS files=$FILES changes=$CHANGES clients=$CLIENTS"
 if [[ -s $OUT ]]; then
@@ -208,6 +213,10 @@ if [[ -s $OUT ]]; then
         cat "$OUT"
         echo "------------------"
     fi
+fi
+if [[ $MIXED -eq 1 && -n $P4 ]]; then
+    P4PORT="127.0.0.1:$PORT" P4USER=load P4CLIENT="$CLIENT" P4CONFIG="$HOME_DIR/none" \
+        "$P4" revert //... >/dev/null 2>&1 || true
 fi
 if grep -qiE 'panic|fatal' "$LOG"; then
     echo "session-storm: server log problems:" >&2

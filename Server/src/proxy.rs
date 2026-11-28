@@ -1182,6 +1182,10 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
                 continue;
             }
         };
+        if state.active.load(Ordering::Relaxed) >= max_connections() {
+            state.log("connection limit reached; rejecting client");
+            continue;
+        }
         let state = Arc::clone(&state);
         let target = target.clone();
         let upstream_tls = upstream_tls.clone();
@@ -1256,6 +1260,22 @@ struct RelayState<'a> {
     fault_remaining: Option<u64>,
 }
 
+fn max_connections() -> u64 {
+    std::env::var("FORCECRAFT_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(4096)
+}
+
+fn try_active<'a>(active: &'a AtomicU64) -> Option<ActiveGuard<'a>> {
+    if active.fetch_add(1, Ordering::Relaxed) >= max_connections() {
+        active.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(ActiveGuard(active))
+}
+
 fn handle_connection(
     client: Connection,
     peer: &str,
@@ -1263,9 +1283,10 @@ fn handle_connection(
     upstream_tls: &UpstreamTls,
     state: &Arc<ProxyState>,
 ) -> Result<(), String> {
-    let _active = ActiveGuard(&state.active);
+    let Some(_active) = try_active(&state.active) else {
+        return Err("connection limit reached".to_string());
+    };
     let conn_id = state.connections.fetch_add(1, Ordering::Relaxed) + 1;
-    state.active.fetch_add(1, Ordering::Relaxed);
     if state.config.debug_enabled() {
         crate::safe_eprintln!("forcecraft-proxy: connection accepted");
     }

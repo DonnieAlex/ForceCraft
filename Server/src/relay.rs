@@ -1253,6 +1253,17 @@ pub fn load_server_tls(
 ) -> Result<Arc<rustls::ServerConfig>, String> {
     install_crypto();
     let certs = load_certs(cert_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(key_path) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                crate::safe_eprintln!(
+                    "warning: TLS private key {key_path} is accessible by group/others"
+                );
+            }
+        }
+    }
     let key = rustls_pemfile::private_key(&mut BufReader::new(
         File::open(key_path).map_err(|e| format!("open {key_path}: {e}"))?,
     ))

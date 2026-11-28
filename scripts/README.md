@@ -42,6 +42,7 @@ cargo build --release -p forcecraft -p forcecraft-client
 scripts/session-storm.sh --sessions 1000
 scripts/session-storm.sh --sessions 500 --iterations 10
 scripts/session-storm.sh --sessions 1000 --command user-fstat --arg //depot/seed.txt
+scripts/session-storm.sh --sessions 1000 --mixed   # half reads, half user-add
 ```
 
 Results are published in [`docs/load-benchmarks.md`](../docs/load-benchmarks.md).

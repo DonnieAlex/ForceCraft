@@ -1359,6 +1359,10 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
                 continue;
             }
         };
+        if state.active.load(Ordering::Relaxed) >= max_connections() {
+            state.log("connection limit reached; rejecting client");
+            continue;
+        }
         let state = Arc::clone(&state);
         let inbound_tls = inbound_tls.clone();
         std::thread::spawn(move || {
@@ -1390,10 +1394,27 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
+fn max_connections() -> u64 {
+    std::env::var("FORCECRAFT_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(4096)
+}
+
+fn try_active<'a>(active: &'a AtomicU64) -> Option<ActiveGuard<'a>> {
+    if active.fetch_add(1, Ordering::Relaxed) >= max_connections() {
+        active.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(ActiveGuard(active))
+}
+
 fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(), String> {
+    let Some(_active) = try_active(&state.active) else {
+        return Err("connection limit reached".to_string());
+    };
     state.connections.fetch_add(1, Ordering::Relaxed);
-    state.active.fetch_add(1, Ordering::Relaxed);
-    let _active = ActiveGuard(&state.active);
 
     client.set_read_timeout(Some(IDLE_POLL)).map_err(|e| e.to_string())?;
     let peer = match &client {

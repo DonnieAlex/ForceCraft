@@ -3522,6 +3522,61 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Assign a client to pre-upgrade opened records that predate the `client`
+/// field. Prefer the sync `have` mapping, then a client-spec Root prefix; drop
+/// records that cannot be attributed rather than leaving them world-mutable.
+fn normalize_legacy_opens(st: &mut State) -> usize {
+    let keys: Vec<String> = st
+        .opened
+        .iter()
+        .filter(|(_, opened)| opened.client.is_empty())
+        .map(|(key, _)| key.clone())
+        .collect();
+    let mut fixed = 0usize;
+    let mut dropped = 0usize;
+    for key in keys {
+        let local = st
+            .opened
+            .get(&key)
+            .map(|opened| opened.local_file.clone())
+            .unwrap_or_else(|| key.clone());
+        let by_have = st
+            .have
+            .iter()
+            .find(|(_, value)| value.as_str() == local.as_str())
+            .and_then(|(key, _)| key.split('\u{1}').next())
+            .map(str::to_string);
+        let client = by_have.or_else(|| {
+            st.clients.iter().find_map(|(name, spec)| {
+                let root = spec_field(spec, "Root")?;
+                let root = root.trim_end_matches('/');
+                if !root.is_empty()
+                    && (local == root || local.starts_with(&format!("{root}/")))
+                {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(client) = client {
+            if let Some(opened) = st.opened.get_mut(&key) {
+                opened.client = client;
+                fixed += 1;
+            }
+        } else {
+            st.opened.remove(&key);
+            dropped += 1;
+        }
+    }
+    if fixed > 0 || dropped > 0 {
+        eprintln!(
+            "forcecraft: normalized {fixed} legacy open(s), dropped {dropped} unattributable open(s)"
+        );
+    }
+    fixed + dropped
+}
+
 fn load_state(root: &str) -> State {
     let metadata_present = metadata::exists(root);
     // An existing SQLite store is authoritative. Falling back to a stale JSON
@@ -3557,6 +3612,7 @@ fn load_state(root: &str) -> State {
                 eprintln!("forcecraft: failed to migrate startup state to blobs: {error}");
             }
             trim_large_content(&mut state);
+            normalize_legacy_opens(&mut state);
             return state;
         }
         if metadata::is_pristine(root) {
@@ -3580,6 +3636,7 @@ fn load_state(root: &str) -> State {
             eprintln!("forcecraft: failed to migrate startup state to blobs: {error}");
         }
         trim_large_content(&mut state);
+        normalize_legacy_opens(&mut state);
         if let Err(error) = metadata::migrate_from_json(root, &mut state) {
             eprintln!("forcecraft: failed to migrate state.json into metadata.db: {error}");
         } else if let Err(error) = write_blob_manifest(root, &state) {
@@ -17916,6 +17973,46 @@ mod stability_tests {
         );
         assert!(send(&mut out, &message).is_err());
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn legacy_opens_are_attributed_or_dropped() {
+        let mut st = default_state();
+        st.clients.insert(
+            "w".to_string(),
+            "Client:\tw\n\nRoot:\t/ws\n".to_string(),
+        );
+        st.have.insert(
+            have_key("w", "//depot/a"),
+            "/ws/a".to_string(),
+        );
+        st.opened.insert(
+            "/ws/a".to_string(),
+            OpenedFile {
+                depot_file: "//depot/a".to_string(),
+                action: "edit".to_string(),
+                local_file: "/ws/a".to_string(),
+                change: 0,
+                locked: false,
+                client: String::new(),
+                file_type: String::new(),
+            },
+        );
+        st.opened.insert(
+            "/orphan/b".to_string(),
+            OpenedFile {
+                depot_file: "//depot/b".to_string(),
+                action: "edit".to_string(),
+                local_file: "/orphan/b".to_string(),
+                change: 0,
+                locked: false,
+                client: String::new(),
+                file_type: String::new(),
+            },
+        );
+        assert_eq!(normalize_legacy_opens(&mut st), 2);
+        assert_eq!(st.opened.get("/ws/a").unwrap().client, "w");
+        assert!(st.opened.get("/orphan/b").is_none());
     }
 
     #[test]

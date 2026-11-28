@@ -148,6 +148,21 @@ in the p4 sense is a long-lived **connection** only for the duration of a
 command. `fccload` therefore validates the 1,000-simultaneous-connection target,
 not 1,000 commands multiplexed on one socket.
 
+## Mixed read/write storm — 1,000 sessions
+
+`session-storm.sh --mixed` keeps the 1,000-connection barrier but makes odd
+sessions run `user-add` on a distinct local file while even sessions run
+`user-files`. This exercises the write lock, SQLite save and persistence writer
+under the same connection storm.
+
+| Mode | Sessions | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Peak threads | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| mixed read/add | 1,000 | 1,000 | 0 | 113.0 | 236.3 | 262.1 | 270.0 | 987 | 56 MiB |
+
+The script reverts the created opens after the report. This is a write-open
+storm, not 1,000 concurrent submits; submit durability and throughput are
+covered by the full CLI profile.
+
 ## Limits of these numbers
 
 - The CLI profiles cover 64 clients and 128–256 concurrent commands; the storm

@@ -56,6 +56,7 @@ struct Args {
     iterations: usize,
     command: String,
     command_args: Vec<String>,
+    mixed: bool,
     out: Option<PathBuf>,
 }
 
@@ -70,6 +71,7 @@ fn parse_args() -> Result<Args, String> {
         iterations: 1,
         command: "user-files".to_string(),
         command_args: vec!["//depot/...".to_string()],
+        mixed: false,
         out: None,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -92,6 +94,7 @@ fn parse_args() -> Result<Args, String> {
             "--iterations" => args.iterations = value()?.parse().map_err(|_| "bad --iterations")?,
             "--command" => args.command = value()?,
             "--arg" => args.command_args.push(value()?),
+            "--mixed" => args.mixed = true,
             "--out" => args.out = Some(PathBuf::from(value()?)),
             "-h" | "--help" => {
                 println!(
@@ -144,6 +147,8 @@ fn main() {
     let cwd = args.cwd.clone();
     let prefix = args.client_prefix.clone();
     let fixed_client = args.client.clone();
+    let mixed = args.mixed;
+    let cwd_for_writes = args.cwd.clone();
     let addr = addr.clone();
     let tickets = tickets.clone();
     let trust = trust.clone();
@@ -156,6 +161,7 @@ fn main() {
             let connected = Arc::clone(&connected);
             let command = command.clone();
             let command_args = command_args.clone();
+            let cwd_for_writes = cwd_for_writes.clone();
             let cfg = Config {
                 addr: addr.clone(),
                 user: user.clone(),
@@ -178,6 +184,20 @@ fn main() {
                     let mut ui = SilentUi::default();
                     barrier.wait();
                     for iteration in 0..iterations {
+                        let write_session = mixed && iteration == 0 && index % 2 == 1;
+                        let command = if write_session {
+                            "user-add".to_string()
+                        } else {
+                            command.clone()
+                        };
+                        let command_args = if write_session {
+                            let name = format!("storm-{index}.txt");
+                            let path = std::path::Path::new(&cwd_for_writes).join(&name);
+                            let _ = std::fs::write(&path, b"mixed storm file\n");
+                            vec![name]
+                        } else {
+                            command_args.clone()
+                        };
                         let opened = Session::open(&cfg, &mut ui);
                         // Hold every successful connection open until all peers
                         // have connected, so the server sees the full storm at

@@ -207,6 +207,12 @@ impl Cache {
     }
 
     pub fn should_cache_size(&self, size: u64) -> bool {
+        // Hard ceiling: a cache hit reads the object into memory. Larger assets
+        // are still served by the relay, just not cached as one buffer.
+        const MAX_CACHE_OBJECT: u64 = 64 * 1024 * 1024;
+        if size > MAX_CACHE_OBJECT {
+            return false;
+        }
         if size < self.min_size {
             return false;
         }
@@ -258,6 +264,12 @@ impl Cache {
         let Some(path) = self.object_path(digest) else {
             return Ok(None);
         };
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() > 64 * 1024 * 1024 => return Ok(None),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
         match fs::read(&path) {
             Ok(data) => Ok(Some(data)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
