@@ -147,6 +147,41 @@ pub fn exists(root: &str) -> bool {
     db_path(root).is_file()
 }
 
+/// True when the database has the schema but no state has ever been written.
+/// This is the crash window between `open()` and the first save; it must not be
+/// treated as corruption.
+pub fn is_pristine(root: &str) -> bool {
+    let Ok(conn) = open(root) else {
+        return false;
+    };
+    let has_state: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'state')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(true);
+    if has_state {
+        return false;
+    }
+    for table in ["files", "revisions", "changes", "opened", "have"] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
+            .unwrap_or(1);
+        if count != 0 {
+            return false;
+        }
+    }
+    let specs: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM specs WHERE kind IN ('users','passwords','clients')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(1);
+    specs == 0
+}
+
 /// Quick integrity check plus a parseable meta row. Used by strict startup.
 pub fn integrity(root: &str) -> Result<(), String> {
     if !exists(root) {

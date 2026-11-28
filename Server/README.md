@@ -177,6 +177,12 @@ FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
   when the server must be reachable directly. Behind a proxy keep
   `127.0.0.1`. Set `FORCECRAFT_ADVERTISE_ADDR=host:port` when the public
   address differs from the backend address.
+- Server-side workspace file I/O and initial-password bootstrap are opt-in:
+  `FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1` and/or
+  `FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP=1`. A loopback peer is not proof
+  of a local client when a broker or reverse proxy is in front; do not enable
+  these behind a forwarder. Without them, remote-safe fstat/resolve behavior is
+  used and passwords must be set locally first.
 - Passwords are stored salted and stretched (SHA-256, 120k iterations) rather
   than as reusable material; legacy records are upgraded on the next successful
   login. Comparisons are constant-time.

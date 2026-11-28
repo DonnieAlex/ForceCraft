@@ -27,11 +27,12 @@ intentionally degrades for remote clients.
   connection challenge, not against a client-supplied replay value.
 - Protections, ownership checks and `+l` exclusive locks are enforced in the
   handlers that open, edit, delete, move, integrate and submit.
-- Initial-password bootstrap is loopback-only. A remote client cannot claim the
-  super/provisioned account and set its first password. For a trusted
-  remote-bootstrap workflow set
-  `FORCECRAFT_ALLOW_REMOTE_INITIAL_PASSWORD=1`; otherwise set passwords from
-  the server host before exposing the port.
+- Initial-password bootstrap is off by default. For a local-only server set
+  `FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP=1` (or
+  `FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1`) while the peer is loopback. A
+  forwarded remote client looks loopback, so never enable it behind a broker or
+  reverse proxy. `FORCECRAFT_ALLOW_REMOTE_INITIAL_PASSWORD=1` is the explicit
+  remote override. Otherwise set passwords locally before exposing the port.
 - Client names are not identities. A workspace whose `Owner` differs from the
   authenticated user is refused for non-super connections, client deletion
   checks the target owner, and `clients`/`opened -a` only list other workspaces
@@ -52,8 +53,14 @@ a remote connection. This closes two classes of abuse:
 The gate is:
 
 ```text
-peer is loopback  OR  FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1
+peer is loopback AND FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1
 ```
+
+`FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` is a separate explicit override for a
+trusted shared filesystem. **Do not set either variable behind a broker, reverse
+proxy or TLS terminator on the same host:** every remote client then appears as
+a loopback peer. The server cannot distinguish a local GUI from a forwarded
+remote client, so workspace I/O is off by default.
 
 For remote clients without the override:
 
@@ -148,6 +155,33 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   before reading it.
 - Backups independently verify every blob id referenced by the SQLite database
   (files, revisions and shelves), not just the server-generated manifest.
+
+## Review-2 hardening details
+
+- A loopback peer is not proof of a local client when a broker, proxy or TLS
+  terminator runs on the same host. Workspace I/O and initial-password
+  bootstrap are therefore explicit opt-ins (`FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO`,
+  `FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP`) and the server does not infer
+  trust from `peer.ip().is_loopback()` alone.
+- `opened`/`have` operations are scoped to the session client: `-C` filtering,
+  revert/reopen ownership, and default `diff` selection no longer expose another
+  workspace. The server-side `opened` key remains the local path, which is why
+  every mutation now verifies `OpenedFile.client`.
+- The client confines reconcile, diff, check-file and release paths to the
+  declared workspace root, rejects dangling final symlinks, and caps diff /
+  reconcile reads.
+- Connection slots use an RAII guard; TLS setup failures, spawn failures and
+  panics cannot permanently exhaust the connection cap.
+- A database with schema but no state row is treated as a fresh first-save
+  window. A `state.json` that exists but does not verify refuses to start rather
+  than silently creating an empty server.
+- Protection globs anchor literal suffixes; the hidden bootstrap super is
+  cleared when a real protections table is installed.
+- Outbound frames obey the same 16 MiB cap; diffs are streamed in 64 KiB
+  `client-WriteDiff` frames, `cat-file` is capped to the frame budget, and
+  populate plans metadata-only records.
+- A blob-manifest write failure after a committed database save is logged, not
+  reported as a failed submit.
 
 ## Triggers and monitors
 

@@ -472,8 +472,8 @@ impl<'a> Session<'a> {
                 .put("confirm", confirm.as_str())
                 .put("func", confirm.as_str());
         } else {
-            let meta = fs::metadata(&path);
-            let status = if meta.is_ok() { "exists" } else { "missing" };
+            let meta = self.safe_workspace_path(&path).and_then(|safe| fs::metadata(safe).ok());
+            let status = if meta.is_some() { "exists" } else { "missing" };
             let size = meta.map(|m| m.len()).unwrap_or(0);
             reply
                 .put("path", path.as_str())
@@ -716,7 +716,11 @@ impl<'a> Session<'a> {
     fn close_diff(&mut self, msg: &Message) {
         let handle = msg.get_str("handle").unwrap_or("diff").to_string();
         if let Some(dl) = self.downloads.remove(&handle) {
-            let local = fs::read(&dl.path).unwrap_or_default();
+            let local = self
+                .safe_workspace_path(&dl.path)
+                .filter(|safe| fs::metadata(safe).map(|m| m.len() <= 16 * 1024 * 1024).unwrap_or(false))
+                .and_then(|safe| fs::read(safe).ok())
+                .unwrap_or_default();
             let server_text = String::from_utf8_lossy(&dl.data);
             let local_text = String::from_utf8_lossy(&local);
             let unified = dl.diff_flags.as_deref() == Some("u");
@@ -731,10 +735,15 @@ impl<'a> Session<'a> {
         let path = msg.get_str("path").unwrap_or("").to_string();
         let digest = msg.get_str("digest").unwrap_or("").to_string();
         self.tracked.push(path.clone());
-        let status = match fs::read(&path) {
-            Ok(data) if md5_hex(&data) == digest => "same",
-            Ok(_) => "modified",
-            Err(_) => "missing",
+        let status = match self.safe_workspace_path(&path) {
+            Some(safe) if fs::metadata(&safe).map(|m| m.len() <= 16 * 1024 * 1024).unwrap_or(false) => {
+                match fs::read(&safe) {
+                    Ok(data) if md5_hex(&data) == digest => "same",
+                    Ok(_) => "modified",
+                    Err(_) => "missing",
+                }
+            }
+            _ => "missing",
         };
         let mut reply = Message::new();
         reply
@@ -752,13 +761,24 @@ impl<'a> Session<'a> {
     }
 
     fn answer_reconcile_add(&mut self, msg: &Message) -> Result<(), String> {
-        let dir = msg
+        let requested = msg
             .get_str("dir")
             .filter(|d| !d.is_empty())
             .unwrap_or(&self.cfg.cwd)
             .to_string();
+        let Some(dir_path) = self.safe_workspace_path(&requested) else {
+            let mut reply = Message::new();
+            reply
+                .put("dir", requested.as_str())
+                .put("handle", msg.get_str("handle").unwrap_or("reconcile"))
+                .put("func2", msg.get_str("func2").unwrap_or(""))
+                .put("confirm", msg.get_str("confirm").unwrap_or("server-ReconcileAdds"))
+                .put("func", "server-ReconcileAdds");
+            return self.send(&reply);
+        };
+        let dir = dir_path.to_string_lossy().into_owned();
         let mut files = Vec::new();
-        collect_files(Path::new(&dir), &mut files, 10_000);
+        collect_files(&dir_path, &mut files, 10_000);
         let tracked: std::collections::HashSet<String> = self.tracked.iter().cloned().collect();
         let skip_tickets = self.cfg.tickets.to_string_lossy().into_owned();
         let skip_trust = self.cfg.trust.to_string_lossy().into_owned();
@@ -815,6 +835,11 @@ fn safe_local_in(root: &Path, path: &str) -> Option<PathBuf> {
     if path.exists() {
         let full = path.canonicalize().ok()?;
         return full.starts_with(&root).then_some(full);
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
     }
     // Canonicalize the nearest existing ancestor so symlinked intermediates
     // cannot escape the root.
@@ -1339,6 +1364,13 @@ mod tests {
             root.join("../escape.txt").to_str().unwrap()
         )
         .is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = root.join("dangling");
+            symlink("/definitely/not/here", &link).unwrap();
+            assert!(safe_local_in(&root, link.to_str().unwrap()).is_none());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

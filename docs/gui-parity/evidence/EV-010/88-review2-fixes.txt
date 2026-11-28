@@ -1,0 +1,22 @@
+Second-review fixes — 2026-11-28
+
+- Broker/proxy trust inversion: workspace I/O now requires a loopback peer AND
+  FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1 (or the explicit remote/shared-FS
+  override). Initial-password bootstrap is separately opt-in. A localhost
+  forwarder no longer counts as a local client by default.
+- Client reconcile/diff/check-file paths are confined to the workspace root;
+  diff/reconcile reads are capped at 16 MiB; dangling symlinks are rejected.
+- opened -C is filtered for non-super; revert/reopen require the open to belong
+  to the session client; user-diff defaults to the client's opens; user-diff
+  pattern lookup filters by client.
+- Connection slots use an RAII guard, covering TLS/spawn/panic paths.
+- A pristine metadata DB (schema but no state) is treated as fresh; corrupt
+  state.json with no verified snapshot refuses to start.
+- Protection globs anchor literal suffixes (*.txt no longer matches x.txt.bak).
+- Installing a protections table clears the hidden bootstrap super.
+- Outbound frames are capped at 16 MiB; client-WriteDiff is streamed in 64 KiB
+  frames; cat-file is capped to the frame budget; populate plans metadata-only.
+- Blob manifest failures after a successful DB commit are logged, not reported
+  as a failed submit.
+- Tests: workspace 10 suites ok (server 113), client 24+4; client parity 69/69;
+  server parity 73/73. Live populate/print verified.

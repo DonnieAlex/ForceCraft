@@ -301,9 +301,10 @@ Targets:
 
 ### Security hardening
 
-- [x] Remote connections cannot read or write client workspace paths. Loopback
-      keeps full server-side resolve/fstat behaviour;
-      `FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` is the explicit shared-filesystem
+- [x] Remote connections cannot read or write client workspace paths.
+      Server-side workspace I/O requires loopback **and**
+      `FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1`; a broker/reverse proxy on
+      localhost does not count as local. Initial-password bootstrap is likewise
       opt-in. See [`server-security.md`](server-security.md).
 - [x] Remote integrate/merge force an explicit resolve; remote `revert -a`
       keeps files open; remote accept-source/safe resolve is refused.

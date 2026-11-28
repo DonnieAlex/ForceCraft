@@ -2733,16 +2733,15 @@ fn run_server() -> std::io::Result<()> {
                 let state = Arc::clone(&state);
                 let monitors = Arc::clone(&monitors);
                 let persist = persist_tx.clone();
-                let active = Arc::clone(&active_connections);
-                if active.fetch_add(1, Ordering::SeqCst) >= max_connections {
-                    active.fetch_sub(1, Ordering::SeqCst);
+                let Some(guard) = acquire_connection(&active_connections, max_connections)
+                else {
                     eprintln!(
                         "forcecraft: connection limit {} reached; rejecting {:?}",
                         max_connections, peer
                     );
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     continue;
-                }
+                };
                 conn_seq = conn_seq.wrapping_add(1);
                 let conn_id = std::process::id().wrapping_add(conn_seq);
                 match tls_config.clone() {
@@ -2754,6 +2753,7 @@ fn run_server() -> std::io::Result<()> {
                                 .name("forcecraft-conn".to_string())
                                 .stack_size(1024 * 1024)
                                 .spawn(move || {
+                                    let _guard = guard;
                                     if let Err(e) = handle_client(
                                         tls_stream, peer, local, &root, &state, &monitors,
                                         conn_id, &persist, replica,
@@ -2762,7 +2762,6 @@ fn run_server() -> std::io::Result<()> {
                                             eprintln!("forcecraft: connection error: {e}");
                                         }
                                     }
-                                    active.fetch_sub(1, Ordering::SeqCst);
                                 });
                         }
                         Err(e) => eprintln!("forcecraft: TLS setup error: {e}"),
@@ -2773,6 +2772,7 @@ fn run_server() -> std::io::Result<()> {
                             .name("forcecraft-conn".to_string())
                             .stack_size(1024 * 1024)
                             .spawn(move || {
+                                let _guard = guard;
                                 if let Err(e) = handle_client(
                                     stream, peer, local, &root, &state, &monitors, conn_id,
                                     &persist, replica,
@@ -2780,7 +2780,6 @@ fn run_server() -> std::io::Result<()> {
                                     if !is_disconnect_error(&e) {
                                         eprintln!("forcecraft: connection error: {e}");
                                     }
-                                    active.fetch_sub(1, Ordering::SeqCst);
                                 }
                             });
                     }
@@ -3517,15 +3516,21 @@ fn load_state(root: &str) -> State {
             trim_large_content(&mut state);
             return state;
         }
-        if !allow_json_fallback {
+        if metadata::is_pristine(root) {
+            // The schema was created but no state was written yet (crash in the
+            // first-save window). Treat it as a fresh server, not corruption.
+        } else if !allow_json_fallback {
             eprintln!(
                 "forcecraft: metadata.db could not be loaded; refusing to fall back to \
                  state.json (set FORCECRAFT_METADATA_ALLOW_JSON_FALLBACK=1 to override)"
             );
             std::process::exit(1);
+        } else {
+            eprintln!("forcecraft: metadata.db could not be loaded; explicit override uses state.json");
         }
-        eprintln!("forcecraft: metadata.db could not be loaded; explicit override uses state.json");
     }
+    let has_json_snapshot = std::path::Path::new(root).join("state.json").exists()
+        || std::path::Path::new(root).join("state.json.prev").exists();
     if let Some(mut state) = store::load::<State>(std::path::Path::new(root)) {
         hydrate_blobs(root, &mut state);
         if let Err(error) = store_blobs(root, &mut state) {
@@ -3538,6 +3543,13 @@ fn load_state(root: &str) -> State {
             eprintln!("forcecraft: failed to write blobs.manifest after migration: {error}");
         }
         return state;
+    }
+    if has_json_snapshot && !env_flag("FORCECRAFT_ALLOW_EMPTY_STATE") {
+        eprintln!(
+            "forcecraft: state.json exists but no snapshot verified; refusing to start \
+             with an empty state (set FORCECRAFT_ALLOW_EMPTY_STATE=1 to override)"
+        );
+        std::process::exit(1);
     }
     default_state()
 }
@@ -3559,8 +3571,11 @@ fn save_state_to(root: &str, name: &str, state: &Arc<RwLock<State>>) -> std::io:
     let dir = std::path::Path::new(root);
     if name == "state.json" {
         metadata::save(root, &mut *state)?;
-        // Keep the blob manifest current for backups and `admin verifyblobs`.
-        write_blob_manifest(root, &*state)?;
+        // The manifest is a backup aid, not part of the database commit. A
+        // manifest write failure must not make a durable submit look failed.
+        if let Err(error) = write_blob_manifest(root, &*state) {
+            eprintln!("forcecraft: blob manifest update failed after save: {error}");
+        }
         Ok(())
     } else {
         store::save_named(dir, name, &*state)
@@ -4125,6 +4140,27 @@ fn program_label(prog: &str) -> &'static str {
 
 /// Ordinary clients close after `release2`; a broken pipe or reset is not a
 /// server error and should not pollute operational logs.
+/// Decrements the active-connection count exactly once, including on spawn
+/// failure or a panic in the connection thread.
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn acquire_connection(
+    active: &Arc<AtomicUsize>,
+    max: usize,
+) -> Option<ConnectionGuard> {
+    if active.fetch_add(1, Ordering::SeqCst) >= max {
+        active.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(ConnectionGuard(Arc::clone(active)))
+}
+
 fn is_disconnect_error(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -4161,10 +4197,16 @@ fn handle_client<S: ClientIo + Send>(
     // a local (loopback) client; a remote client must not turn the server into
     // a file oracle or an arbitrary-path writer. The env override exists for
     // trusted shared-filesystem deployments.
-    let allow_local_io = peer.map(|addr| addr.ip().is_loopback()).unwrap_or(true)
-        || std::env::var("FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO")
-            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+    let peer_loopback = peer.map(|addr| addr.ip().is_loopback()).unwrap_or(false);
+    // A loopback peer is not proof of a local client: a broker or reverse
+    // proxy on the same host also appears as 127.0.0.1. Server-side workspace
+    // I/O is therefore an explicit deployment opt-in.
+    let allow_local_io = peer_loopback
+        && (env_flag("FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO")
+            || env_flag("FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO"));
+    let allow_initial_password = peer_loopback
+        && (env_flag("FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP")
+            || env_flag("FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO"));
     let mut auth_ok = false;
     let mut auth_user: Option<String> = None;
     let mut auth_failed = false;
@@ -4460,11 +4502,9 @@ fn handle_client<S: ClientIo + Send>(
             let env_super = std::env::var("FORCECRAFT_SUPERUSER")
                 .map(|value| value == user)
                 .unwrap_or(false);
-            let remote_bootstrap = std::env::var("FORCECRAFT_ALLOW_REMOTE_INITIAL_PASSWORD")
-                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+            let remote_bootstrap = env_flag("FORCECRAFT_ALLOW_REMOTE_INITIAL_PASSWORD");
             enabled
-                && (allow_local_io || remote_bootstrap)
+                && (allow_initial_password || remote_bootstrap)
                 && st.passwords.get(&user).is_none()
                 && (st.provisioned_users.contains(&user) || env_super)
         };
@@ -5569,7 +5609,17 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let table = spec_field(&spec, "Protections").unwrap_or_default();
-                    state.write_ok().protects = table;
+                    {
+                        let mut st = state.write_ok();
+                        st.protects = table;
+                        // An explicit table supersedes the invisible bootstrap
+                        // identity; the table (or FORCECRAFT_SUPERUSER) is now
+                        // the only source of super.
+                        if !st.protects.trim().is_empty() {
+                            st.bootstrap_super = None;
+                            st.protects_seeded = true;
+                        }
+                    }
                     send_message_line(&mut stream, "268441906", "Protections saved.", &[])?;
                 }
                 send_release(&mut stream)?;
@@ -6650,6 +6700,15 @@ fn handle_client<S: ClientIo + Send>(
                         )?;
                         continue;
                     };
+                    if !opened_entry.client.is_empty() && opened_entry.client != client {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "%path% - file(s) not opened on this client.",
+                            &[("path", &target)],
+                        )?;
+                        continue;
+                    }
                     let depot = opened_entry.depot_file.clone();
                     if !has_read_access(&state.read_ok(), &user, &depot) {
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
@@ -7545,6 +7604,16 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 };
+                if !of.client.is_empty() && of.client != client {
+                    send_message_line(
+                        &mut stream,
+                        "554768766",
+                        "[%argc% - file(s)|File(s)] not opened on this client.",
+                        &[("argc", &depot)],
+                    )?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
                 if let Some(requested) = change_arg {
                     let allowed = {
                         let st = state.read_ok();
@@ -7646,10 +7715,13 @@ fn handle_client<S: ClientIo + Send>(
                     let st = state.read_ok();
                     (st.files.clone_inner(), st.opened.clone())
                 };
-                // Default to opened files; otherwise match the arguments.
+                // Default to this client's opened files; only super users may
+                // inspect every workspace.
+                let show_all = { let st = state.read_ok(); is_super_user(&st, &user) };
                 let mut selected: Vec<(String, String)> = if patterns.is_empty() {
                     opened
                         .values()
+                        .filter(|o| show_all || o.client.is_empty() || o.client == client)
                         .map(|o| (o.depot_file.clone(), o.local_file.clone()))
                         .collect()
                 } else {
@@ -7657,11 +7729,13 @@ fn handle_client<S: ClientIo + Send>(
                     for p in &patterns {
                         let depot = opened
                             .values()
+                            .filter(|o| show_all || o.client.is_empty() || o.client == client)
                             .find(|o| o.local_file == *p || o.depot_file == *p || basename(&o.local_file) == basename(p))
                             .map(|o| o.depot_file.clone())
                             .unwrap_or_else(|| depot_for(&cwd, p));
                         let local = opened
                             .values()
+                            .filter(|o| show_all || o.client.is_empty() || o.client == client)
                             .find(|o| o.depot_file == depot)
                             .map(|o| o.local_file.clone())
                             .unwrap_or_else(|| local_for(&cwd, p));
@@ -7758,16 +7832,27 @@ fn handle_client<S: ClientIo + Send>(
                     && content_streams_from_blob(&rec.content, &rec.content_id)
                     && rec.content_size > INLINE_CONTENT_LIMIT;
                 if !large_binary {
-                    let data = if rec.content.is_empty() && !rec.content_id.is_empty() {
-                        read_blob(root, &rec.content_id).unwrap_or_default()
+                    if rec.content_size > MAX_TEXT_MATERIALIZE {
+                        send_message_line(
+                            &mut stream,
+                            "819997160",
+                            "%depotFile%%depotRev% is too large to diff as text (%size% bytes).",
+                            &[
+                                ("depotFile", &depot),
+                                ("depotRev", &rev),
+                                ("size", &rec.content_size.to_string()),
+                            ],
+                        )?;
+                    } else if rec.content.is_empty() && !rec.content_id.is_empty() {
+                        send_diff_chunks_from_blob(
+                            &mut stream,
+                            "diff",
+                            root,
+                            &rec.content_id,
+                        )?;
                     } else {
-                        rec.content.clone()
-                    };
-                    let mut wf = Message::new();
-                    wf.put("data", data)
-                        .put("handle", "diff")
-                        .put("func", "client-WriteDiff");
-                    send(&mut stream, &wf)?;
+                        send_diff_chunks(&mut stream, "diff", &rec.content)?;
+                    }
                 }
                 let mut cf = Message::new();
                 cf.put("data", "")
@@ -9107,7 +9192,10 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 let src_prefix = format!("{}/", src_root);
                 let dst_prefix = format!("{}/", dst_root);
-                let files = { state.write_ok().files.clone_inner() };
+                let files = {
+                    let st = state.read_ok();
+                    files_metadata(&st)
+                };
                 let mut plan: Vec<(String, String, ContentSnapshot, String)> = Vec::new();
                 for (depot, rec) in &files {
                     let Some(rel) = depot.strip_prefix(&src_prefix) else { continue };
@@ -10788,7 +10876,7 @@ fn handle_client<S: ClientIo + Send>(
                                         .ok()
                                 })
                                 .unwrap_or(0);
-                            if size > MAX_TEXT_MATERIALIZE {
+                            if size > (forcecraft::protocol::MAX_FRAME_SIZE as u64).saturating_sub(1024 * 1024) {
                                 send_message_line(
                                     &mut stream,
                                     "824262809",
@@ -12894,6 +12982,17 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
 }
 
 fn send(stream: &mut impl Write, msg: &Message) -> std::io::Result<()> {
+    let size = msg
+        .fields
+        .iter()
+        .map(|(key, value)| key.len() + value.len() + 12)
+        .sum::<usize>();
+    if size > forcecraft::protocol::MAX_FRAME_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "outbound frame exceeds MAX_FRAME_SIZE",
+        ));
+    }
     stream.write_all(&encode(msg))
 }
 
@@ -15298,6 +15397,53 @@ fn send_content_file_chunks(
     }
 }
 
+fn send_diff_chunks(stream: &mut impl Write, handle: &str, data: &[u8]) -> std::io::Result<()> {
+    if data.is_empty() {
+        return send_diff_chunk(stream, handle, data);
+    }
+    for chunk in data.chunks(TRANSFER_CHUNK) {
+        send_diff_chunk(stream, handle, chunk)?;
+    }
+    Ok(())
+}
+
+fn send_diff_chunks_from_blob(
+    stream: &mut impl Write,
+    handle: &str,
+    root: &str,
+    content_id: &str,
+) -> std::io::Result<()> {
+    let Some(path) = blob_path(root, content_id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid blob id",
+        ));
+    };
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0u8; TRANSFER_CHUNK];
+    let mut sent = false;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        send_diff_chunk(stream, handle, &buffer[..read])?;
+        sent = true;
+    }
+    if !sent {
+        send_diff_chunk(stream, handle, &[])?;
+    }
+    Ok(())
+}
+
+fn send_diff_chunk(stream: &mut impl Write, handle: &str, data: &[u8]) -> std::io::Result<()> {
+    let mut m = Message::new();
+    m.put("data", data.to_vec())
+        .put("handle", handle)
+        .put("func", "client-WriteDiff");
+    send(stream, &m)
+}
+
 fn send_file_chunk(stream: &mut impl Write, handle: &str, data: &[u8]) -> std::io::Result<()> {
     let mut m = Message::new();
     m.put("data", data.to_vec())
@@ -15780,7 +15926,12 @@ fn send_opened(
             let st = state.read_ok();
             is_super_user(&st, user)
         };
-    let client_filter = flag_value(&msg.args(), "-C");
+    let super_user = {
+        let st = state.read_ok();
+        is_super_user(&st, user)
+    };
+    let client_filter = flag_value(&msg.args(), "-C")
+        .filter(|requested| super_user || requested == client);
     let change_filter = msg
         .args()
         .iter()
@@ -16554,29 +16705,30 @@ fn typemap_lookup(table: &str, depot: &str) -> Option<String> {
 /// pattern matcher so protections cannot over-grant nested paths.
 fn depot_matches_strict(pattern: &str, path: &str) -> bool {
     fn component_matches(pattern: &str, value: &str) -> bool {
-        if pattern == value {
-            return true;
-        }
-        if !pattern.contains('*') {
-            return false;
-        }
-        let mut rest = value;
-        for (index, part) in pattern.split('*').enumerate() {
-            if part.is_empty() {
-                continue;
-            }
-            if index == 0 {
-                if !rest.starts_with(part) {
-                    return false;
-                }
-                rest = &rest[part.len()..];
-            } else if let Some(position) = rest.find(part) {
-                rest = &rest[position + part.len()..];
+        let pattern = pattern.as_bytes();
+        let value = value.as_bytes();
+        let (mut p, mut v) = (0usize, 0usize);
+        let (mut star, mut mark) = (None, 0usize);
+        while v < value.len() {
+            if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
+                p += 1;
+                v += 1;
+            } else if p < pattern.len() && pattern[p] == b'*' {
+                star = Some(p);
+                p += 1;
+                mark = v;
+            } else if let Some(position) = star {
+                p = position + 1;
+                mark += 1;
+                v = mark;
             } else {
                 return false;
             }
         }
-        true
+        while p < pattern.len() && pattern[p] == b'*' {
+            p += 1;
+        }
+        p == pattern.len()
     }
 
     fn walk(pattern: &[&str], path: &[&str]) -> bool {
@@ -16584,7 +16736,6 @@ fn depot_matches_strict(pattern: &str, path: &str) -> bool {
             return path.is_empty();
         }
         if pattern[0] == "..." {
-            // `...` matches zero or more whole path components.
             if walk(&pattern[1..], path) {
                 return true;
             }
@@ -16596,9 +16747,10 @@ fn depot_matches_strict(pattern: &str, path: &str) -> bool {
         component_matches(pattern[0], path[0]) && walk(&pattern[1..], &path[1..])
     }
 
-    let pattern_parts: Vec<&str> = pattern.split('/').collect();
-    let path_parts: Vec<&str> = path.split('/').collect();
-    walk(&pattern_parts, &path_parts)
+    walk(
+        &pattern.split('/').collect::<Vec<_>>(),
+        &path.split('/').collect::<Vec<_>>(),
+    )
 }
 
 fn depot_matches(pattern: &str, path: &str) -> bool {
@@ -17622,6 +17774,18 @@ mod stability_tests {
     use super::*;
 
     #[test]
+    fn send_rejects_oversized_outbound_frames() {
+        let mut out = Vec::new();
+        let mut message = Message::new();
+        message.put(
+            "data",
+            vec![0u8; forcecraft::protocol::MAX_FRAME_SIZE + 1],
+        );
+        assert!(send(&mut out, &message).is_err());
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn upload_locks_are_exclusive_per_key() {
         let first = UploadLock::acquire("u\x01c\x01//depot/f").unwrap();
         assert!(UploadLock::acquire("u\x01c\x01//depot/f").is_err());
@@ -18538,6 +18702,10 @@ mod security_tests {
         ));
         let st = protected("read user bob * //depot/.../*.txt\n");
         assert!(has_read_access(&st, "bob", "//depot/a/b/c.txt"));
+        assert!(!has_read_access(&st, "bob", "//depot/a/b/c.txt.bak"));
+        let st = protected("write user bob * //depot/a*\n");
+        assert!(has_write_access(&st, "bob", "//depot/abc"));
+        assert!(!has_write_access(&st, "bob", "//depot/bc"));
     }
 
     #[test]
