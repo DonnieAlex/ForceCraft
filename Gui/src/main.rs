@@ -10042,6 +10042,11 @@ fn parse_created_change(line: &str) -> Option<u32> {
     number.parse::<u32>().ok()
 }
 
+/// Fields requested for GUI property/submit checks. `fileSize` and `digest`
+/// are server extensions, so they must be asked for explicitly; the default
+/// `fstat` field set stays reference-compatible.
+const FSTAT_FIELDS: &str = "depotFile,clientFile,isMapped,headAction,headType,headTime,headRev,headChange,headModTime,haveRev,fileSize,digest,otherOpen,otherLock,action,change,type,actionOwner,workRev,ourLock,attr-*,openattr-*";
+
 /// Parse one `fstat` field line (the client prints `... key value`).
 fn parse_fstat_field(line: &str) -> Option<(String, String)> {
     let rest = line.trim().strip_prefix("... ")?;
@@ -24518,7 +24523,10 @@ impl App {
             state.checking = true;
         }
         self.submit_fstat_buf.clear();
-        let arg_sets = paths.into_iter().map(|path| vec![path]).collect();
+        let arg_sets = paths
+            .into_iter()
+            .map(|path| vec!["-T".to_string(), FSTAT_FIELDS.to_string(), path])
+            .collect();
         self.start_batch(Job::SubmitCheck, "user-fstat", arg_sets);
         if self.busy.is_none() {
             if let Some(state) = self.submit.as_mut() {
@@ -27366,7 +27374,11 @@ impl App {
         self.fstat_records.clear();
         self.file_op_errors.clear();
         self.properties_dialog = Some(dialog);
-        self.start(Job::FstatProps, "user-fstat", vec![target.depot]);
+        self.start(
+            Job::FstatProps,
+            "user-fstat",
+            vec!["-T".to_string(), FSTAT_FIELDS.to_string(), target.depot],
+        );
         if self.busy.is_none() {
             let error = self.take_file_op_errors(
                 "The fstat command could not be started; see the Log.",
@@ -56989,7 +57001,11 @@ impl App {
             dialog.loading = true;
             dialog.error = None;
         }
-        self.start(Job::FstatProps, "user-fstat", vec![depot]);
+        self.start(
+            Job::FstatProps,
+            "user-fstat",
+            vec!["-T".to_string(), FSTAT_FIELDS.to_string(), depot],
+        );
         if self.busy.is_none() {
             let error = self.take_file_op_errors(
                 "The fstat command could not be started; see the Log.",

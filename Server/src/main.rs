@@ -13753,9 +13753,16 @@ fn send_fstat(
         {
             fields.push(("haveRev".to_string(), have_rev.to_string()));
         }
-        let (file_size, digest) = fstat_size_and_digest(rec);
-        fields.push(("fileSize".to_string(), file_size.to_string()));
-        fields.push(("digest".to_string(), digest));
+        // `fileSize`/`digest` are ForceCraft extensions in this server version;
+        // keep the default output identical to the reference and require `-T`.
+        if filter.is_some() && wanted("fileSize") {
+            let (file_size, _) = fstat_size_and_digest(rec);
+            fields.push(("fileSize".to_string(), file_size.to_string()));
+        }
+        if filter.is_some() && wanted("digest") {
+            let (_, digest) = fstat_size_and_digest(rec);
+            fields.push(("digest".to_string(), digest));
+        }
         let open = opened_report(&opened, &clients, client, user, depot_path);
         if open.other_open > 0 {
             fields.push(("otherOpen".to_string(), open.other_open.to_string()));
@@ -13853,12 +13860,18 @@ fn send_fstat(
             continue;
         }
         let local = entry.local_file.clone();
-        let (size, digest) = std::fs::metadata(&local)
-            .ok()
-            .filter(|meta| meta.len() <= 16 * 1024 * 1024)
-            .and_then(|_| std::fs::read(&local).ok())
-            .map(|data| (data.len(), md5_hex(&data)))
-            .unwrap_or((0, String::new()));
+        let want_size = extra_filter.is_some() && extra_wanted("fileSize");
+        let want_digest = extra_filter.is_some() && extra_wanted("digest");
+        let (size, digest) = if want_size || want_digest {
+            std::fs::metadata(&local)
+                .ok()
+                .filter(|meta| meta.len() <= 16 * 1024 * 1024)
+                .and_then(|_| std::fs::read(&local).ok())
+                .map(|data| (data.len(), md5_hex(&data)))
+                .unwrap_or((0, String::new()))
+        } else {
+            (0, String::new())
+        };
         let report = opened_report(&opened, &clients, client, user, depot_path);
         let mut fields: Vec<(String, String)> = vec![
             ("depotFile".to_string(), depot_path.clone()),
@@ -13882,9 +13895,11 @@ fn send_fstat(
                 },
             ),
             ("actionOwner".to_string(), user.to_string()),
-            ("fileSize".to_string(), size.to_string()),
         ];
-        if !digest.is_empty() {
+        if want_size {
+            fields.push(("fileSize".to_string(), size.to_string()));
+        }
+        if want_digest && !digest.is_empty() {
             fields.push(("digest".to_string(), digest));
         }
         if report.other_open > 0 {

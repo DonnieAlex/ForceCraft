@@ -440,6 +440,7 @@ capture_stdin() {
 #   `ServerID: ...`                               -> <SERVERID>
 #   YYYY/MM/DD or YYYY-MM-DD                      -> <DATE>
 #   HH:MM:SS(.fraction), including uptime         -> <TIME>
+#   fstat headTime/headModTime epoch seconds       -> <TIME>
 #   trailing +HHMM GMT/UTC                        -> <TZ>
 #
 # Deliberately NOT normalized: spec help/comment text (`reference software` vs
@@ -525,6 +526,8 @@ normalize_stream() {
         -e 's|[0-9]{4}/[0-9]{2}/[0-9]{2}|<DATE>|g' \
         -e 's|[0-9]{4}-[0-9]{2}-[0-9]{2}|<DATE>|g' \
         -e 's|[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?|<TIME>|g' \
+        -e 's|^(\.\.\. headTime )[0-9]+$|\1<TIME>|' \
+        -e 's|^(\.\.\. headModTime )[0-9]+$|\1<TIME>|' \
         -e 's#[+-][0-9]{4} (GMT|UTC)$#<TZ>#' \
         "$in" >"$out" || {
             echo "parity-server: normalization failed for $in" >&2

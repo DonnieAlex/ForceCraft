@@ -7,7 +7,8 @@ the official reference server (`p4d`), with both servers driven by the official
 
 ## Result at a glance
 
-Run on **2026-11-25** on Linux x86_64 after the divergence fixes:
+Run on **2026-11-28** on Linux x86_64 after the SQLite, quota and resumable
+upload work (the 2026-11-25 result below was also 73/73):
 
 | Item | Value |
 |---|---|
@@ -20,7 +21,11 @@ Run on **2026-11-25** on Linux x86_64 after the divergence fixes:
 | Script exit status | **1** (as required on divergence) |
 
 **All 73 compared cases match** byte-for-byte after environment normalization.
-The 11 divergences from the 2026-11-23 run (counters, protections, typemap and
+The default `fstat` field set now matches the reference; ForceCraft's
+`fileSize`/`digest` extensions are returned only when `-T` requests them
+(the GUI asks for them explicitly). The harness also normalizes epoch
+`headTime`/`headModTime` values, which differ by submit timing between two
+independent servers. The 11 divergences from the 2026-11-23 run (counters, protections, typemap and
 configure reporting plus the seven spec help blocks) were resolved on
 2026-11-25. The original list is retained below as history:
 `counters`, `protects`, `typemap -o`, `configure show`, and the `spec client`,
