@@ -311,6 +311,20 @@ Targets:
 - [ ] Client-certificate authentication, per-command audit log shipping and
       remote resolve callbacks.
 
+### Remaining after the hardening passes
+
+- [ ] Proxy/broker connection and buffer caps (the core server has a 4,096
+      connection guard and 16 MiB frame cap).
+- [ ] Mixed read/write 1,000-session storm (reads are validated).
+- [ ] Client-certificate authentication, audit-log shipping and remote resolve
+      callbacks.
+- [ ] Strict per-command WAL for every non-submit mutation (the coalescing
+      writer and fail-stop submit path bound the current window).
+- [ ] Language/charset localisation, OS file-association packaging, internal
+      file-on-file drag, full light/system theming, DVCS and external
+      search/review/admin/update services. These are parked product scope, not
+      correctness gaps.
+
 ## 8. Acceptance and performance evidence
 
 - Concurrency: repeatable harness with N readers/writers/submitters; publish
