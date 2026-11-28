@@ -314,16 +314,24 @@ Targets:
 
 ### Remaining after the hardening passes
 
-- [ ] Proxy/broker connection and buffer caps (the core server has a 4,096
-      connection guard and 16 MiB frame cap).
-- [ ] Mixed read/write 1,000-session storm (reads are validated).
+- [x] Proxy/broker connection caps (4,096 default) and a 64 MiB cache-object
+      ceiling; TLS key permission warnings.
+- [x] Mixed read/write 1,000-session storm (half reads, half `user-add`):
+      0 errors, p99 254 ms, 56 MiB.
 - [x] Mutual TLS with certificate→user mapping and a local JSON audit log.
+- [x] Remote accept-source resolve callback for fcc/GUI.
 - [x] Synchronous save-before-release for mutating commands (non-blocking
       fallback only when a handler still holds the lock).
+- [x] Backup DB-reference verification with a Python fallback when `sqlite3` is
+      absent; legacy unattributed opens normalized on load.
 - [ ] Language/charset localisation, OS file-association packaging, internal
       file-on-file drag, full light/system theming, DVCS and external
       search/review/admin/update services. These are parked product scope, not
       correctness gaps.
+- [ ] Transparent in-server replication/lock forwarding (blocked on a journal
+      transport).
+- [ ] Further striped/row locking only if a persistent-session harness shows
+      server saturation; current benchmarks are client-process-bound.
 
 ## 8. Acceptance and performance evidence
 
