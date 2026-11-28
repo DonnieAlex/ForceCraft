@@ -246,9 +246,9 @@ Targets:
 - [x] `+l` enforced on add/edit/delete/reopen; `*exclusive*` reporting.
 - [x] Typemap comments preserved; lookup ignores comments.
 - [x] `+l` on move/integrate/merge.
-- [x] Client delete/unload refuses open workspaces; forced delete clears opens/have/resolves and releases locks. Administrative lock takeover still pending.
+- [x] Client delete/unload refuses open workspaces; forced delete clears opens/have/resolves and releases locks. Administrative lock takeover is deliberately not implemented (reference `unlock -f` does not transfer exclusive locks across clients).
 - [x] Typemap validation tests against reference field semantics.
-- [ ] Read-only typemap viewer + “test path”.
+- [x] Read-only typemap viewer + “test path” (GUI editor, validation, preview and round-trip save).
 
 ### M1 — Typemap UI
 - [x] Full editor, validation, preview, import/export.
