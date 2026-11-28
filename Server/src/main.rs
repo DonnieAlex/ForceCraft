@@ -5144,7 +5144,7 @@ fn handle_client<S: ClientIo + Send>(
                             );
                         }
                         save_state(root, state);
-                        audit_command(&user, &client, "fc-loadstate", &msg, peer);
+                        audit_command(&user, &client, "fc-loadstate", &Message::new(), peer);
                     }
                 }
                 send_release(&mut stream)?;
@@ -12340,7 +12340,7 @@ fn handle_client<S: ClientIo + Send>(
                             st.ticket_expiry.insert(user.clone(), expires);
                             st.ticket_checks.remove(&user);
                         }
-                        audit_command(&user, &client, "login", &msg, peer);
+                        audit_command(&user, &client, "login", &Message::new(), peer);
                         mutated = true;
                         mark_persist_dirty();
                         let _ = persist.send(());
