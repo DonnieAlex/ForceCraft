@@ -1385,6 +1385,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         let inbound_tls = inbound_tls.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("forcecraft-broker-conn".to_string())
+            .stack_size(1024 * 1024)
             .spawn(move || {
                 let _ip_guard = ip_guard;
                 if let Err(error) = accept_and_run(stream, inbound_tls, &state) {

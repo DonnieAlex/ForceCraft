@@ -9,8 +9,34 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// In-memory diff ceiling. `FORCECRAFT_MAX_DIFF_BYTES` overrides the 256 MiB
+/// default; `0` removes the limit (the caller then owns the memory risk).
+fn max_diff_buffer() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        match std::env::var("FORCECRAFT_MAX_DIFF_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            Some(0) => usize::MAX,
+            Some(value) => value,
+            None => 256 * 1024 * 1024,
+        }
+    })
+}
+
+fn diff_buffer_limit_text() -> String {
+    let limit = max_diff_buffer();
+    if limit == usize::MAX {
+        "unlimited".to_string()
+    } else {
+        format!("{} MiB", limit / (1024 * 1024))
+    }
+}
 
 /// Upload frames stay well below the protocol's 256 MiB frame limit.
 const UPLOAD_CHUNK: usize = 4 * 1024 * 1024;
@@ -69,6 +95,8 @@ struct Download {
     expected_size: Option<u64>,
     expected_digest: String,
     md5: Option<md5::Context>,
+    /// Server asked for an explicit resolve acknowledgement.
+    ack_resolve: bool,
 }
 
 impl Drop for Download {
@@ -144,8 +172,10 @@ impl<'a> Session<'a> {
 
         if func == "user-resolve" {
             // Ask the server to stream accepted-source content back as a
-            // normal download instead of writing a local path server-side.
-            cmd.put("resolveCallback", "1");
+            // normal download instead of writing a local path server-side, and
+            // confirm the local write so the server only marks the record
+            // resolved after the file is on disk.
+            cmd.put("resolveCallback", "1").put("resolveAck", "1");
         }
         self.send(&cmd)?;
         self.drive()?;
@@ -459,6 +489,18 @@ impl<'a> Session<'a> {
                             Err(error)
                                 if error.kind() == std::io::ErrorKind::AlreadyExists =>
                             {
+                                // Remove a temp left by a killed process whose
+                                // PID was recycled; recent files may belong to
+                                // a live transfer and are left alone.
+                                let stale = fs::metadata(&temp_path)
+                                    .and_then(|meta| meta.modified())
+                                    .ok()
+                                    .and_then(|modified| modified.elapsed().ok())
+                                    .map(|age| age > std::time::Duration::from_secs(86_400))
+                                    .unwrap_or(false);
+                                if stale {
+                                    let _ = fs::remove_file(&temp_path);
+                                }
                                 continue;
                             }
                             Err(_) => {
@@ -502,6 +544,7 @@ impl<'a> Session<'a> {
                 expected_size,
                 expected_digest,
                 md5,
+                ack_resolve: msg.get_str("resolveAck") == Some("1"),
             },
         );
     }
@@ -545,11 +588,16 @@ impl<'a> Session<'a> {
             } else {
                 // Diff bodies stay in memory; bound them rather than letting a
                 // hostile server exhaust the client.
-                const MAX_DIFF_BUFFER: usize = 256 * 1024 * 1024;
-                if dl.data.len().saturating_add(data.len()) > MAX_DIFF_BUFFER {
+                let limit = max_diff_buffer();
+                if limit != usize::MAX
+                    && dl.data.len().saturating_add(data.len()) > limit
+                {
                     dl.rejected = true;
                     self.error = true;
-                    self.ui.line("fcc: diff output exceeds the 256 MiB limit", true);
+                    self.ui.line(
+                        &format!("fcc: diff output exceeds the {} limit", diff_buffer_limit_text()),
+                        true,
+                    );
                 } else {
                     dl.data.extend_from_slice(data);
                 }
@@ -560,9 +608,13 @@ impl<'a> Session<'a> {
     fn close_download(&mut self, msg: &Message) -> Result<(), String> {
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         if let Some(mut dl) = self.downloads.remove(&handle) {
+            let ack_resolve = dl.ack_resolve;
             if dl.rejected {
                 if let Some(temp) = dl.temp.take() {
                     let _ = fs::remove_file(temp);
+                }
+                if ack_resolve {
+                    self.ack_resolve(false)?;
                 }
                 return Ok(());
             }
@@ -599,31 +651,59 @@ impl<'a> Session<'a> {
                         ),
                         true,
                     );
+                    if ack_resolve {
+                        self.ack_resolve(false)?;
+                    }
                     return Ok(());
                 }
                 if target.exists() {
                     set_perms(&target, "rw");
                 }
-                if let Some(temp) = dl.temp.take() {
+                let written = if let Some(temp) = dl.temp.take() {
                     fs::rename(&temp, &target).map_err(|e| {
                         let _ = fs::remove_file(&temp);
                         format!("rename {}: {e}", target.display())
-                    })?;
+                    })
                 } else {
                     fs::write(&target, &dl.data)
-                        .map_err(|e| format!("write {}: {e}", target.display()))?;
+                        .map_err(|e| format!("write {}: {e}", target.display()))
+                };
+                match written {
+                    Ok(()) => {
+                        set_perms(&target, &dl.perms);
+                        self.received += dl.bytes.max(dl.data.len() as u64);
+                        if ack_resolve {
+                            self.ack_resolve(true)?;
+                        }
+                    }
+                    Err(error) => {
+                        self.error = true;
+                        self.ui.line(&format!("fcc: {error}"), true);
+                        if ack_resolve {
+                            self.ack_resolve(false)?;
+                        }
+                    }
                 }
-                set_perms(&target, &dl.perms);
-                self.received += dl.bytes.max(dl.data.len() as u64);
             } else {
                 self.error = true;
                 self.ui.line(
                     &format!("fcc: refusing unsafe server path '{}'", dl.path),
                     true,
                 );
+                if ack_resolve {
+                    self.ack_resolve(false)?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn ack_resolve(&mut self, ok: bool) -> Result<(), String> {
+        let mut ack = Message::new();
+        ack.put("func", "client-ResolveAck")
+            .put("status", if ok { "ok" } else { "error" })
+            .put("handle", "resolve");
+        self.send(&ack)
     }
 
     fn delete_local(&mut self, msg: &Message) {
@@ -903,6 +983,7 @@ impl<'a> Session<'a> {
                 expected_size: None,
                 expected_digest: String::new(),
                 md5: None,
+                ack_resolve: false,
             },
         );
     }
@@ -910,14 +991,17 @@ impl<'a> Session<'a> {
     fn write_diff(&mut self, msg: &Message) {
         let handle = msg.get_str("handle").unwrap_or("diff");
         if let (Some(dl), Some(data)) = (self.downloads.get_mut(handle), msg.get(b"data")) {
-            const MAX_DIFF_BUFFER: usize = 256 * 1024 * 1024;
+            let limit = max_diff_buffer();
             if dl.rejected {
                 return;
             }
-            if dl.data.len().saturating_add(data.len()) > MAX_DIFF_BUFFER {
+            if limit != usize::MAX && dl.data.len().saturating_add(data.len()) > limit {
                 dl.rejected = true;
                 self.error = true;
-                self.ui.line("fcc: diff output exceeds the 256 MiB limit", true);
+                self.ui.line(
+                    &format!("fcc: diff output exceeds the {} limit", diff_buffer_limit_text()),
+                    true,
+                );
             } else {
                 dl.data.extend_from_slice(data);
             }

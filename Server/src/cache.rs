@@ -109,7 +109,10 @@ impl Gate {
     ) -> Option<GateGuard<'_>> {
         let digest = digest.to_ascii_lowercase();
         let deadline = std::time::Instant::now() + timeout;
-        let mut in_flight = self.in_flight.lock().unwrap();
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         while in_flight.contains(&digest) {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
@@ -118,7 +121,7 @@ impl Gate {
             let (guard, _) = self
                 .ready
                 .wait_timeout(in_flight, remaining)
-                .unwrap();
+                .unwrap_or_else(|error| error.into_inner());
             in_flight = guard;
         }
         in_flight.insert(digest.clone());
@@ -128,10 +131,13 @@ impl Gate {
 
 impl Drop for GateGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut in_flight) = self.gate.in_flight.lock() {
-            in_flight.remove(&self.digest);
-            self.gate.ready.notify_all();
-        }
+        let mut in_flight = self
+            .gate
+            .in_flight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        in_flight.remove(&self.digest);
+        self.gate.ready.notify_all();
     }
 }
 

@@ -77,9 +77,24 @@ impl<T> MutexExt<T> for Mutex<T> {
 /// text-oriented commands; larger bodies stream straight from the blob store.
 /// No body is hydrated at startup.
 const INLINE_CONTENT_LIMIT: u64 = 64 * 1024;
-/// Ceiling for commands that must materialize a whole text body (diff,
-/// annotate, grep, text print). Binary reads stream instead.
-const MAX_TEXT_MATERIALIZE: u64 = 256 * 1024 * 1024;
+/// Default ceiling for commands that must materialize a whole text body
+/// (diff, annotate, grep, text print). Binary reads stream instead. Override
+/// with `FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES`; 0 removes the ceiling.
+const DEFAULT_MAX_TEXT_MATERIALIZE: u64 = 256 * 1024 * 1024;
+
+fn max_text_materialize() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        match std::env::var("FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            Some(0) => u64::MAX,
+            Some(value) => value,
+            None => DEFAULT_MAX_TEXT_MATERIALIZE,
+        }
+    })
+}
 /// Default byte budget for the lazy-body read cache. Entries are small bodies
 /// already stored in the content-addressed store; the cache only avoids
 /// repeated reads of hot files.
@@ -4081,21 +4096,28 @@ fn normalize_legacy_opens(st: &mut State) -> usize {
         .map(|(key, _)| key.clone())
         .collect();
     let mut fixed = 0usize;
-    let mut dropped = 0usize;
+    let mut dropped: Vec<String> = Vec::new();
     for key in keys {
         let local = st
             .opened
             .get(&key)
             .map(|opened| opened.local_file.clone())
             .unwrap_or_else(|| key.clone());
-        let by_have = st
+        // Attribute deterministically: exact (client, depot) have rows first,
+        // then client roots. Both candidate lists are sorted, so the same
+        // record always lands on the same client regardless of map order.
+        let mut have_clients: Vec<String> = st
             .have
             .iter()
-            .find(|(_, value)| value.as_str() == local.as_str())
-            .and_then(|(key, _)| key.split('\u{1}').next())
-            .map(str::to_string);
-        let client = by_have.or_else(|| {
-            st.clients.iter().find_map(|(name, spec)| {
+            .filter(|(_, value)| value.as_str() == local.as_str())
+            .filter_map(|(key, _)| key.split('\u{1}').next().map(str::to_string))
+            .collect();
+        have_clients.sort();
+        have_clients.dedup();
+        let mut root_clients: Vec<String> = st
+            .clients
+            .iter()
+            .filter_map(|(name, spec)| {
                 let root = spec_field(spec, "Root")?;
                 let root = root.trim_end_matches('/');
                 if !root.is_empty()
@@ -4106,7 +4128,27 @@ fn normalize_legacy_opens(st: &mut State) -> usize {
                     None
                 }
             })
-        });
+            .collect();
+        root_clients.sort();
+        let client = if let Some(client) = have_clients.first() {
+            if have_clients.len() > 1 || root_clients.len() > 1 {
+                eprintln!(
+                    "forcecraft: legacy open {local} has {0} have and {1} root candidates; attributing to {client}",
+                    have_clients.len(),
+                    root_clients.len()
+                );
+            }
+            Some(client.clone())
+        } else {
+            if root_clients.len() > 1 {
+                eprintln!(
+                    "forcecraft: legacy open {local} matches {} client roots; attributing to {}",
+                    root_clients.len(),
+                    root_clients[0]
+                );
+            }
+            root_clients.into_iter().next()
+        };
         if let Some(client) = client {
             if let Some(opened) = st.opened.get_mut(&key) {
                 opened.client = client;
@@ -4114,15 +4156,19 @@ fn normalize_legacy_opens(st: &mut State) -> usize {
             }
         } else {
             st.opened.remove(&key);
-            dropped += 1;
+            dropped.push(format!("{key} ({local})"));
         }
     }
-    if fixed > 0 || dropped > 0 {
+    if fixed > 0 || !dropped.is_empty() {
         eprintln!(
-            "forcecraft: normalized {fixed} legacy open(s), dropped {dropped} unattributable open(s)"
+            "forcecraft: normalized {fixed} legacy open(s), dropped {} unattributable open(s)",
+            dropped.len()
         );
+        for entry in &dropped {
+            eprintln!("forcecraft: dropped unattributable legacy open {entry}");
+        }
     }
-    fixed + dropped
+    fixed + dropped.len()
 }
 
 fn load_state(root: &str) -> State {
@@ -8132,6 +8178,9 @@ fn handle_client<S: ClientIo + Send>(
                                 Ok(done) => {
                                     let mut done = done;
                                     let remote_stream = remote_source.is_some();
+                                    let require_ack =
+                                        remote_stream && msg.get_str("resolveAck") == Some("1");
+                                    let mut applied = true;
                                     if done.accepted == "source" || remote_stream {
                                         if let Some((
                                             local,
@@ -8152,26 +8201,47 @@ fn handle_client<S: ClientIo + Send>(
                                                 &digest,
                                                 &file_type,
                                             )?;
-                                            let mut st = state.write_ok();
-                                            if let Some(record) = st
-                                                .resolves
-                                                .get_mut(&resolve_key(&client, &rec.depot))
-                                            {
-                                                record.resolved = true;
-                                                record.accepted = "source".to_string();
+                                            if require_ack {
+                                                // Mark the record only after the
+                                                // client confirms it wrote and
+                                                // verified the file.
+                                                applied = matches!(
+                                                    decode(&mut stream),
+                                                    Ok(Some(ack))
+                                                        if ack.func() == Some("client-ResolveAck")
+                                                            && ack.get_str("status") == Some("ok")
+                                                );
                                             }
-                                            done.resolved = true;
-                                            done.accepted = "source".to_string();
+                                            if applied {
+                                                let mut st = state.write_ok();
+                                                if let Some(record) = st
+                                                    .resolves
+                                                    .get_mut(&resolve_key(&client, &rec.depot))
+                                                {
+                                                    record.resolved = true;
+                                                    record.accepted = "source".to_string();
+                                                }
+                                                done.resolved = true;
+                                                done.accepted = "source".to_string();
+                                            } else {
+                                                send_message_line(
+                                                    &mut stream,
+                                                    "839061543",
+                                                    "%depot% - the client did not confirm the workspace write; the file remains unresolved.",
+                                                    &[("depot", &rec.depot)],
+                                                )?;
+                                            }
                                         }
                                     }
-                                    let root = VIEW_CTX.with(|v| v.borrow().root.clone());
-                                    for line in format_resolve_result_lines(&done, &root) {
-                                        send_message_line(
-                                            &mut stream,
-                                            "318773565",
-                                            "%line%",
-                                            &[("line", &line)],
-                                        )?;
+                                    if applied {
+                                        for line in format_resolve_result_lines(&done) {
+                                            send_message_line(
+                                                &mut stream,
+                                                "318773565",
+                                                "%line%",
+                                                &[("line", &line)],
+                                            )?;
+                                        }
                                     }
                                 }
                                 Err(message) => {
@@ -8835,7 +8905,7 @@ fn handle_client<S: ClientIo + Send>(
                     && content_streams_from_blob(&rec.content, &rec.content_id)
                     && rec.content_size > INLINE_CONTENT_LIMIT;
                 if !large_binary {
-                    if rec.content_size > MAX_TEXT_MATERIALIZE {
+                    if rec.content_size > max_text_materialize() {
                         send_message_line(
                             &mut stream,
                             "819997160",
@@ -10591,7 +10661,9 @@ fn handle_client<S: ClientIo + Send>(
                     send_message_line(&mut stream, "554768769", "[%argc% - no|No] file(s) resolved.", &[("argc", &arg)])?;
                 } else {
                     for rec in records {
-                        let line = format_resolve_result(&rec);
+                        // `p4 resolved` prints the local path, action and the
+                        // accepted source revision.
+                        let line = format_resolved_line(&rec);
                         send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
                     }
                 }
@@ -12778,20 +12850,86 @@ fn handle_client<S: ClientIo + Send>(
                     unresolved_for_submit(&st, &client, &opened)
                 };
                 if !unresolved.is_empty() {
+                    // The reference moves the opened files into a pending
+                    // changelist before reporting the unresolved conflicts, so
+                    // `p4 submit -c N` can retry after resolving.
+                    let change_hint = match requested_change {
+                        Some(n) => n,
+                        None => {
+                            let mut st = state.write_ok();
+                            let n = st.next_change;
+                            st.next_change += 1;
+                            n
+                        }
+                    };
+                    {
+                        let submitted_files: Vec<String> =
+                            opened.iter().map(|o| o.depot_file.clone()).collect();
+                        let mut st = state.write_ok();
+                        let locals: Vec<String> =
+                            opened.iter().map(|o| o.local_file.clone()).collect();
+                        for key in st
+                            .opened
+                            .iter()
+                            .filter(|(_, of)| locals.contains(&of.local_file))
+                            .map(|(key, _)| key.clone())
+                            .collect::<Vec<_>>()
+                        {
+                            if let Some(of) = st.opened.get_mut(&key) {
+                                of.change = change_hint;
+                            }
+                        }
+                        if !st.changes.contains_key(&change_hint) {
+                            st.changes.insert(
+                                change_hint,
+                                ChangeRecord {
+                                    number: change_hint,
+                                    user: user.clone(),
+                                    client: client.clone(),
+                                    time: unix_now(),
+                                    description: desc.clone(),
+                                    files: submitted_files,
+                                    status: "pending".to_string(),
+                                    shelved: Vec::new(),
+                                    unsubmitted: false,
+                                },
+                            );
+                        }
+                    }
+                    send_message_line(
+                        &mut stream,
+                        "285219968",
+                        "Submitting change %change%.",
+                        &[("change", &change_hint.to_string())],
+                    )?;
                     for rec in unresolved {
                         let source = if rec.source_depot.is_empty() {
-                            String::new()
+                            rec.depot.clone()
                         } else {
-                            format!(" from {}#{}", rec.source_depot, rec.source_rev.max(1))
+                            rec.source_depot.clone()
                         };
                         let line = format!(
-                            "{}#{} - must resolve{} before submit.",
-                            rec.depot,
-                            rec.target_rev.max(1),
-                            source
+                            "{} - must resolve {}#{}",
+                            resolve_client_path(&rec),
+                            source,
+                            rec.source_rev.max(1)
                         );
-                        send_message_line(&mut stream, "839061543", "%line%", &[("line", &line)])?;
+                        // Informational line on stdout, matching the reference;
+                        // the summaries below are errors.
+                        send_message_line(&mut stream, "318773565", "%line%", &[("line", &line)])?;
                     }
+                    send_message_line(
+                        &mut stream,
+                        "839061543",
+                        "Merges still pending -- use 'resolve' to merge files.",
+                        &[],
+                    )?;
+                    send_message_line(
+                        &mut stream,
+                        "839061543",
+                        "Submit failed -- fix problems above then use 'p4 submit -c %change%'.",
+                        &[("change", &change_hint.to_string())],
+                    )?;
                     send_release(&mut stream)?;
                     continue 'session;
                 }
@@ -14266,6 +14404,7 @@ fn resolve_key(client: &str, depot: &str) -> String {
 struct ContentRef<'a> {
     content: &'a [u8],
     content_id: &'a str,
+    content_digest: &'a str,
 }
 
 /// The content of `rev` from a depot file's immutable revision history.
@@ -14277,6 +14416,7 @@ fn content_ref_at_revision(rec: &FileRecord, rev: u32) -> Option<ContentRef<'_>>
         return Some(ContentRef {
             content: &rec.content,
             content_id: &rec.content_id,
+            content_digest: &rec.content_digest,
         });
     }
     rec.revisions
@@ -14285,6 +14425,7 @@ fn content_ref_at_revision(rec: &FileRecord, rev: u32) -> Option<ContentRef<'_>>
         .map(|revision| ContentRef {
             content: &revision.content,
             content_id: &revision.content_id,
+            content_digest: &revision.content_digest,
         })
 }
 
@@ -14339,7 +14480,7 @@ fn load_text_content(
     if binary && content_size > INLINE_CONTENT_LIMIT {
         return None;
     }
-    if content_size > MAX_TEXT_MATERIALIZE {
+    if content_size > max_text_materialize() {
         return None;
     }
     match read_blob(root, content_id) {
@@ -14582,9 +14723,42 @@ fn format_resolve_preview(rec: &ResolveRecord) -> String {
     format!("{} - merging {}#{}", target, source, rec.source_rev.max(1))
 }
 
-/// Accepted-resolve output, matching the reference's two lines:
-/// `/ws/f.txt - vs //depot/f.txt#2` and `//w/f.txt - copy from //depot/f.txt`.
-fn format_resolve_result_lines(rec: &ResolveRecord, root: &str) -> Vec<String> {
+/// Path shown to the client for a resolve record: the client view path
+/// (`//ws/rel`) derived from the local path and the current view root.
+fn resolve_client_path(rec: &ResolveRecord) -> String {
+    let local = if rec.local.is_empty() {
+        rec.depot.clone()
+    } else {
+        rec.local.clone()
+    };
+    let root = VIEW_CTX.with(|v| v.borrow().root.clone());
+    let root = root.trim_end_matches('/');
+    let relative = if root.is_empty() {
+        basename(&local).to_string()
+    } else {
+        local
+            .strip_prefix(&format!("{root}/"))
+            .map(str::to_string)
+            .unwrap_or_else(|| basename(&local).to_string())
+    };
+    if rec.client.is_empty() {
+        local
+    } else {
+        format!("//{}/{}", rec.client, relative)
+    }
+}
+
+fn resolve_action(accepted: &str) -> &'static str {
+    match accepted {
+        "source" => "copy from",
+        "target" => "ignored",
+        "merged" => "merge from",
+        _ => "resolved from",
+    }
+}
+
+/// One `p4 resolved` line: `<local> - copy from //depot/f.txt#2`.
+fn format_resolved_line(rec: &ResolveRecord) -> String {
     let source = if rec.source_depot.is_empty() {
         rec.depot.as_str()
     } else {
@@ -14595,37 +14769,34 @@ fn format_resolve_result_lines(rec: &ResolveRecord, root: &str) -> Vec<String> {
     } else {
         rec.local.clone()
     };
-    let root = root.trim_end_matches('/');
-    let relative = if root.is_empty() {
-        basename(&local).to_string()
+    format!(
+        "{} - {} {}#{}",
+        local,
+        resolve_action(&rec.accepted),
+        source,
+        rec.source_rev.max(1)
+    )
+}
+
+/// Accepted-resolve output, matching the reference's two lines:
+/// `/ws/f.txt - vs //depot/f.txt#2` and `//w/f.txt - copy from //depot/f.txt`.
+fn format_resolve_result_lines(rec: &ResolveRecord) -> Vec<String> {
+    let source = if rec.source_depot.is_empty() {
+        rec.depot.as_str()
     } else {
-        local
-            .strip_prefix(&format!("{root}/"))
-            .map(str::to_string)
-            .unwrap_or_else(|| basename(&local).to_string())
+        rec.source_depot.as_str()
     };
-    let client_path = if rec.client.is_empty() {
-        local.clone()
+    let local = if rec.local.is_empty() {
+        rec.depot.clone()
     } else {
-        format!("//{}/{}", rec.client, relative)
+        rec.local.clone()
     };
-    let action = match rec.accepted.as_str() {
-        "source" => "copy from",
-        "target" => "ignored",
-        "merged" => "merge from",
-        _ => "resolved from",
-    };
+    let client_path = resolve_client_path(rec);
+    let action = resolve_action(&rec.accepted);
     vec![
         format!("{} - vs {}#{}", local, source, rec.source_rev.max(1)),
         format!("{} - {} {}", client_path, action, source),
     ]
-}
-
-/// Resolved-result line used by `p4 resolved`; the GUI only requires a leading
-/// depot path and `#rev`.
-fn format_resolve_result(rec: &ResolveRecord) -> String {
-    let rev = rec.target_rev.max(1);
-    format!("{}#{} - resolved ({})", rec.depot, rev, rec.accepted)
 }
 
 /// Unresolved records that block submitting any of the selected open files.
@@ -14897,7 +15068,84 @@ fn accept_resolve(
             "source"
         }
         ResolveChoice::Target => "target",
-        ResolveChoice::Merged => "merged",
+        ResolveChoice::Merged => {
+            // Automatic merge: when the incoming side is unchanged the
+            // workspace copy already is the merge result. When the workspace
+            // is still the base, take the incoming source. Anything else needs
+            // a real three-way merge, which is not implemented; fail closed
+            // instead of marking a conflicting file resolved.
+            let source = st
+                .files
+                .get(&rec.source_depot)
+                .and_then(|file| content_ref_at_revision(file, rec.source_rev))
+                .ok_or_else(|| {
+                    format!(
+                        "{}#{} - source revision is no longer available.",
+                        rec.source_depot, rec.source_rev
+                    )
+                })?;
+            let base = if rec.base_rev == 0 {
+                None
+            } else {
+                st.files
+                    .get(&rec.depot)
+                    .and_then(|file| content_ref_at_revision(file, rec.base_rev))
+            };
+            let source_is_base = base
+                .as_ref()
+                .map(|base| {
+                    (!source.content_id.is_empty() && source.content_id == base.content_id)
+                        || (source.content_id.is_empty()
+                            && base.content_id.is_empty()
+                            && source.content == base.content)
+                })
+                .unwrap_or(false);
+            if source_is_base {
+                "merged"
+            } else if !allow_local_io {
+                return Err(format!(
+                    "{} - automatic merge needs local workspace access to compare the target side; use -at or -ay.",
+                    rec.depot
+                ));
+            } else {
+                if !workspace_local_allowed(st, client, &rec.local) {
+                    return Err(format!(
+                        "{} - resolve path is outside the client workspace.",
+                        rec.depot
+                    ));
+                }
+                let workspace = std::fs::read(&rec.local).map_err(|error| {
+                    format!("{} - cannot read workspace file for merge: {}", rec.depot, error)
+                })?;
+                let workspace_is_base = base
+                    .as_ref()
+                    .map(|base| {
+                        bytes_match_content(&workspace, base.content, base.content_digest)
+                    })
+                    .unwrap_or(false);
+                let workspace_is_source =
+                    bytes_match_content(&workspace, source.content, source.content_digest);
+                if workspace_is_base {
+                    write_workspace_content(
+                        &rec.local,
+                        root,
+                        source.content,
+                        source.content_id,
+                    )
+                    .map_err(|error| {
+                        format!("{} - cannot write workspace file: {}", rec.depot, error)
+                    })?;
+                    "merged"
+                } else if workspace_is_source {
+                    "merged"
+                } else {
+                    return Err(format!(
+                        "{} - automatic merge found conflicting changes; resolve manually or use -at/-ay.",
+                        rec.depot
+                    ));
+                }
+            }
+        }
         ResolveChoice::Safe => {
             if !allow_local_io {
                 return Err(format!(
@@ -16187,6 +16435,44 @@ fn send_change_form(
         None => header("new", "", client, user, "new", "<enter description here>"),
     };
 
+    let mut data = data;
+    if let Some(n) = num {
+        let st = state.read_ok();
+        let mut files: Vec<(String, String)> = st
+            .opened
+            .iter()
+            .filter(|(_, open)| open.change == n)
+            .filter(|(_, open)| open.client.is_empty() || open.client == client)
+            .map(|(_, open)| (open.depot_file.clone(), open.action.clone()))
+            .collect();
+        if files.is_empty() {
+            if let Some(rec) = st.changes.get(&n) {
+                for depot in &rec.files {
+                    let action = st
+                        .files
+                        .get(depot)
+                        .and_then(|file| {
+                            file.revisions
+                                .iter()
+                                .find(|revision| revision.change == n)
+                                .map(|revision| revision.action.clone())
+                        })
+                        .unwrap_or_else(|| "edit".to_string());
+                    files.push((depot.clone(), action));
+                }
+            }
+        }
+        files.sort();
+        files.dedup();
+        if !files.is_empty() {
+            data.push_str("\nFiles:\n");
+            for (depot, action) in files {
+                data.push_str(&format!("\t{depot}\t# {action}\n"));
+            }
+            data.push('\n');
+        }
+    }
+
     let mut m = Message::new();
     m.put("data", data).put("func", "client-OutputData");
     send(stream, &m)?;
@@ -16666,6 +16952,7 @@ fn send_resolve_download(
         .put("serverSize", size.to_string())
         .put("fileSize", size.to_string())
         .put("digest", digest)
+        .put("resolveAck", "1")
         .put("handle", "resolve")
         .put("func", "client-OpenFile");
     send(stream, &open)?;
@@ -16974,7 +17261,7 @@ fn send_print(
                 }
             } else if !revision.content.is_empty() || revision.content_id.is_empty() {
                 send_output_text(stream, &String::from_utf8_lossy(&revision.content))?;
-            } else if revision.content_size > MAX_TEXT_MATERIALIZE {
+            } else if revision.content_size > max_text_materialize() {
                 send_message_line(
                     stream,
                     "819997160",
@@ -19749,10 +20036,7 @@ mod resolve_tests {
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert!(done.resolved);
         assert_eq!(done.accepted, "source");
-        let result = format_resolve_result(&done);
-        assert!(result.starts_with("//depot/target.txt#2"));
-        assert!(result.contains("resolved"));
-        let lines = format_resolve_result_lines(&done, "");
+        let lines = format_resolve_result_lines(&done);
         assert_eq!(
             lines[0],
             format!("{} - vs //depot/source.txt#5", done.local)
@@ -19760,6 +20044,10 @@ mod resolve_tests {
         assert_eq!(
             lines[1],
             "//ws1/file.txt - copy from //depot/source.txt"
+        );
+        assert_eq!(
+            format_resolved_line(&done),
+            format!("{} - copy from //depot/source.txt#5", done.local)
         );
 
         let stored = st
@@ -19773,18 +20061,51 @@ mod resolve_tests {
     }
 
     #[test]
-    fn accept_target_and_merged_leave_the_workspace_alone() {
+    fn accept_target_keeps_the_workspace_and_merged_takes_one_side() {
         let (mut st, local) = conflicted_state("local edit");
         let done =
             accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Target, "", true, false, false).unwrap();
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
         assert_eq!(done.accepted, "target");
 
+        // Both sides changed: an automatic merge is not safe.
         let (mut st, local) = conflicted_state("local edit");
-        std::fs::write(&local, "merged by editor").unwrap();
+        let error =
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true, false, false)
+                .unwrap_err();
+        assert!(error.contains("conflicting changes"), "{error}");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
+        assert!(!st
+            .resolves
+            .get(&resolve_key("ws1", "//depot/target.txt"))
+            .unwrap()
+            .resolved);
+
+        // The workspace is still the base: take the source.
+        let (mut st, local) = conflicted_state("local edit");
+        std::fs::write(&local, "target head").unwrap();
         let done =
             accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true, false, false).unwrap();
-        assert_eq!(std::fs::read_to_string(&local).unwrap(), "merged by editor");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
+        assert_eq!(done.accepted, "merged");
+
+        // The workspace already matches the source: keep it.
+        let (mut st, local) = conflicted_state("source head");
+        let done =
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", true, false, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
+        assert_eq!(done.accepted, "merged");
+
+        // Remote client with an unchanged incoming side: keep the workspace.
+        let (mut st, local) = conflicted_state("local edit");
+        let key = resolve_key("ws1", "//depot/target.txt");
+        if let Some(record) = st.resolves.get_mut(&key) {
+            record.source_depot = "//depot/target.txt".to_string();
+            record.source_rev = record.base_rev;
+        }
+        let done =
+            accept_resolve(&mut st, "ws1", "//depot/target.txt", ResolveChoice::Merged, "", false, false, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
         assert_eq!(done.accepted, "merged");
     }
 
@@ -19909,6 +20230,62 @@ mod resolve_tests {
         value.as_object_mut().unwrap().remove("resolves");
         let decoded: State = serde_json::from_value(value).unwrap();
         assert!(decoded.resolves.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod legacy_open_tests {
+    use super::*;
+
+    fn open(local: &str) -> OpenedFile {
+        OpenedFile {
+            depot_file: "//depot/f.txt".to_string(),
+            action: "edit".to_string(),
+            local_file: local.to_string(),
+            change: 0,
+            locked: false,
+            client: String::new(),
+            file_type: "text".to_string(),
+        }
+    }
+
+    #[test]
+    fn legacy_opens_pick_a_stable_client_and_warn_on_ambiguity() {
+        let mut st = default_state();
+        st.clients
+            .insert("zeta".to_string(), "Client:\tzeta\n\nRoot:\t/ws\n".to_string());
+        st.clients.insert(
+            "alpha".to_string(),
+            "Client:\talpha\n\nRoot:\t/ws\n".to_string(),
+        );
+        let key = "/ws/f.txt".to_string();
+        st.opened.insert(key.clone(), open(&key));
+        assert_eq!(normalize_legacy_opens(&mut st), 1);
+        assert_eq!(st.opened.get(&key).unwrap().client.as_str(), "alpha");
+
+        // Reset the attribution and verify the same choice again.
+        st.opened.get_mut(&key).unwrap().client.clear();
+        assert_eq!(normalize_legacy_opens(&mut st), 1);
+        assert_eq!(st.opened.get(&key).unwrap().client.as_str(), "alpha");
+    }
+
+    #[test]
+    fn legacy_opens_prefer_the_have_record_over_roots() {
+        let mut st = default_state();
+        st.clients.insert(
+            "alpha".to_string(),
+            "Client:\talpha\n\nRoot:\t/ws\n".to_string(),
+        );
+        st.clients.insert(
+            "zeta".to_string(),
+            "Client:\tzeta\n\nRoot:\t/ws\n".to_string(),
+        );
+        st.have
+            .insert(have_key("zeta", "//depot/f.txt"), "/ws/f.txt".to_string());
+        let key = "/ws/f.txt".to_string();
+        st.opened.insert(key.clone(), open(&key));
+        assert_eq!(normalize_legacy_opens(&mut st), 1);
+        assert_eq!(st.opened.get(&key).unwrap().client.as_str(), "zeta");
     }
 }
 

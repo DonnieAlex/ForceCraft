@@ -114,14 +114,15 @@ what remains.
   removing the fingerprint; there is no CRL/OCSP workflow.
 - Remote safe resolve (`-as`) still requires local workspace access; source
   resolve (`-at`) is supported through the callback.
-- Remote `-at` now marks the record resolved only after the source stream
-  completes, so a broken connection leaves it unresolved. A client-side disk
-  failure after a successful stream is not acknowledged back to the server; the
-  client's size/MD5 check rejects the file, and a later submit can still be
-  blocked by the recorded resolution.
+- Remote `-at` is two-phase: `fcc`/GUI acknowledge the local write, and the
+  server marks the record resolved only on a successful acknowledgement. A
+  client-side write failure leaves the conflict unresolved and submit blocked.
 - Audit records are written before handler authorization/validation, so a
   denied mutating command looks like an accepted attempt. There is no outcome
   field yet.
+- `resolve -am` only resolves when one side is unchanged; a real three-way
+  text merge with conflict markers is not implemented, so overlapping changes
+  fail closed instead of producing a merged file.
 - Legacy-open normalization attributes by first `have`/Root match and drops
   unattributable opens; duplicate roots remain ambiguous. Normalized opens are
   persisted immediately after load.
@@ -152,9 +153,10 @@ what remains.
 - Loading 1M metadata records costs ~565 MiB before any bodies. Bodies are no
   longer hydrated at startup; a bounded read-through cache (default 64 MiB)
   serves hot small bodies, so repository body size does not set baseline RSS.
-- The global state write lock plus per-mutation fsync bounds write throughput
-  (~300–400 submits/s at 64 clients). Striped/row locks are deferred until a
-  persistent-session harness shows server saturation.
+- The global state write lock plus per-commit fsync bounds write throughput
+  (~300–400 submits/s at 64 clients). `FORCECRAFT_SYNC=normal` trades recent-
+  commit durability for WAL throughput; group commit and striped locks are
+  still deferred.
 - Full `files //depot/...` over 1M rows is inherently large (~3 s and a large
   response); targeted queries are fast.
 - The read cache is per-process and unbounded in age (LRU by bytes/entries);

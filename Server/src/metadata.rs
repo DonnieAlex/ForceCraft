@@ -18,6 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const SCHEMA: &str = "
@@ -116,9 +117,25 @@ fn io_err(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::Other, error.to_string())
 }
 
-/// Open the database, switch it to a durable WAL configuration and make sure
-/// the schema exists. `synchronous=FULL` favours crash safety over throughput,
-/// matching the old fsync-per-save behaviour.
+/// SQLite durability mode. `FULL` (default) fsyncs every commit and matches the
+/// old fsync-per-save behaviour. `NORMAL` only syncs the WAL at checkpoints: a
+/// power loss can lose recent commits but not corrupt the database. `OFF`
+/// skips syncs entirely and is intended only for disposable test stores.
+fn sync_mode() -> &'static str {
+    static MODE: OnceLock<&'static str> = OnceLock::new();
+    MODE.get_or_init(|| match std::env::var("FORCECRAFT_SYNC") {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "normal" => "NORMAL",
+            "off" | "none" => "OFF",
+            _ => "FULL",
+        },
+        Err(_) => "FULL",
+    })
+}
+
+/// Open the database, switch it to a WAL configuration and make sure the
+/// schema exists. Durability is selected by `FORCECRAFT_SYNC`
+/// (`full`/`normal`/`off`).
 fn open(root: &str) -> io::Result<Connection> {
     std::fs::create_dir_all(root)?;
     #[cfg(unix)]
@@ -134,7 +151,7 @@ fn open(root: &str) -> io::Result<Connection> {
     let _mode: String = conn
         .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
         .map_err(io_err)?;
-    conn.pragma_update(None, "synchronous", "FULL")
+    conn.pragma_update(None, "synchronous", sync_mode())
         .map_err(io_err)?;
     conn.execute_batch(SCHEMA).map_err(io_err)?;
     Ok(conn)

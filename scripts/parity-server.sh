@@ -978,6 +978,8 @@ run_case_keep "sync (open file)" sync '//depot/file.txt'
 run_case_keep "fstat (open after sync)" fstat -T depotFile,haveRev,headRev file.txt
 run_case_keep "resolve -n (open after sync)" resolve -n
 run_case_keep "sync -f (open file)" sync -f '//depot/file.txt'
+run_case_keep "submit (unresolved)" submit -d "unresolved"
+run_case_keep "changes -s pending (unresolved)" changes -s pending
 run_case_keep "opened (after open sync)" opened
 run_case_keep "revert (after open sync)" revert file.txt
 

@@ -1,0 +1,41 @@
+Integrity follow-ups — 2026-11-28
+
+Remote accept-source acknowledgement
+- `fcc`/GUI send `resolveAck=1`; the server adds `resolveAck=1` to the
+  resolve OpenFile and waits for `client-ResolveAck` before marking the record
+  resolved.
+- Live success: `fcc resolve -at` writes the file, prints the reference two
+  lines, submit succeeds.
+- Live failure (workspace target replaced by a directory): client reports the
+  unsafe path, sends `status=error`, the server keeps the record unresolved and
+  tells the client; `resolve -n` still shows the conflict and submit is blocked.
+
+Unresolved submit
+- `p4 submit` with unresolved files now matches the reference: allocates/moves
+  the opens into a pending change, prints `Submitting change N.`, the per-file
+  `//client/path - must resolve //depot/file#rev` line on stdout, then the two
+  error lines. Exit 1.
+- The pending change is durable: `changes -s pending` lists it and
+  `change -o N` includes the Files section.
+- Parity grew with `submit (unresolved)`, `changes -s pending (unresolved)`,
+  `opened (after open sync)` and now reports 81/81.
+
+Resolve output and automatic merge
+- `p4 resolved` prints `<local> - copy from|ignored //depot/file#rev`.
+- `p4 resolve -at`/`-ay` print the reference two lines
+  (`<local> - vs <source>#rev`, `//client/rel - copy from|ignored <source>`).
+- `p4 resolve -am` now takes one side when it is safe (workspace still base ->
+  source; incoming unchanged -> keep workspace) and fails closed when both
+  sides changed instead of silently marking a conflicting file resolved.
+
+Other hardening
+- Legacy opens are attributed deterministically (exact have first, then sorted
+  client roots) and dropped entries are logged individually.
+- Client downloads retry a colliding temp name and remove a stale `.part`
+  older than 24 hours.
+- Cache gate locks recover from poisoning instead of wedging the proxy.
+- Proxy/broker connection threads use 1 MiB stacks like the server.
+- `FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES` and `FORCECRAFT_MAX_DIFF_BYTES`
+  replace the fixed 256 MiB text/diff ceilings (0 removes them).
+- `FORCECRAFT_SYNC=full|normal|off` selects SQLite synchronous mode; default
+  remains full durability.
