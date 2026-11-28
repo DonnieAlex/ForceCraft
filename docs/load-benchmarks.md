@@ -70,6 +70,20 @@ same full profile this costs about 6 ms p50 and ~14% submit throughput:
 Peak RSS **55.3 MiB**. A SIGKILL immediately after a successful submit and a
 restart still lists the change and prints its content.
 
+### Final run after security hardening
+
+The last full run (same 64 clients / 1 MiB seed, after ownership checks, read
+gates, the 16 MiB frame cap and the spool/login limits) produced:
+
+| Phase | Count | Errors | p50 ms | p95 ms | p99 ms | Req/s |
+|---|---:|---:|---:|---:|---:|---:|
+| read | 2,000 | 0 | 17.9 | 53.2 | 69.1 | 5,198 |
+| submit | 64 | 0 | 130.6 | 175.5 | 178.7 | 328 |
+| sync | 128 | 0 | 48.7 | 82.8 | 95.7 | 872 |
+
+Peak RSS **63.6 MiB**, server CPU **1.82 s**. A final 1,000-session storm peaked
+at **992 threads / 46 MiB**, zero errors, p99 **0.19 ms**.
+
 ## Small-file profile — 4 KiB seed files
 
 | Client | Read concurrency | Read Req/s | Read p50 / p99 ms | Submit Req/s | Sync Req/s | Peak RSS |
