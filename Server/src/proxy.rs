@@ -19,7 +19,7 @@ use crate::relay::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1642,13 +1642,10 @@ fn handle_server_frame<'a>(
             let _ = relay.cache.discard(&digest);
             None
         } else {
-            relay
-                .cache
-                .get(&digest)
-                .map_err(|e| format!("read cache {digest}: {e}"))?
+            relay.cache.lookup(&digest)
         };
-        if let Some(data) = cached {
-            let mismatched = size > 0 && data.len() as u64 != size;
+        if let Some((path, length)) = cached {
+            let mismatched = size > 0 && length != size;
             if mismatched {
                 // Never serve a partial, stale, or representation-mismatched
                 // entry. Drop it and fall through to an upstream miss.
@@ -1660,17 +1657,16 @@ fn handle_server_frame<'a>(
             } else {
                 if relay.config.debug_enabled() {
                     crate::safe_eprintln!(
-                        "forcecraft-proxy: cache hit {digest} ({} bytes)",
-                        data.len()
+                        "forcecraft-proxy: cache hit {digest} ({length} bytes)"
                     );
                 }
                 write_to_client(client, &frame)?;
-                send_cached_body(client, &handle, &data)?;
+                send_cached_body_file(client, &handle, &path, length)?;
                 relay.stats.hits.fetch_add(1, Ordering::Relaxed);
                 relay
                     .stats
                     .bytes_served
-                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                    .fetch_add(length, Ordering::Relaxed);
                 pending.insert(
                     handle,
                     Pending {
@@ -1718,20 +1714,16 @@ fn handle_server_frame<'a>(
         if relay.cache.object_size(&digest).map_or(false, |size| size > max_object) {
             let _ = relay.cache.discard(&digest);
         }
-        if let Some(again) = relay
-            .cache
-            .get(&digest)
-            .map_err(|e| format!("read cache {digest}: {e}"))?
-        {
-            let mismatched = size > 0 && again.len() as u64 != size;
+        if let Some((path, length)) = relay.cache.lookup(&digest) {
+            let mismatched = size > 0 && length != size;
             if !mismatched {
                 write_to_client(client, &frame)?;
-                send_cached_body(client, &handle, &again)?;
+                send_cached_body_file(client, &handle, &path, length)?;
                 relay.stats.hits.fetch_add(1, Ordering::Relaxed);
                 relay
                     .stats
                     .bytes_served
-                    .fetch_add(again.len() as u64, Ordering::Relaxed);
+                    .fetch_add(length, Ordering::Relaxed);
                 drop(gate);
                 pending.insert(
                     handle,
@@ -1969,33 +1961,43 @@ fn write_to_client(client: &mut FrameStream, frame: &Message) -> Result<(), Stri
         .map_err(|e| format!("upstream -> client: {e}"))
 }
 
-fn send_cached_body(client: &mut FrameStream, handle: &str, data: &[u8]) -> Result<(), String> {
-    // Keep frames well below the protocol's 256 MiB limit. Real p4 transfers
-    // are chunked too, so clients already handle multiple WriteFile frames.
+/// Stream a cached object from disk without materializing it in memory.
+fn send_cached_body_file(
+    client: &mut FrameStream,
+    handle: &str,
+    path: &std::path::Path,
+    size: u64,
+) -> Result<(), String> {
     const CHUNK: usize = 1024 * 1024;
-    if data.is_empty() {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("open cached body {path:?}: {e}"))?;
+    let mut buffer = vec![0u8; CHUNK];
+    let mut total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("read cached body {path:?}: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
         let mut write = Message::new();
         write
-            .put("data", data)
+            .put("data", &buffer[..read])
             .put("handle", handle)
             .put("func", "client-WriteFile");
         client
             .write(&write)
             .map_err(|e| format!("write cached body: {e}"))?;
-    } else {
-        for chunk in data.chunks(CHUNK) {
-            let mut write = Message::new();
-            write
-                .put("data", chunk)
-                .put("handle", handle)
-                .put("func", "client-WriteFile");
-            client
-                .write(&write)
-                .map_err(|e| format!("write cached body: {e}"))?;
-        }
+    }
+    if total != size {
+        return Err(format!(
+            "cached body {path:?} changed size while serving ({total} != {size})"
+        ));
     }
     Ok(())
 }
+
 
 fn generate_certificate(config: &ProxyConfig, root: &Path) -> Result<(), String> {
     let cert = config

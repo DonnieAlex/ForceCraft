@@ -16436,17 +16436,34 @@ fn send_change_form(
     };
 
     let mut data = data;
-    if let Some(n) = num {
+    // New and pending changelists list their open files; a submitted change
+    // spec does not (the reference only shows them through describe/filelog).
+    let mut files_for: Option<u32> = None;
+    match num {
+        None => files_for = Some(0),
+        Some(n) => {
+            let st = state.read_ok();
+            if st
+                .changes
+                .get(&n)
+                .map(|rec| rec.status == "pending" || rec.status == "shelved")
+                .unwrap_or(false)
+            {
+                files_for = Some(n);
+            }
+        }
+    }
+    if let Some(change_key) = files_for {
         let st = state.read_ok();
         let mut files: Vec<(String, String)> = st
             .opened
             .iter()
-            .filter(|(_, open)| open.change == n)
+            .filter(|(_, open)| open.change == change_key)
             .filter(|(_, open)| open.client.is_empty() || open.client == client)
             .map(|(_, open)| (open.depot_file.clone(), open.action.clone()))
             .collect();
-        if files.is_empty() {
-            if let Some(rec) = st.changes.get(&n) {
+        if files.is_empty() && change_key != 0 {
+            if let Some(rec) = st.changes.get(&change_key) {
                 for depot in &rec.files {
                     let action = st
                         .files
@@ -16454,7 +16471,7 @@ fn send_change_form(
                         .and_then(|file| {
                             file.revisions
                                 .iter()
-                                .find(|revision| revision.change == n)
+                                .find(|revision| revision.change == change_key)
                                 .map(|revision| revision.action.clone())
                         })
                         .unwrap_or_else(|| "edit".to_string());

@@ -67289,6 +67289,42 @@ fn tree_selection(node: &TreeNode) -> TreeSelection {
 }
 
 #[cfg(test)]
+mod resolve_parse_tests {
+    use super::{parse_resolve_record_line, parse_resolve_result_line};
+
+    #[test]
+    fn accepts_reference_local_and_legacy_depot_previews() {
+        let reference =
+            parse_resolve_record_line("/ws/f.txt - merging //depot/f.txt#3").unwrap();
+        assert_eq!(reference.depot, "/ws/f.txt");
+        assert_eq!(reference.action, "merge");
+        assert!(reference.source.contains("//depot/f.txt#3"));
+
+        let legacy =
+            parse_resolve_record_line("//depot/f.txt#2 - merging //depot/src.txt#5").unwrap();
+        assert_eq!(legacy.depot, "//depot/f.txt");
+        assert_eq!(legacy.action, "merge");
+        assert!(legacy.source.contains("//depot/src.txt#5"));
+
+        assert!(parse_resolve_record_line("No file(s) to resolve.").is_none());
+        assert!(parse_resolve_record_line("user text without a path").is_none());
+    }
+
+    #[test]
+    fn accepts_reference_local_and_legacy_depot_results() {
+        let (wrong_path, text) =
+            parse_resolve_result_line("/ws/f.txt - copy from //depot/f.txt").unwrap();
+        assert_eq!(wrong_path, "/ws/f.txt");
+        assert!(text.contains("copy from"));
+
+        let (depot, _) =
+            parse_resolve_result_line("//depot/f.txt#1 - resolved (source)").unwrap();
+        assert_eq!(depot, "//depot/f.txt");
+        assert!(parse_resolve_result_line("Submitting change 3.").is_none());
+    }
+}
+
+#[cfg(test)]
 mod help_redaction_tests {
     use super::{redact_diagnostic_line, redact_settings_value};
 

@@ -33,8 +33,10 @@ fn diff_buffer_limit_text() -> String {
     let limit = max_diff_buffer();
     if limit == usize::MAX {
         "unlimited".to_string()
-    } else {
+    } else if limit >= 1024 * 1024 {
         format!("{} MiB", limit / (1024 * 1024))
+    } else {
+        format!("{limit} bytes")
     }
 }
 

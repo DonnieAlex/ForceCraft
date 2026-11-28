@@ -17,12 +17,30 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-/// Largest object the proxy will cache or buffer. Larger assets are streamed
-/// through to the client and never held in proxy memory.
-pub const MAX_CACHE_OBJECT: u64 = 64 * 1024 * 1024;
+/// Largest object the proxy will cache. Hits are streamed from disk, so this is
+/// a disk-usage policy rather than a memory bound. Override with
+/// `FORCECRAFT_PROXY_MAX_CACHE_OBJECT_BYTES`; 0 removes the per-object cap.
+const DEFAULT_MAX_CACHE_OBJECT: u64 = 8 * 1024 * 1024 * 1024;
+/// Bodies this large are never loaded into memory by `get` (a few diagnostic
+/// callers use it); proxy hits stream with `lookup` instead.
+const MAX_MEMORY_OBJECT: u64 = 64 * 1024 * 1024;
+
+pub fn max_cache_object() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        match std::env::var("FORCECRAFT_PROXY_MAX_CACHE_OBJECT_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            Some(0) => u64::MAX,
+            Some(value) => value,
+            None => DEFAULT_MAX_CACHE_OBJECT,
+        }
+    })
+}
 
 /// Counters exposed by the proxy's monitor output.
 #[derive(Default)]
@@ -217,9 +235,7 @@ impl Cache {
     }
 
     pub fn should_cache_size(&self, size: u64) -> bool {
-        // Hard ceiling: a cache hit reads the object into memory. Larger assets
-        // are still served by the relay, just not cached as one buffer.
-        if size > MAX_CACHE_OBJECT {
+        if size > max_cache_object() {
             return false;
         }
         if size < self.min_size {
@@ -269,12 +285,22 @@ impl Cache {
         fs::metadata(path).ok().map(|meta| meta.len())
     }
 
+    /// A cache hit that can be streamed from disk without loading the object.
+    pub fn lookup(&self, digest: &str) -> Option<(PathBuf, u64)> {
+        let path = self.object_path(digest)?;
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some((path, meta.len()))
+    }
+
     pub fn get(&self, digest: &str) -> io::Result<Option<Vec<u8>>> {
         let Some(path) = self.object_path(digest) else {
             return Ok(None);
         };
         match fs::metadata(&path) {
-            Ok(meta) if meta.len() > 64 * 1024 * 1024 => return Ok(None),
+            Ok(meta) if meta.len() > MAX_MEMORY_OBJECT => return Ok(None),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -316,10 +342,7 @@ impl Cache {
             options.mode(0o600);
         }
         let file = options.open(&tmp)?;
-        let limit = self
-            .max_size
-            .unwrap_or(MAX_CACHE_OBJECT)
-            .min(MAX_CACHE_OBJECT);
+        let limit = self.max_size.unwrap_or(u64::MAX).min(max_cache_object());
         Ok(Some(CacheWriter {
             cache: self,
             tmp,
@@ -768,6 +791,30 @@ mod tests {
         assert!(cache.put(digest, b"hello").unwrap());
         assert_eq!(cache.get(digest).unwrap().unwrap(), b"hello");
         assert_eq!(cache.stats().snapshot().bytes_on_disk, 5);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lookup_returns_a_streamable_hit_without_reading() {
+        let root = temp_root("lookup");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let data = b"streamable";
+        let digest = format!("{:X}", md5::compute(data));
+        assert!(cache.put(&digest, data).unwrap());
+        let (path, size) = cache.lookup(&digest).expect("hit");
+        assert_eq!(size, data.len() as u64);
+        assert!(path.is_file());
+        assert!(cache.get(&digest).unwrap().is_some());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cache_accepts_objects_above_the_old_memory_ceiling() {
+        let root = temp_root("large-policy");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        assert!(cache.should_cache_size(128 * 1024 * 1024));
+        let limited = Cache::open(&root, 0, Some(1024), None).unwrap();
+        assert!(!limited.should_cache_size(2048));
         let _ = fs::remove_dir_all(root);
     }
 
