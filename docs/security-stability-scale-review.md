@@ -123,13 +123,12 @@ what remains.
 - `resolve -am` only resolves when one side is unchanged; a real three-way
   text merge with conflict markers is not implemented, so overlapping changes
   fail closed instead of producing a merged file.
-- Legacy-open normalization attributes by first `have`/Root match and drops
-  unattributable opens; duplicate roots remain ambiguous. Normalized opens are
-  persisted immediately after load.
+- Legacy-open normalization attributes exact `(client, depot)` have records
+  first, then sorted client roots, and logs ambiguous choices. Unattributable
+  opens are dropped with per-entry logging; normalized opens are persisted at
+  load.
 - Replication (`fc-dumpstate`/`fc-loadstate`) uses a static shared secret with
   no nonce/HMAC; run it over TLS and restrict access.
-- Client certificate mappings load at startup; no reload/CRL/revocation, and
-  client private-key file permissions are not checked.
 
 ### Stability / availability
 
@@ -138,13 +137,15 @@ what remains.
   the last command. The flush retries briefly and reports a persistence failure
   to the client; if the lock stays busy the coalescing writer remains
   responsible (explicit submit/shelve are fail-stop).
-- The proxy streams cache misses into a temp object and never buffers a body
-  above 64 MiB. Submit-side cache deposits still buffer up to 16 MiB per
-  submitting connection.
-- Thread-per-connection remains; the 4,096 cap bounds it but stack/VM growth is
-  still linear.
-- Audit logging stops silently at its byte cap; operators need external
-  collection/rotation.
+- The proxy streams cache misses into a temp object and streams cache hits from
+  disk, so object size is not a memory bound. The per-object policy is
+  `FORCECRAFT_PROXY_MAX_CACHE_OBJECT_BYTES` (default 8 GiB, 0 unlimited).
+  Submit-side cache deposits still buffer up to 16 MiB per submitting
+  connection because the digest arrives with the closing frame.
+- Thread-per-connection remains; the 4,096 cap bounds it and connection stacks
+  are 1 MiB, so virtual growth is bounded but still linear.
+- Audit logging rotates into numbered backups at its byte cap; shipping and
+  tamper protection remain external responsibilities.
 - Thread/persistence failure is fail-stop for submit/shelve; other mutations
   rely on the writer.
 
@@ -166,10 +167,11 @@ what remains.
 
 - Downloads cannot resume: the reference protocol is a server push with no
   byte-range request. Uploads resume; interrupted downloads restart.
-- Text print/diff materialization is capped at 256 MiB; larger text revisions
-  are refused with a message. Binary transfers stream.
-- The client diff buffer is capped at 256 MiB; the GUI diff render is capped at
-  8 MiB by design.
+- Text print/diff materialization defaults to 256 MiB
+  (`FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES`, 0 removes the ceiling). Binary
+  transfers stream.
+- The client diff buffer defaults to 256 MiB (`FORCECRAFT_MAX_DIFF_BYTES`, 0
+  removes it); the GUI diff render remains capped at 8 MiB by design.
 - A backup requires a fresh `admin checkpoint` so `blobs.manifest` is current;
   copying multi-GiB blobs is bounded by disk, not by server memory.
 
