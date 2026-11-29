@@ -301,6 +301,22 @@ git push -u origin issue/123-metadata-store
 - Recurring gate failures on the same issue trigger a design review, not more
   retries.
 
+## 9a. Infrastructure blockers
+
+A red build can be a code failure or an infrastructure failure. Distinguish them
+before changing code:
+
+- If the jobs have **zero steps**, or the check annotation mentions billing,
+  spending limits, runner capacity or a disabled Actions service, it is an
+  infrastructure blocker.
+- Do not merge, bypass or force a result. Post `BLOCKED` on the issue with the
+  exact annotation, create an `[OPS]` issue, and label it `status:blocked` /
+  `priority:P0`.
+- The repository owner resolves billing/runner access; agents keep branches and
+  PRs open and can continue local gates in the meantime.
+- Re-run `python3 scripts/issueboard.py pr checks <pr>` after the infrastructure
+  is fixed; the helper now prints failed check annotations.
+
 ## 10. Security and clean-room
 
 - Follow the project’s licensing/branding rules: no vendor code or assets; use

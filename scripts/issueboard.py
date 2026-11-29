@@ -185,7 +185,15 @@ def pr_check_state(repo_name: str, pr: dict):
         elif conclusion in ("success", "neutral", "skipped"):
             green.append(f"{name}: {conclusion}")
         else:
-            red.append(f"{name}: {conclusion}")
+            detail = ""
+            run_id = run.get("id")
+            if run_id:
+                annotations = request(
+                    "GET", f"/repos/{repo_name}/check-runs/{run_id}/annotations"
+                )
+                if annotations:
+                    detail = f" — {annotations[0].get('message', '')}"
+            red.append(f"{name}: {conclusion}{detail}")
     statuses = combined.get("statuses") or []
     if statuses:
         state = combined.get("state") or "pending"
@@ -372,6 +380,8 @@ def cmd_status(repo_name: str, args) -> None:
 def cmd_blocked(repo_name: str, args) -> None:
     text = f"BLOCKED\nreason: {args.reason}\nneeds: {args.needs or '-'}\n" + body_from(args)
     comment(repo_name, args.number, text)
+    for label in ("status:claimed", "status:in-progress", "status:review"):
+        remove_label(repo_name, args.number, label)
     add_labels(repo_name, args.number, ["status:blocked"])
 
 
@@ -385,6 +395,7 @@ def cmd_ready(repo_name: str, args) -> None:
     )
     comment(repo_name, args.number, text)
     remove_label(repo_name, args.number, "status:in-progress")
+    remove_label(repo_name, args.number, "status:blocked")
     add_labels(repo_name, args.number, ["status:review"])
 
 
