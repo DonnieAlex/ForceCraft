@@ -199,10 +199,10 @@ in dependency order so earlier items unblock later ones.
 
 ### [PENDING] Tier 4 — protocol/external
 
-13. **[PENDING] Replica content transport** — `p4 pull`/`p4 push` carry the
-    signed state snapshot but not CAS blobs; a pulled edge cannot print/sync
-    until its blob store is seeded. Needs a blob transport or a documented
-    backup-only workflow.
+13. **[PENDING] Replica content transport** — blob-transfer module ready
+    (signed fetch, chunked CAS streaming, verification); the `fc-fetchblob`
+    endpoint and pull wiring are pending. `p4 push` remains metadata-only until
+    a reverse fetch is designed.
 14. **[PENDING] Download resume** — fcc-only capability; the reference protocol
     has no range request, so official clients still restart.
 15. **[PENDING] Certificate CRL/OCSP or short-lived certificates** — external
@@ -228,3 +228,4 @@ in dependency order so earlier items unblock later ones.
 - 2026-11-29 — marked the per-revision resolve preview fixed (one record,
   multi-line preview); next is metadata scale work.
 - 2026-11-29 — marked group commit fixed; measured ~600 submits/s at 64 clients.
+- 2026-11-29 — blob-transfer module added; endpoint and pull wiring remain.

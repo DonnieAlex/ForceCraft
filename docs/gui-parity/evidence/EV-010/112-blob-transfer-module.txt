@@ -1,0 +1,24 @@
+Blob-transfer module — 2026-11-29
+
+`Server/src/blobtransfer.rs` provides the CAS transport primitives for replica
+content:
+
+- Signed `fc-fetchblob` requests (`func`, `id`, `ts`, `mac`); the MAC covers
+  `fc-fetchblob:<id>`; no secret on the wire.
+- `fc-blob` header (`id`, `size`, `sha256`), 64 KiB `fc-blobchunk` frames and an
+  `fc-blobend` terminator.
+- `send_blob` validates the id/object before writing, streams one buffer and
+  verifies the digest before the terminator.
+- `receive_blob` validates header/chunk sizes, total bounds and the final
+  SHA-256, writes a private 0600 temp in the destination shard, fsyncs and
+  atomically renames; existing objects are consumed/verified and deduped; all
+  failures remove the temp.
+- No fixed body-size cap; multi-GiB bodies stream.
+
+17 module tests (roundtrip, multi-chunk, empty, uppercase ids, tamper, wrong
+id/digest, truncation, oversized/empty chunks, unexpected frames, invalid/stale
+MAC, dedup, corrupt objects, temp cleanup). 121 lib tests.
+
+Not yet wired: the `fc-fetchblob` endpoint and pull/push integration are the
+next task; the endpoint must apply the TLS/secret/plain-replication policy
+before calling the module. Push content transport remains pending.

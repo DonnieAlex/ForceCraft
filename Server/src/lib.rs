@@ -6,6 +6,7 @@
 //! the server's understanding of the protocol.
 
 pub mod auditship;
+pub mod blobtransfer;
 pub mod broker;
 pub mod cache;
 pub mod limits;
