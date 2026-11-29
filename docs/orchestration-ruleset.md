@@ -208,7 +208,22 @@ in dependency order so earlier items unblock later ones.
 16. **[PENDING] Certificate CRL/OCSP or short-lived certificates** — external
     PKI.
 
-## 12. Change log
+## 12. Long-running epics and the issue board
+
+- Weeks-long work gets a plan in `docs/plans/` with phases, workstreams,
+  dependencies, acceptance and risks; the metadata scale plan is the current
+  example.
+- Multi-agent execution follows `docs/plans/parallel-work-methodology.md`:
+  one issue = one branch = one worktree = one owner, hotspot files serialized,
+  and GitHub Issues are the communication bus for disconnected agents.
+- Issue/PR templates live in `.github/`. Every issue records goal, non-goals,
+  owns/off-limits, dependencies, acceptance, checks and evidence. Owners post
+  CLAIM/STATUS/BLOCKED/HANDOFF/READY comments; only the orchestrator gates and
+  merges.
+- A hotspot file has one active owner. Cross-cutting changes land as their own
+  interface issue before consumers start.
+
+## 13. Change log
 
 - 2026-11-29 — initial ruleset: roles, exact overrides, two-agent concurrency,
   file ownership, lifecycle, gate, tags, agent brief, clean-room, evidence,
@@ -231,3 +246,5 @@ in dependency order so earlier items unblock later ones.
 - 2026-11-29 — blob-transfer module added; endpoint and pull wiring remain.
 - 2026-11-29 — marked replica pull content fixed; push content transport remains.
 - 2026-11-29 — marked replica push content fixed (advertised-address fetch).
+- 2026-11-29 — added the metadata scale plan, multi-agent GitHub Issues
+  methodology, and issue/PR templates; hotspot and worktree rules documented.
