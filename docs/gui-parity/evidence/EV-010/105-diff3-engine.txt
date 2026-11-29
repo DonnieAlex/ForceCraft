@@ -1,0 +1,18 @@
+Diff3 merge engine — 2026-11-29
+
+`Server/src/merge.rs` provides the shared three-way text merge used by the
+resolve work:
+
+- line-preserving merge of base/yours/theirs,
+- independent edits from both sides apply; overlapping edits become
+  `<<<<<<< yours` / `=======` / `>>>>>>> theirs`,
+- identical edits collapse once,
+- insertions at different points both apply; same-point insertions conflict,
+- `MergeStats` renders the reference `Diff chunks: ...` line,
+- LCS table capped at 4M cells with a conservative whole-middle fallback above
+  it; inputs above 200k lines are refused.
+
+13 unit tests cover independent edits, conflicts, deletions, insertions, CRLF,
+missing trailing newline, identical edits, stats and the size limit. The module
+is registered in the server library; `resolve -as` statistics and server-side
+`-am` wiring are the next pending items.
