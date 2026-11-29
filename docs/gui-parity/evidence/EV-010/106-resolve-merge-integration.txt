@@ -1,0 +1,33 @@
+Resolve merge integration — 2026-11-29
+
+`accept_resolve` now returns `ResolveAcceptance { record, stats, skipped }`.
+Merge-engine decisions print the reference three lines on stdout (exit 0):
+
+  <local> - merging <source>#<rev>
+  Diff chunks: N yours + N theirs + N both + N conflicting
+  //<client>/<rel> - copy from|ignored|merge from <source>
+  //<client>/<rel> - resolve skipped.        (record stays unresolved)
+
+Behaviour (verified against reference p4d 2025.2):
+- `-as`, workspace == base: write source, `copy from`.
+- `-as`, source == base: keep workspace, `ignored`.
+- `-as`, both changed (even non-overlapping): `resolve skipped.`, file untouched.
+- `-as`, conflicting: skipped with conflict stats.
+- local `-am`, one side unchanged: copy/ignored.
+- local `-am`, both changed, conflict-free: write merged bytes, `merge from`.
+- local `-am`, conflicting: skipped, file untouched.
+- remote `-am` remains client-driven; remote `-as` still needs local access.
+- binary or over-limit inputs fail closed with an error; no blind resolution.
+
+Live release run (official p4, local workspace I/O):
+  -as t3 (non-overlapping)  skipped, 1+1+0+0, exit 0, unchanged
+  -am t3                    merged to W2/a/MINE/c, merge from
+  -as t4 (conflict)         skipped, 0+0+0+1, exit 0, unchanged
+  -am t4                    skipped, unchanged
+  submit                    blocked with must-resolve/pending-change output
+
+Tests: 20 resolve tests, 96 lib, 133 bin; workspace 10 suites, release bins
+and GUI build, client parity 69/69, server parity 81/81.
+
+Residual: `-af` is not parsed (pre-existing); binary resolve prints a
+conservative error rather than the reference `Non-text diff` lines.
