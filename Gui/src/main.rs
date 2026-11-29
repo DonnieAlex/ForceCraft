@@ -7639,6 +7639,23 @@ fn parse_resolve_result_line(line: &str) -> Option<(String, String)> {
     if !raw.starts_with('/') {
         return None;
     }
+    let lower = raw.to_ascii_lowercase();
+    // The merge preview, the chunk statistics and the two-line `- vs` header
+    // are context, not results. Only the final action line updates a record.
+    if lower.contains(" - merging ")
+        || lower.contains(" - vs ")
+        || lower.starts_with("diff chunks:")
+    {
+        return None;
+    }
+    let is_action = lower.contains(" - copy from ")
+        || lower.contains(" - ignored ")
+        || lower.contains(" - merge from ")
+        || lower.contains(" - resolve skipped")
+        || lower.contains(" - resolved ");
+    if !is_action {
+        return None;
+    }
     let depot = raw
         .split_whitespace()
         .next()?
@@ -7649,6 +7666,28 @@ fn parse_resolve_result_line(line: &str) -> Option<(String, String)> {
         return None;
     }
     Some((depot, raw.to_string()))
+}
+
+/// The reference prints the action line with the client path (`//ws/dir/f`)
+/// while resolve records are keyed by the workspace path (`/root/dir/f`).
+fn resolve_result_key_matches(result_key: &str, target: &str) -> bool {
+    if result_key == target {
+        return true;
+    }
+    if let Some(rest) = result_key.strip_prefix("//") {
+        if let Some((_client, relative)) = rest.split_once('/') {
+            if !relative.is_empty()
+                && (target == relative || target.ends_with(&format!("/{relative}")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_result_was_skipped(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("resolve skipped")
 }
 
 fn settings_path() -> std::path::PathBuf {
@@ -30505,27 +30544,37 @@ impl App {
             "Resolve command completed.".to_string()
         };
         let mut resolved_count = 0;
+        let mut skipped_count = 0;
         for path in &targets {
-            let matched = results
+            let (matched, skipped) = results
                 .iter()
                 .find(|(depot, _)| {
                     depot.as_str() == path.as_str()
                         || path.starts_with(&format!("{depot}#"))
                         || depot.as_str() == path.split('#').next().unwrap_or(path.as_str())
+                        || resolve_result_key_matches(depot, path)
                 })
-                .map(|(_, text)| text.clone())
-                .unwrap_or_else(|| fallback.clone());
+                .map(|(_, text)| (text.clone(), resolve_result_was_skipped(text)))
+                .unwrap_or_else(|| (fallback.clone(), false));
             if let Some(record) = self
                 .resolve
                 .records
                 .iter_mut()
                 .find(|record| record.depot == *path)
             {
-                record.resolved = true;
-                record.selected = false;
-                record.resolved_by = label.clone();
                 record.result = Some(matched);
-                resolved_count += 1;
+                if skipped {
+                    // "resolve skipped." leaves the workspace and the resolve
+                    // record unresolved; the user must choose a side.
+                    record.resolved = false;
+                    record.selected = true;
+                    skipped_count += 1;
+                } else {
+                    record.resolved = true;
+                    record.selected = false;
+                    record.resolved_by = label.clone();
+                    resolved_count += 1;
+                }
             }
         }
         for path in &targets {
@@ -30533,23 +30582,33 @@ impl App {
                 .resolve
                 .records
                 .iter()
-                .find(|record| record.depot == *path)
+                .find(|record| record.depot == *path && record.resolved)
                 .cloned();
             if let Some(record) = found {
                 self.resolve.resolved.retain(|done| done.depot != record.depot);
                 self.resolve.resolved.push(record);
             }
         }
-        if resolved_count == 0 {
+        if resolved_count == 0 && skipped_count == 0 {
             self.resolve.error = Some(
                 "The resolve command completed but no requested file matched the current list."
                     .to_string(),
             );
+        } else if resolved_count == 0 {
+            self.status = format!("Resolve skipped for {skipped_count} file(s)");
+            self.resolve.error = Some(
+                "The merge was skipped; choose source/target or edit the file manually."
+                    .to_string(),
+            );
         } else {
-            self.status = format!("Resolved {resolved_count} file(s)");
+            self.status = if skipped_count > 0 {
+                format!("Resolved {resolved_count} file(s); skipped {skipped_count}")
+            } else {
+                format!("Resolved {resolved_count} file(s)")
+            };
         }
         self.refresh_pending(None);
-        self.refresh_workspace_after_resolve = true;
+        self.refresh_workspace_after_resolve = resolved_count > 0;
         if self.resolve.page == ResolvePage::Interactive {
             if let Some(index) = self
                 .resolve
@@ -67279,7 +67338,10 @@ fn tree_selection(node: &TreeNode) -> TreeSelection {
 
 #[cfg(test)]
 mod resolve_parse_tests {
-    use super::{parse_resolve_record_line, parse_resolve_result_line};
+    use super::{
+        parse_resolve_record_line, parse_resolve_result_line, resolve_result_key_matches,
+        resolve_result_was_skipped,
+    };
 
     #[test]
     fn accepts_reference_local_and_legacy_depot_previews() {
@@ -67310,6 +67372,32 @@ mod resolve_parse_tests {
             parse_resolve_result_line("//depot/f.txt#1 - resolved (source)").unwrap();
         assert_eq!(depot, "//depot/f.txt");
         assert!(parse_resolve_result_line("Submitting change 3.").is_none());
+    }
+
+    #[test]
+    fn ignores_preview_stats_and_vs_lines() {
+        assert!(parse_resolve_result_line(
+            "/ws/f.txt - merging //depot/f.txt#2"
+        )
+        .is_none());
+        assert!(parse_resolve_result_line(
+            "Diff chunks: 1 yours + 1 theirs + 0 both + 0 conflicting"
+        )
+        .is_none());
+        assert!(parse_resolve_result_line("/ws/f.txt - vs //depot/f.txt#2").is_none());
+
+        let (key, text) =
+            parse_resolve_result_line("//w/f.txt - resolve skipped.").unwrap();
+        assert_eq!(key, "//w/f.txt");
+        assert!(resolve_result_was_skipped(&text));
+    }
+
+    #[test]
+    fn matches_client_paths_to_workspace_targets() {
+        assert!(resolve_result_key_matches("//w/sub/f.txt", "/ws/sub/f.txt"));
+        assert!(resolve_result_key_matches("//w/f.txt", "/ws/f.txt"));
+        assert!(!resolve_result_key_matches("//w/other/f.txt", "/ws/sub/f.txt"));
+        assert!(!resolve_result_was_skipped("//w/f.txt - copy from //depot/f.txt"));
     }
 }
 

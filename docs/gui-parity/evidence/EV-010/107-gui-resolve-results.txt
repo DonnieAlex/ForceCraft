@@ -1,0 +1,16 @@
+GUI resolve result handling — 2026-11-29
+
+The server now prints merge-context lines before the final resolve action:
+`<local> - merging <source>#rev`, `Diff chunks: ...`, then the action or
+`resolve skipped.`. The GUI result parser now:
+
+- ignores the merge preview, `Diff chunks` statistics and the `- vs` header,
+- accepts only action lines (`copy from`, `ignored`, `merge from`,
+  `resolve skipped.`, and the legacy `resolved` form),
+- matches the reference client path (`//ws/dir/f`) to the workspace-keyed
+  resolve record by relative suffix,
+- marks `resolve skipped.` records as unresolved and keeps them selected instead
+  of counting them as resolved.
+
+16 GUI tests pass, including new preview/stats filtering and client-path
+matching cases. Release GUI builds clean.
