@@ -284,7 +284,13 @@ def cmd_pr_merge(repo_name: str, args) -> None:
 
 
 def cmd_fixed(repo_name: str, args) -> None:
-    comment(repo_name, args.number, "FIXED\n" + body_from(args))
+    text = "FIXED"
+    if getattr(args, "pr", None):
+        text += f"\nPR #{args.pr}"
+    extra = body_from(args)
+    if extra:
+        text += "\n" + extra
+    comment(repo_name, args.number, text)
     for label in ("status:review", "status:in-progress", "status:claimed", "status:blocked"):
         remove_label(repo_name, args.number, label)
     add_labels(repo_name, args.number, ["status:done"])
@@ -763,6 +769,7 @@ def main() -> int:
 
     p = sub.add_parser("fixed", help="comment FIXED, mark done, close and clean up")
     p.add_argument("number", type=int)
+    p.add_argument("--pr", type=int)
     p.add_argument("--body")
     p.add_argument("--body-file")
     p.add_argument("--delete-branch", metavar="REMOTE_BRANCH")
