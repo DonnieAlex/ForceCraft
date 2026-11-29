@@ -164,48 +164,10 @@ jobs:
           name: forcecraft-linux-x86_64
           path: forcecraft-linux-x86_64.tar.gz
 
-  windows:
-    needs: gate
-    if: github.event_name == 'workflow_dispatch' && inputs.packaging
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Validate installer syntax
-        shell: pwsh
-        run: |
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path 'scripts/install-server-windows.ps1'), [ref]$null, [ref]$errors
-          ) | Out-Null
-          if ($errors.Count -gt 0) { throw ($errors -join "`n") }
-      - name: Test
-        run: cargo test
-      - name: Build
-        run: cargo build --release
-      - name: Build desktop client
-        run: cargo build --release -p forcecraft-gui
-      - name: Installer dry run
-        shell: pwsh
-        run: |
-          .\scripts\install-server-windows.ps1 -WhatIf `
-            -Source target\release\forcecraft.exe `
-            -InstallDir "$env:TEMP\forcecraft-install" `
-            -DataDir "$env:TEMP\forcecraft-data" `
-            -ConfigDir "$env:TEMP\forcecraft-config"
-      - name: Package
-        shell: pwsh
-        run: Compress-Archive -Path target\release\forcecraft.exe, target\release\forcecraft-proxy.exe, target\release\forcecraft-broker.exe, target\release\fcc.exe, target\release\forcecraft-gui.exe, scripts\install-server-windows.ps1, scripts\install-server-windows.cmd -DestinationPath forcecraft-windows-x86_64.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: forcecraft-windows-x86_64
-          path: forcecraft-windows-x86_64.zip
-
   # Packaging/release is manual opt-in only: it is the expensive part of the
   # workflow and must not consume the free allowance on every round.
   release:
-    needs: [gate, gui, linux, portable, windows]
+    needs: [gate, gui, linux, portable]
     if: >-
       always() && needs.gate.result == 'success'
       && github.event_name == 'workflow_dispatch'

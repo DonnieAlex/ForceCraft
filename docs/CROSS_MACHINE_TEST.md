@@ -17,10 +17,12 @@ sudo scripts/install-server-linux.sh \
   --open-firewall
 ```
 
-Windows (elevated PowerShell, from the extracted release archive):
+Windows (from a source checkout, elevated PowerShell; Windows release archives
+are not published):
 
 ```powershell
-.\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
+cargo build --release -p forcecraft
+.\scripts\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
 ```
 
 Verify the service and make a note of the server address:
@@ -42,8 +44,8 @@ The default depot named `depot` is created by the server on first use.
 
 ## 2. First client machine
 
-Use `forcecraft-gui-linux-x86_64.tar.gz` from the release artifacts, the
-`forcecraft-gui.exe` included in the Windows zip, or build it with:
+Use `forcecraft-gui-linux-x86_64.tar.gz` from the Linux release artifacts, or
+build the desktop client from source (required on Windows):
 
 ```sh
 cargo build --release -p forcecraft-gui
