@@ -272,8 +272,9 @@ allowance and avoids building every commit.
      `git worktree prune`.
 6. **Red:** fix on the round branch or the owning source branch, re-merge, and
    re-dispatch until green. Do not bypass the check or merge an individual PR.
-7. The scheduled build runs on the default branch twice a week as a safety net;
-   it is not per-commit or per-PR CI. Packaging/release is manual opt-in.
+7. The scheduled build runs on the default branch twice a week (Tuesday and
+   Thursday) as a safety net; it is not per-commit or per-PR CI.
+   Packaging/release is manual opt-in.
 
 No batch merge without a green round. If a round merge turns the default branch
 red, revert the round with a revert commit; never rewrite the default branch.
@@ -285,7 +286,8 @@ red, revert the round with a revert commit; never rewrite the default branch.
 - Round build (orchestrator): one dispatched build on the round branch plus the
   full workspace tests, release bins and GUI, client/server parity, and a live
   check for behavior unit tests cannot cover.
-- The twice-weekly scheduled build on the default branch is the safety net.
+- The twice-weekly (Tuesday/Thursday) scheduled build on the default branch is
+  the safety net.
 - Performance work adds a before/after measurement and a load run.
 - A gate failure returns a concrete failure comment to the owner; do not merge
   or paper over it.
@@ -391,38 +393,51 @@ A worker on M3 must not edit `metadata.rs`; if it needs a query, it opens a
 `needs:decision` comment and the M2 owner adds the API in M2's branch (or a
 small follow-up issue) before M3 proceeds.
 
-## 13. Proposed workflow additions (awaiting sign-off)
+## 13. Round operations (adopted 2026-11-29)
 
-These are `[PENDING]` proposals, not active rules yet:
+These were signed off and are active rules.
 
-1. **Round tracking issue.** One `[ROUND] <date>` issue per build round listing
-   included PRs, deferred PRs and the round gate result, so the board shows a
-   round without opening the PR.
-2. **Protected default branch.** Require a PR and one review; forbid direct
-   pushes and force-pushes. Keep CI attached to the round rather than every PR,
-   so branch protection must not require a per-PR build.
-3. **Draft PR early.** Open the PR as a draft when the branch is pushed; mark it
-   ready when the agent reports `READY`.
-4. **Build-minute budget.** Track the free Actions allowance per round/scheduled
-   run, warn before the threshold, and keep packaging/release manual. Optional
-   self-hosted runner for heavy rounds.
-5. **Post-round scheduled gate.** The twice-weekly scheduled build on the
-   default branch is the safety net; if it goes red, open an `[OPS]` issue and
-   fix it in the next round (or a hotfix round). Do not rewrite main.
-6. **One issue per PR.** Reject drive-by changes; if work is discovered, open a
-   new issue and link it. This keeps round composition and issue closure honest.
-7. **Dependency-aware rounds.** PRs with unresolved dependencies or overlapping
-   hotspots are deferred with a PR comment; include them only after the blocker
-   lands. Prefer separate PRs over stacked branches.
-8. **Stale PR/claim sweep.** After the stale interval, label the issue/PR
-   `status:stale`, ping the owner, and preserve branches/worktrees for takeover.
-9. **Automatic FIXED/close.** A small Action can add `status:done`, post the
-   round merge SHA and close issues when a round PR merges; keep the manual
-   `fixed` helper as a fallback.
-10. **Local disk hygiene.** After a round merge, remove worktrees/branches and
-    run `git worktree prune`; report reclaimed disk for large `target/` trees.
+1. **Round tracking issue.** Every round has one `[ROUND] <date>` issue listing
+   the included PRs, the deferred PRs with reasons, and the gate result.
+   `python3 scripts/issueboard.py round --date 2026-11-29 --included 16,18 \
+   --defer 19:needs #9` creates it.
+2. **Protected default branch.** Require a pull request and one approving
+   review; forbid direct pushes, force-pushes and branch deletion. Do **not**
+   require per-PR status checks, because CI is attached to the round PR:
+   `python3 scripts/issueboard.py protect`. GitHub refuses branch protection and
+   repository rulesets on a **private repository on the free plan** (403
+   "Upgrade to GitHub Pro"), so the helper prints that and exits 3; until the
+   plan changes, the public-repo requirement stands and these rules are
+   process-enforced by AGENTS.md and reviewed at merge time.
+3. **Build-minute budget.** `python3 scripts/issueboard.py build budget --days 30`
+   estimates job-minutes and warns at 80% and over the configured budget
+   (`--budget` or `FORCECRAFT_BUILD_BUDGET_MINUTES`, default 1800). Packaging and
+   release stay manual.
+4. **Scheduled-gate reporting.** If the twice-weekly (Tuesday/Thursday) scheduled build goes red,
+   `.github/workflows/build-watch.yml` opens/updates one `[OPS]` issue; the
+   orchestrator can do the same with
+   `python3 scripts/issueboard.py build report --run <id>`. The failure is fixed
+   in the next round or a hotfix round; the default branch is never rewritten.
+5. **One issue per PR.** Reject drive-by changes; open a new issue and link it.
+   This keeps round composition and issue closure honest.
+6. **Dependency-aware rounds.** Defer PRs with unresolved dependencies or
+   overlapping hotspots with a PR comment; include them after the blocker lands.
+   Prefer separate PRs over stacked branches.
+7. **Stale sweep.** After the stale interval, label the issue/PR `status:stale`,
+   ping the owner, and preserve branches/worktrees for takeover.
+8. **Automatic FIXED/close.** `.github/workflows/round-close.yml` comments
+   `FIXED` with the round merge SHA, adds `status:done` and closes every issue
+   listed with `Closes #N` in a merged `round/*` PR. The manual
+   `issueboard.py fixed` helper remains the fallback.
+9. **Local disk hygiene.** After a round merge, remove worktrees/branches and
+   run `git worktree prune`; report reclaimed disk for large `target/` trees.
 
-## 13. Templates
+Still `[PENDING]`:
+
+- **Draft PR early.** Open the PR as a draft when the branch is pushed and mark
+  it ready when the agent reports `READY`. Not adopted; PRs are opened ready.
+
+## 14. Templates
 
 Issue template: `.github/ISSUE_TEMPLATE/agent-task.yml`.
 PR template: `.github/pull_request_template.md`.

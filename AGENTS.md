@@ -68,7 +68,9 @@ python3 scripts/issueboard.py ready 12 --pr 34 --evidence docs/...
 python3 scripts/issueboard.py pr create --head issue/12-slug --title "..." --body-file ...
 # Agents: do not run checks; post READY and report.
 # Orchestrator only:
+python3 scripts/issueboard.py round --date <date> --included <prs>
 python3 scripts/issueboard.py build run --ref round/<date> --wait 3600
+python3 scripts/issueboard.py build budget --days 30
 python3 scripts/issueboard.py pr merge <round-pr> --method auto --delete-branch
 python3 scripts/issueboard.py fixed 12 --pr 34 --delete-branch issue/12-slug \
   --local-branch issue/12-slug --worktree ../fc-wt-12
@@ -111,8 +113,16 @@ python3 scripts/issueboard.py pr create --head issue/<issue>-<slug> \
   round and individual branches plus local worktrees.
 - Red round: fix on the round branch or the source branch, re-merge, and
   re-dispatch until green. Individual PRs are not built or merged separately.
-- The scheduled build runs on the default branch twice a week; it is a safety
-  net, not per-commit or per-PR CI. Packaging/release is manual opt-in so the
+- The scheduled build runs on the default branch twice a week (Tuesday and
+  Thursday) as a safety net; it is not per-commit or per-PR CI.
+- Every round has a `[ROUND] <date>` issue (`issueboard.py round`). Before a
+  round, run `issueboard.py build budget --days 30`; after a red run, run
+  `issueboard.py build report --run <id>` (or let `build-watch.yml` open the
+  `[OPS]` issue). A merged `round/*` PR auto-closes its `Closes #N` issues via
+  `round-close.yml`; `issueboard.py fixed` is the fallback.
+- `issueboard.py protect` sets PR + one review and forbids direct/force pushes.
+  GitHub rejects this on a private free-plan repository; in that case the rules
+  are process-enforced, not bypassed. Packaging/release is manual opt-in so the
   free Actions allowance is not consumed by every change.
 
 ## 5. File ownership and hotspots

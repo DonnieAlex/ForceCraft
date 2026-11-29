@@ -167,8 +167,18 @@ Report: files, API/behavior, tests and results, unresolved items
   branches, and remove local worktrees.
 - Red round: fix on the round/source branch, re-merge and re-dispatch until
   green. Individual PRs are not built or merged separately.
-- The scheduled build runs twice a week on the default branch as a safety net.
-  Packaging/release is manual opt-in to respect the free Actions allowance.
+- The scheduled build runs twice a week — Tuesday and Thursday — on the
+  default branch as a safety net. Packaging/release is manual opt-in to respect
+  the free Actions allowance.
+- Every round has a `[ROUND] <date>` issue listing included and deferred PRs.
+  `issueboard.py round` creates it; `build budget` warns before the free
+  allowance is exhausted; `build report` opens an `[OPS]` issue for a red run.
+- Protect the default branch: PR + one review, no direct push, no force-push,
+  no branch deletion, and no required per-PR build (CI belongs to the round).
+  `issueboard.py protect` does this where the plan allows it; a private free-plan
+  repository has no server-side protection, so the rule is process-enforced.
+- A merged `round/*` PR closes its `Closes #N` issues automatically with
+  `status:done` and a `FIXED` comment; the manual `fixed` helper is the fallback.
 - One logical change per issue/PR; include tests, evidence and docs.
 
 ## 11. Work ladder

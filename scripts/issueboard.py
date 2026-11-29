@@ -68,6 +68,10 @@ def repo() -> str:
     return f"{match.group(1)}/{match.group(2)}"
 
 
+class ApiError(SystemExit):
+    """An HTTP error that callers may inspect without losing the exit status."""
+
+
 def request(method: str, path: str, data: dict | None = None, allow_missing: bool = False):
     body = json.dumps(data).encode() if data is not None else None
     req = urllib.request.Request(
@@ -89,8 +93,7 @@ def request(method: str, path: str, data: dict | None = None, allow_missing: boo
         if allow_missing and error.code == 404:
             return None
         detail = error.read().decode(errors="replace")
-        print(f"issueboard: {method} {path}: HTTP {error.code}: {detail[:600]}", file=sys.stderr)
-        raise SystemExit(1)
+        raise ApiError(f"{method} {path}: HTTP {error.code}: {detail[:600]}")
 
 
 def label_names(issue: dict) -> list[str]:
@@ -349,6 +352,181 @@ def cmd_build_run(repo_name: str, args) -> int:
         time.sleep(10)
 
 
+def find_open_issue(repo_name: str, title: str) -> int | None:
+    query = urllib.parse.quote(f'repo:{repo_name} is:issue is:open in:title "{title}"')
+    found = request("GET", f"/search/issues?q={query}&per_page=20")
+    for item in found.get("items", []):
+        if item.get("title") == title:
+            return item["number"]
+    return None
+
+
+def cmd_build_report(repo_name: str, args) -> int:
+    run = request("GET", f"/repos/{repo_name}/actions/runs/{args.run}")
+    print(f"run {run['id']} {run['status']} {run['conclusion']} {run['html_url']}")
+    if run["status"] != "completed":
+        print("issueboard: run has not completed yet", file=sys.stderr)
+        return 2
+    if run["conclusion"] == "success":
+        print("issueboard: build is green; no OPS issue needed")
+        return 0
+    title = args.title or "[OPS] Scheduled build failed"
+    existing = find_open_issue(repo_name, title)
+    body = (
+        f"## Impact\n\nThe `{run.get('name', 'Build')}` run failed.\n\n"
+        f"- Run: {run['html_url']}\n"
+        f"- Branch: `{run.get('head_branch')}`\n"
+        f"- Event: `{run.get('event')}`\n"
+        f"- Conclusion: `{run['conclusion']}`\n\n"
+        "## Required\n\nFix the failure in the next build round (or a hotfix\n"
+        "round). Do not rewrite the default branch; revert forward if needed.\n"
+    )
+    if existing:
+        comment(repo_name, existing, f"Still failing: {run['html_url']}")
+        print(f"issueboard: updated OPS issue #{existing}")
+    else:
+        issue = request(
+            "POST",
+            f"/repos/{repo_name}/issues",
+            {
+                "title": title,
+                "body": body,
+                "labels": ["kind:bug", "status:blocked", "priority:P0"],
+            },
+        )
+        print_issue(issue)
+    return 1
+
+
+def cmd_round_create(repo_name: str, args) -> None:
+    included = [x.strip() for x in (args.included or "").split(",") if x.strip()]
+    deferred = args.defer or []
+    lines = [
+        f"## Build round {args.date}",
+        "",
+        f"- Round branch: `round/{args.date}`",
+        "- Included PRs: " + (", ".join(f"#{n}" for n in included) or "—"),
+    ]
+    for item in deferred:
+        number, _, reason = item.partition(":")
+        lines.append(f"- Deferred: #{number.strip()} — {reason.strip() or 'dependency/conflict'}")
+    lines += [
+        "",
+        "## Gate",
+        "",
+        "```sh",
+        f"python3 scripts/issueboard.py build run --ref round/{args.date} --wait 3600",
+        "```",
+        "",
+        "## Close",
+        "",
+        "After a green round, list every included issue with `Closes #N` in the",
+        "round PR body; the round-close workflow marks them FIXED and closes them.",
+    ]
+    if args.body:
+        lines += ["", args.body]
+    title = f"[ROUND] {args.date}"
+    payload = {
+        "title": title,
+        "body": "\n".join(lines),
+        "labels": ["kind:task", "status:in-progress", "priority:P0", "needs:gate", "merge-group"],
+    }
+    milestone = milestone_number(repo_name, args.milestone) if args.milestone else None
+    if milestone:
+        payload["milestone"] = milestone
+    issue = request("POST", f"/repos/{repo_name}/issues", payload)
+    print_issue(issue)
+    return 0
+
+
+def cmd_protect(repo_name: str, args) -> None:
+    branch = args.branch or default_branch(repo_name)
+    payload = {
+        "required_status_checks": None,
+        "enforce_admins": bool(args.enforce_admins),
+        "required_pull_request_reviews": {
+            "dismiss_stale_reviews": True,
+            "require_code_owner_reviews": False,
+            "required_approving_review_count": 1,
+        },
+        "restrictions": None,
+        "required_linear_history": False,
+        "allow_force_pushes": False,
+        "allow_deletions": False,
+        "required_conversation_resolution": True,
+    }
+    try:
+        request(
+            "PUT",
+            f"/repos/{repo_name}/branches/{urllib.parse.quote(branch, safe='')}/protection",
+            payload,
+        )
+    except ApiError as exc:
+        text = str(exc)
+        if "GitHub Pro" in text or "make this repository public" in text:
+            print(
+                "issueboard: server-side protection is unavailable on this plan "
+                "(private repository, free plan). The same rules remain "
+                "process-enforced in AGENTS.md.",
+                file=sys.stderr,
+            )
+            return 3
+        raise
+    print(
+        f"issueboard: protected {branch}: PR + 1 review, no direct/force push, "
+        "no required per-PR CI; admins "
+        + ("are enforced" if args.enforce_admins else "may merge without review")
+    )
+    return 0
+
+
+def cmd_build_budget(repo_name: str, args) -> int:
+    since = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=args.days)
+    ).strftime("%Y-%m-%d")
+    total = 0
+    runs = 0
+    page = 1
+    while True:
+        batch = request(
+            "GET",
+            f"/repos/{repo_name}/actions/runs?created=%3E%3D{since}&per_page=100&page={page}",
+        )
+        items = batch.get("workflow_runs", [])
+        if not items:
+            break
+        for run in items:
+            runs += 1
+            jobs = request(
+                "GET", f"/repos/{repo_name}/actions/runs/{run['id']}/jobs?per_page=100"
+            )
+            for job in jobs.get("jobs", []):
+                started = job.get("started_at")
+                completed = job.get("completed_at")
+                if not started or not completed:
+                    continue
+                try:
+                    begin = datetime.datetime.fromisoformat(started.replace("Z", "+00:00"))
+                    end = datetime.datetime.fromisoformat(completed.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                seconds = max(0, int((end - begin).total_seconds()))
+                total += max(1, (seconds + 59) // 60)
+        if len(items) < 100:
+            break
+        page += 1
+    budget = args.budget or int(os.environ.get("FORCECRAFT_BUILD_BUDGET_MINUTES", "1800"))
+    percent = (total / budget * 100) if budget else 0
+    print(f"builds: {runs} runs, estimated {total} job-minutes in the last {args.days} days")
+    print(f"budget: {budget} minutes ({percent:.0f}% used, {max(0, budget - total)} left)")
+    if total > budget:
+        print("WARNING: estimated usage is over the configured free budget")
+        return 1
+    if percent >= 80:
+        print("WARNING: estimated usage is at or above 80% of the free budget")
+    return 0
+
+
 def cmd_build_status(repo_name: str, args) -> int:
     run = request("GET", f"/repos/{repo_name}/actions/runs/{args.run}")
     print(f"run {run['id']} {run['status']} {run['conclusion']} {run['html_url']}")
@@ -552,6 +730,31 @@ def main() -> int:
     p = build_sub.add_parser("status", help="inspect one workflow run")
     p.add_argument("--run", type=int, required=True)
     p.set_defaults(func=cmd_build_status)
+    p = build_sub.add_parser("report", help="open/update an OPS issue for a failed run")
+    p.add_argument("--run", type=int, required=True)
+    p.add_argument("--title")
+    p.set_defaults(func=cmd_build_report)
+    p = build_sub.add_parser("budget", help="estimate free-allowance usage")
+    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--budget", type=int, help="minutes (default FORCECRAFT_BUILD_BUDGET_MINUTES or 1800)")
+    p.set_defaults(func=cmd_build_budget)
+
+    p = sub.add_parser("round", help="create a build-round tracking issue")
+    p.add_argument("--date", required=True)
+    p.add_argument("--included", help="comma-separated PR numbers")
+    p.add_argument("--defer", action="append", metavar="PR:REASON")
+    p.add_argument("--body")
+    p.add_argument("--milestone")
+    p.set_defaults(func=cmd_round_create)
+
+    p = sub.add_parser("protect", help="protect the default branch (PR + review, no force push)")
+    p.add_argument("--branch")
+    p.add_argument(
+        "--enforce-admins",
+        action="store_true",
+        help="also require review for admins (deadlocks a single-owner repo)",
+    )
+    p.set_defaults(func=cmd_protect)
 
     p = sub.add_parser("fixed", help="comment FIXED, mark done, close and clean up")
     p.add_argument("number", type=int)

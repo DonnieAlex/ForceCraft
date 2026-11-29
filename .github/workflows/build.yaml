@@ -1,10 +1,11 @@
 name: Build
 
 on:
-  # Twice-weekly free-allowance build. Do not build every commit or every PR;
-  # the orchestrator dispatches a round build on the integration branch.
+  # Twice-weekly free-allowance build (Tuesday and Thursday). Do not build
+  # every commit or every PR; the orchestrator dispatches a round build on the
+  # integration branch.
   schedule:
-    - cron: '17 3 * * 1,4'
+    - cron: '17 3 * * 2,4'
   workflow_dispatch:
     inputs:
       packaging:
