@@ -308,6 +308,11 @@ struct ResolveRecord {
     source_depot: String,
     #[serde(default)]
     source_rev: u32,
+    /// Earlier head revisions skipped while the file stayed open. The `-n`
+    /// preview lists one merge line per entry in addition to `source_rev`;
+    /// the record itself still represents a single resolve.
+    #[serde(default)]
+    pending_sources: Vec<u32>,
     #[serde(default)]
     target_rev: u32,
     #[serde(default)]
@@ -8365,8 +8370,9 @@ fn handle_client<S: ClientIo + Send>(
                         send_message_line(&mut stream, "554768771", "[%argc% - no|No] file(s) to resolve.", &[("argc", &arg)])?;
                     } else {
                         for rec in records {
-                            let line = format_resolve_preview(&rec);
-                            send_message_line(&mut stream, "402659753", "%line%", &[("line", &line)])?;
+                            for line in format_resolve_preview_lines(&rec) {
+                                send_message_line(&mut stream, "402659753", "%line%", &[("line", &line)])?;
+                            }
                         }
                     }
                 } else {
@@ -8493,9 +8499,11 @@ fn handle_client<S: ClientIo + Send>(
                                                 {
                                                     record.resolved = true;
                                                     record.accepted = "source".to_string();
+                                                    record.pending_sources.clear();
                                                 }
                                                 done.record.resolved = true;
                                                 done.record.accepted = "source".to_string();
+                                                done.record.pending_sources.clear();
                                             } else {
                                                 send_message_line(
                                                     &mut stream,
@@ -14864,6 +14872,7 @@ fn upsert_resolve(st: &mut State, rec: ResolveRecord) -> bool {
         existing.action = rec.action;
         existing.source_depot = rec.source_depot;
         existing.source_rev = rec.source_rev;
+        existing.pending_sources = rec.pending_sources;
         existing.target_rev = rec.target_rev;
         existing.base_rev = rec.base_rev;
         existing.note = rec.note;
@@ -14904,11 +14913,25 @@ fn sync_keeps_opened_file(
         // already points at the head, but the workspace content is still the
         // earlier base used by safe resolution.
         let key = resolve_key(client, depot);
+        let mut pending_sources = Vec::new();
         if let Some(prior) = st.resolves.get(&key) {
             if prior.base_rev > 0 && prior.base_rev < base_rev {
                 base_rev = prior.base_rev;
             }
+            // A repeated head move while the file stays open keeps every
+            // skipped source revision so the `-n` preview can list them all.
+            // An already-accepted record starts a fresh history.
+            if !prior.resolved
+                && prior.source_rev < head_rev
+                && (prior.source_depot.is_empty() || prior.source_depot == depot)
+            {
+                pending_sources.extend(prior.pending_sources.iter().copied());
+                pending_sources.push(prior.source_rev);
+            }
         }
+        pending_sources.retain(|rev| *rev > 0 && *rev < head_rev);
+        pending_sources.sort_unstable();
+        pending_sources.dedup();
         upsert_resolve(
             st,
             ResolveRecord {
@@ -14918,6 +14941,7 @@ fn sync_keeps_opened_file(
                 action: "sync".to_string(),
                 source_depot: depot.to_string(),
                 source_rev: head_rev,
+                pending_sources,
                 target_rev: base_rev,
                 base_rev,
                 resolved: false,
@@ -14959,6 +14983,7 @@ fn record_resolve_conflict(
             action: action.to_string(),
             source_depot: source_depot.to_string(),
             source_rev,
+            pending_sources: Vec::new(),
             target_rev,
             // Without a stored base revision the target head is the closest
             // available base reference for the text three-way workflow.
@@ -15032,6 +15057,10 @@ fn resolve_records_for(
 /// `resolve -n` preview: starts with the depot path, names the action as
 /// "merging", and includes the source depot path for the GUI parser.
 fn format_resolve_preview(rec: &ResolveRecord) -> String {
+    format_resolve_preview_at(rec, rec.source_rev)
+}
+
+fn format_resolve_preview_at(rec: &ResolveRecord, rev: u32) -> String {
     // The reference prints the workspace path followed by the incoming
     // revision, e.g. `/ws/f.txt - merging //depot/f.txt#2`.
     let target = if rec.local.is_empty() { &rec.depot } else { &rec.local };
@@ -15040,7 +15069,28 @@ fn format_resolve_preview(rec: &ResolveRecord) -> String {
     } else {
         &rec.source_depot
     };
-    format!("{} - merging {}#{}", target, source, rec.source_rev.max(1))
+    format!("{} - merging {}#{}", target, source, rev.max(1))
+}
+
+/// One preview line per skipped source revision plus the current source, in
+/// ascending revision order. The record stays a single resolve; only the
+/// displayed lines expand.
+fn format_resolve_preview_lines(rec: &ResolveRecord) -> Vec<String> {
+    let mut revs = rec.pending_sources.clone();
+    if rec.source_rev > 0 {
+        revs.push(rec.source_rev);
+    }
+    revs.retain(|rev| *rev > 0);
+    revs.sort_unstable();
+    revs.dedup();
+    if revs.is_empty() {
+        // Preserve the historical single line (and its `#1` floor) for records
+        // without a usable revision.
+        return vec![format_resolve_preview(rec)];
+    }
+    revs.into_iter()
+        .map(|rev| format_resolve_preview_at(rec, rev))
+        .collect()
 }
 
 /// Path shown to the client for a resolve record: the client view path
@@ -15673,6 +15723,8 @@ fn accept_resolve(
     } else {
         record.resolved = true;
         record.accepted = accepted.to_string();
+        // One decision clears the whole skipped-revision history.
+        record.pending_sources.clear();
     }
     if let Some(slot) = st.resolves.get_mut(&key) {
         *slot = record.clone();
@@ -20439,6 +20491,108 @@ mod resolve_tests {
     }
 
     #[test]
+    fn repeated_head_moves_preview_each_skipped_source() {
+        let mut st = default_state();
+        let depot = "//depot/target.txt";
+        let local = temp_workspace("headmoves", "local edit");
+        let root = std::path::Path::new(&local)
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        st.clients.insert(
+            "ws1".to_string(),
+            format!("Client:\tws1\n\nRoot:\t{root}\n"),
+        );
+        st.files.insert(depot.to_string(), file_record(b"head3", 3));
+        st.opened.insert(
+            local.clone(),
+            OpenedFile {
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: local.clone(),
+                change: 0,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            },
+        );
+
+        // Two head moves while the file stays open: #1 -> #2 -> #3.
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 2, 1));
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 3, 2));
+
+        let record = st
+            .resolves
+            .get(&resolve_key("ws1", depot))
+            .cloned()
+            .expect("sync conflict");
+        assert_eq!(record.source_rev, 3);
+        assert_eq!(record.pending_sources, vec![2]);
+        assert_eq!(record.base_rev, 1);
+        assert_eq!(record.target_rev, 1);
+        assert!(!record.resolved);
+        assert_eq!(st.resolves.len(), 1);
+
+        assert_eq!(
+            format_resolve_preview_lines(&record),
+            vec![
+                format!("{} - merging {depot}#2", record.local),
+                format!("{} - merging {depot}#3", record.local),
+            ]
+        );
+
+        // Accepting one decision resolves the single record and drops history.
+        let done = accept_resolve(
+            &mut st,
+            "ws1",
+            depot,
+            ResolveChoice::Target,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(done.record.resolved);
+        assert!(done.record.pending_sources.is_empty());
+        let stored = st.resolves.get(&resolve_key("ws1", depot)).unwrap();
+        assert!(stored.resolved);
+        assert!(stored.pending_sources.is_empty());
+        assert_eq!(st.resolves.len(), 1);
+    }
+
+    #[test]
+    fn resolve_pending_sources_round_trip_and_legacy_defaults() {
+        let mut st = default_state();
+        st.resolves.insert(
+            resolve_key("ws1", "//depot/target.txt"),
+            ResolveRecord {
+                depot: "//depot/target.txt".to_string(),
+                client: "ws1".to_string(),
+                source_depot: "//depot/target.txt".to_string(),
+                source_rev: 4,
+                pending_sources: vec![2, 3],
+                ..ResolveRecord::default()
+            },
+        );
+        let json = serde_json::to_value(&st).unwrap();
+        let decoded: State = serde_json::from_value(json).unwrap();
+        let stored = decoded
+            .resolves
+            .get(&resolve_key("ws1", "//depot/target.txt"))
+            .unwrap();
+        assert_eq!(stored.source_rev, 4);
+        assert_eq!(stored.pending_sources, vec![2, 3]);
+
+        // Records written before the field existed still load the empty list.
+        let mut legacy = serde_json::to_value(ResolveRecord::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("pending_sources");
+        let decoded: ResolveRecord = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.pending_sources.is_empty());
+    }
+
+    #[test]
     fn integrate_conflict_records_and_preserves_local_content() {
         let (mut st, local) = conflicted_state("local edit");
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
@@ -20662,6 +20816,7 @@ mod resolve_tests {
                 action: "integrate".to_string(),
                 source_depot: "//depot/source.txt".to_string(),
                 source_rev: 2,
+                pending_sources: Vec::new(),
                 target_rev: 1,
                 base_rev: 1,
                 resolved: false,

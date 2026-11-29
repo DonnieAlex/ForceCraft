@@ -182,11 +182,9 @@ in dependency order so earlier items unblock later ones.
 7. **[FIXED] Audit shipping** — non-blocking UDP/TCP delivery with a bounded
    queue; local rotation remains independent.
 
-### [PENDING] Tier 2 — resolve data model
-
-8. **[PENDING] Per-revision resolve records** — one record per skipped source
-   revision; accept/submit/cleanup must handle a chain. Display-only divergence
-   from the reference; current code keeps the latest record.
+8. **[FIXED] Per-revision resolve preview** — skipped source revisions are
+   carried in a serde-default history and listed by `resolve -n`; accepting
+   clears it. The record stays client+depot keyed.
 
 ### [PENDING] Tier 3 — metadata and persistence
 
@@ -227,3 +225,5 @@ in dependency order so earlier items unblock later ones.
   below it (display-only divergence).
 - 2026-11-29 — marked audit shipping fixed; next is the per-revision resolve
   data model.
+- 2026-11-29 — marked the per-revision resolve preview fixed (one record,
+  multi-line preview); next is metadata scale work.

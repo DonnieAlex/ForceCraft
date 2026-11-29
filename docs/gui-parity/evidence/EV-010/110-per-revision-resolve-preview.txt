@@ -1,0 +1,24 @@
+Per-revision resolve preview — 2026-11-29
+
+`ResolveRecord` keeps its client+depot key and current source revision, plus a
+serde-default `pending_sources` list of older skipped revisions.
+
+- Repeated sync head moves on an open file carry the prior unresolved source
+  revisions forward (dedup, sorted, only below the current head), preserving the
+  oldest base revision.
+- `p4 resolve -n` prints one line per skipped revision plus the current source:
+    <local> - merging //depot/file.txt#2
+    <local> - merging //depot/file.txt#3
+  The record count and submit blocking stay unchanged.
+- Accepting any decision (`-at/-ay/-am/-as`, including the deferred remote
+  source commit) resolves the single record and clears the history. A skipped
+  decision keeps it.
+- Older records deserialize with an empty history; no schema/key migration.
+
+Live reference comparison: two head moves produced identical two-line previews
+on reference p4d and ForceCraft; after `resolve -at`, ForceCraft reported
+`No file(s) to resolve.`
+
+Tests: 22 resolve tests, 104 lib tests. Known divergence: the reference prints
+one `- vs`/`copy from` pair per skipped revision on accept; ForceCraft prints one
+pair for the single record (the final content is the latest source).

@@ -137,9 +137,10 @@ what remains.
   workspace is untouched, otherwise it accepts the workspace as the requested
   merge result. Local `-as`/`-am` now use the diff3 engine and print reference
   merge statistics; conflicting/skipped records remain unresolved.
-- After repeated head moves on one open file, the reference lists a resolve
-  entry for each skipped revision; ForceCraft keeps one record pointing at the
-  latest source (resolving it covers the earlier ones).
+- After repeated head moves on one open file, the preview lists one line per
+  skipped revision, but accepting prints one `- vs`/action pair for the single
+  record; the reference prints one pair per revision. The final content is the
+  latest source.
 - `resolve -af` is not parsed (pre-existing); binary resolve prints a
   conservative error instead of the reference `Non-text diff` lines.
 - Repeated head moves still produce one resolve record where the reference
