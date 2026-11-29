@@ -164,6 +164,36 @@ FORCECRAFT_EDGE=ssl:edge.example.com:1666 \
 FORCECRAFT_SSL_CA=/etc/forcecraft/ca.pem ./target/release/forcecraft
 ```
 
+Replication frames (`fc-dumpstate` requests, `fc-loadstate` requests, and
+`fc-state` responses) carry `ts` (Unix seconds) and `mac`: HMAC-SHA256 under
+`FORCECRAFT_REPL_SECRET` over `ASCII(decimal ts) || ":" || payload`, as
+lowercase hex. The payload is the JSON `data` bytes verbatim for state frames,
+and the fixed literal `fc-dumpstate` for dump requests. **Signed frames do not
+carry the secret**, so capturing one cannot yield the HMAC key. The receiver
+rejects a missing or mismatched tag and a timestamp more than
+`FORCECRAFT_REPL_WINDOW_SECONDS` seconds away from its own clock (default 300).
+Keep peer clocks synchronized (NTP). The built-in `FORCECRAFT_MASTER` pull and
+`FORCECRAFT_EDGE` push sign outgoing frames and verify incoming ones
+automatically. `FORCECRAFT_REPL_ALLOW_LEGACY=1` is for a mixed-version rolling
+upgrade only: it also sends/accepts the old plain `secret` field and logs a
+warning; remove it once all peers are upgraded. Operators can produce or check a
+tag with the stdlib helper:
+
+```sh
+# state frame (fc-loadstate data / fc-state data)
+FORCECRAFT_REPL_SECRET=change-me scripts/repl-sign.py sign --payload-file snapshot.json
+# ts=1795949815
+# mac=390422826fb0a621fde5c637b8285770829d48264cb3b9dc16330093328766d6
+FORCECRAFT_REPL_SECRET=change-me scripts/repl-sign.py verify --payload-file snapshot.json --ts 1795949815 --mac 390422826fb0a621fde5c637b8285770829d48264cb3b9dc16330093328766d6
+
+# fc-dumpstate request (fixed payload)
+FORCECRAFT_REPL_SECRET=change-me scripts/repl-sign.py sign --payload fc-dumpstate
+```
+
+The state snapshot is metadata only. `p4 pull`/`p4 push` do not copy the CAS
+blob store; populate the peer's `blobs/` tree from a backup or shared storage
+before serving `print`/`sync` from it.
+
 ### Security settings
 
 - At `security=0` an empty protections table allows ordinary access but does

@@ -207,6 +207,12 @@ disabled when this is unset.
 ```ini
 FORCECRAFT_REPL_SECRET=replace-with-a-long-random-secret
 
+# Optional: accepted clock skew for signed state frames (default 300 seconds).
+# FORCECRAFT_REPL_WINDOW_SECONDS=300
+
+# Rolling upgrade only: accept unsigned legacy frames (logs a warning).
+# FORCECRAFT_REPL_ALLOW_LEGACY=1
+
 # Replica that pulls from a TLS master:
 # FORCECRAFT_MASTER=ssl:p4-master.example.com:1666
 # FORCECRAFT_SSL_CA=/etc/forcecraft/master-ca.pem
@@ -214,6 +220,19 @@ FORCECRAFT_REPL_SECRET=replace-with-a-long-random-secret
 # Server that pushes to a TLS edge:
 # FORCECRAFT_EDGE=ssl:p4-edge.example.com:1666
 # FORCECRAFT_SSL_CA=/etc/forcecraft/edge-ca.pem
+```
+
+Replicated frames carry `ts` (Unix seconds) and `mac` (HMAC-SHA256 over
+`ASCII(ts) + ":" + payload`, lowercase hex): the JSON `data` for state frames,
+or the fixed literal `fc-dumpstate` for dump requests. Signed frames do not
+carry the secret. Peers must keep their clocks synchronized; a frame outside
+`FORCECRAFT_REPL_WINDOW_SECONDS` (default 300) is rejected. Use
+`scripts/repl-sign.py sign|verify` from the repository root to produce or check
+a frame by hand:
+
+```sh
+FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload-file snapshot.json
+FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
 ```
 
 Replication is plaintext unless the peer address begins with `ssl:`; use
@@ -676,7 +695,14 @@ p4 -u admin push    # on the server that pushes to its edge
 ```
 
 `FORCECRAFT_REPL_SECRET` is mandatory; without it the internal state endpoints
-are disabled.
+are disabled. Each frame must also carry `ts` and `mac` (HMAC-SHA256 over
+`ASCII(ts) + ":" + payload`, lowercase hex), where the payload is the JSON
+`data` or the fixed literal `fc-dumpstate` for dump requests. Signed frames do
+not carry the secret. Frames outside `FORCECRAFT_REPL_WINDOW_SECONDS` (default
+300) are stale and rejected; keep peer clocks on NTP. The built-in pull/push
+paths sign outgoing frames and verify incoming ones automatically. During a
+rolling upgrade only, `FORCECRAFT_REPL_ALLOW_LEGACY=1` also sends/accepts the old
+plain `secret` field and logs a warning; remove it once all peers are upgraded.
 
 ---
 

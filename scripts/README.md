@@ -55,6 +55,22 @@ SQLite metadata transition. It exports a `state.json` into normalized tables
 canonical equality, and benchmarks JSON versus SQLite. It does not touch a
 running server.
 
+# Replication signing
+
+`repl-sign.py` (standard library only) produces or verifies the `ts`/`mac`
+fields of internal replication frames. The MAC is HMAC-SHA256 under
+`FORCECRAFT_REPL_SECRET` over `ASCII(ts) + ":" + payload`; payload bytes are used
+verbatim unless `--strip-trailing-newline` is passed. State frames sign the JSON
+`data`; `fc-dumpstate` requests sign the fixed literal `fc-dumpstate`. Signed
+frames do not contain the secret.
+
+```sh
+FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload-file state.json
+FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py verify --payload-file state.json \
+    --ts 1795949815 --mac 390422826fb0a621fde5c637b8285770829d48264cb3b9dc16330093328766d6
+FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
+```
+
 # Backup and restore
 
 - `backup-server.sh` copies a checkpoint (or the current state) plus exactly the

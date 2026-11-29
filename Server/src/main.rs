@@ -4835,9 +4835,10 @@ fn pull_remote_state(addr: &str) -> Result<State, String> {
     let mut hello = Message::new();
     hello.put("func", "protocol");
     stream.write_all(&encode(&hello)).map_err(|e| e.to_string())?;
-    let mut req = Message::new();
-    req.put("secret", std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default())
-        .put("func", "fc-dumpstate");
+    let req = forcecraft::repl::dump_request(
+        &std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default(),
+        env_flag("FORCECRAFT_REPL_ALLOW_LEGACY"),
+    );
     stream.write_all(&encode(&req)).map_err(|e| e.to_string())?;
     loop {
         let Some(m) = decode(&mut stream).map_err(|e| e.to_string())? else {
@@ -4846,6 +4847,28 @@ fn pull_remote_state(addr: &str) -> Result<State, String> {
         match m.func().unwrap_or("") {
             "fc-state" => {
                 let data = m.get_str("data").ok_or("missing state data")?;
+                let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+                let ts = m.get_str("ts").unwrap_or_default();
+                let mac = m.get_str("mac").unwrap_or_default();
+                match forcecraft::repl::verify_frame(
+                    &secret,
+                    ts,
+                    mac,
+                    data,
+                    forcecraft::repl::window_seconds_from_env(),
+                    env_flag("FORCECRAFT_REPL_ALLOW_LEGACY"),
+                ) {
+                    Ok(forcecraft::repl::FrameAuth::Signed) => {}
+                    Ok(forcecraft::repl::FrameAuth::LegacyUnsigned) => {
+                        eprintln!(
+                            "forcecraft: WARNING: accepted an unsigned fc-state from {addr} because \
+                             FORCECRAFT_REPL_ALLOW_LEGACY=1; replay protection is disabled"
+                        );
+                    }
+                    Err(error) => {
+                        return Err(format!("rejected state from {addr}: {error}"));
+                    }
+                }
                 return serde_json::from_str::<State>(data).map_err(|e| e.to_string());
             }
             "release" => return Err("master did not return state".to_string()),
@@ -4861,10 +4884,12 @@ fn push_remote_state(addr: &str, state: &Arc<RwLock<State>>) -> Result<(), Strin
     let mut hello = Message::new();
     hello.put("func", "protocol");
     stream.write_all(&encode(&hello)).map_err(|e| e.to_string())?;
-    let mut req = Message::new();
-    req.put("secret", std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default())
-        .put("data", json.as_str())
-        .put("func", "fc-loadstate");
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    let req = forcecraft::repl::loadstate_request(
+        &secret,
+        &json,
+        env_flag("FORCECRAFT_REPL_ALLOW_LEGACY"),
+    );
     stream.write_all(&encode(&req)).map_err(|e| e.to_string())?;
     loop {
         let Some(m) = decode(&mut stream).map_err(|e| e.to_string())? else {
@@ -5386,23 +5411,53 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
-                let got = msg.get_str("secret").unwrap_or_default().to_string();
                 if expected.is_empty() {
                     send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
                     send_release(&mut stream)?;
                     continue;
                 }
-                if !constant_time_eq(expected.as_bytes(), got.as_bytes()) {
-                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                    send_release(&mut stream)?;
-                    continue;
+                let ts = msg.get_str("ts").unwrap_or_default();
+                let mac = msg.get_str("mac").unwrap_or_default();
+                match forcecraft::repl::verify_frame(
+                    &expected,
+                    ts,
+                    mac,
+                    forcecraft::repl::DUMP_REQUEST_PAYLOAD,
+                    forcecraft::repl::window_seconds_from_env(),
+                    env_flag("FORCECRAFT_REPL_ALLOW_LEGACY"),
+                ) {
+                    Ok(forcecraft::repl::FrameAuth::Signed) => {}
+                    Ok(forcecraft::repl::FrameAuth::LegacyUnsigned) => {
+                        let got = msg.get_str("secret").unwrap_or_default();
+                        if !constant_time_eq(expected.as_bytes(), got.as_bytes()) {
+                            send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                            send_release(&mut stream)?;
+                            continue;
+                        }
+                        eprintln!(
+                            "forcecraft: WARNING: accepted an unsigned fc-dumpstate because FORCECRAFT_REPL_ALLOW_LEGACY=1; \
+                             the request transmitted the plain secret"
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("forcecraft: rejected fc-dumpstate: {error}");
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                 }
                 let json = {
                     let st = state.read_ok();
                     serde_json::to_string(&*st).unwrap_or_default()
                 };
+                // Sign the exact snapshot bytes so a captured response (or a
+                // captured loadstate built from it) cannot be replayed later.
+                let (ts, mac) = forcecraft::repl::sign_frame(&expected, &json);
                 let mut m = Message::new();
-                m.put("data", json.as_str()).put("func", "fc-state");
+                m.put("data", json.as_str())
+                    .put("ts", ts.to_string())
+                    .put("mac", mac)
+                    .put("func", "fc-state");
                 send(&mut stream, &m)?;
                 send_release(&mut stream)?;
             }
@@ -5414,34 +5469,57 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let expected = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
-                let got = msg.get_str("secret").unwrap_or_default().to_string();
                 if expected.is_empty() {
                     send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
                     send_release(&mut stream)?;
                     continue;
                 }
-                if !constant_time_eq(expected.as_bytes(), got.as_bytes()) {
-                    send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
-                    send_release(&mut stream)?;
-                    continue;
-                }
-                if let Some(data) = msg.get_str("data") {
-                    if let Ok(mut new_state) = serde_json::from_str::<State>(data) {
-                        mark_metadata_dirty(&mut new_state);
-                        hydrate_blobs(root, &mut new_state);
-                        let snapshot = new_state.files.clone_inner();
-                        *state.write_ok() = new_state;
-                        for (depot, rec) in snapshot {
-                            let _ = write_archive_record(
-                                root,
-                                &depot,
-                                &rec.content,
-                                &rec.content_id,
-                            );
+                let data = msg.get_str("data").unwrap_or_default();
+                let ts = msg.get_str("ts").unwrap_or_default();
+                let mac = msg.get_str("mac").unwrap_or_default();
+                match forcecraft::repl::verify_frame(
+                    &expected,
+                    ts,
+                    mac,
+                    data,
+                    forcecraft::repl::window_seconds_from_env(),
+                    env_flag("FORCECRAFT_REPL_ALLOW_LEGACY"),
+                ) {
+                    Ok(forcecraft::repl::FrameAuth::Signed) => {}
+                    Ok(forcecraft::repl::FrameAuth::LegacyUnsigned) => {
+                        let got = msg.get_str("secret").unwrap_or_default();
+                        if !constant_time_eq(expected.as_bytes(), got.as_bytes()) {
+                            send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                            send_release(&mut stream)?;
+                            continue;
                         }
-                        save_state(root, state);
-                        audit_command(&user, &client, "fc-loadstate", &Message::new(), peer);
+                        eprintln!(
+                            "forcecraft: WARNING: accepted an unsigned fc-loadstate because FORCECRAFT_REPL_ALLOW_LEGACY=1; \
+                             replay protection is disabled until every peer sends ts/mac"
+                        );
                     }
+                    Err(error) => {
+                        eprintln!("forcecraft: rejected fc-loadstate: {error}");
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
+                if let Ok(mut new_state) = serde_json::from_str::<State>(data) {
+                    mark_metadata_dirty(&mut new_state);
+                    hydrate_blobs(root, &mut new_state);
+                    let snapshot = new_state.files.clone_inner();
+                    *state.write_ok() = new_state;
+                    for (depot, rec) in snapshot {
+                        let _ = write_archive_record(
+                            root,
+                            &depot,
+                            &rec.content,
+                            &rec.content_id,
+                        );
+                    }
+                    save_state(root, state);
+                    audit_command(&user, &client, "fc-loadstate", &Message::new(), peer);
                 }
                 send_release(&mut stream)?;
             }
