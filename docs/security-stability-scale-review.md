@@ -30,6 +30,13 @@ what remains.
   its secret check, and successful logins persist their tickets.
 - Server-side workspace paths are canonicalized and opened with `O_NOFOLLOW`;
   `..` and symlink escapes are rejected.
+- Proxy submit cache deposits stream into a temporary object and publish only
+  after size and MD5 verification; no body-sized buffer is used.
+- Replication frames are HMAC-SHA256 signed over a timestamp and the payload;
+  signed requests do not carry the plain secret, and built-in pull/push sign
+  and verify. A bounded clock window blocks stale replays.
+- `Server/src/merge.rs` provides a line-preserving diff3 engine with conflict
+  markers and chunk statistics; resolve wiring is the next step.
 - Client downloads verify exact size and MD5 before replacing a file; concurrent
   handles and per-handle diff memory are bounded, and CheckFile uses streaming
   MD5. Audit files are opened `O_NOFOLLOW`, forced to regular files/0600, and
@@ -124,8 +131,8 @@ what remains.
   field yet.
 - `resolve -am` is client-driven: the server fills in the source when the
   workspace is untouched, otherwise it accepts the workspace as the requested
-  merge result. A server-side three-way merge with conflict markers is not
-  implemented.
+  merge result. The diff3 engine exists but `resolve -as` statistics and
+  server-side `-am` wiring are still pending.
 - After repeated head moves on one open file, the reference lists a resolve
   entry for each skipped revision; ForceCraft keeps one record pointing at the
   latest source (resolving it covers the earlier ones).
@@ -136,8 +143,9 @@ what remains.
   first, then sorted client roots, and logs ambiguous choices. Unattributable
   opens are dropped with per-entry logging; normalized opens are persisted at
   load.
-- Replication (`fc-dumpstate`/`fc-loadstate`) uses a static shared secret with
-  no nonce/HMAC; run it over TLS and restrict access.
+- Replication is signed with a bounded timestamp window; replay inside the
+  window remains possible, and legacy mode transmits the plain secret.
+  Snapshots carry metadata only; the edge needs its blob store seeded.
 
 ### Stability / availability
 
@@ -149,8 +157,6 @@ what remains.
 - The proxy streams cache misses into a temp object and streams cache hits from
   disk, so object size is not a memory bound. The per-object policy is
   `FORCECRAFT_PROXY_MAX_CACHE_OBJECT_BYTES` (default 8 GiB, 0 unlimited).
-  Submit-side cache deposits still buffer up to 16 MiB per submitting
-  connection because the digest arrives with the closing frame.
 - Thread-per-connection remains; the 4,096 cap bounds it and connection stacks
   are 1 MiB, so virtual growth is bounded but still linear.
 - Audit logging rotates into numbered backups at its byte cap; shipping and
