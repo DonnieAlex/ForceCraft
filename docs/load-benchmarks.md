@@ -182,6 +182,21 @@ immediately before a backup. Targeted read commands clone only matching records.
 Full 1M-line `files //depot/...` output remains inherently large (~3 s) because
 it emits every row.
 
+## Group-commit write path
+
+`FORCECRAFT_GROUP_COMMIT_MS` (default 2 ms, 0 disables the artificial window)
+batches concurrent releases into one SQLite commit; the release waits for the
+commit result.
+
+| Profile | Reads/s | Submits/s | Syncs/s | Peak RSS |
+|---|---:|---:|---:|---:|
+| 64 clients, 1 MiB seed, 2 ms | 5,439 | 596 | 2,739 | 45 MiB |
+| 64 clients, 1 MiB seed, 0 ms | 5,056 | 607 | 2,523 | 51 MiB |
+
+The previous full-profile baseline was ~314-450 submits/s. A burst of eight
+concurrent mutate/release connections produces one writer save; a connection
+that ends without a release persists at connection end.
+
 ## Current large-asset re-test
 
 After the frame caps, streaming client downloads and dirty-save changes, a

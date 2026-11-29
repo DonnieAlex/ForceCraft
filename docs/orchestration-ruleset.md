@@ -227,3 +227,4 @@ in dependency order so earlier items unblock later ones.
   data model.
 - 2026-11-29 — marked the per-revision resolve preview fixed (one record,
   multi-line preview); next is metadata scale work.
+- 2026-11-29 — marked group commit fixed; measured ~600 submits/s at 64 clients.

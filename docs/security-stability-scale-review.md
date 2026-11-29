@@ -155,11 +155,10 @@ what remains.
 
 ### Stability / availability
 
-- If a mutating handler still holds the state lock when `send_release` runs,
-  the synchronous flush defers to the writer; a crash in that window can lose
-  the last command. The flush retries briefly and reports a persistence failure
-  to the client; if the lock stays busy the coalescing writer remains
-  responsible (explicit submit/shelve are fail-stop).
+- Releases submit a group-commit ticket and wait up to 5 s; a busy state lock
+  yields `Deferred` and the writer retries in the background. A crash after a
+  deferred release can still lose that command; explicit submit/shelve are
+  fail-stop.
 - The proxy streams cache misses into a temp object and streams cache hits from
   disk, so object size is not a memory bound. The per-object policy is
   `FORCECRAFT_PROXY_MAX_CACHE_OBJECT_BYTES` (default 8 GiB, 0 unlimited).
@@ -177,10 +176,11 @@ what remains.
   not hydrated at startup; a bounded read-through cache (default 64 MiB) serves
   hot small bodies, so repository body size does not set baseline RSS. The next
   step is indexed/lazy revision metadata instead of whole-map loading.
-- The global state write lock plus per-commit fsync bounds write throughput
-  (~300–400 submits/s at 64 clients). `FORCECRAFT_SYNC=normal` trades recent-
-  commit durability for WAL throughput; group commit and striped locks are
-  still deferred.
+- Group commit batches concurrent releases into one SQLite commit
+  (`FORCECRAFT_GROUP_COMMIT_MS`, default 2). The 64-client full profile now
+  reaches ~600 submits/s (was ~314–450). The global state write lock still
+  bounds the critical section; `FORCECRAFT_SYNC=normal` trades recent-commit
+  durability for WAL throughput.
 - Full `files //depot/...` over 1M rows is inherently large (~3 s and a large
   response); targeted queries are fast.
 - The read cache is per-process and unbounded in age (LRU by bytes/entries);

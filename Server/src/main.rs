@@ -450,8 +450,8 @@ struct ViewCtx {
 thread_local! {
     static VIEW_CTX: RefCell<ViewCtx> = RefCell::new(ViewCtx::default());
     static CLIENT_HOST: RefCell<String> = RefCell::new(String::new());
-    /// Root + state for a synchronous flush before `release`.
-    static PERSIST_CTX: RefCell<Option<(String, Arc<RwLock<State>>)>> = const { RefCell::new(None) };
+    /// Commit channel for a durable flush before `release`.
+    static PERSIST_REQUESTS: RefCell<Option<PersistSender>> = const { RefCell::new(None) };
     static PERSIST_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -3145,21 +3145,8 @@ fn run_server() -> std::io::Result<()> {
     // A long-lived workspace (for example the GUI) can keep one connection open
     // for hours. Persist shortly after every mutating command instead of only
     // when the connection closes; the final save at connection end remains.
-    let (persist_tx, persist_rx) = std::sync::mpsc::channel::<()>();
-    {
-        let root = root.clone();
-        let state = Arc::clone(&state);
-        let _ = std::thread::Builder::new()
-            .name("forcecraft-persist".to_string())
-            .spawn(move || {
-                while persist_rx.recv().is_ok() {
-                    // Coalesce bursts from the same command or parallel clients.
-                    std::thread::sleep(Duration::from_millis(20));
-                    while persist_rx.try_recv().is_ok() {}
-                    save_state(&root, &state);
-                }
-            });
-    }
+    // Concurrent releases share one SQLite commit (see `persist_writer_loop`).
+    let (persist_tx, _persist_batches) = spawn_persist_writer(root.clone(), Arc::clone(&state));
     // Deployment warnings: both of these are reference-compatible defaults that
     // are unsafe on a reachable interface.
     let loopback = bind_addr == "127.0.0.1"
@@ -4463,46 +4450,245 @@ enum PersistResult {
     Failed,
 }
 
-/// Try to persist before a release without deadlocking a handler that still
-/// holds the state lock.
-fn try_save_state(root: &str, state: &Arc<RwLock<State>>) -> PersistResult {
-    let mut guard = match state.try_write() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::WouldBlock) => return PersistResult::Busy,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-    };
-    match persist_locked(root, "state.json", &mut guard) {
-        Ok(()) => PersistResult::Saved,
-        Err(error) => {
-            eprintln!("forcecraft: synchronous save before release failed: {error}");
-            PersistResult::Failed
+/// Outcome reported to a waiting release.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum CommitOutcome {
+    /// The state was written and the SQLite transaction committed.
+    Committed,
+    /// The writer could not take the state lock in time. Nothing was lost:
+    /// the writer retries on its own until the save succeeds.
+    Deferred,
+    /// A save was attempted and failed.
+    Failed(String),
+}
+
+/// A request to the single persistence writer thread.
+///
+/// `Commit` carries a ticket so the requester can wait for the durable result:
+/// `Committed` is sent only after the SQLite transaction committed, and every
+/// ticket in one writer batch shares that single commit. `Wake` remains for a
+/// future caller that genuinely needs a mid-command flush (a stream or long
+/// interactive session); production currently has no sender: releases commit
+/// and the connection-end save covers a handler that never sends one.
+enum PersistRequest {
+    /// Reserved mid-command flush. No production sender: release tickets are
+    /// the durability point, so a dispatch-time wake would just add a second
+    /// commit for the same command.
+    #[allow(dead_code)]
+    Wake,
+    Commit(std::sync::mpsc::SyncSender<CommitOutcome>),
+}
+
+type PersistSender = std::sync::mpsc::Sender<PersistRequest>;
+
+/// Coalescing window for one group commit. A concurrent burst of releases is
+/// merged into one save; `0` disables the artificial delay (requests already
+/// queued are still merged) so every wakeup commits immediately.
+const DEFAULT_GROUP_COMMIT_MS: u64 = 2;
+/// Upper bound on how long a release waits for its commit ticket before
+/// falling back to the writer. Keeps a handler that unexpectedly holds the
+/// state lock from stalling a connection forever.
+const PERSIST_COMMIT_WAIT: Duration = Duration::from_secs(5);
+/// How long the writer probes for the state lock before answering `Deferred`.
+/// A long reader or a finishing mutation blocks the save, but not the release:
+/// the writer keeps retrying in the background.
+const PERSIST_LOCK_WAIT: Duration = Duration::from_millis(200);
+/// Retry interval while a deferred save still owes a commit.
+const PERSIST_DEFER_RETRY: Duration = Duration::from_millis(50);
+
+fn group_commit_window() -> Duration {
+    let millis = std::env::var("FORCECRAFT_GROUP_COMMIT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_GROUP_COMMIT_MS)
+        // A huge window would turn every release into a stall; cap it well
+        // below the commit wait so the waiter always gets a result.
+        .min(1_000);
+    Duration::from_millis(millis)
+}
+
+/// Spawn the persistence writer. Returns the request channel and a counter of
+/// save attempts (useful for tests and future metrics).
+fn spawn_persist_writer(
+    root: String,
+    state: Arc<RwLock<State>>,
+) -> (PersistSender, Arc<AtomicUsize>) {
+    spawn_persist_writer_with_window(root, state, group_commit_window())
+}
+
+fn spawn_persist_writer_with_window(
+    root: String,
+    state: Arc<RwLock<State>>,
+    window: Duration,
+) -> (PersistSender, Arc<AtomicUsize>) {
+    let (persist_tx, persist_rx) = std::sync::mpsc::channel::<PersistRequest>();
+    let batches = Arc::new(AtomicUsize::new(0));
+    let batch_counter = Arc::clone(&batches);
+    let _ = std::thread::Builder::new()
+        .name("forcecraft-persist".to_string())
+        .spawn(move || persist_writer_loop(root, state, persist_rx, window, batch_counter));
+    (persist_tx, batches)
+}
+
+fn persist_writer_loop(
+    root: String,
+    state: Arc<RwLock<State>>,
+    persist_rx: std::sync::mpsc::Receiver<PersistRequest>,
+    window: Duration,
+    batches: Arc<AtomicUsize>,
+) {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+    // Set when a batch was answered `Deferred`; the writer owes that save and
+    // retries it even when no further request arrives.
+    let mut pending = false;
+    loop {
+        let mut tickets: Vec<std::sync::mpsc::SyncSender<CommitOutcome>> = Vec::new();
+        let mut disconnected = false;
+        // Block for the first request, then give concurrent releases a short
+        // window to join the same commit instead of paying one fsync each.
+        let first = if pending {
+            match persist_rx.recv_timeout(PERSIST_DEFER_RETRY) {
+                Ok(request) => Some(request),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    None
+                }
+            }
+        } else {
+            match persist_rx.recv() {
+                Ok(request) => Some(request),
+                Err(_) => break,
+            }
+        };
+        match first {
+            Some(PersistRequest::Wake) | None => {}
+            Some(PersistRequest::Commit(ticket)) => tickets.push(ticket),
+        }
+        if !window.is_zero() {
+            std::thread::sleep(window);
+        }
+        loop {
+            match persist_rx.try_recv() {
+                Ok(PersistRequest::Wake) => {}
+                Ok(PersistRequest::Commit(ticket)) => tickets.push(ticket),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        let outcome = try_save_state_durable(&root, &state, PERSIST_LOCK_WAIT);
+        match &outcome {
+            Some(Ok(())) => {
+                batches.fetch_add(1, Ordering::Relaxed);
+                pending = false;
+            }
+            Some(Err(error)) => {
+                eprintln!("forcecraft: failed to persist state: {error}");
+                batches.fetch_add(1, Ordering::Relaxed);
+                pending = false;
+            }
+            None => pending = true,
+        }
+        let reply = match outcome {
+            Some(Ok(())) => CommitOutcome::Committed,
+            Some(Err(error)) => CommitOutcome::Failed(error),
+            None => CommitOutcome::Deferred,
+        };
+        // Every ticket in this batch reports the outcome of the one attempt it
+        // shared; `Committed` therefore proves the SQLite commit happened.
+        for ticket in tickets {
+            let _ = ticket.send(reply.clone());
+        }
+        if disconnected {
+            break;
         }
     }
 }
 
+/// Persist while holding the state write lock. Returns `None` when the lock
+/// could not be acquired within `wait`; then the caller (the writer) retries
+/// in the background instead of blocking a release or losing the save.
+fn try_save_state_durable(
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    wait: Duration,
+) -> Option<Result<(), String>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match state.try_write() {
+            Ok(mut guard) => {
+                return Some(
+                    persist_locked(root, "state.json", &mut guard)
+                        .map_err(|error| error.to_string()),
+                )
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                let mut guard = error.into_inner();
+                return Some(
+                    persist_locked(root, "state.json", &mut guard)
+                        .map_err(|error| error.to_string()),
+                );
+            }
+        }
+    }
+}
+
+/// Persist before sending `release`.
+///
+/// Submits a commit ticket when this connection marked state dirty and waits a
+/// bounded time for the durable result. The writer never needs the caller's
+/// lock, so this function itself cannot deadlock:
+/// - `Committed` -> the state was committed; release may report success.
+/// - `Failed`    -> a save was attempted and failed; the caller sends the
+///                  existing "could not be persisted" line.
+/// - `Deferred`  -> the state lock was busy or the writer took too long; the
+///                  writer retries on its own, so release continues without
+///                  claiming success and without stalling the client.
 fn persist_before_release() -> PersistResult {
     if !PERSIST_DIRTY.with(|dirty| dirty.get()) {
         return PersistResult::Saved;
     }
-    let context = PERSIST_CTX.with(|context| context.borrow().clone());
-    let Some((root, state)) = context else {
+    let context = PERSIST_REQUESTS.with(|context| context.borrow().clone());
+    let Some(requests) = context else {
         return PersistResult::Busy;
     };
-    let mut result = PersistResult::Busy;
-    for _ in 0..5 {
-        match try_save_state(&root, &state) {
-            PersistResult::Saved => {
-                clear_persist_dirty();
-                return PersistResult::Saved;
-            }
-            PersistResult::Failed => return PersistResult::Failed,
-            PersistResult::Busy => {
-                result = PersistResult::Busy;
-                std::thread::sleep(Duration::from_millis(4));
-            }
-        }
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+    if requests.send(PersistRequest::Commit(ack_tx)).is_err() {
+        eprintln!(
+            "forcecraft: persistence writer is gone; release continues and the final \
+             connection save owns the flush"
+        );
+        return PersistResult::Busy;
     }
-    result
+    match ack_rx.recv_timeout(PERSIST_COMMIT_WAIT) {
+        Ok(CommitOutcome::Committed) => {
+            clear_persist_dirty();
+            PersistResult::Saved
+        }
+        Ok(CommitOutcome::Failed(error)) => {
+            eprintln!("forcecraft: commit before release failed: {error}");
+            PersistResult::Failed
+        }
+        Ok(CommitOutcome::Deferred) => PersistResult::Busy,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "forcecraft: commit before release timed out after {}s; the writer \
+                 still owns the flush",
+                PERSIST_COMMIT_WAIT.as_secs()
+            );
+            PersistResult::Busy
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => PersistResult::Busy,
+    }
 }
 
 /// Render a label record in the same spec shape used by `p4 label -o`.
@@ -5128,7 +5314,7 @@ fn handle_client<S: ClientIo + Send>(
     state: &Arc<RwLock<State>>,
     monitors: &Arc<Mutex<Vec<MonProc>>>,
     conn_id: u32,
-    persist: &std::sync::mpsc::Sender<()>,
+    persist: &PersistSender,
     replica: bool,
     cert_map: Option<Arc<ClientCertMap>>,
 ) -> std::io::Result<()> {
@@ -5137,8 +5323,8 @@ fn handle_client<S: ClientIo + Send>(
         conn_id,
         monitors: Arc::clone(monitors),
     };
-    PERSIST_CTX.with(|context| {
-        *context.borrow_mut() = Some((root.to_string(), Arc::clone(state)));
+    PERSIST_REQUESTS.with(|context| {
+        *context.borrow_mut() = Some(persist.clone());
     });
     PERSIST_DIRTY.with(|dirty| dirty.set(false));
     let mut fseq: u32 = 0;
@@ -5563,12 +5749,14 @@ fn handle_client<S: ClientIo + Send>(
             continue;
         }
 
-        // Only frames that survived authentication may mutate or wake the
-        // persistence writer; otherwise an unauthenticated peer can force disk
-        // I/O or a full-state save at connection end.
+        // Only frames that survived authentication may mutate tracked state or
+        // make it dirty; otherwise an unauthenticated peer can force a
+        // full-state save at connection end. The release frame (or the final
+        // connection save for a handler that never sends one) owns the commit.
         // Login frames are exempt from authentication; do not let an
         // unauthenticated peer mark state dirty or force a save. Successful
-        // ticket issuance is persisted by the authenticated crypto frame.
+        // ticket issuance is persisted by the following authenticated crypto
+        // frame's release, or at connection end.
         let login_without_auth =
             matches!(fname.as_str(), "user-login" | "dm-Login") && !auth_ok;
         let auth_handshake = matches!(fname.as_str(), "crypto" | "fc-loadstate");
@@ -5579,7 +5767,6 @@ fn handle_client<S: ClientIo + Send>(
         let audit_guard = if !read_only && !login_without_auth && !auth_handshake {
             mutated = true;
             mark_persist_dirty();
-            let _ = persist.send(());
             Some(AuditGuard::new(&user, &client, &fname, &msg, peer))
         } else {
             None
@@ -9231,13 +9418,14 @@ fn handle_client<S: ClientIo + Send>(
                 let files = { state.read_ok().files.clone_inner() };
                 let (p1, want1) = split_rev(&f1);
                 let (p2, want2) = split_rev(&f2);
-                {
+                let allowed = {
                     let st = state.read_ok();
-                    if !has_read_access(&st, &user, p1) || !has_read_access(&st, &user, p2) {
-                        send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &f1)])?;
-                        send_release(&mut stream)?;
-                        continue;
-                    }
+                    has_read_access(&st, &user, p1) && has_read_access(&st, &user, p2)
+                };
+                if !allowed {
+                    send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &f1)])?;
+                    send_release(&mut stream)?;
+                    continue;
                 }
                 let (c1, r1) = match files.get(p1) {
                     Some(r) => {
@@ -11867,6 +12055,7 @@ fn handle_client<S: ClientIo + Send>(
                                 )?;
                             }
                         }
+                        drop(st);
                         send_release(&mut stream)?;
                     }
                     Some("verifyblobs") => {
@@ -13023,7 +13212,9 @@ fn handle_client<S: ClientIo + Send>(
                         }
                         mutated = true;
                         mark_persist_dirty();
-                        let _ = persist.send(());
+                        // No dispatch-time wake: the crypto frame's release
+                        // commits the issued ticket, and a connection that
+                        // ends earlier is saved at connection end.
                         let mut sp = Message::new();
                         sp.put("serverAddress", server_addr.as_str())
                             .put("data", ticket.as_str())
@@ -14502,6 +14693,13 @@ fn send(stream: &mut impl Write, msg: &Message) -> std::io::Result<()> {
     stream.write_all(&encode(msg))
 }
 
+/// Send the `release` frame after making dirty state durable.
+///
+/// Every call site must run after the handler's state guard has been dropped
+/// (the codebase keeps mutation guards in inner blocks for exactly this
+/// reason). This function never takes the state lock itself: it submits a
+/// commit ticket and waits a bounded time, so even a leaked guard degrades to
+/// the writer's deferred flush instead of deadlocking the connection.
 fn send_release(stream: &mut impl Write) -> std::io::Result<()> {
     if persist_before_release() == PersistResult::Failed {
         send_message_line(
@@ -17893,12 +18091,13 @@ fn send_annotate(
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
     };
-    {
+    let allowed = {
         let st = state.read_ok();
-        if !has_read_access(&st, user, pattern) {
-            send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
-            return send_release(stream);
-        }
+        has_read_access(&st, user, pattern)
+    };
+    if !allowed {
+        send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
+        return send_release(stream);
     }
     let rev = format!("#{}", rec.head_rev);
     let change = format!("change {}", rec.head_change);
@@ -21773,8 +21972,9 @@ mod audit_tests {
     use super::*;
 
     /// Audit configuration is process-wide (`FORCECRAFT_AUDIT_LOG` and the
-    /// cached file handle), so the audit tests run one at a time.
-    static AUDIT_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// cached file handle), so the audit tests run one at a time. Other tests
+    /// that drive `handle_client` must take this lock too.
+    pub(super) static AUDIT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct MemStream {
         input: std::io::Cursor<Vec<u8>>,
@@ -21831,7 +22031,7 @@ mod audit_tests {
             input: std::io::Cursor::new(input),
             output: Vec::new(),
         };
-        let (persist, _persist_rx) = std::sync::mpsc::channel();
+        let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
         let monitors = Arc::new(Mutex::new(Vec::new()));
         let cert_map: Option<Arc<ClientCertMap>> = None;
         handle_client(
@@ -22171,5 +22371,388 @@ mod parity_tests {
         let report = opened_report(&opened, &clients, "ws2", "bob", "//depot/a.txt");
         assert!(!report.our_lock);
         assert_eq!(report.other_open, 0);
+    }
+}
+
+#[cfg(test)]
+mod persistence_commit_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-commit-{tag}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A connection stream over an in-memory request and a shared response
+    /// buffer so a test can inspect the frames the server wrote.
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn store_typemap(state: &Arc<RwLock<State>>, table: &str) {
+        state.write_ok().typemap = table.to_string();
+    }
+
+    /// Run one connection over `messages` and return the response frames.
+    fn run_connection(
+        root: &str,
+        state: &Arc<RwLock<State>>,
+        persist: &PersistSender,
+        messages: &[Message],
+    ) -> Vec<u8> {
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let cert_map: Option<Arc<ClientCertMap>> = None;
+        handle_client(
+            stream, None, None, root, state, &monitors, 1, persist, false, cert_map,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        bytes
+    }
+
+    /// A release that receives `Ok` from the writer must already have committed
+    /// the mutation to SQLite, not merely queued it.
+    #[test]
+    fn commit_ticket_reports_only_after_the_sqlite_commit() {
+        let root = temp_root("durable");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        store_typemap(&state, "text //depot/...");
+        let (persist, batches) =
+            spawn_persist_writer_with_window(root_str.clone(), Arc::clone(&state), Duration::ZERO);
+
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        persist.send(PersistRequest::Commit(ack_tx)).unwrap();
+        assert_eq!(
+            ack_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            CommitOutcome::Committed,
+            "the commit ticket must succeed"
+        );
+
+        let loaded = metadata::load(&root_str).expect("state is durable after Ok");
+        assert_eq!(loaded.typemap, "text //depot/...");
+        assert_eq!(batches.load(Ordering::Relaxed), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A mutating request that never sends `release` is persisted by the
+    /// connection-end save, and it must not enqueue a dispatch-time wake.
+    #[test]
+    fn mutating_request_without_release_persists_at_connection_end() {
+        // `handle_client` writes to the process-wide audit log when it is
+        // configured, so serialise with the audit tests.
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("connection-end");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        state
+            .write_ok()
+            .passwords
+            .insert("alice".to_string(), "plain".to_string());
+        let (persist, batches) =
+            spawn_persist_writer_with_window(root_str.clone(), Arc::clone(&state), Duration::ZERO);
+
+        // The plaintext login issues a ticket and continues without a release;
+        // the connection ends on the next read.
+        let mut login = Message::new();
+        login
+            .put("func", "dm-Login")
+            .put("user", "alice")
+            .put("client", "wsa")
+            .put("data", "plain");
+        let output = run_connection(&root_str, &state, &persist, &[login]);
+        let frames = decode_all(&output);
+        assert!(
+            !frames.iter().any(|frame| frame.func() == Some("release")),
+            "the login path must not send a release in this test"
+        );
+
+        assert_eq!(
+            batches.load(Ordering::Relaxed),
+            0,
+            "dispatch must not enqueue a wake that saves separately from the release"
+        );
+        let loaded = metadata::load(&root_str).expect("connection-end save wrote the ticket");
+        assert!(
+            loaded.tickets.contains_key("alice"),
+            "the issued login ticket must survive the connection-end save"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The release frame is written only after the commit result is known, and
+    /// a successful release leaves no persistence warning.
+    #[test]
+    fn send_release_commits_before_writing_the_release_frame() {
+        let root = temp_root("release");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        store_typemap(&state, "text //depot/...");
+        let (persist, _batches) =
+            spawn_persist_writer_with_window(root_str.clone(), Arc::clone(&state), Duration::ZERO);
+        PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = Some(persist));
+        PERSIST_DIRTY.with(|dirty| dirty.set(true));
+
+        let mut out = Vec::new();
+        send_release(&mut out).unwrap();
+
+        let messages = decode_all(&out);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].func(), Some("release"));
+        let loaded = metadata::load(&root_str).expect("release proves the commit");
+        assert_eq!(loaded.typemap, "text //depot/...");
+        assert!(!PERSIST_DIRTY.with(|dirty| dirty.get()), "a successful save clears the flag");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Several concurrent releases share one save instead of one fsync each.
+    #[test]
+    fn group_commit_coalesces_concurrent_tickets_into_one_save() {
+        let root = temp_root("coalesce");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        // A long window makes the batch deterministic: all tickets are queued
+        // while the writer is asleep, and the held write lock makes it wait
+        // until the whole burst has arrived.
+        let (persist, batches) = spawn_persist_writer_with_window(
+            root_str.clone(),
+            Arc::clone(&state),
+            Duration::from_millis(50),
+        );
+        let guard = state.write_ok();
+        let mut receivers = Vec::new();
+        for _ in 0..8 {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+            persist.send(PersistRequest::Commit(ack_tx)).unwrap();
+            receivers.push(ack_rx);
+        }
+        drop(guard);
+        for ack in receivers {
+            assert_eq!(
+                ack.recv_timeout(Duration::from_secs(5)).unwrap(),
+                CommitOutcome::Committed,
+                "every ticket shares the batch result"
+            );
+        }
+        assert_eq!(
+            batches.load(Ordering::Relaxed),
+            1,
+            "eight concurrent tickets must coalesce into one durable save"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A busy state lock defers the ticket quickly (no 5 s stall) and the
+    /// writer still commits on its own once the lock is free.
+    #[test]
+    fn busy_state_lock_defers_the_ticket_then_saves_in_the_background() {
+        let root = temp_root("defer");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        store_typemap(&state, "text //depot/...");
+        let (persist, batches) =
+            spawn_persist_writer_with_window(root_str.clone(), Arc::clone(&state), Duration::ZERO);
+
+        let guard = state.write_ok();
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let started = Instant::now();
+        persist.send(PersistRequest::Commit(ack_tx)).unwrap();
+        let outcome = ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome, CommitOutcome::Deferred);
+        assert!(
+            started.elapsed() < PERSIST_COMMIT_WAIT,
+            "the release must not wait for the full commit timeout"
+        );
+        drop(guard);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let durable = metadata::load(&root_str)
+                .map(|loaded| loaded.typemap == "text //depot/...")
+                .unwrap_or(false);
+            if durable {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the deferred save never completed in the background"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(batches.load(Ordering::Relaxed) >= 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Several threads mutate and release against a temp root; every release
+    /// succeeds and all mutations survive a reload from SQLite.
+    #[test]
+    fn concurrent_mutations_and_releases_all_persist() {
+        // `handle_client` writes to the process-wide audit log when it is
+        // configured, so serialise with the audit tests.
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("concurrent");
+        let root_str = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(default_state()));
+        state.write_ok().protects = "super user alice * //...\n".to_string();
+        let (persist, batches) = spawn_persist_writer_with_window(
+            root_str.clone(),
+            Arc::clone(&state),
+            Duration::from_millis(2),
+        );
+
+        const THREADS: usize = 8;
+        let mut handles = Vec::new();
+        for index in 0..THREADS {
+            let persist = persist.clone();
+            let state = Arc::clone(&state);
+            let root = root_str.clone();
+            handles.push(std::thread::spawn(move || {
+                let client = format!("ws{index}");
+                let mut message = Message::new();
+                message
+                    .put("func", "dm-UpdateClientSpec")
+                    .put("user", "alice")
+                    .put("client", client.as_str())
+                    .put(
+                        "data",
+                        format!(
+                            "Client:\t{client}\n\nOwner:\talice\n\nRoot:\t/ws/{index}\n"
+                        ),
+                    );
+                let mut input = Vec::new();
+                input.extend(encode(&message));
+                let output = Arc::new(Mutex::new(Vec::new()));
+                let stream = MemStream {
+                    input: Cursor::new(input),
+                    output: Arc::clone(&output),
+                };
+                let monitors = Arc::new(Mutex::new(Vec::new()));
+                let cert_map: Option<Arc<ClientCertMap>> = None;
+                handle_client(
+                    stream, None, None, &root, &state, &monitors, index as u32 + 1,
+                    &persist, false, cert_map,
+                )
+                .unwrap();
+                let bytes = output.lock().unwrap().clone();
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                assert!(
+                    !text.contains("could not be persisted"),
+                    "{client} reported a persistence failure"
+                );
+                assert!(text.contains("saved."), "{client} did not report a save");
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let loaded = metadata::load(&root_str).expect("concurrent state reloads");
+        for index in 0..THREADS {
+            let client = format!("ws{index}");
+            assert!(
+                loaded.clients.contains_key(&client),
+                "client {client} missing after reload"
+            );
+        }
+        assert!(
+            batches.load(Ordering::Relaxed) >= 1,
+            "at least one durable commit is expected"
+        );
+        assert!(
+            batches.load(Ordering::Relaxed) <= THREADS,
+            "one release ticket per connection means no wake-triggered extra saves"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A save failure is reported to the release path instead of claiming
+    /// durability; the client sees the existing persistence warning.
+    #[test]
+    fn failed_commit_reports_an_error_and_warns_before_release() {
+        let root = temp_root("failure");
+        let root_str = root.to_string_lossy().into_owned();
+        // A non-SQLite file at the database path makes every save fail.
+        std::fs::write(root.join("metadata.db"), b"not a database").unwrap();
+        let state = Arc::new(RwLock::new(default_state()));
+        store_typemap(&state, "text //depot/...");
+        let (persist, batches) =
+            spawn_persist_writer_with_window(root_str.clone(), Arc::clone(&state), Duration::ZERO);
+
+        PERSIST_REQUESTS.with(|slot| *slot.borrow_mut() = Some(persist));
+        PERSIST_DIRTY.with(|dirty| dirty.set(true));
+        let mut out = Vec::new();
+        send_release(&mut out).unwrap();
+
+        let messages = decode_all(&out);
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages[0].func(), Some("client-Message"));
+        assert_eq!(messages[0].get_str("code0"), Some("819997153"));
+        assert_eq!(messages[1].func(), Some("release"));
+        assert_eq!(batches.load(Ordering::Relaxed), 1);
+        assert!(
+            PERSIST_DIRTY.with(|dirty| dirty.get()),
+            "a failed save must stay dirty for the next flush"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
