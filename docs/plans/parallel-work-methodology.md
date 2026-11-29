@@ -208,31 +208,63 @@ pass/fail and command output summary, then merges and closes.
   not coordinate across worktrees and must not be used as the protocol.
 - Generated files (`target/`, caches) belong to nobody and are never committed.
 
-## 6. Worktrees, branches and integration
+## 6. Branches, pull requests and integration
+
+**Every agent works in a dedicated branch. Never edit or commit directly to the
+default branch (`master` here, `main` elsewhere). Never rebase and never
+force-push. EVER.**
 
 ```sh
 git fetch origin
 git worktree add ../fc-wt-123 -b issue/123-metadata-store origin/master
 cd ../fc-wt-123
 # work, commit, push early
-git rebase origin/master
 git push -u origin issue/123-metadata-store
 ```
 
-- Commit early and push the branch so the work survives an agent restart.
-- Rebase on `origin/master` before opening or updating a PR; resolve conflicts
-  in the issue owner's worktree, never in another owner's tree.
-- The orchestrator integrates one PR at a time in dependency order, runs the
-  full gate on the integration result, then merges. No batch merges without a
-  gate per merge.
+- Branch names: `issue/<number>-<short-slug>`.
+- Commit early and push the branch so work survives an agent restart.
+- If the branch must pick up new mainline work, **merge** it in:
+  `git merge origin/master`. Resolve conflicts in the owner's worktree. Do not
+  rebase, do not rewrite published history, do not force-push.
+- Open a PR from the issue branch. The PR body uses
+  `.github/pull_request_template.md` and contains `Closes #<issue>`.
+  `python3 scripts/issueboard.py pr create ...` works without `gh`.
+- Monitor the build for the PR head (GitHub Actions/checks):
+
+  ```sh
+  python3 scripts/issueboard.py pr checks <pr> --wait 1800
+  # exit 0 green, 1 red, 2 pending/timeout
+  ```
+
+- **Green:** do nothing further. Post `READY` on the issue with the PR number,
+  head commit, evidence and known risks, then report to the orchestrator.
+- **Red:** fix the failure on the same branch, add commits, push, and re-run the
+  build. Do not merge, do not bypass a failing check, do not force-push.
+- Agents never merge. The orchestrator groups PRs by logical contribution and
+  dependency and merges a group only when every PR in it is green and reviewed.
+- Merge method for a group:
+  - **multiple commits** in the PR → **squash and merge**;
+  - **single commit** → **merge** (a normal merge commit).
+  `scripts/issueboard.py pr merge <pr> --method auto --delete-branch`
+  implements this choice.
+- After a merge:
+  - post `FIXED` on the issue with the PR and merge commit hash,
+  - add `status:done`, close the issue,
+  - delete the remote branch,
+  - remove the local worktree and local branch if they exist on this machine
+    (`git worktree remove ../fc-wt-123`, `git branch -D issue/123-...`,
+    `git worktree prune`).
 - Long-lived work uses feature flags so partial work can merge behind an
   off-by-default switch.
-- After merge: remove the worktree (`git worktree remove`), delete the branch,
-  close the issue, and record evidence.
+- No batch merges without a gate per group. If a group merge turns main red,
+  revert the group with a revert commit; never rewrite main.
 
 ## 7. Gates and review
 
 - Owner checks: targeted tests/checks for the issue's files.
+- PR CI: the agent monitors the GitHub build for the PR head; green means the
+  checks completed successfully.
 - PR gate (orchestrator/reviewer): full workspace tests, release bins and GUI,
   client/server parity, and a live check for behavior unit tests cannot cover.
 - Performance work adds a before/after measurement and a load run.
@@ -279,7 +311,7 @@ git push -u origin issue/123-metadata-store
 
 ## 11. Metrics
 
-Track per milestone: lead time (claim→merge), gate failures, rebase conflicts,
+Track per milestone: lead time (claim→merge), gate failures, merge conflicts,
 stale issues, and the number of files changed outside `owns`. A rising
 out-of-scope count means the issue decomposition is wrong.
 
@@ -322,6 +354,41 @@ Suggested issue titles:
 A worker on M3 must not edit `metadata.rs`; if it needs a query, it opens a
 `needs:decision` comment and the M2 owner adds the API in M2's branch (or a
 small follow-up issue) before M3 proceeds.
+
+## 13. Proposed workflow additions (awaiting sign-off)
+
+These are `[PENDING]` proposals, not active rules yet:
+
+1. **Merge groups as explicit board objects.** Add a `merge-group:<name>` label
+   and a small group issue listing the PRs, the logical contribution, the
+   integration order and the gate result. Keeps the orchestrator's grouping
+   visible to disconnected agents.
+2. **Required checks and protected main.** Enable branch protection: PR
+   required, CI green, one review, no direct pushes, no force-push. The
+   orchestrator is the only merger.
+3. **Draft PR early.** Open the PR as a draft when the branch is pushed, mark it
+   ready only when the build is green; this signals ownership before the first
+   status comment.
+4. **CI state labels.** `ci:pending`, `ci:green`, `ci:red` on the issue/PR, set
+   by the agent or a small workflow, so the board shows build state without
+   opening each PR.
+5. **Group integration branch.** For a group of dependent PRs, merge them into
+   a temporary `integration/<group>` branch, run the full gate there, then merge
+   the group to main. No rebase; the group branch is disposable.
+6. **Post-merge full gate.** Run the full gate on main after each group merge;
+   if red, revert the group and reopen the issues with the failure evidence.
+7. **One issue per PR.** Reject drive-by changes; if work is discovered, open a
+   new issue and link it. This keeps squash commits and issue closure honest.
+8. **Stacked-PR policy without rebase.** Prefer dependency order and separate
+   PRs over stacks; if a stack is unavoidable, base the child PR on the parent
+   branch and merge the parent first, then retarget the child.
+9. **Stale PR/claim sweep.** After the stale interval, label the issue/PR
+   `status:stale`, ping the owner and preserve the branch/worktree for takeover.
+10. **Local disk hygiene.** After merge/close, remove worktrees/branches and run
+    `git worktree prune`; report reclaimed disk for large `target/` trees.
+11. **Automatic FIXED/close.** A small Action can add `status:done`, post the
+    merge SHA and close the issue when a PR with `Closes #N` merges, replacing
+    the manual `fixed` step (keep the manual helper as a fallback).
 
 ## 13. Templates
 

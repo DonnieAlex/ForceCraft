@@ -149,13 +149,23 @@ Report: files, API/behavior, tests and results, unresolved items
 - Keep `[FIXED]`/`[PENDING]` language consistent between chat, evidence and the
   review document.
 
-## 10. Commit and push
+## 10. Branch, PR, commit and merge
 
-- One logical change per commit; include tests and docs.
-- Commit message: imperative subject, then bullets for behavior, compatibility
-  and verification.
-- Commit only after the gate is green. Push immediately after committing.
-- Report the commit hash and the gate results.
+- Every agent works in a dedicated branch (`issue/<n>-<slug>`); never edit or
+  commit directly to the default branch. Open a PR first.
+- **Never rebase and never force-push. EVER.** To pick up mainline work, merge
+  the default branch into the issue branch and resolve conflicts there.
+- The owner monitors the PR build. Green: do nothing further, post `READY` and
+  report to the orchestrator. Red: fix on the same branch, push, re-run.
+- Agents never merge. The orchestrator groups PRs by logical contribution and
+  dependency, gates the group, and merges when every PR is green and reviewed.
+- Merge method: squash and merge a PR with multiple commits; merge a
+  single-commit PR. No batch merge without a group gate.
+- After merge: post `FIXED` with the PR/merge SHA, add `status:done`, close the
+  issue, delete the remote branch, and remove the local worktree/branch if it
+  exists on this machine.
+- One logical change per issue/PR; include tests, evidence and docs. Commit
+  messages use an imperative subject plus behavior/compatibility/verification.
 
 ## 11. Work ladder
 

@@ -65,14 +65,22 @@ python3 scripts/issueboard.py claim 12 \
 python3 scripts/issueboard.py status 12 --body "done: ...\ntests: ...\nnext: ..."
 python3 scripts/issueboard.py blocked 12 --reason "needs #9" --needs "#9"
 python3 scripts/issueboard.py ready 12 --pr 34 --evidence docs/...
-python3 scripts/issueboard.py close 12
+python3 scripts/issueboard.py pr create --head issue/12-slug --title "..." --body-file ...
+python3 scripts/issueboard.py pr checks 34 --wait 1800
+python3 scripts/issueboard.py pr merge 34 --method auto --delete-branch
+python3 scripts/issueboard.py fixed 12 --pr 34 --delete-branch issue/12-slug \
+  --local-branch issue/12-slug --worktree ../fc-wt-12
 python3 scripts/issueboard.py setup                # labels/milestone (once)
 ```
 
 Issue and PR templates:
 `.github/ISSUE_TEMPLATE/agent-task.yml`, `.github/pull_request_template.md`.
 
-## 4. Branch and worktree
+## 4. Branch, PR and merge
+
+**Every agent works in a dedicated branch. Never edit or commit directly to
+the default branch (`master` here, `main` elsewhere). Never rebase and never
+force-push. EVER.**
 
 ```sh
 git fetch origin
@@ -82,11 +90,29 @@ cd ../fc-wt-<issue>
 git add <paths>
 git commit -m "..."      # imperative subject + evidence
 git push -u origin issue/<issue>-<slug>
-# open a PR with "Closes #<issue>", then post READY
+
+python3 scripts/issueboard.py pr create --head issue/<issue>-<slug> \
+  --base master --title "<issue title>" --body-file .github/pull_request_template.md
+python3 scripts/issueboard.py pr checks <pr> --wait 1800
 ```
 
-Rebase on `origin/master` before opening/updating a PR. Resolve conflicts in
-your worktree. The orchestrator integrates one PR at a time.
+- If the branch needs new mainline work, **merge** `origin/master` into it:
+  `git merge origin/master`. Never rebase, never force-push.
+- Monitor the PR build. **Green:** do nothing further; post `READY` with the PR,
+  head commit and evidence, then report to the orchestrator.
+- **Red:** fix the failure on the same branch, add commits, push, re-run the
+  build. Do not merge, bypass checks or force-push.
+- Agents never merge. The orchestrator groups PRs by logical contribution and
+  dependency, and merges a group only when every PR is green and reviewed.
+- Merge method: **squash and merge** for a PR with multiple commits; **merge**
+  for a single-commit PR. `pr merge --method auto` implements the choice.
+- After merge: post `FIXED` with the PR and merge SHA, add `status:done`, close
+  the issue, delete the remote branch, and remove the local worktree/branch if
+  it exists on this machine (`git worktree remove`, `git branch -D`,
+  `git worktree prune`). `scripts/issueboard.py fixed` does the board and
+  remote parts; pass `--local-branch`/`--worktree` for local cleanup.
+- Long-lived work uses feature flags so partial work can merge behind an
+  off-by-default switch.
 
 ## 5. File ownership and hotspots
 
@@ -152,8 +178,9 @@ such as `p4`, `fcc`, environment identifiers and verbatim command output.
 - Issue acceptance met, including failure paths and compatibility.
 - Tests added/updated; targeted checks and the full gate green.
 - Evidence recorded; docs and counts updated.
-- PR closes the issue; no out-of-scope files; no stray processes/artifacts.
-- Commit(s) pushed; issue closed by the orchestrator after merge.
+- PR green, reviewed and merged; no out-of-scope files; no stray processes.
+- Issue marked FIXED/`status:done` and closed; remote and local branches/
+  worktrees removed.
 
 ## 10. Overrides
 

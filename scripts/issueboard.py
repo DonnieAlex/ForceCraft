@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from functools import lru_cache
 import urllib.error
 import urllib.parse
@@ -148,6 +149,8 @@ def setup(repo_name: str) -> None:
         "priority:P3": "C2E0C6",
         "hotspot:main": "D93F0B", "hotspot:metadata": "D93F0B", "hotspot:lib": "D93F0B",
         "needs:gate": "FBCA04", "needs:decision": "FBCA04", "needs:design": "FBCA04",
+        "ci:green": "0E8A16", "ci:red": "B60205", "ci:pending": "FBCA04",
+        "ready-for-group": "6F42C1", "merge-group": "5319E7",
         "clean-room": "5319E7", "security": "D93F0B", "compat": "5319E7",
     }
     existing = {
@@ -162,6 +165,141 @@ def setup(repo_name: str) -> None:
     if "Metadata scale" not in milestones:
         request("POST", f"/repos/{repo_name}/milestones", {"title": "Metadata scale"})
     print("issueboard: labels/milestone ready")
+
+
+def default_branch(repo_name: str) -> str:
+    return request("GET", f"/repos/{repo_name}")["default_branch"]
+
+
+def pr_check_state(repo_name: str, pr: dict):
+    sha = pr["head"]["sha"]
+    runs = request("GET", f"/repos/{repo_name}/commits/{sha}/check-runs?per_page=100")
+    combined = request("GET", f"/repos/{repo_name}/commits/{sha}/status")
+    red, pending, green = [], [], []
+    for run in runs.get("check_runs", []):
+        name = run.get("name") or "check"
+        state = run.get("status") or "unknown"
+        conclusion = run.get("conclusion")
+        if state != "completed":
+            pending.append(f"{name}: {state}")
+        elif conclusion in ("success", "neutral", "skipped"):
+            green.append(f"{name}: {conclusion}")
+        else:
+            red.append(f"{name}: {conclusion}")
+    statuses = combined.get("statuses") or []
+    if statuses:
+        state = combined.get("state") or "pending"
+        if state == "success":
+            green.append("combined status: success")
+        elif state in ("failure", "error"):
+            red.append(f"combined status: {state}")
+        else:
+            pending.append(f"combined status: {state}")
+    if not runs.get("check_runs") and not statuses:
+        pending.append("no CI checks found for the PR head")
+    return red, pending, green
+
+
+def cmd_pr_create(repo_name: str, args) -> None:
+    payload = {
+        "title": args.title,
+        "head": args.head,
+        "base": args.base or default_branch(repo_name),
+        "body": body_from(args),
+    }
+    if args.draft:
+        payload["draft"] = True
+    pr = request("POST", f"/repos/{repo_name}/pulls", payload)
+    print(f"PR #{pr['number']} {pr['html_url']}")
+    return 0
+
+
+def cmd_pr_checks(repo_name: str, args) -> int:
+    pr = request("GET", f"/repos/{repo_name}/pulls/{args.number}")
+    if pr.get("merged"):
+        print(f"PR #{args.number} is already merged")
+        return 0
+    deadline = time.time() + args.wait
+    while True:
+        red, pending, green = pr_check_state(repo_name, pr)
+        for line in green:
+            print(f"PASS {line}")
+        for line in pending:
+            print(f"PENDING {line}")
+        for line in red:
+            print(f"FAIL {line}")
+        if red:
+            return 1
+        if not pending:
+            return 0
+        if args.wait <= 0 or time.time() >= deadline:
+            return 2
+        print(f"waiting for checks ({int(deadline - time.time())}s left)...")
+        time.sleep(10)
+
+
+def cmd_pr_merge(repo_name: str, args) -> None:
+    pr = request("GET", f"/repos/{repo_name}/pulls/{args.number}")
+    if pr.get("merged"):
+        print(f"PR #{args.number} is already merged")
+        return 0
+    if pr.get("state") != "open":
+        print(f"issueboard: PR #{args.number} is {pr.get('state')}", file=sys.stderr)
+        raise SystemExit(1)
+    commits = request("GET", f"/repos/{repo_name}/pulls/{args.number}/commits?per_page=100")
+    method = args.method
+    if method == "auto":
+        method = "squash" if len(commits) > 1 else "merge"
+    result = request(
+        "PUT",
+        f"/repos/{repo_name}/pulls/{args.number}/merge",
+        {"merge_method": method},
+    )
+    if not result.get("merged"):
+        print(f"issueboard: merge failed: {result.get('message')}", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"merged PR #{args.number} with {method}: {result.get('sha')}")
+    if args.delete_branch:
+        branch = pr["head"]["ref"]
+        request(
+            "DELETE",
+            f"/repos/{repo_name}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}",
+            allow_missing=True,
+        )
+        print(f"deleted remote branch {branch}")
+    return 0
+
+
+def cmd_fixed(repo_name: str, args) -> None:
+    comment(repo_name, args.number, "FIXED\n" + body_from(args))
+    for label in ("status:review", "status:in-progress", "status:claimed", "status:blocked"):
+        remove_label(repo_name, args.number, label)
+    add_labels(repo_name, args.number, ["status:done"])
+    request("PATCH", f"/repos/{repo_name}/issues/{args.number}", {"state": "closed"})
+    print(f"issueboard: fixed and closed #{args.number}")
+    if args.delete_branch:
+        request(
+            "DELETE",
+            f"/repos/{repo_name}/git/refs/heads/{urllib.parse.quote(args.delete_branch, safe='/')}",
+            allow_missing=True,
+        )
+        print(f"issueboard: deleted remote branch {args.delete_branch}")
+    if args.local_branch:
+        current = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], text=True, capture_output=True
+        ).stdout.strip()
+        if current == args.local_branch:
+            print(
+                f"issueboard: not deleting the checked-out local branch {args.local_branch}; "
+                "switch to the default branch first",
+                file=sys.stderr,
+            )
+        else:
+            subprocess.run(["git", "branch", "-D", args.local_branch], check=False)
+    if args.worktree:
+        subprocess.run(["git", "worktree", "remove", args.worktree], check=False)
+        subprocess.run(["git", "worktree", "prune"], check=False)
+    return 0
 
 
 def cmd_list(repo_name: str, args) -> None:
@@ -327,6 +465,35 @@ def main() -> int:
     p.add_argument("--body-file")
     p.set_defaults(func=cmd_ready)
 
+    pr = sub.add_parser("pr", help="create/check/merge pull requests")
+    pr_sub = pr.add_subparsers(dest="pr_command", required=True)
+    p = pr_sub.add_parser("create", help="open a PR from a pushed branch")
+    p.add_argument("--head", required=True)
+    p.add_argument("--base")
+    p.add_argument("--title", required=True)
+    p.add_argument("--body")
+    p.add_argument("--body-file")
+    p.add_argument("--draft", action="store_true")
+    p.set_defaults(func=cmd_pr_create)
+    p = pr_sub.add_parser("checks", help="show build checks; exit 0 green, 1 red, 2 pending")
+    p.add_argument("number", type=int)
+    p.add_argument("--wait", type=int, default=0, help="seconds to wait for pending checks")
+    p.set_defaults(func=cmd_pr_checks)
+    p = pr_sub.add_parser("merge", help="merge a green PR (orchestrator only)")
+    p.add_argument("number", type=int)
+    p.add_argument("--method", choices=["auto", "squash", "merge"], default="auto")
+    p.add_argument("--delete-branch", action="store_true")
+    p.set_defaults(func=cmd_pr_merge)
+
+    p = sub.add_parser("fixed", help="comment FIXED, mark done, close and clean up")
+    p.add_argument("number", type=int)
+    p.add_argument("--body")
+    p.add_argument("--body-file")
+    p.add_argument("--delete-branch", metavar="REMOTE_BRANCH")
+    p.add_argument("--local-branch", metavar="LOCAL_BRANCH")
+    p.add_argument("--worktree", metavar="PATH")
+    p.set_defaults(func=cmd_fixed)
+
     p = sub.add_parser("label", help="add/remove labels")
     p.add_argument("number", type=int)
     p.add_argument("--add")
@@ -341,8 +508,8 @@ def main() -> int:
 
     args = parser.parse_args()
     repo_name = args.repo or repo()
-    args.func(repo_name, args)
-    return 0
+    result = args.func(repo_name, args)
+    return result if isinstance(result, int) else 0
 
 
 if __name__ == "__main__":
