@@ -11,6 +11,13 @@ The portable, project-agnostic version of the base rules is on the desktop
 copy of the orchestration ruleset. This document adds the multi-worktree and
 GitHub Issues layer.
 
+**Entry point:** `AGENTS.md` at the repository root sends every new agent here
+and to the plan/rules docs. **Board CLI:** `scripts/issueboard.py` talks to the
+GitHub REST API through the repository's git credential (or
+`GH_TOKEN`/`GITHUB_TOKEN`); `gh` is optional. `scripts/board-bootstrap.py`
+creates/repairs the coordination issue, the metadata epic and its workstream
+issues, the current hotfix issue and the external epics.
+
 ## 1. Roles and authority
 
 - **User** — owns priorities, scope and process overrides. An override is
@@ -74,7 +81,14 @@ Project board columns:
 
 Milestones map to plan phases (e.g., `metadata M2 store`, `metadata M3 reads`).
 
-Setup commands when `gh` is available:
+Bootstrap/repair the labels, milestone and work items with:
+
+```sh
+python3 scripts/issueboard.py setup
+python3 scripts/board-bootstrap.py
+```
+
+The equivalent commands when `gh` is available:
 
 ```sh
 gh label create area:metadata --color 1D76DB
@@ -87,8 +101,20 @@ gh issue create --title "[M2] Metadata store and indexes" \
   --milestone "metadata M2 - store"
 ```
 
-If `gh` is unavailable, the same fields apply through the web UI; the issue
-template files are the source of truth.
+If neither tool is available, the same fields apply through the web UI; the
+issue template files are the source of truth. A claim that is not on an issue
+does not exist for other agents.
+
+Quick reference:
+
+```sh
+python3 scripts/issueboard.py list
+python3 scripts/issueboard.py show 12
+python3 scripts/issueboard.py claim 12 --owner agent --branch issue/12-foo \
+  --worktree ../fc-wt-12 --plan "..." --eta 2026-12-05 --assign
+python3 scripts/issueboard.py status 12 --body "done: ..."
+python3 scripts/issueboard.py ready 12 --pr 34
+```
 
 ## 4. Claim, status and handoff protocol
 

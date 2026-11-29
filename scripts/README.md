@@ -273,3 +273,27 @@ proxy cache), verifies the warm sync reports a cache hit, and checks that the
 broker audited the commands. It also runs the official `p4` client through the
 chain when `P4BIN` exists. `SERVER_BIN`, `PROXY_BIN`, `BROKER_BIN`, and `FCC`
 override the release binary defaults.
+
+## Issue board (`issueboard.py`, `board-bootstrap.py`)
+
+`scripts/issueboard.py` is the agent-facing GitHub issue-board CLI. It uses the
+repository's `github.com` git credential (or `GH_TOKEN`/`GITHUB_TOKEN`) and the
+REST API, so it works without `gh`. It never prints the token.
+
+```sh
+python3 scripts/issueboard.py setup
+python3 scripts/issueboard.py list
+python3 scripts/issueboard.py show 12
+python3 scripts/issueboard.py claim 12 --owner agent --branch issue/12-slug \
+  --worktree ../fc-wt-12 --plan "..." --eta 2026-12-05 --assign
+python3 scripts/issueboard.py status 12 --body "done: ..."
+python3 scripts/issueboard.py blocked 12 --reason "needs #9" --needs "#9"
+python3 scripts/issueboard.py ready 12 --pr 34 --evidence docs/...
+python3 scripts/issueboard.py close 12
+```
+
+`scripts/board-bootstrap.py` creates or repairs the coordination issue, the
+metadata scale epic and its M0–M8 workstreams, the current listing hotfix and
+the external epics. It is idempotent by title. See
+`docs/plans/parallel-work-methodology.md` for the claim/status protocol and
+`AGENTS.md` for the contributor entry point.

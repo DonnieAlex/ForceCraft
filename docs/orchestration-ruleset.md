@@ -216,6 +216,10 @@ in dependency order so earlier items unblock later ones.
 - Multi-agent execution follows `docs/plans/parallel-work-methodology.md`:
   one issue = one branch = one worktree = one owner, hotspot files serialized,
   and GitHub Issues are the communication bus for disconnected agents.
+  `AGENTS.md` is the repository entry point; `scripts/issueboard.py` is the
+  board CLI (git credentials, no `gh` needed), and `scripts/board-bootstrap.py`
+  creates/repairs the coordination/epic/workstream issues. Current front door:
+  issue #2; metadata epic: #1; claimed work is visible on the board.
 - Issue/PR templates live in `.github/`. Every issue records goal, non-goals,
   owns/off-limits, dependencies, acceptance, checks and evidence. Owners post
   CLAIM/STATUS/BLOCKED/HANDOFF/READY comments; only the orchestrator gates and
