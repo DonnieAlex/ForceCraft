@@ -325,36 +325,66 @@ impl Cache {
             return Ok(None);
         };
         fs::create_dir_all(parent)?;
-        let tmp = parent.join(format!(
-            ".{}.{}.{}.part",
-            digest_for_name(digest),
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(&tmp)?;
-        let limit = self.max_size.unwrap_or(u64::MAX).min(max_cache_object());
+        let tmp = temp_path(parent, &digest_for_name(digest), "part");
+        let body = TempBody::create(tmp, self.object_limit())?;
         Ok(Some(CacheWriter {
             cache: self,
-            tmp,
+            body,
             path,
-            file: Some(file),
-            md5: md5::Context::new(),
-            bytes: 0,
-            head: [0u8; 2],
-            head_len: 0,
-            limit,
-            done: false,
         }))
+    }
+
+    /// Start a body whose digest is only known once it is complete (a client
+    /// submit). Nothing is written into the object tree until `commit_as`
+    /// verifies the advertised size and P4 MD5; dropping the writer removes
+    /// the temporary file.
+    pub fn begin_anonymous(&self) -> io::Result<AnonymousCacheWriter<'_>> {
+        let dir = self.root.join("incoming");
+        fs::create_dir_all(&dir)?;
+        let tmp = temp_path(&dir, "submit", "part");
+        let body = TempBody::create(tmp, self.object_limit())?;
+        Ok(AnonymousCacheWriter { cache: self, body })
+    }
+
+    /// Largest body this cache is willing to write, used to stop a stream as
+    /// soon as it can no longer be stored.
+    fn object_limit(&self) -> u64 {
+        let mut limit = self.max_size.unwrap_or(u64::MAX).min(max_cache_object());
+        if let Some(total) = self.max_total {
+            limit = limit.min(total);
+        }
+        limit
+    }
+
+    /// Atomically publish a fully written temporary file as the object for
+    /// `path` and update the accounting. The temporary file is removed when
+    /// the rename fails.
+    fn publish(&self, tmp: &Path, path: &Path, bytes: u64) -> io::Result<()> {
+        let previous = fs::metadata(path).ok().map(|meta| meta.len());
+        if let Err(error) = fs::rename(tmp, path) {
+            let _ = fs::remove_file(tmp);
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            return Err(error);
+        }
+        self.stats.bytes_stored.fetch_add(bytes, Ordering::Relaxed);
+        self.stats.files_stored.fetch_add(1, Ordering::Relaxed);
+        if let Some(previous) = previous {
+            // Replacing an object must not double-count its bytes or files.
+            let on_disk = self.stats.bytes_on_disk.load(Ordering::Relaxed);
+            self.stats
+                .bytes_on_disk
+                .store(on_disk.saturating_sub(previous), Ordering::Relaxed);
+        } else {
+            self.stats.files_on_disk.fetch_add(1, Ordering::Relaxed);
+        }
+        self.stats
+            .bytes_on_disk
+            .fetch_add(bytes, Ordering::Relaxed);
+        if let Err(error) = self.evict(Some(path)) {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            let _ = error;
+        }
+        Ok(())
     }
 
     pub fn put(&self, digest: &str, data: &[u8]) -> io::Result<bool> {
@@ -368,69 +398,39 @@ impl Cache {
             return Ok(false);
         };
         fs::create_dir_all(parent)?;
-        let previous = fs::metadata(&path).ok().map(|meta| meta.len());
-        let tmp = parent.join(format!(
-            ".{}.{}.{}.tmp",
-            digest_for_name(digest),
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let result = (|| -> io::Result<()> {
-            let mut file = {
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                options.open(&tmp)?
-            };
-            file.write_all(data)?;
-            file.sync_all()?;
+        let tmp = temp_path(parent, &digest_for_name(digest), "tmp");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(error) => {
+                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
+        if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
             drop(file);
-            fs::rename(&tmp, &path)?;
-            Ok(())
-        })();
-        if result.is_err() {
             let _ = fs::remove_file(&tmp);
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
-            return result.map(|()| false);
+            return Err(error);
         }
-        self.stats
-            .bytes_stored
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.stats.files_stored.fetch_add(1, Ordering::Relaxed);
-        if let Some(previous) = previous {
-            // Replacing an object must not double-count its bytes or files.
-            let on_disk = self.stats.bytes_on_disk.load(Ordering::Relaxed);
-            self.stats
-                .bytes_on_disk
-                .store(on_disk.saturating_sub(previous), Ordering::Relaxed);
-        } else {
-            self.stats.files_on_disk.fetch_add(1, Ordering::Relaxed);
-        }
-        self.stats
-            .bytes_on_disk
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        if let Err(error) = self.evict(Some(&path)) {
-            self.stats.errors.fetch_add(1, Ordering::Relaxed);
-            let _ = error;
-        }
+        drop(file);
+        self.publish(&tmp, &path, data.len() as u64)?;
         Ok(true)
     }
 
 }
 
-/// Streaming writer for one cache miss. Dropping it without `commit` removes
-/// the temporary object; `commit` verifies size and MD5 first.
-pub struct CacheWriter<'a> {
-    cache: &'a Cache,
+/// A temporary object on disk plus the running MD5 and size. Neither the
+/// digest nor the destination path is known here; the owning writer decides
+/// where (and whether) to publish it.
+struct TempBody {
     tmp: PathBuf,
-    path: PathBuf,
     file: Option<std::fs::File>,
     md5: md5::Context,
     bytes: u64,
@@ -440,10 +440,31 @@ pub struct CacheWriter<'a> {
     done: bool,
 }
 
-impl CacheWriter<'_> {
+impl TempBody {
+    fn create(tmp: PathBuf, limit: u64) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&tmp)?;
+        Ok(Self {
+            tmp,
+            file: Some(file),
+            md5: md5::Context::new(),
+            bytes: 0,
+            head: [0u8; 2],
+            head_len: 0,
+            limit,
+            done: false,
+        })
+    }
+
     /// Append one chunk. Returns `false` when the object exceeds the cache
-    /// ceiling; the caller should stop caching and keep relaying.
-    pub fn append(&mut self, data: &[u8]) -> io::Result<bool> {
+    /// ceiling; the temporary file has then been removed.
+    fn append(&mut self, data: &[u8]) -> io::Result<bool> {
         if self.bytes.saturating_add(data.len() as u64) > self.limit {
             self.abort();
             return Ok(false);
@@ -462,59 +483,21 @@ impl CacheWriter<'_> {
         Ok(true)
     }
 
-    /// Publish the object when it is complete and valid.
-    pub fn commit(mut self, digest: &str, expected_size: u64) -> io::Result<bool> {
-        let Some(file) = self.file.take() else {
-            return Ok(false);
-        };
-        file.sync_all()?;
-        drop(file);
-        self.done = true;
-        let size_ok = expected_size == 0 || self.bytes == expected_size;
-        // The proxy may cache a compressed body when the link is compressed;
-        // anything else must match the digest the server advertised.
-        let gzip = self.head_len == 2 && self.head == [0x1f, 0x8b];
-        let digest_ok = gzip
-            || format!("{:X}", self.md5.clone().compute()).eq_ignore_ascii_case(digest);
-        if self.bytes == 0 || !size_ok || !digest_ok {
-            let _ = fs::remove_file(&self.tmp);
-            return Ok(false);
+    /// Flush the completed body to stable storage.
+    fn seal(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+            drop(file);
         }
-        let previous = fs::metadata(&self.path).ok().map(|meta| meta.len());
-        if let Err(error) = fs::rename(&self.tmp, &self.path) {
-            let _ = fs::remove_file(&self.tmp);
-            self.cache.stats.errors.fetch_add(1, Ordering::Relaxed);
-            return Err(error);
-        }
-        self.cache
-            .stats
-            .bytes_stored
-            .fetch_add(self.bytes, Ordering::Relaxed);
-        self.cache
-            .stats
-            .files_stored
-            .fetch_add(1, Ordering::Relaxed);
-        if let Some(previous) = previous {
-            let on_disk = self.cache.stats.bytes_on_disk.load(Ordering::Relaxed);
-            self.cache
-                .stats
-                .bytes_on_disk
-                .store(on_disk.saturating_sub(previous), Ordering::Relaxed);
-        } else {
-            self.cache
-                .stats
-                .files_on_disk
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        self.cache
-            .stats
-            .bytes_on_disk
-            .fetch_add(self.bytes, Ordering::Relaxed);
-        if let Err(error) = self.cache.evict(Some(&self.path)) {
-            self.cache.stats.errors.fetch_add(1, Ordering::Relaxed);
-            let _ = error;
-        }
-        Ok(true)
+        Ok(())
+    }
+
+    fn digest_hex(&self) -> String {
+        format!("{:X}", self.md5.clone().compute())
+    }
+
+    fn is_gzip(&self) -> bool {
+        self.head_len == 2 && self.head == [0x1f, 0x8b]
     }
 
     fn abort(&mut self) {
@@ -524,13 +507,98 @@ impl CacheWriter<'_> {
     }
 }
 
-impl Drop for CacheWriter<'_> {
+impl Drop for TempBody {
     fn drop(&mut self) {
         if !self.done {
             self.done = true;
             self.file.take();
             let _ = fs::remove_file(&self.tmp);
         }
+    }
+}
+
+/// Streaming writer for one cache miss. Dropping it without `commit` removes
+/// the temporary object; `commit` verifies size and MD5 first.
+pub struct CacheWriter<'a> {
+    cache: &'a Cache,
+    body: TempBody,
+    path: PathBuf,
+}
+
+impl CacheWriter<'_> {
+    /// Append one chunk. Returns `false` when the object exceeds the cache
+    /// ceiling; the caller should stop caching and keep relaying.
+    pub fn append(&mut self, data: &[u8]) -> io::Result<bool> {
+        self.body.append(data)
+    }
+
+    /// Publish the object when it is complete and valid.
+    pub fn commit(mut self, digest: &str, expected_size: u64) -> io::Result<bool> {
+        self.body.seal()?;
+        let bytes = self.body.bytes;
+        let size_ok = expected_size == 0 || bytes == expected_size;
+        // The proxy may cache a compressed body when the link is compressed;
+        // anything else must match the digest the server advertised.
+        let digest_ok = self.body.is_gzip()
+            || self.body.digest_hex().eq_ignore_ascii_case(digest);
+        if bytes == 0 || !size_ok || !digest_ok {
+            self.body.abort();
+            return Ok(false);
+        }
+        let result = self.cache.publish(&self.body.tmp, &self.path, bytes);
+        // `publish` removes the temporary file on failure.
+        self.body.done = true;
+        result.map(|()| true)
+    }
+}
+
+/// Streaming writer for a body whose digest is unknown until the end (a client
+/// submit). Dropping it without `commit_as` removes the temporary file.
+pub struct AnonymousCacheWriter<'a> {
+    cache: &'a Cache,
+    body: TempBody,
+}
+
+impl AnonymousCacheWriter<'_> {
+    /// Append one chunk. Returns `false` when the object exceeds the cache
+    /// ceiling; the caller should stop caching and keep relaying.
+    pub fn append(&mut self, data: &[u8]) -> io::Result<bool> {
+        self.body.append(data)
+    }
+
+    /// Publish the body under `digest` when it is complete and valid.
+    ///
+    /// The P4 MD5 is compared case-insensitively and the observed size must
+    /// equal `expected_size` (`0` means "not advertised"). The object must also
+    /// still satisfy the cache's size policy. Any mismatch discards the
+    /// temporary file and returns `false`.
+    pub fn commit_as(mut self, digest: &str, expected_size: u64) -> io::Result<bool> {
+        self.body.seal()?;
+        let bytes = self.body.bytes;
+        let Some(path) = self.cache.object_path(digest) else {
+            self.body.abort();
+            return Ok(false);
+        };
+        let valid = bytes > 0
+            && (expected_size == 0 || bytes == expected_size)
+            && self.body.digest_hex().eq_ignore_ascii_case(digest)
+            && self.cache.should_cache_size(bytes);
+        if !valid {
+            self.body.abort();
+            return Ok(false);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let result = self.cache.publish(&self.body.tmp, &path, bytes);
+        // `publish` removes the temporary file on failure.
+        self.body.done = true;
+        result.map(|()| true)
+    }
+
+    /// Discard the pending object and remove its temporary file.
+    pub fn abort(&mut self) {
+        self.body.abort();
     }
 }
 
@@ -719,38 +787,67 @@ impl Cache {
             .checked_sub(Duration::from_secs(3_600))
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let objects = self.root.join("objects");
-        let read = match fs::read_dir(&objects) {
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        for entry in read {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            for sub in fs::read_dir(entry.path())? {
-                let sub = sub?;
-                if !sub.file_type()?.is_dir() {
-                    continue;
-                }
-                for file in fs::read_dir(sub.path())? {
-                    let file = file?;
-                    let name = file.file_name();
-                    let name = name.to_string_lossy();
-                    if !name.starts_with('.') || !name.ends_with(".tmp") {
+        match fs::read_dir(&objects) {
+            Ok(read) => {
+                for entry in read {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_dir() {
                         continue;
                     }
-                    if let Ok(metadata) = file.metadata() {
-                        if last_use_time(&metadata) < cutoff {
-                            let _ = fs::remove_file(file.path());
+                    for sub in fs::read_dir(entry.path())? {
+                        let sub = sub?;
+                        if !sub.file_type()?.is_dir() {
+                            continue;
                         }
+                        remove_stale_temp_files(&sub.path(), cutoff)?;
                     }
                 }
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
+        // Bodies whose digest is assigned at commit time are staged outside
+        // the object tree.
+        remove_stale_temp_files(&self.root.join("incoming"), cutoff)?;
         Ok(())
     }
+}
+
+/// Remove abandoned `.tmp`/`.part` files older than `cutoff` from `dir`.
+fn remove_stale_temp_files(dir: &Path, cutoff: SystemTime) -> io::Result<()> {
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for file in read {
+        let file = file?;
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with('.') || !(name.ends_with(".tmp") || name.ends_with(".part")) {
+            continue;
+        }
+        if let Ok(metadata) = file.metadata() {
+            if last_use_time(&metadata) < cutoff {
+                let _ = fs::remove_file(file.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unique name for an in-progress object in `parent`.
+fn temp_path(parent: &Path, prefix: &str, extension: &str) -> PathBuf {
+    parent.join(format!(
+        ".{}.{}.{}.{}",
+        prefix,
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        extension
+    ))
 }
 
 fn last_use_time(metadata: &fs::Metadata) -> SystemTime {
@@ -780,6 +877,27 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&path);
         path
+    }
+
+    fn leftover_temp_files(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(read) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.to_string_lossy().ends_with(".part")
+                    || path.to_string_lossy().ends_with(".tmp")
+                {
+                    found.push(path);
+                }
+            }
+        }
+        found
     }
 
     #[test]
@@ -864,12 +982,94 @@ mod tests {
             writer.append(b"partial").unwrap();
         }
         assert!(cache.get(&digest).unwrap().is_none());
-        let leftovers: Vec<_> = fs::read_dir(root.join("objects"))
-            .unwrap()
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
-            .collect();
-        assert!(leftovers.is_empty());
+        assert!(leftover_temp_files(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn anonymous_writer_publishes_after_commit() {
+        let root = temp_root("anonymous");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let data = b"submitted body";
+        let digest = format!("{:X}", md5::compute(data));
+        let mut writer = cache.begin_anonymous().unwrap();
+        assert!(writer.append(&data[..5]).unwrap());
+        assert!(writer.append(&data[5..]).unwrap());
+        // The P4 digest is requested in upper case and matched case-insensitively.
+        assert!(writer.commit_as(&digest, data.len() as u64).unwrap());
+        assert_eq!(cache.get(&digest).unwrap().unwrap(), data);
+        let snapshot = cache.stats().snapshot();
+        assert_eq!(snapshot.bytes_on_disk, data.len() as u64);
+        assert_eq!(snapshot.files_on_disk, 1);
+        assert_eq!(snapshot.files_stored, 1);
+        assert_eq!(snapshot.bytes_stored, data.len() as u64);
+        assert!(leftover_temp_files(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn anonymous_writer_rejects_bad_size_and_digest() {
+        let root = temp_root("anonymous-bad");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        let data = b"submitted body";
+        let digest = format!("{:X}", md5::compute(data));
+
+        let mut wrong_digest = cache.begin_anonymous().unwrap();
+        wrong_digest.append(data).unwrap();
+        assert!(!wrong_digest
+            .commit_as("00000000000000000000000000000000", data.len() as u64)
+            .unwrap());
+        assert!(cache.get(&digest).unwrap().is_none());
+
+        let mut wrong_size = cache.begin_anonymous().unwrap();
+        wrong_size.append(data).unwrap();
+        assert!(!wrong_size
+            .commit_as(&digest, data.len() as u64 + 1)
+            .unwrap());
+        assert!(cache.get(&digest).unwrap().is_none());
+
+        assert!(leftover_temp_files(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dropping_an_anonymous_writer_leaves_no_temp_file() {
+        let root = temp_root("anonymous-drop");
+        let cache = Cache::open(&root, 0, None, None).unwrap();
+        {
+            let mut writer = cache.begin_anonymous().unwrap();
+            writer.append(b"partial").unwrap();
+            assert_eq!(leftover_temp_files(&root).len(), 1);
+        }
+        assert!(leftover_temp_files(&root).is_empty());
+
+        // An explicit abort behaves like a drop.
+        let mut writer = cache.begin_anonymous().unwrap();
+        writer.append(b"partial").unwrap();
+        writer.abort();
+        assert!(leftover_temp_files(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn anonymous_writer_stops_above_the_size_ceiling() {
+        let root = temp_root("anonymous-limit");
+        let cache = Cache::open(&root, 0, Some(4), None).unwrap();
+        let digest = format!("{:X}", md5::compute(b"12345"));
+        let mut writer = cache.begin_anonymous().unwrap();
+        assert!(!writer.append(b"12345").unwrap());
+        assert!(leftover_temp_files(&root).is_empty());
+        drop(writer);
+        assert!(cache.get(&digest).unwrap().is_none());
+
+        // A body that only fails the policy at commit time is also discarded.
+        let cache = Cache::open(&root, 10, None, None).unwrap();
+        let digest = format!("{:X}", md5::compute(b"tiny"));
+        let mut writer = cache.begin_anonymous().unwrap();
+        assert!(writer.append(b"tiny").unwrap());
+        assert!(!writer.commit_as(&digest, 4).unwrap());
+        assert!(cache.get(&digest).unwrap().is_none());
+        assert!(leftover_temp_files(&root).is_empty());
         let _ = fs::remove_dir_all(root);
     }
 

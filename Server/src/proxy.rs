@@ -9,7 +9,7 @@
 //! black-box wire capture against official `p4`/`p4d`, and Ghidra confirmation
 //! of non-obvious paths in the shipped reference proxy (see `SERVER_PROXY.md`).
 
-use crate::cache::{Cache, CacheWriter, GateGuard};
+use crate::cache::{AnonymousCacheWriter, Cache, CacheWriter, GateGuard};
 use crate::limits::IpLimiter;
 use crate::protocol::Message;
 use crate::relay::{
@@ -1401,17 +1401,7 @@ fn handle_connection(
                     }
                 }
                 if relay.config.submit_cache {
-                    let submit_limit = relay
-                        .config
-                        .max_size
-                        .map(|size| size as usize)
-                        .unwrap_or(64 * 1024 * 1024)
-                        .min(crate::protocol::MAX_FRAME_SIZE);
-                    if let Some((digest, size, data)) =
-                        observe_submit(&frame, &mut submit_body, submit_limit)
-                    {
-                        finish_submit(&digest, size, &data, relay.cache, relay.stats);
-                    }
+                    observe_submit(&frame, &mut submit_body, relay.cache, relay.stats);
                 }
                 upstream
                     .write(&frame)
@@ -1506,76 +1496,118 @@ fn fault_budget(max_mb: u64) -> Option<u64> {
     max_mb.checked_mul(1024 * 1024)
 }
 
-/// Accumulate a submitted file body so a later sync can be served from cache
-/// when (and only when) the server's transfer representation is the raw file
-/// (binary revisions). The hit path verifies `serverSize`, so a text revision's
-/// compressed archive is never replaced by raw submitted text.
-struct SubmitBody {
-    data: Vec<u8>,
-    overflow: bool,
+/// Cache-on-submit body state for one connection.
+///
+/// A submitted file is streamed straight into a temporary cache object as
+/// `lbr-WriteFile`/`client-WriteFile` frames arrive. The digest and final size
+/// only arrive on the closing frame, so the object is published then. No
+/// body-sized buffer is kept in proxy memory; a body that overflows the cache
+/// limit stops being cached while its frames keep flowing upstream.
+struct SubmitBody<'a> {
+    /// Writer for the file currently being streamed, started lazily on the
+    /// first body chunk.
+    writer: Option<AnonymousCacheWriter<'a>>,
+    /// Set when the current body exceeded the cache limit or failed a write;
+    /// the rest of that body is relayed without caching.
+    disabled: bool,
 }
 
-impl Default for SubmitBody {
+impl Default for SubmitBody<'_> {
     fn default() -> Self {
         Self {
-            data: Vec::new(),
-            overflow: false,
+            writer: None,
+            disabled: false,
         }
     }
 }
 
-/// Observe one client->server frame. When the client closes a submitted file
-/// (`digest` + `fileSize`), return the raw content so it can be cached.
-fn md5_hex(data: &[u8]) -> String {
-    md5::compute(data)
-        .0
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Observe one client->server frame. When the client closes a submitted file
-/// (`digest` + `fileSize`), return the raw content only when it matches the
-/// advertised digest; otherwise the proxy must not cache it.
-fn observe_submit(
+/// Observe one client->server frame and stream submitted bodies into the
+/// cache.
+///
+/// `user-submit` starts a new body. Frames whose handle is `submit` append to
+/// it. The frame that advertises `digest` + `fileSize` closes it: the
+/// temporary object is verified against the advertised size and P4 MD5 and
+/// published only when it matches.
+fn observe_submit<'a>(
     frame: &Message,
-    submit: &mut SubmitBody,
-    limit: usize,
-) -> Option<(String, u64, Vec<u8>)> {
+    submit: &mut SubmitBody<'a>,
+    cache: &'a Cache,
+    stats: &crate::cache::CacheStats,
+) {
     let func = frame.func().unwrap_or("");
     if func == "user-submit" {
-        submit.data.clear();
-        submit.overflow = false;
-        return None;
+        submit.writer = None;
+        submit.disabled = false;
+        return;
     }
     let handle = frame.get_str("handle").unwrap_or("");
     if (func == "lbr-WriteFile" || func == "client-WriteFile") && handle == "submit" {
-        if submit.overflow {
-            return None;
+        let Some(chunk) = frame.get(b"data") else {
+            return;
+        };
+        if submit.disabled {
+            return;
         }
-        if let Some(chunk) = frame.get(b"data") {
-            let cap = limit.min(crate::protocol::MAX_FRAME_SIZE);
-            if submit.data.len() + chunk.len() <= cap {
-                submit.data.extend_from_slice(chunk);
-            } else {
-                submit.data.clear();
-                submit.overflow = true;
+        if submit.writer.is_none() {
+            match cache.begin_anonymous() {
+                Ok(writer) => submit.writer = Some(writer),
+                Err(error) => {
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
+                    crate::safe_eprintln!(
+                        "forcecraft-proxy: cannot start submit cache writer: {error}"
+                    );
+                    submit.disabled = true;
+                    return;
+                }
             }
         }
-        return None;
+        let mut keep = true;
+        if let Some(writer) = submit.writer.as_mut() {
+            match writer.append(chunk) {
+                Ok(true) => {}
+                Ok(false) => keep = false,
+                Err(error) => {
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
+                    crate::safe_eprintln!(
+                        "forcecraft-proxy: submit cache append failed: {error}"
+                    );
+                    keep = false;
+                }
+            }
+        }
+        if !keep {
+            // Drop the writer (discarding the temporary object) and keep
+            // relaying the remaining frames unchanged.
+            submit.writer = None;
+            submit.disabled = true;
+        }
+        return;
     }
-    let digest = frame.get_str("digest")?.to_ascii_lowercase();
-    let file_size = frame.get_str("fileSize")?.parse::<u64>().ok()?;
-    let data = std::mem::take(&mut submit.data);
-    submit.overflow = false;
-    if digest.len() == 32
-        && digest.chars().all(|c| c.is_ascii_hexdigit())
-        && data.len() as u64 == file_size
-        && md5_hex(&data) == digest
-    {
-        Some((digest, file_size, data))
-    } else {
-        None
+    let Some(digest) = frame.get_str("digest") else {
+        return;
+    };
+    let Some(file_size) = frame
+        .get_str("fileSize")
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return;
+    };
+    // A new file may follow this one in the same submit.
+    submit.disabled = false;
+    let Some(writer) = submit.writer.take() else {
+        return;
+    };
+    if file_size == 0 {
+        // Dropping the writer discards the temporary object.
+        return;
+    }
+    match writer.commit_as(digest, file_size) {
+        Ok(true) => {}
+        Ok(false) => {}
+        Err(error) => {
+            stats.errors.fetch_add(1, Ordering::Relaxed);
+            crate::safe_eprintln!("forcecraft-proxy: submit cache commit failed: {error}");
+        }
     }
 }
 
@@ -1881,27 +1913,6 @@ fn handle_server_frame<'a>(
     }
 
     write_to_client(client, &frame)
-}
-
-/// Deposit cache-on-submit data when the client closes a submitted file.
-fn finish_submit(
-    digest: &str,
-    file_size: u64,
-    data: &[u8],
-    cache: &Cache,
-    stats: &crate::cache::CacheStats,
-) {
-    if file_size == 0 || data.len() as u64 != file_size {
-        return;
-    }
-    match cache.put(digest, data) {
-        Ok(true) => {}
-        Ok(false) => {}
-        Err(error) => {
-            stats.errors.fetch_add(1, Ordering::Relaxed);
-            let _ = error;
-        }
-    }
 }
 
 fn depot_path(frame: &Message) -> String {
@@ -2219,12 +2230,43 @@ mod tests {
         assert_eq!(format_timestamp(1_700_000_000), "2023/11/14 22:13:20");
     }
 
+    fn submit_cache(name: &str, max_size: Option<u64>) -> (PathBuf, Cache) {
+        let root = std::env::temp_dir().join(format!(
+            "forcecraft-proxy-test-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache = Cache::open(&root, 0, max_size, None).unwrap();
+        (root, cache)
+    }
+
+    fn leftover_temps(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(read) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.to_string_lossy().ends_with(".part") {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
     #[test]
     fn observes_a_submitted_file_body() {
+        let (root, cache) = submit_cache("submit-body", None);
         let mut submit = SubmitBody::default();
         let mut start = Message::new();
         start.put("func", "user-submit");
-        assert!(observe_submit(&start, &mut submit, usize::MAX).is_none());
+        observe_submit(&start, &mut submit, &cache, &cache.stats);
 
         for chunk in [b"hello ".as_slice(), b"world".as_slice()] {
             let mut write = Message::new();
@@ -2232,7 +2274,7 @@ mod tests {
                 .put("func", "lbr-WriteFile")
                 .put("handle", "submit")
                 .put("data", chunk);
-            assert!(observe_submit(&write, &mut submit, usize::MAX).is_none());
+            observe_submit(&write, &mut submit, &cache, &cache.stats);
         }
 
         let mut close = Message::new();
@@ -2241,40 +2283,87 @@ mod tests {
             .put("digest", "5EB63BBBE01EEED093CB22BB8F5ACDC3")
             .put("fileSize", "11")
             .put("path", "/tmp/file");
-        let (digest, size, data) = observe_submit(&close, &mut submit, usize::MAX).unwrap();
-        assert_eq!(digest, "5eb63bbbe01eeed093cb22bb8f5acdc3");
-        assert_eq!(size, 11);
-        assert_eq!(data, b"hello world");
-        assert!(submit.data.is_empty());
+        observe_submit(&close, &mut submit, &cache, &cache.stats);
+        assert_eq!(
+            cache
+                .get("5eb63bbbe01eeed093cb22bb8f5acdc3")
+                .unwrap()
+                .unwrap(),
+            b"hello world"
+        );
+        assert!(submit.writer.is_none());
+        assert!(leftover_temps(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn rejects_a_submitted_body_that_does_not_match_its_digest() {
+        let (root, cache) = submit_cache("submit-bad-digest", None);
         let mut submit = SubmitBody::default();
         let mut write = Message::new();
         write
             .put("func", "lbr-WriteFile")
             .put("handle", "submit")
             .put("data", b"poisoned".as_slice());
-        observe_submit(&write, &mut submit, usize::MAX);
+        observe_submit(&write, &mut submit, &cache, &cache.stats);
         let mut close = Message::new();
         close
             .put("digest", "5EB63BBBE01EEED093CB22BB8F5ACDC3")
             .put("fileSize", "8");
-        assert!(observe_submit(&close, &mut submit, usize::MAX).is_none());
+        observe_submit(&close, &mut submit, &cache, &cache.stats);
+        assert!(cache
+            .get("5eb63bbbe01eeed093cb22bb8f5acdc3")
+            .unwrap()
+            .is_none());
+        assert!(leftover_temps(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn submitted_body_over_the_limit_is_not_buffered() {
+    fn submitted_body_over_the_limit_is_not_cached() {
+        let (root, cache) = submit_cache("submit-over-limit", Some(4));
         let mut submit = SubmitBody::default();
         let mut write = Message::new();
         write
             .put("func", "lbr-WriteFile")
             .put("handle", "submit")
             .put("data", b"0123456789".as_slice());
-        observe_submit(&write, &mut submit, 4);
-        assert!(submit.overflow);
-        assert!(submit.data.is_empty());
+        observe_submit(&write, &mut submit, &cache, &cache.stats);
+        assert!(submit.writer.is_none());
+        assert!(leftover_temps(&root).is_empty());
+
+        // Later writes and the closing frame are still observed but ignored.
+        let mut close = Message::new();
+        close
+            .put("digest", "7815696ECBF1C96E6894B779456D330E")
+            .put("fileSize", "10");
+        observe_submit(&close, &mut submit, &cache, &cache.stats);
+        assert!(cache
+            .get("7815696ECBF1C96E6894B779456D330E")
+            .unwrap()
+            .is_none());
+        assert!(leftover_temps(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_new_submit_discards_a_partial_body() {
+        let (root, cache) = submit_cache("submit-reset", None);
+        let mut submit = SubmitBody::default();
+        let mut write = Message::new();
+        write
+            .put("func", "lbr-WriteFile")
+            .put("handle", "submit")
+            .put("data", b"partial".as_slice());
+        observe_submit(&write, &mut submit, &cache, &cache.stats);
+        assert!(submit.writer.is_some());
+
+        let mut restart = Message::new();
+        restart.put("func", "user-submit");
+        observe_submit(&restart, &mut submit, &cache, &cache.stats);
+        assert!(submit.writer.is_none());
+        assert!(leftover_temps(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

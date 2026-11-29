@@ -1,0 +1,18 @@
+Proxy submit streaming — 2026-11-29
+
+Submit cache deposits no longer buffer the body in proxy memory. A submitted
+file is streamed into `<cache>/incoming/` through `Cache::begin_anonymous`;
+the closing frame's digest/fileSize are verified (size, P4 MD5, cache policy)
+before an atomic publish. Overflow or a failed write disables caching for that
+body only and keeps relaying frames. Dropping the writer removes the temp file;
+startup sweeps stale `.part`/`.tmp` files, including `incoming/`.
+
+Live test (20 MiB binary through the proxy, `proxy.submitcache=1`):
+  submit cached            20,971,520 bytes, 1 object
+  proxy peak RSS           6.46 MiB
+  sync after submit        MD5 match
+  temp leftovers           0
+  cache-on-submit          still opt-in (`proxy.submitcache=1`)
+
+Tests: 19 cache tests, 14 proxy tests; workspace 10 suites green; release bins
+build; client parity 69/69; server parity 81/81.
