@@ -1,0 +1,203 @@
+# ForceCraft orchestration ruleset
+
+Status: process document. It defines how work is planned, delegated, gated and
+reported. It is not a status report; current status always lives in the latest
+progress report.
+
+Owner: the user. The orchestrator and subagents operate under these rules.
+
+## 1. Roles
+
+- **User** — product owner and process authority. Sets priorities, approves
+  scope, and may override any operational rule at any time.
+- **Orchestrator** — plans the dependency order, writes agent briefs, reviews
+  every change, owns the full build/test/parity gate, commits and pushes, keeps
+  the evidence and status records, and reports progress.
+- **Subagents** — implement one scoped task each. They may run targeted checks
+  for their own files, but never the full gate, parity, load tests or the GUI.
+  They do not commit or push.
+
+## 2. Overrides
+
+- An override from the user is authoritative and exact. Apply it as stated.
+- Do not reinterpret an override against older instructions, machine capacity
+  or process caution. Do not add unsolicited caveats or re-litigate it.
+- The latest override wins. The user owns issuing further overrides; the
+  orchestrator does not decide when more are needed.
+- Overrides that affect concurrency, scope or reporting are reflected in the
+  next progress report.
+
+## 3. Concurrency and file ownership
+
+- Default maximum: **two subagents plus the orchestrator**. The user may
+  override this at any time; the override applies immediately.
+- Parallel tasks must not overlap in files. Assign one owner per file group.
+- `Server/src/main.rs` is a contention hotspot: only one worker (agent or
+  orchestrator) edits it at a time. The orchestrator stays out of files owned
+  by a running agent.
+- Prefer delegating isolated modules or disjoint file sets. Keep shared-file
+  wiring for the orchestrator once parallel workers are idle.
+- Subagents must be told which files they own and which files they must not
+  touch.
+
+## 4. Task lifecycle
+
+1. Place the task in the dependency ladder (section 11).
+2. Write a brief with: absolute workspace path, task id, goal, context, files
+   allowed, files forbidden, acceptance criteria, allowed checks, and the
+   report format.
+3. The agent implements scoped changes and runs targeted checks.
+4. The agent reports files, behavior, tests and unresolved items. No commit.
+5. The orchestrator reviews the diff, fixes integration gaps if needed, and
+   runs the full gate (section 5).
+6. On green: add evidence/docs, commit, push, then report.
+7. If the gate fails: return the concrete failure to the same agent session or
+   fix it in orchestration, then re-run the gate. Never commit un-gated work.
+
+A feature is **not** `[FIXED]` until it is committed, pushed and verified at the
+current HEAD.
+
+## 5. Gates
+
+Every completed item runs, at minimum:
+
+```sh
+cargo test --workspace
+cargo build --release -p forcecraft --bins
+cargo build --release -p forcecraft-gui
+./scripts/parity-client.sh
+P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d \
+  ./scripts/parity-server.sh
+```
+
+Plus live checks for behavior that unit tests cannot prove (wire paths,
+transfers, restarts, concurrency, proxy/server topology).
+
+Baseline at 2026-11-29 (`668dfd4`): 10 suites, 189 server tests, 14 GUI tests,
+client parity 69/69, server parity 81/81. Counts and case totals are updated in
+the docs whenever tests or parity cases are added.
+
+Before reporting or committing:
+
+- no ForceCraft, `p4d` or GUI processes left running,
+- `git status` clean of stray artifacts (remove test leftovers; keep Python
+  caches out of the tree),
+- evidence added under `docs/gui-parity/evidence/EV-010/` with the next number,
+- parity counts in `Server/PARITY.md`, `docs/gui-parity/README.md` and
+  `docs/agent-status.md` updated when they change.
+
+## 6. Status tags and reports
+
+- `[FIXED]` — implemented, committed, pushed and verified at the current HEAD.
+- `[PENDING]` — known gap, in-flight work, or anything not yet gated.
+- Tag list titles and individual items. When a list mixes states, tag each
+  item.
+- Verification and measurement sections carry no status tag unless they close
+  a defect.
+
+Progress report template:
+
+```text
+## Progress report
+- [PENDING] task — agent/state, what changed, checks
+- [FIXED] item — where/commit, verification
+- Gate: tests/parity/live checks
+- Next: the next ladder items and any blockers
+```
+
+Rules:
+
+- never present in-flight work as fixed,
+- distinguish "implemented by an agent" from "gated and committed",
+- report concrete failures and unresolved items, not just successes,
+- keep reports short enough to scan at first glance.
+
+## 7. Agent brief template
+
+```text
+Workspace: /home/alessio/OpenCodeProjects/p4d/ForceCraft
+Task: [PENDING] #N <name>
+Goal: <one paragraph>
+Context: <current behavior, relevant files/functions>
+Own only: <files>
+Do not touch: <files owned by other workers, shared hotspots>
+Acceptance: <behavior, compatibility, failure paths>
+Checks allowed: targeted cargo test/check for your files only
+Do not: commit, run parity/load/GUI
+Report: files, API/behavior, tests and results, unresolved items
+```
+
+## 8. Clean-room and branding
+
+- No vendor code, icons, stylesheets, translations, assets or copied
+  implementation.
+- In prose call the vendor implementation **reference software**, **reference
+  client** or **reference server**. Compatibility-only exceptions: command and
+  protocol strings such as `p4`, `fcc`, environment identifiers, and verbatim
+  command output.
+- Document mechanics from observation; do not paste vendor source.
+
+## 9. Evidence and documentation
+
+- Each behavioural claim gets a numbered evidence file with commands and
+  observed results.
+- Record measured numbers honestly, including seed shape (a metadata-light seed
+  is not comparable to realistic content ids and digests).
+- Record residual limitations in the same place as the fix, not only in chat.
+- Keep `[FIXED]`/`[PENDING]` language consistent between chat, evidence and the
+  review document.
+
+## 10. Commit and push
+
+- One logical change per commit; include tests and docs.
+- Commit message: imperative subject, then bullets for behavior, compatibility
+  and verification.
+- Commit only after the gate is green. Push immediately after committing.
+- Report the commit hash and the gate results.
+
+## 11. Pending work ladder
+
+This is the dependency order. Status is tracked in reports, not frozen here.
+
+### [PENDING] Tier 1 — small, self-contained
+
+1. **Proxy submit streaming** — stream submit bodies to an anonymous temp cache
+   object; digest/size verified at close. Unblocked; no dependents.
+2. **Audit outcome field** — distinguish applied from no-change/denied requests
+   (requires outcome plumbing in the central loop).
+3. **Replication replay protection** — timestamp + HMAC over dump/load,
+   constant-time verification, bounded clock window, signed in-tree push/pull,
+   legacy opt-in only for fully unsigned frames.
+
+### [PENDING] Tier 2 — shared merge engine
+
+4. **Diff3 / three-way text merge engine** — text lines, conflict markers,
+   chunk statistics, conservative large-input fallback.
+5. **`resolve -as` statistics** — merge-chunk counts and `resolve skipped`.
+6. **Server-side `-am`** — use the engine when local workspace I/O is enabled;
+   remote stays client-driven.
+7. **Per-revision resolve records** — one record per skipped source revision;
+   accept/submit/cleanup must handle a chain.
+
+### [PENDING] Tier 3 — metadata and persistence
+
+8. **Metadata slimming phase 1** — remove duplicated head/revision metadata,
+   intern repeated strings, lazy revision vectors.
+9. **Group commit** — batched fsync behind the dirty-row writer; explicit
+   durability.
+10. **DB-backed/lazy metadata queries** — remove the whole-map load; indexed
+    reads and bounded caches.
+11. **1M mixed-load verification** — read/add/submit/sync storm after 8–10.
+
+### [PENDING] Tier 4 — protocol/external
+
+12. **Download resume** — fcc-only capability; the reference protocol has no
+    range request, so official clients still restart.
+13. **Audit shipping / tamper protection** — external collector.
+14. **Certificate CRL/OCSP or short-lived certificates** — external PKI.
+
+## 12. Change log
+
+- 2026-11-29 — initial ruleset: roles, exact overrides, two-agent concurrency,
+  file ownership, lifecycle, gate, tags, agent brief, clean-room, evidence,
+  commit policy, dependency ladder.
