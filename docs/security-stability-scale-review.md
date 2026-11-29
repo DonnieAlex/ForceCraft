@@ -32,6 +32,8 @@ what remains.
   `..` and symlink escapes are rejected.
 - Proxy submit cache deposits stream into a temporary object and publish only
   after size and MD5 verification; no body-sized buffer is used.
+- Audit records distinguish state-changing requests from no-state-change
+  requests with a per-request guard; the field covers early releases and errors.
 - Replication frames are HMAC-SHA256 signed over a timestamp and the payload;
   signed requests do not carry the plain secret, and built-in pull/push sign
   and verify. A bounded clock window blocks stale replays.
@@ -126,9 +128,9 @@ what remains.
 - Remote `-at` is two-phase: `fcc`/GUI acknowledge the local write, and the
   server marks the record resolved only on a successful acknowledgement. A
   client-side write failure leaves the conflict unresolved and submit blocked.
-- Audit records are written before handler authorization/validation, so a
-  denied mutating command looks like an accepted attempt. There is no outcome
-  field yet.
+- Audit lines carry `state-changed`/`no-state-change`. Potential-write signals
+  can report a change for an equal re-insert, and pre-dispatch refusals or
+  failed logins are not audited. The field is not an authorization verdict.
 - `resolve -am` is client-driven: the server fills in the source when the
   workspace is untouched, otherwise it accepts the workspace as the requested
   merge result. Local `-as`/`-am` now use the diff3 engine and print reference

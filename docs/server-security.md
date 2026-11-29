@@ -210,10 +210,13 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   to that user and satisfies the ticket challenge. An unmapped certificate falls
   back to tickets. Clients send a certificate with
   `FORCECRAFT_TLS_CLIENT_CERT` and `FORCECRAFT_TLS_CLIENT_KEY`.
-- `FORCECRAFT_AUDIT_LOG=<path>` appends one JSON line per accepted mutating
-  command (time, user, client, func, peer IP, positional args truncated to
-  4 KiB). The file is created `0600`; field values such as passwords are never
-  logged. Ship it with an external collector if central retention is required.
+- `FORCECRAFT_AUDIT_LOG=<path>` appends one JSON line per mutating-classified
+  request (time, user, client, func, peer IP, positional args truncated to
+  4 KiB, and `result` = `state-changed` or `no-state-change`). The file is
+  created `0600`; field values such as passwords are never logged. `result`
+  describes whether tracked state changed, not whether authorization passed.
+  Pre-dispatch refusals and failed logins are not audited. Ship the file with an
+  external collector if central retention is required.
 
 ## Triggers and monitors
 

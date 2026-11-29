@@ -451,8 +451,210 @@ thread_local! {
 
 static AUDIT_LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 
-/// Append one JSON line for an accepted mutating command. Only positional
+thread_local! {
+    /// Counts tracked-state mutations performed by this thread. A request
+    /// snapshots it before dispatch and compares it when the request ends.
+    ///
+    /// Deliberately thread-local: each connection runs on its own thread, so a
+    /// concurrent connection's write cannot turn this connection's denied
+    /// request into a reported state change.
+    static STATE_MUTATION_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Values for the audit `"result"` field.
+///
+/// The field describes only whether tracked server state changed while the
+/// request was handled. It is not an authorization verdict: handlers own
+/// authorization, and a denied request, a rejected spec and an accepted no-op
+/// all report `AUDIT_NO_STATE_CHANGE`.
+const AUDIT_STATE_CHANGED: &str = "state-changed";
+const AUDIT_NO_STATE_CHANGE: &str = "no-state-change";
+
+/// Record that this thread may have changed tracked state.
+///
+/// In-place writes (`get_mut`, `entry`) count as potential changes because the
+/// server hands out `&mut` and cannot tell afterwards whether it was written.
+fn note_state_mutation() {
+    STATE_MUTATION_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+}
+
+fn state_mutation_epoch() -> u64 {
+    STATE_MUTATION_EPOCH.with(|epoch| epoch.get())
+}
+
+fn restore_state_mutation_epoch(epoch: u64) {
+    STATE_MUTATION_EPOCH.with(|current| current.set(epoch));
+}
+
+/// Restores the mutation epoch when dropped. Persistence rewrites bookkeeping
+/// (blob ids, trimmed inline bodies) without changing logical state, so those
+/// writes must not turn a denied request into a reported state change.
+struct MutationEpochGuard(u64);
+
+impl Drop for MutationEpochGuard {
+    fn drop(&mut self) {
+        restore_state_mutation_epoch(self.0);
+    }
+}
+
+/// Render only positional arguments for the audit log. Field values (passwords,
+/// tickets, replicated snapshots) are never recorded.
+fn audit_args(msg: &Message) -> String {
+    msg.args()
+        .iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(4096)
+        .collect()
+}
+
+/// Append one JSON line for a mutating command request. Only positional
 /// arguments are recorded, never field values (passwords live in fields).
+fn audit_command(
+    user: &str,
+    client: &str,
+    func: &str,
+    msg: &Message,
+    peer: Option<std::net::SocketAddr>,
+    result: &str,
+) {
+    audit_record(user, client, func, &audit_args(msg), peer, result);
+}
+
+fn audit_record(
+    user: &str,
+    client: &str,
+    func: &str,
+    args: &str,
+    peer: Option<std::net::SocketAddr>,
+    result: &str,
+) {
+    debug_assert!(
+        !result.is_empty(),
+        "audit records must carry an explicit result"
+    );
+    let path = match std::env::var("FORCECRAFT_AUDIT_LOG") {
+        Ok(value) if !value.is_empty() => value,
+        _ => return,
+    };
+    let slot = AUDIT_LOG.get_or_init(|| Mutex::new(None));
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(error) => error.into_inner(),
+    };
+    if guard.is_none() {
+        match open_audit_file(&path) {
+            Ok(file) => *guard = Some(file),
+            Err(error) => {
+                eprintln!("forcecraft: cannot open audit log {path}: {error}");
+                return;
+            }
+        }
+    }
+    let args: String = args.chars().take(4096).collect();
+    let value = serde_json::json!({
+        "time": unix_now(),
+        "user": user.chars().take(256).collect::<String>(),
+        "client": client.chars().take(256).collect::<String>(),
+        "func": func,
+        "ip": peer.map(|addr| addr.ip().to_string()).unwrap_or_default(),
+        "args": args,
+        "result": result,
+    });
+    let Ok(line) = serde_json::to_string(&value) else {
+        return;
+    };
+    let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(256 * 1024 * 1024);
+    let backups = std::env::var("FORCECRAFT_AUDIT_MAX_BACKUPS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4);
+    let needs_rotation = guard
+        .as_ref()
+        .and_then(|file| file.metadata().ok())
+        .map(|meta| meta.len() >= max)
+        .unwrap_or(false);
+    if needs_rotation {
+        rotate_audit_log(&path, backups);
+        match open_audit_file(&path) {
+            Ok(file) => *guard = Some(file),
+            Err(error) => {
+                eprintln!("forcecraft: cannot reopen audit log {path}: {error}");
+                return;
+            }
+        }
+    }
+    let Some(file) = guard.as_mut() else { return };
+    let _ = writeln!(file, "{line}");
+    let _ = file.flush();
+}
+
+/// Pending audit record for one request. Created before dispatch and dropped at
+/// the end of the request (end of the loop iteration, including an early
+/// `release`/`continue`, an error return or the end of the connection), so the
+/// line is written exactly once and its `result` covers the whole handler.
+struct AuditGuard {
+    user: String,
+    client: String,
+    func: String,
+    args: String,
+    peer: Option<std::net::SocketAddr>,
+    epoch: u64,
+}
+
+impl AuditGuard {
+    fn new(
+        user: &str,
+        client: &str,
+        func: &str,
+        msg: &Message,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Self {
+        Self {
+            user: user.to_string(),
+            client: client.to_string(),
+            func: func.to_string(),
+            args: audit_args(msg),
+            peer,
+            epoch: state_mutation_epoch(),
+        }
+    }
+}
+
+impl Drop for AuditGuard {
+    fn drop(&mut self) {
+        let result = if state_mutation_epoch() == self.epoch {
+            AUDIT_NO_STATE_CHANGE
+        } else {
+            AUDIT_STATE_CHANGED
+        };
+        audit_record(
+            &self.user,
+            &self.client,
+            &self.func,
+            &self.args,
+            self.peer,
+            result,
+        );
+    }
+}
+
+/// Drop the cached audit file handle so a test can point the log at a new path.
+#[cfg(test)]
+fn reset_audit_log_for_tests() {
+    let slot = AUDIT_LOG.get_or_init(|| Mutex::new(None));
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(error) => error.into_inner(),
+    };
+    *guard = None;
+}
+
 fn open_audit_file(path: &str) -> std::io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
@@ -489,77 +691,6 @@ fn rotate_audit_log(path: &str, backups: usize) {
     } else {
         let _ = std::fs::remove_file(path);
     }
-}
-
-fn audit_command(
-    user: &str,
-    client: &str,
-    func: &str,
-    msg: &Message,
-    peer: Option<std::net::SocketAddr>,
-) {
-    let path = match std::env::var("FORCECRAFT_AUDIT_LOG") {
-        Ok(value) if !value.is_empty() => value,
-        _ => return,
-    };
-    let slot = AUDIT_LOG.get_or_init(|| Mutex::new(None));
-    let mut guard = match slot.lock() {
-        Ok(guard) => guard,
-        Err(error) => error.into_inner(),
-    };
-    if guard.is_none() {
-        match open_audit_file(&path) {
-            Ok(file) => *guard = Some(file),
-            Err(error) => {
-                eprintln!("forcecraft: cannot open audit log {path}: {error}");
-                return;
-            }
-        }
-    }
-    let args = msg
-        .args()
-        .iter()
-        .map(|arg| String::from_utf8_lossy(arg).into_owned())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let args: String = args.chars().take(4096).collect();
-    let value = serde_json::json!({
-        "time": unix_now(),
-        "user": user.chars().take(256).collect::<String>(),
-        "client": client.chars().take(256).collect::<String>(),
-        "func": func,
-        "ip": peer.map(|addr| addr.ip().to_string()).unwrap_or_default(),
-        "args": args,
-    });
-    let Ok(line) = serde_json::to_string(&value) else {
-        return;
-    };
-    let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(256 * 1024 * 1024);
-    let backups = std::env::var("FORCECRAFT_AUDIT_MAX_BACKUPS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(4);
-    let needs_rotation = guard
-        .as_ref()
-        .and_then(|file| file.metadata().ok())
-        .map(|meta| meta.len() >= max)
-        .unwrap_or(false);
-    if needs_rotation {
-        rotate_audit_log(&path, backups);
-        match open_audit_file(&path) {
-            Ok(file) => *guard = Some(file),
-            Err(error) => {
-                eprintln!("forcecraft: cannot reopen audit log {path}: {error}");
-                return;
-            }
-        }
-    }
-    let Some(file) = guard.as_mut() else { return };
-    let _ = writeln!(file, "{line}");
-    let _ = file.flush();
 }
 
 fn mark_persist_dirty() {
@@ -1048,6 +1179,7 @@ where
     fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.removed.remove(&key);
         self.dirty.insert(key.clone());
+        note_state_mutation();
         self.inner.insert(key, value)
     }
 
@@ -1061,6 +1193,7 @@ where
         if let Some(removed_key) = removed_key {
             self.dirty.remove(removed_key.borrow());
             self.removed.insert(removed_key);
+            note_state_mutation();
         }
         old
     }
@@ -1069,6 +1202,8 @@ where
         if self.inner.contains_key(key) {
             self.removed.remove(key);
             self.dirty.insert(key.clone());
+            // The caller receives `&mut`, so this is a potential change.
+            note_state_mutation();
         }
         self.inner.get_mut(key)
     }
@@ -1089,11 +1224,18 @@ where
             self.dirty.remove(&key);
             self.removed.insert(key);
         }
+        // Surviving values are handed to `f` as `&mut`, so they may have changed.
+        if !self.inner.is_empty() {
+            note_state_mutation();
+        }
         self.mark_all_dirty();
     }
 
     #[allow(dead_code)]
     fn clear(&mut self) {
+        if !self.inner.is_empty() {
+            note_state_mutation();
+        }
         self.removed.extend(self.inner.keys().cloned());
         self.inner.clear();
         self.dirty.clear();
@@ -1103,6 +1245,7 @@ where
     /// afterwards which entries they touched.
     #[allow(dead_code)]
     fn values_mut(&mut self) -> std::collections::hash_map::ValuesMut<'_, K, V> {
+        note_state_mutation();
         self.mark_all_dirty();
         self.inner.values_mut()
     }
@@ -1115,6 +1258,9 @@ where
 
     #[allow(dead_code)]
     fn iter_mut(&mut self) -> std::collections::hash_map::IterMut<'_, K, V> {
+        if !self.inner.is_empty() {
+            note_state_mutation();
+        }
         self.mark_all_dirty();
         self.inner.iter_mut()
     }
@@ -1149,6 +1295,7 @@ where
         // even on the occupied path: mark it dirty unconditionally.
         map.removed.remove(&key);
         map.dirty.insert(key.clone());
+        note_state_mutation();
         if !map.inner.contains_key(&key) {
             map.inner.insert(key.clone(), make());
         }
@@ -1296,6 +1443,7 @@ where
     fn insert(&mut self, value: T) -> bool {
         self.removed.remove(&value);
         self.dirty.insert(value.clone());
+        note_state_mutation();
         self.inner.insert(value)
     }
 
@@ -1309,6 +1457,7 @@ where
         if let Some(removed) = removed {
             self.dirty.remove(removed.borrow());
             self.removed.insert(removed);
+            note_state_mutation();
         }
         old
     }
@@ -1326,6 +1475,7 @@ where
         for value in dropped {
             self.inner.remove(&value);
             self.dirty.remove(&value);
+            note_state_mutation();
             self.removed.insert(value);
         }
     }
@@ -4264,6 +4414,9 @@ fn save_state(root: &str, state: &Arc<RwLock<State>>) {
 /// Persist state durably. The primary name routes to SQLite metadata; named
 /// checkpoints/journals remain JSON snapshots (including files) for now.
 fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<()> {
+    // Saving rewrites bookkeeping (blob ids, trimmed inline bodies) without
+    // changing logical state; keep it out of the request's audit result.
+    let _epoch = MutationEpochGuard(state_mutation_epoch());
     store_blobs_dirty(root, state)?;
     trim_large_content_dirty(state);
     let dir = std::path::Path::new(root);
@@ -5210,6 +5363,7 @@ fn handle_client<S: ClientIo + Send>(
                             .unwrap_or(true)
                     {
                         st.bootstrap_super = Some(user.clone());
+                        note_state_mutation();
                     }
                 }
                 if ensure_client {
@@ -5397,12 +5551,18 @@ fn handle_client<S: ClientIo + Send>(
         let login_without_auth =
             matches!(fname.as_str(), "user-login" | "dm-Login") && !auth_ok;
         let auth_handshake = matches!(fname.as_str(), "crypto" | "fc-loadstate");
-        if !read_only && !login_without_auth && !auth_handshake {
-            audit_command(&user, &client, &fname, &msg, peer);
+        // One audit record per mutating-classified request. The guard writes the
+        // line when this iteration ends (after the handler, including an early
+        // `release` + `continue`, an error return, a `break`, or EOF on the next
+        // iteration) so `result` reflects the handler's actual state change.
+        let audit_guard = if !read_only && !login_without_auth && !auth_handshake {
             mutated = true;
             mark_persist_dirty();
             let _ = persist.send(());
-        }
+            Some(AuditGuard::new(&user, &client, &fname, &msg, peer))
+        } else {
+            None
+        };
 
         match msg.func().unwrap_or("") {
             "fc-dumpstate" => {
@@ -5520,7 +5680,17 @@ fn handle_client<S: ClientIo + Send>(
                         );
                     }
                     save_state(root, state);
-                    audit_command(&user, &client, "fc-loadstate", &Message::new(), peer);
+                    // Replacing the whole snapshot is a state change by
+                    // definition; this direct record is not covered by the
+                    // request guard (fc-loadstate is an auth handshake).
+                    audit_command(
+                        &user,
+                        &client,
+                        "fc-loadstate",
+                        &Message::new(),
+                        peer,
+                        AUDIT_STATE_CHANGED,
+                    );
                 }
                 send_release(&mut stream)?;
             }
@@ -6511,13 +6681,21 @@ fn handle_client<S: ClientIo + Send>(
                     let table = spec_field(&spec, "Protections").unwrap_or_default();
                     {
                         let mut st = state.write_ok();
-                        st.protects = table;
+                        if st.protects != table {
+                            st.protects = table;
+                            note_state_mutation();
+                        }
                         // An explicit table supersedes the invisible bootstrap
                         // identity; the table (or FORCECRAFT_SUPERUSER) is now
                         // the only source of super.
                         if !st.protects.trim().is_empty() {
-                            st.bootstrap_super = None;
-                            st.protects_seeded = true;
+                            if st.bootstrap_super.take().is_some() {
+                                note_state_mutation();
+                            }
+                            if !st.protects_seeded {
+                                st.protects_seeded = true;
+                                note_state_mutation();
+                            }
                         }
                     }
                     send_message_line(&mut stream, "268441906", "Protections saved.", &[])?;
@@ -9885,7 +10063,12 @@ fn handle_client<S: ClientIo + Send>(
                 if let Some(data) = msg.get(b"data") {
                     let spec = String::from_utf8_lossy(data).into_owned();
                     let table = spec_field(&spec, "Triggers").unwrap_or_default();
-                    state.write_ok().triggers = table;
+                    let mut st = state.write_ok();
+                    if st.triggers != table {
+                        st.triggers = table;
+                        note_state_mutation();
+                    }
+                    drop(st);
                     send_message_line(&mut stream, "268441952", "Triggers saved.", &[])?;
                 }
                 send_release(&mut stream)?;
@@ -9945,6 +10128,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     for rv in &rec.revisions {
+                        note_state_mutation();
                         st.archives.push(ArchiveEntry {
                             depot: depot.clone(),
                             rev: rv.rev,
@@ -10007,6 +10191,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     };
                     let entry = st.archives.remove(idx);
+                    note_state_mutation();
                     if let Some(f) = st.files.get_mut(&depot) {
                         f.head_action = entry.action.clone();
                     }
@@ -10199,11 +10384,15 @@ fn handle_client<S: ClientIo + Send>(
                                     }
                                 };
                                 st.undo_blobs.insert(depot.clone(), reference);
-                                st.undo_content.remove(&depot);
+                                if st.undo_content.remove(&depot).is_some() {
+                                    note_state_mutation();
+                                }
                             }
                             st.undo_delete.retain(|d| d != &depot);
                         } else {
-                            st.undo_content.remove(&depot);
+                            if st.undo_content.remove(&depot).is_some() {
+                                note_state_mutation();
+                            }
                             st.undo_blobs.remove(&depot);
                             if !st.undo_delete.contains(&depot) {
                                 st.undo_delete.insert(depot.clone());
@@ -10861,10 +11050,14 @@ fn handle_client<S: ClientIo + Send>(
                 if add {
                     let mut st = state.write_ok();
                     let before = st.properties.len();
+                    let mut changed = false;
                     if let Some(p) = st.properties.iter_mut().find(|p| {
                         p.name == name && p.sequence == sequence && p.user == user_scope && p.group == group_scope
                     }) {
-                        p.value = value;
+                        if p.value != value {
+                            p.value = value;
+                            changed = true;
+                        }
                     } else {
                         st.properties.push(PropRecord {
                             name: name.clone(),
@@ -10873,15 +11066,23 @@ fn handle_client<S: ClientIo + Send>(
                             user: user_scope,
                             group: group_scope,
                         });
+                        changed = true;
+                    }
+                    if changed {
+                        note_state_mutation();
                     }
                     let action = if st.properties.len() > before { "added" } else { "set" };
                     drop(st);
                     send_message_line(&mut stream, "301997690", "Property %settingName% %action%.", &[("settingName", &name), ("action", action)])?;
                 } else if delete {
                     let mut st = state.write_ok();
+                    let before = st.properties.len();
                     st.properties.retain(|p| {
                         !(p.name == name && p.sequence == sequence && p.user == user_scope && p.group == group_scope)
                     });
+                    if st.properties.len() != before {
+                        note_state_mutation();
+                    }
                     drop(st);
                     send_message_line(&mut stream, "285220475", "Property %settingName% deleted.", &[("settingName", &name)])?;
                 } else {
@@ -10950,6 +11151,7 @@ fn handle_client<S: ClientIo + Send>(
                                     .cloned()
                                     .unwrap_or_else(|| "0".to_string());
                                 *state.write_ok() = new_state;
+                                note_state_mutation();
                                 save_state(root, state);
                                 send_message_line(&mut stream, "285219968", "Pulled change %change%.", &[("change", &change)])?;
                             }
@@ -12780,7 +12982,21 @@ fn handle_client<S: ClientIo + Send>(
                             st.ticket_expiry.insert(user.clone(), expires);
                             st.ticket_checks.remove(&user);
                         }
-                        audit_command(&user, &client, "login", &Message::new(), peer);
+                        // An unauthenticated login frame is exempt from the
+                        // generic request guard, so record it directly. A
+                        // re-login on an authenticated connection is already
+                        // covered by that guard; recording it again would write
+                        // two lines for one request.
+                        if audit_guard.is_none() {
+                            audit_command(
+                                &user,
+                                &client,
+                                "login",
+                                &Message::new(),
+                                peer,
+                                AUDIT_STATE_CHANGED,
+                            );
+                        }
                         mutated = true;
                         mark_persist_dirty();
                         let _ = persist.send(());
@@ -13573,6 +13789,7 @@ fn handle_client<S: ClientIo + Send>(
                                 action = "delete".to_string();
                                 st.undo_delete.retain(|d| d != depot);
                             } else if let Some(restored) = st.undo_content.remove(depot) {
+                                note_state_mutation();
                                 restored_memory = Some(restored);
                                 action = "edit".to_string();
                             } else if let Some(restored) = st.undo_blobs.remove(depot) {
@@ -18431,8 +18648,10 @@ fn has_read_access(st: &State, user: &str, path: &str) -> bool {
 /// when the submitted table is identical to the stored one.
 fn record_typemap_change(st: &mut State, user: &str, table: String) {
     if st.typemap == table {
+        // Identical table: accepted but no state change.
         return;
     }
+    note_state_mutation();
     st.typemap_history.push(TypemapAudit {
         time: unix_now(),
         user: user.to_string(),
@@ -21375,6 +21594,230 @@ mod security_tests {
         unload_object(&mut st, UnloadKind::Client, "ws1", "alice").unwrap();
         assert!(unload_object(&mut st, UnloadKind::Client, "ws1", "alice").is_err());
         assert!(reload_object(&mut st, UnloadKind::Label, "missing", "alice").is_err());
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    /// Audit configuration is process-wide (`FORCECRAFT_AUDIT_LOG` and the
+    /// cached file handle), so the audit tests run one at a time.
+    static AUDIT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct MemStream {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-audit-{tag}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request(func: &str, user: &str, client: &str) -> Message {
+        let mut message = Message::new();
+        message.put("func", func).put("user", user).put("client", client);
+        message
+    }
+
+    /// Run one connection over `messages` and return once it ends.
+    fn run(root: &std::path::Path, state: &Arc<RwLock<State>>, messages: &[Message]) {
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let stream = MemStream {
+            input: std::io::Cursor::new(input),
+            output: Vec::new(),
+        };
+        let (persist, _persist_rx) = std::sync::mpsc::channel();
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let cert_map: Option<Arc<ClientCertMap>> = None;
+        handle_client(
+            stream, None, None, &root, state, &monitors, 1, &persist, false, cert_map,
+        )
+        .unwrap();
+    }
+
+    fn audit_lines(path: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("audit line is JSON"))
+            .collect()
+    }
+
+    fn start_audit(log: &std::path::Path) {
+        std::env::set_var("FORCECRAFT_AUDIT_LOG", log);
+        std::env::remove_var("FORCECRAFT_AUDIT_MAX_BYTES");
+        std::env::remove_var("FORCECRAFT_AUDIT_MAX_BACKUPS");
+        reset_audit_log_for_tests();
+    }
+
+    fn stop_audit() {
+        std::env::remove_var("FORCECRAFT_AUDIT_LOG");
+        std::env::remove_var("FORCECRAFT_AUDIT_MAX_BYTES");
+        std::env::remove_var("FORCECRAFT_AUDIT_MAX_BACKUPS");
+        stop_replication_env();
+        reset_audit_log_for_tests();
+    }
+
+    fn stop_replication_env() {
+        std::env::remove_var("FORCECRAFT_ALLOW_PLAIN_REPLICATION");
+        std::env::remove_var("FORCECRAFT_REPL_SECRET");
+        std::env::remove_var("FORCECRAFT_REPL_ALLOW_LEGACY");
+    }
+
+    #[test]
+    fn denied_noop_and_applied_requests_get_distinct_results() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("mixed");
+        let log = root.join("audit.log");
+        start_audit(&log);
+
+        // `alice` is super through the protections table; `bob` may write but
+        // may not administer. A legacy plaintext password keeps the login path
+        // simple.
+        let state = Arc::new(RwLock::new(default_state()));
+        {
+            let mut st = state.write_ok();
+            st.protects = "super user alice * //...\nwrite user bob * //...\n".to_string();
+            st.passwords.insert("alice".to_string(), "plain".to_string());
+        }
+
+        let valid = "TypeMap:\n\ttext //depot/...\n".to_string();
+        let invalid = "TypeMap:\n\tbogus //depot/...\n".to_string();
+
+        let mut denied = request("user-typemap", "bob", "wsb");
+        denied.put("", "-i");
+
+        let mut accepted = request("dm-UpdateTypeMapSpec", "alice", "wsa");
+        accepted.put("data", valid.as_str());
+
+        // A map-backed accepted mutation (client spec insert).
+        let mut client_spec = request("dm-UpdateClientSpec", "alice", "wsa");
+        client_spec.put("data", "Client:\twsa\n\nOwner:\talice\n\nRoot:\t/ws/a\n");
+
+        // Rejected by typemap validation before any write.
+        let mut rejected = request("dm-UpdateTypeMapSpec", "alice", "wsa");
+        rejected.put("data", invalid.as_str());
+
+        let mut login = request("dm-Login", "alice", "wsa");
+        login.put("data", "plain");
+
+        // Same table again: accepted but nothing changes.
+        let mut noop = request("dm-UpdateTypeMapSpec", "alice", "wsa");
+        noop.put("data", valid.as_str());
+
+        // No release frame: the connection simply ends after the last request,
+        // whose audit record must still be flushed.
+        run(
+            &root,
+            &state,
+            &[denied, accepted, client_spec, rejected, login, noop],
+        );
+
+        let lines = audit_lines(&log);
+        assert_eq!(lines.len(), 6, "{lines:#?}");
+        let func = |index: usize| lines[index]["func"].as_str().unwrap();
+        let result = |index: usize| lines[index]["result"].as_str().unwrap();
+
+        assert_eq!(func(0), "user-typemap");
+        assert_eq!(lines[0]["user"], "bob");
+        assert_eq!(lines[0]["args"], "-i");
+        assert_eq!(result(0), AUDIT_NO_STATE_CHANGE);
+
+        assert_eq!(func(1), "dm-UpdateTypeMapSpec");
+        assert_eq!(result(1), AUDIT_STATE_CHANGED);
+
+        assert_eq!(func(2), "dm-UpdateClientSpec");
+        assert_eq!(result(2), AUDIT_STATE_CHANGED);
+
+        assert_eq!(func(3), "dm-UpdateTypeMapSpec");
+        assert_eq!(result(3), AUDIT_NO_STATE_CHANGE);
+
+        assert_eq!(func(4), "login");
+        assert_eq!(lines[4]["user"], "alice");
+        assert_eq!(result(4), AUDIT_STATE_CHANGED);
+
+        assert_eq!(func(5), "dm-UpdateTypeMapSpec");
+        assert_eq!(result(5), AUDIT_NO_STATE_CHANGE);
+
+        // No field values or password material ever reach the positional args.
+        assert!(lines
+            .iter()
+            .all(|line| !line["args"].as_str().unwrap().contains("plain")));
+        assert_eq!(state.read_ok().typemap, "text //depot/...");
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_loadstate_record_carries_a_result_and_no_secret() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("loadstate");
+        let log = root.join("audit.log");
+        start_audit(&log);
+        let secret = "repl-secret-do-not-log";
+        std::env::set_var("FORCECRAFT_ALLOW_PLAIN_REPLICATION", "1");
+        std::env::set_var("FORCECRAFT_REPL_SECRET", secret);
+        std::env::set_var("FORCECRAFT_REPL_ALLOW_LEGACY", "1");
+
+        let state = Arc::new(RwLock::new(default_state()));
+        let mut snapshot = default_state();
+        snapshot
+            .counters
+            .insert("change".to_string(), "7".to_string());
+        let data = serde_json::to_string(&snapshot).unwrap();
+        // The legacy opt-in puts the shared secret on the frame; the audit line
+        // must still record only the function name.
+        let load = forcecraft::repl::loadstate_request(secret, &data, true);
+
+        run(&root, &state, &[load]);
+
+        let lines = audit_lines(&log);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(lines[0]["func"], "fc-loadstate");
+        assert_eq!(lines[0]["result"], AUDIT_STATE_CHANGED);
+        assert_eq!(lines[0]["args"], "");
+        let raw = std::fs::read_to_string(&log).unwrap();
+        assert!(!raw.contains(secret), "audit log leaked the secret: {raw}");
+        assert_eq!(state.read_ok().counters.get("change").unwrap(), "7");
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

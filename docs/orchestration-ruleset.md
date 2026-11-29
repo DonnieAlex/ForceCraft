@@ -176,37 +176,39 @@ in dependency order so earlier items unblock later ones.
 5. **[FIXED] Server-side `-am`** (`ccbd5a6`) — conflict-free local merges are
    written and accepted; conflicts skip and stay unresolved; remote stays
    client-driven.
+6. **[FIXED] Audit outcome field** — per-request `state-changed` /
+   `no-state-change`, including early releases, errors and connection end.
 
-### [PENDING] Tier 1 — remaining small item
+### [PENDING] Tier 1 — smallest remaining item
 
-6. **[PENDING] Audit outcome field** — distinguish applied from
-   no-change/denied requests (outcome plumbing in the central loop).
+7. **[PENDING] Audit shipping** — non-blocking delivery of audit lines to an
+   external collector (local log already rotates).
 
 ### [PENDING] Tier 2 — resolve data model
 
-7. **[PENDING] Per-revision resolve records** — one record per skipped source
-   revision; accept/submit/cleanup must handle a chain.
+8. **[PENDING] Per-revision resolve records** — one record per skipped source
+   revision; accept/submit/cleanup must handle a chain. Display-only divergence
+   from the reference; current code keeps the latest record.
 
 ### [PENDING] Tier 3 — metadata and persistence
 
-8. **[PENDING] Metadata slimming phase 1** — remove duplicated head/revision
+9. **[PENDING] Metadata slimming phase 1** — remove duplicated head/revision
    metadata, intern repeated strings, lazy revision vectors.
-9. **[PENDING] Group commit** — batched fsync behind the dirty-row writer;
+10. **[PENDING] Group commit** — batched fsync behind the dirty-row writer;
    explicit durability.
-10. **[PENDING] DB-backed/lazy metadata queries** — remove the whole-map load;
+11. **[PENDING] DB-backed/lazy metadata queries** — remove the whole-map load;
     indexed reads and bounded caches.
-11. **[PENDING] 1M mixed-load verification** — read/add/submit/sync storm after
-    8–10.
+12. **[PENDING] 1M mixed-load verification** — read/add/submit/sync storm after
+    9–11.
 
 ### [PENDING] Tier 4 — protocol/external
 
-12. **[PENDING] Replica content transport** — `p4 pull`/`p4 push` carry the
+13. **[PENDING] Replica content transport** — `p4 pull`/`p4 push` carry the
     signed state snapshot but not CAS blobs; a pulled edge cannot print/sync
     until its blob store is seeded. Needs a blob transport or a documented
     backup-only workflow.
-13. **[PENDING] Download resume** — fcc-only capability; the reference protocol
+14. **[PENDING] Download resume** — fcc-only capability; the reference protocol
     has no range request, so official clients still restart.
-14. **[PENDING] Audit shipping / tamper protection** — external collector.
 15. **[PENDING] Certificate CRL/OCSP or short-lived certificates** — external
     PKI.
 
@@ -222,3 +224,6 @@ in dependency order so earlier items unblock later ones.
   to any project's shared file/area, not one specific path.
 - 2026-11-29 — marked `resolve -as` statistics and local `-am` fixed; per-revision
   resolve records remain.
+- 2026-11-29 — marked the audit outcome field fixed; promoted non-blocking audit
+  shipping to the smallest remaining item and moved per-revision resolve records
+  below it (display-only divergence).
