@@ -65,14 +65,26 @@ python3 scripts/issueboard.py claim 12 \
 python3 scripts/issueboard.py status 12 --body "done: ...\ntests: ...\nnext: ..."
 python3 scripts/issueboard.py blocked 12 --reason "needs #9" --needs "#9"
 python3 scripts/issueboard.py ready 12 --pr 34 --evidence docs/...
-python3 scripts/issueboard.py close 12
+python3 scripts/issueboard.py pr create --head issue/12-slug --title "..." --body-file ...
+# Agents: do not run checks; post READY and report.
+# Orchestrator only:
+python3 scripts/issueboard.py round --date <date> --included <prs>
+python3 scripts/issueboard.py build run --ref round/<date> --wait 3600
+python3 scripts/issueboard.py build budget --days 30
+python3 scripts/issueboard.py pr merge <round-pr> --method auto --delete-branch
+python3 scripts/issueboard.py fixed 12 --pr 34 --delete-branch issue/12-slug \
+  --local-branch issue/12-slug --worktree ../fc-wt-12
 python3 scripts/issueboard.py setup                # labels/milestone (once)
 ```
 
 Issue and PR templates:
 `.github/ISSUE_TEMPLATE/agent-task.yml`, `.github/pull_request_template.md`.
 
-## 4. Branch and worktree
+## 4. Branch, PR, build rounds and merge
+
+**Every agent works in a dedicated branch. Never edit or commit directly to
+the default branch (`master` here, `main` elsewhere). Never rebase and never
+force-push. EVER.**
 
 ```sh
 git fetch origin
@@ -82,11 +94,36 @@ cd ../fc-wt-<issue>
 git add <paths>
 git commit -m "..."      # imperative subject + evidence
 git push -u origin issue/<issue>-<slug>
-# open a PR with "Closes #<issue>", then post READY
+python3 scripts/issueboard.py pr create --head issue/<issue>-<slug> \
+  --base master --title "<issue title>" --body-file .github/pull_request_template.md
 ```
 
-Rebase on `origin/master` before opening/updating a PR. Resolve conflicts in
-your worktree. The orchestrator integrates one PR at a time.
+- Agents **do not run checks on their own PR** and do not wait for a build.
+  Open the PR, post `READY` with the PR, head commit and evidence, then report
+  to the orchestrator.
+- If the branch needs new mainline work, merge `origin/master` into it. Never
+  rebase, never force-push.
+- The orchestrator groups all open PRs for the next **build round**, leaving out
+  PRs that may conflict or have unresolved dependencies. It merges the selected
+  heads into a `round/<date>` integration branch, opens one round PR against
+  the default branch, and dispatches the build on that branch.
+- Green round: squash and merge the round PR (multiple commits) or merge it
+  (single commit). Then mark every included issue `FIXED`/`status:done`, close
+  it, close the individual PRs with a link to the round merge, and delete the
+  round and individual branches plus local worktrees.
+- Red round: fix on the round branch or the source branch, re-merge, and
+  re-dispatch until green. Individual PRs are not built or merged separately.
+- The scheduled build runs on the default branch twice a week (Tuesday and
+  Thursday) as a safety net; it is not per-commit or per-PR CI.
+- Every round has a `[ROUND] <date>` issue (`issueboard.py round`). Before a
+  round, run `issueboard.py build budget --days 30`; after a red run, run
+  `issueboard.py build report --run <id>` (or let `build-watch.yml` open the
+  `[OPS]` issue). A merged `round/*` PR auto-closes its `Closes #N` issues via
+  `round-close.yml`; `issueboard.py fixed` is the fallback.
+- `issueboard.py protect` sets PR + one review and forbids direct/force pushes.
+  GitHub rejects this on a private free-plan repository; in that case the rules
+  are process-enforced, not bypassed. Packaging/release is manual opt-in so the
+  free Actions allowance is not consumed by every change.
 
 ## 5. File ownership and hotspots
 
@@ -106,7 +143,7 @@ issue, even if the change looks small.
 
 ## 6. Build, test and gate
 
-Owner checks (targeted):
+Owner checks are local and targeted only; **agents do not run PR checks**:
 
 ```sh
 cargo test -p forcecraft <filter>
@@ -114,7 +151,7 @@ cargo check -p forcecraft
 cargo test -p forcecraft-gui
 ```
 
-Full gate (orchestrator/reviewer only):
+Round/scheduled gate (orchestrator only):
 
 ```sh
 cargo test --workspace
@@ -127,6 +164,12 @@ P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d \
 
 Baseline at 2026-11-29: 10 suites, 265 server tests, 16 GUI tests, client parity
 69/69, server parity 81/81. Update the counts when the suites or matrix grow.
+
+The orchestrator dispatches the round build on the integration branch:
+
+```sh
+python3 scripts/issueboard.py build run --ref round/<date> --wait 3600
+```
 
 Performance or transfer work adds a before/after measurement and a live check.
 Every behavioral claim gets numbered evidence under
@@ -152,8 +195,9 @@ such as `p4`, `fcc`, environment identifiers and verbatim command output.
 - Issue acceptance met, including failure paths and compatibility.
 - Tests added/updated; targeted checks and the full gate green.
 - Evidence recorded; docs and counts updated.
-- PR closes the issue; no out-of-scope files; no stray processes/artifacts.
-- Commit(s) pushed; issue closed by the orchestrator after merge.
+- PR green, reviewed and merged; no out-of-scope files; no stray processes.
+- Issue marked FIXED/`status:done` and closed; remote and local branches/
+  worktrees removed.
 
 ## 10. Overrides
 

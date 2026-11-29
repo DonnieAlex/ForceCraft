@@ -13,8 +13,8 @@ This guide takes a clean server host to a ForceCraft server that is:
 The repository ships installers for both service managers. They create the
 service account (Linux), directories, environment file, and autostart service.
 Both support a dry-run mode that changes nothing. They expect the release
-binary: build it with `cargo build --release -p forcecraft`, or use the binary
-included in the release archive.
+binary: build it with `cargo build --release -p forcecraft` (the Linux release
+tarball also includes it; Windows releases are not published).
 
 Linux (from a checkout; a release tarball puts the script at the archive root):
 
@@ -27,11 +27,12 @@ scripts/install-server-linux.sh --dry-run --bind 0.0.0.0
 `--open-firewall` adds the TCP port through firewalld or ufw when available.
 Omit it if another firewall manager owns the host.
 
-Windows (extract the release zip, then use an elevated PowerShell):
+Windows (from a source checkout with the release binary built, then use an
+elevated PowerShell):
 
 ```powershell
-.\install-server-windows.ps1 -WhatIf
-.\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
+.\scripts\install-server-windows.ps1 -WhatIf
+.\scripts\install-server-windows.ps1 -Bind 0.0.0.0 -SuperUser admin -OpenFirewall
 ```
 
 The Linux installer writes `/etc/systemd/system/forcecraft.service`; the

@@ -208,33 +208,86 @@ pass/fail and command output summary, then merges and closes.
   not coordinate across worktrees and must not be used as the protocol.
 - Generated files (`target/`, caches) belong to nobody and are never committed.
 
-## 6. Worktrees, branches and integration
+## 6. Branches, PRs, build rounds and integration
+
+**Every agent works in a dedicated branch. Never edit or commit directly to the
+default branch (`master` here, `main` elsewhere). Never rebase and never
+force-push. EVER.**
 
 ```sh
 git fetch origin
 git worktree add ../fc-wt-123 -b issue/123-metadata-store origin/master
 cd ../fc-wt-123
 # work, commit, push early
-git rebase origin/master
 git push -u origin issue/123-metadata-store
 ```
 
-- Commit early and push the branch so the work survives an agent restart.
-- Rebase on `origin/master` before opening or updating a PR; resolve conflicts
-  in the issue owner's worktree, never in another owner's tree.
-- The orchestrator integrates one PR at a time in dependency order, runs the
-  full gate on the integration result, then merges. No batch merges without a
-  gate per merge.
-- Long-lived work uses feature flags so partial work can merge behind an
-  off-by-default switch.
-- After merge: remove the worktree (`git worktree remove`), delete the branch,
-  close the issue, and record evidence.
+- Branch names: `issue/<number>-<short-slug>`.
+- Commit early and push the branch so work survives an agent restart.
+- If the branch must pick up new mainline work, **merge** it in:
+  `git merge origin/master`. Resolve conflicts in the owner's worktree. Do not
+  rebase, do not rewrite published history, do not force-push.
+- Open a PR from the issue branch with `Closes #<issue>`.
+  `python3 scripts/issueboard.py pr create ...` works without `gh`.
+- **An agent does NOT run checks on its own PR and does not wait for a build.**
+  Post `READY` with the PR, head commit, evidence and known risks; the
+  orchestrator takes it from there.
+
+### Build rounds (orchestrator)
+
+Individual PR checks are intentionally not run. This uses the free Actions
+allowance and avoids building every commit.
+
+1. Collect all open PRs for the next round. Leave out PRs that may conflict or
+   have unresolved dependencies; comment on the PR with the reason and defer
+   it to a later round.
+2. Create one integration branch from the default branch and merge the selected
+   PR heads into it (merge commits only, no rebase):
+
+   ```sh
+   git fetch origin
+   git switch -c round/2026-11-29 origin/master
+   git merge --no-ff issue/123-metadata-store
+   # repeat for every included PR; resolve or drop conflicts
+   git push -u origin round/2026-11-29
+   ```
+
+3. Open one **round PR** against the default branch. Its body lists the included
+   PRs, the excluded/deferred PRs, the issues it should close, and the evidence.
+4. Dispatch the build on the round branch (the scheduled workflow accepts
+   `workflow_dispatch`; packaging/release stays manual):
+
+   ```sh
+   python3 scripts/issueboard.py build run --ref round/2026-11-29 --wait 3600
+   # exit 0 green, 1 red, 2 pending/timeout
+   ```
+
+5. **Green:** merge the round PR into the default branch. Use **squash and
+   merge** when the round PR has multiple commits, or a normal **merge** for a
+   single commit. Then:
+   - post `FIXED` on every included issue, add `status:done`, close it;
+   - close the individual PRs with a link to the round PR/merge commit;
+   - delete the round branch and every included remote branch;
+   - remove local worktrees/branches on this machine and run
+     `git worktree prune`.
+6. **Red:** fix on the round branch or the owning source branch, re-merge, and
+   re-dispatch until green. Do not bypass the check or merge an individual PR.
+7. The scheduled build runs on the default branch twice a week (Tuesday and
+   Thursday) as a safety net; it is not per-commit or per-PR CI.
+   Packaging/release is manual opt-in.
+
+No batch merge without a green round. If a round merge turns the default branch
+red, revert the round with a revert commit; never rewrite the default branch.
 
 ## 7. Gates and review
 
-- Owner checks: targeted tests/checks for the issue's files.
-- PR gate (orchestrator/reviewer): full workspace tests, release bins and GUI,
-  client/server parity, and a live check for behavior unit tests cannot cover.
+- Owner checks: local targeted tests/checks for the issue's files. Agents do
+  **not** run PR checks.
+- Round build (orchestrator): one dispatched build on the round branch plus the
+  full workspace tests, release bins and GUI, client/server parity, and a live
+  check for behavior unit tests cannot cover.
+- The twice-weekly (Tuesday/Thursday) scheduled build on the default branch is
+  the safety net.
 - Performance work adds a before/after measurement and a load run.
 - A gate failure returns a concrete failure comment to the owner; do not merge
   or paper over it.
@@ -269,6 +322,23 @@ git push -u origin issue/123-metadata-store
 - Recurring gate failures on the same issue trigger a design review, not more
   retries.
 
+## 9a. Infrastructure blockers
+
+A red build can be a code failure or an infrastructure failure. Distinguish them
+before changing code:
+
+- If the jobs have **zero steps**, or the check annotation mentions billing,
+  spending limits, runner capacity or a disabled Actions service, it is an
+  infrastructure blocker.
+- Do not merge, bypass or force a result. Post `BLOCKED` on the issue with the
+  exact annotation, create an `[OPS]` issue, and label it `status:blocked` /
+  `priority:P0`.
+- The repository owner resolves billing/runner access; agents keep branches and
+  PRs open and can continue local gates in the meantime.
+- Re-run the round build (`python3 scripts/issueboard.py build run --ref ...`)
+  after the infrastructure is fixed; the helper prints failed check
+  annotations when checks existed.
+
 ## 10. Security and clean-room
 
 - Follow the project’s licensing/branding rules: no vendor code or assets; use
@@ -279,7 +349,7 @@ git push -u origin issue/123-metadata-store
 
 ## 11. Metrics
 
-Track per milestone: lead time (claim→merge), gate failures, rebase conflicts,
+Track per milestone: lead time (claim→merge), gate failures, merge conflicts,
 stale issues, and the number of files changed outside `owns`. A rising
 out-of-scope count means the issue decomposition is wrong.
 
@@ -323,7 +393,54 @@ A worker on M3 must not edit `metadata.rs`; if it needs a query, it opens a
 `needs:decision` comment and the M2 owner adds the API in M2's branch (or a
 small follow-up issue) before M3 proceeds.
 
-## 13. Templates
+## 13. Round operations (adopted 2026-11-29)
+
+These were signed off and are active rules.
+
+1. **Round tracking issue.** Every round has one `[ROUND] <date>` issue listing
+   the included PRs, the deferred PRs with reasons, and the gate result.
+   `python3 scripts/issueboard.py round --date 2026-11-29 --included 16,18 \
+   --defer 19:needs #9` creates it.
+2. **Protected default branch.** Require a pull request and one approving
+   review; forbid direct pushes, force-pushes and branch deletion. Do **not**
+   require per-PR status checks, because CI is attached to the round PR:
+   `python3 scripts/issueboard.py protect`. GitHub refuses branch protection and
+   repository rulesets on a **private repository on the free plan** (403
+   "Upgrade to GitHub Pro"), so the helper prints that and exits 3; until the
+   plan changes, the public-repo requirement stands and these rules are
+   process-enforced by AGENTS.md and reviewed at merge time.
+3. **Build-minute budget.** `python3 scripts/issueboard.py build budget --days 30`
+   estimates job-minutes and warns at 80% and over the configured budget
+   (`--budget` or `FORCECRAFT_BUILD_BUDGET_MINUTES`, default 2000, the GitHub
+   Free private-repo allowance). Packaging and release stay manual. Baseline on
+   2026-11-29: 255 runs and ~2,780 job-minutes in 7 days, i.e. 139% of the free
+   allowance, caused by per-commit/per-PR builds. The round schedule removes
+   both, so a normal week should fit comfortably.
+4. **Scheduled-gate reporting.** If the twice-weekly (Tuesday/Thursday) scheduled build goes red,
+   `.github/workflows/build-watch.yml` opens/updates one `[OPS]` issue; the
+   orchestrator can do the same with
+   `python3 scripts/issueboard.py build report --run <id>`. The failure is fixed
+   in the next round or a hotfix round; the default branch is never rewritten.
+5. **One issue per PR.** Reject drive-by changes; open a new issue and link it.
+   This keeps round composition and issue closure honest.
+6. **Dependency-aware rounds.** Defer PRs with unresolved dependencies or
+   overlapping hotspots with a PR comment; include them after the blocker lands.
+   Prefer separate PRs over stacked branches.
+7. **Stale sweep.** After the stale interval, label the issue/PR `status:stale`,
+   ping the owner, and preserve branches/worktrees for takeover.
+8. **Automatic FIXED/close.** `.github/workflows/round-close.yml` comments
+   `FIXED` with the round merge SHA, adds `status:done` and closes every issue
+   listed with `Closes #N` in a merged `round/*` PR. The manual
+   `issueboard.py fixed` helper remains the fallback.
+9. **Local disk hygiene.** After a round merge, remove worktrees/branches and
+   run `git worktree prune`; report reclaimed disk for large `target/` trees.
+
+Still `[PENDING]`:
+
+- **Draft PR early.** Open the PR as a draft when the branch is pushed and mark
+  it ready when the agent reports `READY`. Not adopted; PRs are opened ready.
+
+## 14. Templates
 
 Issue template: `.github/ISSUE_TEMPLATE/agent-task.yml`.
 PR template: `.github/pull_request_template.md`.
