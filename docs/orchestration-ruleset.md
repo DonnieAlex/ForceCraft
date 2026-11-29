@@ -170,18 +170,20 @@ in dependency order so earlier items unblock later ones.
    wire in signed mode, built-in pull/push covered.
 3. **[FIXED] Diff3 merge engine** (`2cca6b7`) — line-preserving three-way merge,
    conflict markers, chunk statistics, conservative large-input fallback.
+4. **[FIXED] `resolve -as` statistics** (`ccbd5a6`) — merge preview, chunk counts
+   and `resolve skipped.`; both-changed records stay unresolved like the
+   reference.
+5. **[FIXED] Server-side `-am`** (`ccbd5a6`) — conflict-free local merges are
+   written and accepted; conflicts skip and stay unresolved; remote stays
+   client-driven.
 
 ### [PENDING] Tier 1 — remaining small item
 
-4. **[PENDING] Audit outcome field** — distinguish applied from
+6. **[PENDING] Audit outcome field** — distinguish applied from
    no-change/denied requests (outcome plumbing in the central loop).
 
-### [PENDING] Tier 2 — resolve integration
+### [PENDING] Tier 2 — resolve data model
 
-5. **[PENDING] `resolve -as` statistics** — merge-chunk counts and
-   `resolve skipped` using the engine.
-6. **[PENDING] Server-side `-am`** — use the engine when local workspace I/O is
-   enabled; remote stays client-driven.
 7. **[PENDING] Per-revision resolve records** — one record per skipped source
    revision; accept/submit/cleanup must handle a chain.
 
@@ -218,3 +220,5 @@ in dependency order so earlier items unblock later ones.
   showed metadata-only snapshots.
 - 2026-11-29 — generalized the contention-hotspot wording so the rule applies
   to any project's shared file/area, not one specific path.
+- 2026-11-29 — marked `resolve -as` statistics and local `-am` fixed; per-revision
+  resolve records remain.

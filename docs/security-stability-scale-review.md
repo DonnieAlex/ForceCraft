@@ -131,14 +131,15 @@ what remains.
   field yet.
 - `resolve -am` is client-driven: the server fills in the source when the
   workspace is untouched, otherwise it accepts the workspace as the requested
-  merge result. The diff3 engine exists but `resolve -as` statistics and
-  server-side `-am` wiring are still pending.
+  merge result. Local `-as`/`-am` now use the diff3 engine and print reference
+  merge statistics; conflicting/skipped records remain unresolved.
 - After repeated head moves on one open file, the reference lists a resolve
   entry for each skipped revision; ForceCraft keeps one record pointing at the
   latest source (resolving it covers the earlier ones).
-- `resolve -as` on a conflicting workspace reports a refusal; the reference
-  prints merge-chunk statistics followed by `resolve skipped`. Both leave the
-  conflict unresolved.
+- `resolve -af` is not parsed (pre-existing); binary resolve prints a
+  conservative error instead of the reference `Non-text diff` lines.
+- Repeated head moves still produce one resolve record where the reference
+  prints one per skipped revision (tracked).
 - Legacy-open normalization attributes exact `(client, depot)` have records
   first, then sorted client roots, and logs ambiguous choices. Unattributable
   opens are dropped with per-entry logging; normalized opens are persisted at
