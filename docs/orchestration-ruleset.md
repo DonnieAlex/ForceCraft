@@ -32,7 +32,7 @@ Owner: the user. The orchestrator and subagents operate under these rules.
 - Default maximum: **two subagents plus the orchestrator**. The user may
   override this at any time; the override applies immediately.
 - Parallel tasks must not overlap in files. Assign one owner per file group.
-- `Server/src/main.rs` is a contention hotspot: only one worker (agent or
+- Determine which area is a contention hotspot: only one worker (agent or
   orchestrator) edits it at a time. The orchestrator stays out of files owned
   by a running agent.
 - Prefer delegating isolated modules or disjoint file sets. Keep shared-file
@@ -216,3 +216,5 @@ in dependency order so earlier items unblock later ones.
 - 2026-11-29 — marked proxy streaming, replication replay guard and the diff3
   engine fixed; added replica content transport after the live pull/push test
   showed metadata-only snapshots.
+- 2026-11-29 — generalized the contention-hotspot wording so the rule applies
+  to any project's shared file/area, not one specific path.
