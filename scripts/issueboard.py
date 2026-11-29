@@ -66,7 +66,7 @@ def repo() -> str:
     return f"{match.group(1)}/{match.group(2)}"
 
 
-def request(method: str, path: str, data: dict | None = None):
+def request(method: str, path: str, data: dict | None = None, allow_missing: bool = False):
     body = json.dumps(data).encode() if data is not None else None
     req = urllib.request.Request(
         API + path,
@@ -84,6 +84,8 @@ def request(method: str, path: str, data: dict | None = None):
             payload = response.read()
             return json.loads(payload) if payload else None
     except urllib.error.HTTPError as error:
+        if allow_missing and error.code == 404:
+            return None
         detail = error.read().decode(errors="replace")
         print(f"issueboard: {method} {path}: HTTP {error.code}: {detail[:600]}", file=sys.stderr)
         raise SystemExit(1)
@@ -111,10 +113,11 @@ def add_labels(repo_name: str, number: int, labels: list[str]) -> None:
 
 
 def remove_label(repo_name: str, number: int, label: str) -> None:
-    try:
-        request("DELETE", f"/repos/{repo_name}/issues/{number}/labels/{urllib.parse.quote(label)}")
-    except SystemExit:
-        pass
+    request(
+        "DELETE",
+        f"/repos/{repo_name}/issues/{number}/labels/{urllib.parse.quote(label)}",
+        allow_missing=True,
+    )
 
 
 def comment(repo_name: str, number: int, text: str) -> None:
