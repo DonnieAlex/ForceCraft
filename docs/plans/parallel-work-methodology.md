@@ -411,8 +411,11 @@ These were signed off and are active rules.
    process-enforced by AGENTS.md and reviewed at merge time.
 3. **Build-minute budget.** `python3 scripts/issueboard.py build budget --days 30`
    estimates job-minutes and warns at 80% and over the configured budget
-   (`--budget` or `FORCECRAFT_BUILD_BUDGET_MINUTES`, default 1800). Packaging and
-   release stay manual.
+   (`--budget` or `FORCECRAFT_BUILD_BUDGET_MINUTES`, default 2000, the GitHub
+   Free private-repo allowance). Packaging and release stay manual. Baseline on
+   2026-11-29: 255 runs and ~2,780 job-minutes in 7 days, i.e. 139% of the free
+   allowance, caused by per-commit/per-PR builds. The round schedule removes
+   both, so a normal week should fit comfortably.
 4. **Scheduled-gate reporting.** If the twice-weekly (Tuesday/Thursday) scheduled build goes red,
    `.github/workflows/build-watch.yml` opens/updates one `[OPS]` issue; the
    orchestrator can do the same with

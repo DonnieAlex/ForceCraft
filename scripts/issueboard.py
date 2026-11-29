@@ -22,6 +22,7 @@ import json
 import os
 import re
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import time
@@ -484,38 +485,42 @@ def cmd_build_budget(repo_name: str, args) -> int:
     since = (
         datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=args.days)
     ).strftime("%Y-%m-%d")
-    total = 0
-    runs = 0
+    items = []
     page = 1
     while True:
         batch = request(
             "GET",
             f"/repos/{repo_name}/actions/runs?created=%3E%3D{since}&per_page=100&page={page}",
         )
-        items = batch.get("workflow_runs", [])
-        if not items:
-            break
-        for run in items:
-            runs += 1
-            jobs = request(
-                "GET", f"/repos/{repo_name}/actions/runs/{run['id']}/jobs?per_page=100"
-            )
-            for job in jobs.get("jobs", []):
-                started = job.get("started_at")
-                completed = job.get("completed_at")
-                if not started or not completed:
-                    continue
-                try:
-                    begin = datetime.datetime.fromisoformat(started.replace("Z", "+00:00"))
-                    end = datetime.datetime.fromisoformat(completed.replace("Z", "+00:00"))
-                except ValueError:
-                    continue
-                seconds = max(0, int((end - begin).total_seconds()))
-                total += max(1, (seconds + 59) // 60)
-        if len(items) < 100:
+        page_items = batch.get("workflow_runs", [])
+        items.extend(page_items)
+        if len(page_items) < 100:
             break
         page += 1
-    budget = args.budget or int(os.environ.get("FORCECRAFT_BUILD_BUDGET_MINUTES", "1800"))
+
+    def run_minutes(run: dict) -> int:
+        jobs = request(
+            "GET", f"/repos/{repo_name}/actions/runs/{run['id']}/jobs?per_page=100"
+        )
+        minutes = 0
+        for job in jobs.get("jobs", []):
+            started = job.get("started_at")
+            completed = job.get("completed_at")
+            if not started or not completed:
+                continue
+            try:
+                begin = datetime.datetime.fromisoformat(started.replace("Z", "+00:00"))
+                end = datetime.datetime.fromisoformat(completed.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            seconds = max(0, int((end - begin).total_seconds()))
+            minutes += max(1, (seconds + 59) // 60)
+        return minutes
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        total = sum(pool.map(run_minutes, items))
+    runs = len(items)
+    budget = args.budget or int(os.environ.get("FORCECRAFT_BUILD_BUDGET_MINUTES", "2000"))
     percent = (total / budget * 100) if budget else 0
     print(f"builds: {runs} runs, estimated {total} job-minutes in the last {args.days} days")
     print(f"budget: {budget} minutes ({percent:.0f}% used, {max(0, budget - total)} left)")
@@ -735,7 +740,7 @@ def main() -> int:
     p.add_argument("--title")
     p.set_defaults(func=cmd_build_report)
     p = build_sub.add_parser("budget", help="estimate free-allowance usage")
-    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--days", type=int, default=7)
     p.add_argument("--budget", type=int, help="minutes (default FORCECRAFT_BUILD_BUDGET_MINUTES or 1800)")
     p.set_defaults(func=cmd_build_budget)
 
