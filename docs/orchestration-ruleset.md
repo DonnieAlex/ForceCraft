@@ -155,49 +155,64 @@ Report: files, API/behavior, tests and results, unresolved items
 - Commit only after the gate is green. Push immediately after committing.
 - Report the commit hash and the gate results.
 
-## 11. Pending work ladder
+## 11. Work ladder
 
-This is the dependency order. Status is tracked in reports, not frozen here.
+Last updated 2026-11-29. `[FIXED]` means committed, pushed and verified at the
+current HEAD; `[PENDING]` means remaining or not yet gated. The ladder is kept
+in dependency order so earlier items unblock later ones.
 
-### [PENDING] Tier 1 — small, self-contained
+### [FIXED] Completed
 
-1. **Proxy submit streaming** — stream submit bodies to an anonymous temp cache
-   object; digest/size verified at close. Unblocked; no dependents.
-2. **Audit outcome field** — distinguish applied from no-change/denied requests
-   (requires outcome plumbing in the central loop).
-3. **Replication replay protection** — timestamp + HMAC over dump/load,
-   constant-time verification, bounded clock window, signed in-tree push/pull,
-   legacy opt-in only for fully unsigned frames.
+1. **[FIXED] Proxy submit streaming** (`b5bc5e9`) — submit bodies stream to an
+   anonymous temp cache object; digest/size verified at close; no body buffer.
+2. **[FIXED] Replication replay guard** (`98bc12e`) — HMAC-SHA256 over
+   timestamp+payload, bounded window, signed dump requests, no secret on the
+   wire in signed mode, built-in pull/push covered.
+3. **[FIXED] Diff3 merge engine** (`2cca6b7`) — line-preserving three-way merge,
+   conflict markers, chunk statistics, conservative large-input fallback.
 
-### [PENDING] Tier 2 — shared merge engine
+### [PENDING] Tier 1 — remaining small item
 
-4. **Diff3 / three-way text merge engine** — text lines, conflict markers,
-   chunk statistics, conservative large-input fallback.
-5. **`resolve -as` statistics** — merge-chunk counts and `resolve skipped`.
-6. **Server-side `-am`** — use the engine when local workspace I/O is enabled;
-   remote stays client-driven.
-7. **Per-revision resolve records** — one record per skipped source revision;
-   accept/submit/cleanup must handle a chain.
+4. **[PENDING] Audit outcome field** — distinguish applied from
+   no-change/denied requests (outcome plumbing in the central loop).
+
+### [PENDING] Tier 2 — resolve integration
+
+5. **[PENDING] `resolve -as` statistics** — merge-chunk counts and
+   `resolve skipped` using the engine.
+6. **[PENDING] Server-side `-am`** — use the engine when local workspace I/O is
+   enabled; remote stays client-driven.
+7. **[PENDING] Per-revision resolve records** — one record per skipped source
+   revision; accept/submit/cleanup must handle a chain.
 
 ### [PENDING] Tier 3 — metadata and persistence
 
-8. **Metadata slimming phase 1** — remove duplicated head/revision metadata,
-   intern repeated strings, lazy revision vectors.
-9. **Group commit** — batched fsync behind the dirty-row writer; explicit
-   durability.
-10. **DB-backed/lazy metadata queries** — remove the whole-map load; indexed
-    reads and bounded caches.
-11. **1M mixed-load verification** — read/add/submit/sync storm after 8–10.
+8. **[PENDING] Metadata slimming phase 1** — remove duplicated head/revision
+   metadata, intern repeated strings, lazy revision vectors.
+9. **[PENDING] Group commit** — batched fsync behind the dirty-row writer;
+   explicit durability.
+10. **[PENDING] DB-backed/lazy metadata queries** — remove the whole-map load;
+    indexed reads and bounded caches.
+11. **[PENDING] 1M mixed-load verification** — read/add/submit/sync storm after
+    8–10.
 
 ### [PENDING] Tier 4 — protocol/external
 
-12. **Download resume** — fcc-only capability; the reference protocol has no
-    range request, so official clients still restart.
-13. **Audit shipping / tamper protection** — external collector.
-14. **Certificate CRL/OCSP or short-lived certificates** — external PKI.
+12. **[PENDING] Replica content transport** — `p4 pull`/`p4 push` carry the
+    signed state snapshot but not CAS blobs; a pulled edge cannot print/sync
+    until its blob store is seeded. Needs a blob transport or a documented
+    backup-only workflow.
+13. **[PENDING] Download resume** — fcc-only capability; the reference protocol
+    has no range request, so official clients still restart.
+14. **[PENDING] Audit shipping / tamper protection** — external collector.
+15. **[PENDING] Certificate CRL/OCSP or short-lived certificates** — external
+    PKI.
 
 ## 12. Change log
 
 - 2026-11-29 — initial ruleset: roles, exact overrides, two-agent concurrency,
   file ownership, lifecycle, gate, tags, agent brief, clean-room, evidence,
   commit policy, dependency ladder.
+- 2026-11-29 — marked proxy streaming, replication replay guard and the diff3
+  engine fixed; added replica content transport after the live pull/push test
+  showed metadata-only snapshots.
