@@ -3,6 +3,7 @@
 //! Implements the p4 wire protocol for the official `p4` client over plain TCP
 //! or TLS (`ssl:host:port`). Each command arrives on its own connection.
 
+use forcecraft::auditship;
 use forcecraft::merge::{merge, MergeStats};
 use forcecraft::protocol::{decode, encode, Message};
 use serde::{Deserialize, Serialize};
@@ -535,23 +536,12 @@ fn audit_record(
         !result.is_empty(),
         "audit records must carry an explicit result"
     );
-    let path = match std::env::var("FORCECRAFT_AUDIT_LOG") {
-        Ok(value) if !value.is_empty() => value,
-        _ => return,
-    };
-    let slot = AUDIT_LOG.get_or_init(|| Mutex::new(None));
-    let mut guard = match slot.lock() {
-        Ok(guard) => guard,
-        Err(error) => error.into_inner(),
-    };
-    if guard.is_none() {
-        match open_audit_file(&path) {
-            Ok(file) => *guard = Some(file),
-            Err(error) => {
-                eprintln!("forcecraft: cannot open audit log {path}: {error}");
-                return;
-            }
-        }
+    let path = std::env::var("FORCECRAFT_AUDIT_LOG")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let shipper = auditship::shipper();
+    if path.is_none() && shipper.is_none() {
+        return;
     }
     let args: String = args.chars().take(4096).collect();
     let value = serde_json::json!({
@@ -566,6 +556,32 @@ fn audit_record(
     let Ok(line) = serde_json::to_string(&value) else {
         return;
     };
+    // Local file work owns the handle mutex only for the write; the network
+    // enqueue below is a non-blocking `try_send` from outside that lock.
+    if let Some(path) = path.as_deref() {
+        write_audit_line(path, &line);
+    }
+    if let Some(shipper) = shipper {
+        shipper.enqueue(&line);
+    }
+}
+
+/// Append one rendered line to the local audit file, rotating at the size cap.
+fn write_audit_line(path: &str, line: &str) {
+    let slot = AUDIT_LOG.get_or_init(|| Mutex::new(None));
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(error) => error.into_inner(),
+    };
+    if guard.is_none() {
+        match open_audit_file(path) {
+            Ok(file) => *guard = Some(file),
+            Err(error) => {
+                eprintln!("forcecraft: cannot open audit log {path}: {error}");
+                return;
+            }
+        }
+    }
     let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -580,8 +596,8 @@ fn audit_record(
         .map(|meta| meta.len() >= max)
         .unwrap_or(false);
     if needs_rotation {
-        rotate_audit_log(&path, backups);
-        match open_audit_file(&path) {
+        rotate_audit_log(path, backups);
+        match open_audit_file(path) {
             Ok(file) => *guard = Some(file),
             Err(error) => {
                 eprintln!("forcecraft: cannot reopen audit log {path}: {error}");

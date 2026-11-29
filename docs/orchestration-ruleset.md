@@ -179,10 +179,8 @@ in dependency order so earlier items unblock later ones.
 6. **[FIXED] Audit outcome field** — per-request `state-changed` /
    `no-state-change`, including early releases, errors and connection end.
 
-### [PENDING] Tier 1 — smallest remaining item
-
-7. **[PENDING] Audit shipping** — non-blocking delivery of audit lines to an
-   external collector (local log already rotates).
+7. **[FIXED] Audit shipping** — non-blocking UDP/TCP delivery with a bounded
+   queue; local rotation remains independent.
 
 ### [PENDING] Tier 2 — resolve data model
 
@@ -227,3 +225,5 @@ in dependency order so earlier items unblock later ones.
 - 2026-11-29 — marked the audit outcome field fixed; promoted non-blocking audit
   shipping to the smallest remaining item and moved per-revision resolve records
   below it (display-only divergence).
+- 2026-11-29 — marked audit shipping fixed; next is the per-revision resolve
+  data model.

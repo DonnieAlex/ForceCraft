@@ -215,8 +215,12 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   4 KiB, and `result` = `state-changed` or `no-state-change`). The file is
   created `0600`; field values such as passwords are never logged. `result`
   describes whether tracked state changed, not whether authorization passed.
-  Pre-dispatch refusals and failed logins are not audited. Ship the file with an
-  external collector if central retention is required.
+  Pre-dispatch refusals and failed logins are not audited.
+- `FORCECRAFT_AUDIT_SHIP=udp://host:port` or `tcp://host:port` forwards each
+  audit line to an external collector through a bounded non-blocking queue
+  (`FORCECRAFT_AUDIT_SHIP_QUEUE`, default 8192). It works with or without the
+  local file. Delivery is best effort: a full queue or process exit can drop
+  lines. Tamper protection and retention belong to the collector.
 
 ## Triggers and monitors
 

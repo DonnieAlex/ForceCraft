@@ -117,9 +117,9 @@ what remains.
 - Per-IP caps exist for the server, proxy and broker
   (`FORCECRAFT_MAX_CONNECTIONS_PER_IP`, default 256, 0 disables). The global
   budget remains the hard bound.
-- Audit logging rotates at a byte cap into numbered backups
-  (`FORCECRAFT_AUDIT_MAX_BACKUPS`, default 4) and remains 0600. Shipping and
-  tamper protection are still external responsibilities.
+- Audit logging rotates at a byte cap into numbered backups and can ship lines
+  over UDP/TCP (`FORCECRAFT_AUDIT_SHIP`) through a bounded non-blocking queue.
+  Delivery is best effort; tamper protection and retention are external.
 - Client certificate mappings reload on new connections every few seconds when
   the map file changes, and a bad reload keeps the last good map. Revocation is
   removing the fingerprint; there is no CRL/OCSP workflow.
@@ -131,6 +131,8 @@ what remains.
 - Audit lines carry `state-changed`/`no-state-change`. Potential-write signals
   can report a change for an equal re-insert, and pre-dispatch refusals or
   failed logins are not audited. The field is not an authorization verdict.
+  Shipped lines are queued in memory and can be lost on process exit; the
+  collector owns tamper protection and retention.
 - `resolve -am` is client-driven: the server fills in the source when the
   workspace is untouched, otherwise it accepts the workspace as the requested
   merge result. Local `-as`/`-am` now use the diff3 engine and print reference

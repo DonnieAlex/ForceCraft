@@ -1,0 +1,25 @@
+Audit shipping — 2026-11-29
+
+`FORCECRAFT_AUDIT_SHIP=udp://host:port` or `tcp://host:port` forwards each
+audit JSON line to an external collector. It is independent of the local
+`FORCECRAFT_AUDIT_LOG`; either or both can be enabled.
+
+- Request threads only `try_send` to a bounded queue
+  (`FORCECRAFT_AUDIT_SHIP_QUEUE`, default 8192). A full queue drops the line and
+  increments the dropped counter; no request thread does DNS/connect/write.
+- One background thread (`forcecraft-audit-ship`) performs I/O. UDP sends one
+  datagram per line. TCP sends newline-delimited lines, connects lazily and
+  reconnects with 100 ms → 2 s backoff.
+- Invalid/missing configuration disables shipping (invalid logs once); local
+  auditing is unaffected. Configuration is read once on the first audited
+  request.
+- Best effort: queued lines are in memory and can be lost on process exit.
+  Tamper protection/retention remain the collector's responsibility.
+- Stats: enqueued/sent/dropped/errors.
+
+Live check (UDP collector, no local audit file): add + submit shipped 5 lines
+with the expected func/result pairs and no field values or secrets.
+
+Tests: 8 shipping unit tests (parse, invalid, queue overflow, UDP/TCP delivery,
+TCP reconnect, stats) and 104 lib tests. Full gate: 239 server tests, 16 GUI
+tests, client 69/69, server 81/81.
