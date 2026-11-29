@@ -63,10 +63,12 @@ fetches every referenced blob that is missing locally over one authenticated
 atomic publish. A pulled replica can serve `print`/`sync` without a separate
 blob copy step.
 
-`p4 push` (`FORCECRAFT_EDGE`) still carries the signed snapshot only. The edge
-can obtain content by pulling from the master; reverse blob transport is
-tracked as pending work. A push-only edge whose blobs are empty can list
-history but not serve content.
+`p4 push` (`FORCECRAFT_EDGE`) includes the master's advertised address in the
+signed snapshot request. The edge fetches missing blobs from that address over
+`fc-fetchblob` before applying the state, so a successful push leaves content
+available. The address must be reachable from the edge; set
+`FORCECRAFT_ADVERTISE_ADDR` on the master when it is behind NAT. Without a
+reachable address the edge logs the condition and remains metadata-only.
 
 ## Routing writes and locks to the commit server
 

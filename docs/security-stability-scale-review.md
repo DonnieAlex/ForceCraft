@@ -151,7 +151,8 @@ what remains.
   load.
 - Replication is signed with a bounded timestamp window; replay inside the
   window remains possible, and legacy mode transmits the plain secret.
-  `p4 pull` hydrates missing blobs; `p4 push` is still metadata-only.
+  `p4 pull` and `p4 push` hydrate missing blobs; push requires the master's
+  advertised address to be reachable from the edge.
 
 ### Stability / availability
 

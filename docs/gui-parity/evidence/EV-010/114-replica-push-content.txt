@@ -1,0 +1,21 @@
+Replica push content — 2026-11-29
+
+- `push_remote_state` now includes the master's advertised address in the
+  signed `fc-loadstate` request.
+- After verifying the snapshot, the edge computes missing CAS blobs and fetches
+  them from that address before applying the state, over the signed
+  `fc-fetchblob` endpoint (TLS-prefixed when the push connection is TLS).
+- Missing content aborts the loadstate with a replication error, so the edge
+  does not apply a snapshot it cannot serve.
+- A master reachable only behind NAT needs `FORCECRAFT_ADVERTISE_ADDR`; without
+  a reachable address the edge logs the condition and remains metadata-only.
+
+Live two-server check (plain replication override, shared secret):
+  master: text + 3 MiB random binary
+  p4 push: succeeded
+  edge print text: pushed-content
+  edge print binary: MD5 matched
+  edge CAS: 2 blobs, 3,145,743 bytes
+  logs: no rejection/error
+
+Full gate green: 265 server tests, 16 GUI, client 69/69, server 81/81.

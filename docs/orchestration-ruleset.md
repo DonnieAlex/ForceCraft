@@ -201,8 +201,8 @@ in dependency order so earlier items unblock later ones.
 
 13. **[FIXED] Replica pull content transport** — signed `fc-fetchblob`,
     chunked CAS streaming/hydration on pull, verified before publish.
-14. **[PENDING] Replica push content transport** — `p4 push` still sends
-    metadata only; needs a reverse fetch/stream from the edge.
+14. **[FIXED] Replica push content transport** — the edge fetches missing
+    blobs from the master's advertised address before applying the snapshot.
 15. **[PENDING] Download resume** — fcc-only capability; the reference protocol
     has no range request, so official clients still restart.
 16. **[PENDING] Certificate CRL/OCSP or short-lived certificates** — external
@@ -230,3 +230,4 @@ in dependency order so earlier items unblock later ones.
 - 2026-11-29 — marked group commit fixed; measured ~600 submits/s at 64 clients.
 - 2026-11-29 — blob-transfer module added; endpoint and pull wiring remain.
 - 2026-11-29 — marked replica pull content fixed; push content transport remains.
+- 2026-11-29 — marked replica push content fixed (advertised-address fetch).

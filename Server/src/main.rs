@@ -4017,6 +4017,18 @@ fn hydrate_blobs(root: &str, state: &mut State) {
     }
 }
 
+/// Blob ids referenced by `state` that are absent from the local CAS.
+fn missing_blobs(root: &str, state: &State) -> Vec<String> {
+    blob_ids_in_state(state)
+        .into_iter()
+        .filter(|id| {
+            blob_path(root, id)
+                .map(|path| !path.is_file())
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
 fn blob_ids_in_state(state: &State) -> std::collections::BTreeSet<String> {
     let mut ids = std::collections::BTreeSet::new();
     for file in state.files.values() {
@@ -5235,14 +5247,7 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<State, String> {
                 // Replicate content as well as metadata: every blob the
                 // snapshot references must exist locally before the pull is
                 // reported as successful.
-                let missing: Vec<String> = blob_ids_in_state(&state)
-                    .into_iter()
-                    .filter(|id| {
-                        blob_path(root, id)
-                            .map(|path| !path.is_file())
-                            .unwrap_or(false)
-                    })
-                    .collect();
+                let missing = missing_blobs(root, &state);
                 if !missing.is_empty() {
                     fetch_remote_blobs(addr, root, &missing)?;
                 }
@@ -5307,18 +5312,25 @@ fn fetch_remote_blobs(addr: &str, root: &str, ids: &[String]) -> Result<(), Stri
 }
 
 /// Send this server's state snapshot to a peer.
-fn push_remote_state(addr: &str, state: &Arc<RwLock<State>>) -> Result<(), String> {
+fn push_remote_state(
+    addr: &str,
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    master_addr: &str,
+) -> Result<(), String> {
+    let _ = root;
     let json = serde_json::to_string(&*state.read_ok()).map_err(|e| e.to_string())?;
     let mut stream = peer_stream(addr)?;
     let mut hello = Message::new();
     hello.put("func", "protocol");
     stream.write_all(&encode(&hello)).map_err(|e| e.to_string())?;
     let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
-    let req = forcecraft::repl::loadstate_request(
+    let mut req = forcecraft::repl::loadstate_request(
         &secret,
         &json,
         env_flag("FORCECRAFT_REPL_ALLOW_LEGACY"),
     );
+    req.put("masterAddr", master_addr);
     stream.write_all(&encode(&req)).map_err(|e| e.to_string())?;
     loop {
         let Some(m) = decode(&mut stream).map_err(|e| e.to_string())? else {
@@ -5985,6 +5997,36 @@ fn handle_client<S: ClientIo + Send>(
                 if let Ok(mut new_state) = serde_json::from_str::<State>(data) {
                     mark_metadata_dirty(&mut new_state);
                     hydrate_blobs(root, &mut new_state);
+                    // A push may also carry content. The edge fetches any
+                    // missing blobs from the master's advertised listener
+                    // before the snapshot is applied, so a successful push
+                    // leaves a replica that can serve content immediately.
+                    let missing = missing_blobs(root, &new_state);
+                    if !missing.is_empty() {
+                        let master = msg.get_str("masterAddr").unwrap_or_default();
+                        if master.is_empty() {
+                            eprintln!(
+                                "forcecraft: fc-loadstate has missing blobs but no masterAddr; \
+                                 set FORCECRAFT_ADVERTISE_ADDR on the master or pull from it"
+                            );
+                        } else {
+                            let master = if stream.is_tls() && !master.starts_with("ssl:") {
+                                format!("ssl:{master}")
+                            } else {
+                                master.to_string()
+                            };
+                            if let Err(error) = fetch_remote_blobs(&master, root, &missing) {
+                                send_message_line(
+                                    &mut stream,
+                                    "822220069",
+                                    "%path% - replication failed: %error%",
+                                    &[("path", &master), ("error", &error)],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue;
+                            }
+                        }
+                    }
                     let snapshot = new_state.files.clone_inner();
                     *state.write_ok() = new_state;
                     for (depot, rec) in snapshot {
@@ -11495,7 +11537,8 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 if let Ok(edge) = std::env::var("FORCECRAFT_EDGE") {
                     if !edge.is_empty() {
-                        match push_remote_state(&edge, state) {
+                        let master_addr = advertised_addr(&local);
+                        match push_remote_state(&edge, root, state, &master_addr) {
                             Ok(()) => {
                                 let change = {
                                     let st = state.write_ok();
