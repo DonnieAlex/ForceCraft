@@ -1,11 +1,20 @@
 name: Build
 
 on:
-  push:
-    branches: [master]
-    tags: ["v*"]
-  pull_request:
+  # Twice-weekly free-allowance build. Do not build every commit or every PR;
+  # the orchestrator dispatches a round build on the integration branch.
+  schedule:
+    - cron: '17 3 * * 1,4'
   workflow_dispatch:
+    inputs:
+      packaging:
+        description: 'Build the release packages'
+        type: boolean
+        default: false
+      release:
+        description: 'Publish the packaged artifacts as a release'
+        type: boolean
+        default: false
 
 # A build in progress finishes rather than being cancelled; one newer run waits.
 concurrency:
@@ -75,6 +84,7 @@ jobs:
   # Rocky 9 -> Rocky 8 -> Ubuntu 26.04 -> Ubuntu 24.04.
   linux:
     needs: gate
+    if: github.event_name == 'workflow_dispatch' && inputs.packaging
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
@@ -128,6 +138,7 @@ jobs:
   # so it runs on anything newer.
   portable:
     needs: gate
+    if: github.event_name == 'workflow_dispatch' && inputs.packaging
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
@@ -154,6 +165,7 @@ jobs:
 
   windows:
     needs: gate
+    if: github.event_name == 'workflow_dispatch' && inputs.packaging
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -189,14 +201,15 @@ jobs:
           name: forcecraft-windows-x86_64
           path: forcecraft-windows-x86_64.zip
 
-  # A rolling release on every push to master; a versioned one on v* tags.
-  # A platform whose build failed is simply absent from that release.
+  # Packaging/release is manual opt-in only: it is the expensive part of the
+  # workflow and must not consume the free allowance on every round.
   release:
     needs: [gate, gui, linux, portable, windows]
     if: >-
       always() && needs.gate.result == 'success'
-      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-      && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+      && github.event_name == 'workflow_dispatch'
+      && inputs.packaging && inputs.release
+      && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     permissions:
       contents: write

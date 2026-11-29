@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import datetime
 import subprocess
 import sys
 import time
@@ -310,6 +311,52 @@ def cmd_fixed(repo_name: str, args) -> None:
     return 0
 
 
+def cmd_build_run(repo_name: str, args) -> int:
+    start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=5)
+    request(
+        "POST",
+        f"/repos/{repo_name}/actions/workflows/build.yaml/dispatches",
+        {"ref": args.ref, "inputs": {"packaging": "false", "release": "false"}},
+    )
+    print(f"dispatched build.yaml on {args.ref}")
+    if args.wait <= 0:
+        return 0
+    deadline = time.time() + args.wait
+    while True:
+        runs = request(
+            "GET",
+            f"/repos/{repo_name}/actions/runs?branch={urllib.parse.quote(args.ref, safe='/')}"
+            "&event=workflow_dispatch&per_page=10",
+        )
+        candidates = []
+        for run in runs.get("workflow_runs", []):
+            try:
+                created = datetime.datetime.fromisoformat(
+                    run["created_at"].replace("Z", "+00:00")
+                )
+            except (KeyError, ValueError):
+                continue
+            if created >= start:
+                candidates.append(run)
+        if candidates:
+            run = max(candidates, key=lambda item: item["created_at"])
+            print(f"run {run['id']} {run['status']} {run['conclusion']} {run['html_url']}")
+            if run["status"] == "completed":
+                return 0 if run["conclusion"] == "success" else 1
+        if time.time() >= deadline:
+            print("build did not complete before the wait deadline")
+            return 2
+        time.sleep(10)
+
+
+def cmd_build_status(repo_name: str, args) -> int:
+    run = request("GET", f"/repos/{repo_name}/actions/runs/{args.run}")
+    print(f"run {run['id']} {run['status']} {run['conclusion']} {run['html_url']}")
+    if run["status"] != "completed":
+        return 2
+    return 0 if run["conclusion"] == "success" else 1
+
+
 def cmd_list(repo_name: str, args) -> None:
     state = args.state
     issues = request("GET", f"/repos/{repo_name}/issues?state={state}&per_page=100")
@@ -495,6 +542,16 @@ def main() -> int:
     p.add_argument("--method", choices=["auto", "squash", "merge"], default="auto")
     p.add_argument("--delete-branch", action="store_true")
     p.set_defaults(func=cmd_pr_merge)
+
+    build = sub.add_parser("build", help="dispatch or inspect the scheduled build")
+    build_sub = build.add_subparsers(dest="build_command", required=True)
+    p = build_sub.add_parser("run", help="dispatch build.yaml on a branch (round)")
+    p.add_argument("--ref", required=True)
+    p.add_argument("--wait", type=int, default=0, help="seconds to wait for completion")
+    p.set_defaults(func=cmd_build_run)
+    p = build_sub.add_parser("status", help="inspect one workflow run")
+    p.add_argument("--run", type=int, required=True)
+    p.set_defaults(func=cmd_build_status)
 
     p = sub.add_parser("fixed", help="comment FIXED, mark done, close and clean up")
     p.add_argument("number", type=int)

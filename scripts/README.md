@@ -290,7 +290,17 @@ python3 scripts/issueboard.py status 12 --body "done: ..."
 python3 scripts/issueboard.py blocked 12 --reason "needs #9" --needs "#9"
 python3 scripts/issueboard.py ready 12 --pr 34 --evidence docs/...
 python3 scripts/issueboard.py close 12
+python3 scripts/issueboard.py pr merge 34 --method auto --delete-branch  # round PR
+python3 scripts/issueboard.py build run --ref round/2026-11-29 --wait 3600
+python3 scripts/issueboard.py build status --run 123456789
+python3 scripts/issueboard.py fixed 12 --pr 34 --delete-branch issue/12-slug \
+  --local-branch issue/12-slug --worktree ../fc-wt-12
 ```
+
+`pr checks` is for orchestrator troubleshooting only; agents do not run checks
+on their own PRs. The orchestrator groups open PRs into a build round, merges
+them into a round branch and uses `build run` to dispatch the scheduled
+workflow on that branch.
 
 `scripts/board-bootstrap.py` creates or repairs the coordination issue, the
 metadata scale epic and its M0–M8 workstreams, the current listing hotfix and

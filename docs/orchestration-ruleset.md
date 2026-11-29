@@ -149,23 +149,27 @@ Report: files, API/behavior, tests and results, unresolved items
 - Keep `[FIXED]`/`[PENDING]` language consistent between chat, evidence and the
   review document.
 
-## 10. Branch, PR, commit and merge
+## 10. Branch, PR, build rounds and merge
 
 - Every agent works in a dedicated branch (`issue/<n>-<slug>`); never edit or
   commit directly to the default branch. Open a PR first.
 - **Never rebase and never force-push. EVER.** To pick up mainline work, merge
   the default branch into the issue branch and resolve conflicts there.
-- The owner monitors the PR build. Green: do nothing further, post `READY` and
-  report to the orchestrator. Red: fix on the same branch, push, re-run.
-- Agents never merge. The orchestrator groups PRs by logical contribution and
-  dependency, gates the group, and merges when every PR is green and reviewed.
-- Merge method: squash and merge a PR with multiple commits; merge a
-  single-commit PR. No batch merge without a group gate.
-- After merge: post `FIXED` with the PR/merge SHA, add `status:done`, close the
-  issue, delete the remote branch, and remove the local worktree/branch if it
-  exists on this machine.
-- One logical change per issue/PR; include tests, evidence and docs. Commit
-  messages use an imperative subject plus behavior/compatibility/verification.
+- Agents do **not** run checks on their PRs and do not wait for a build. They
+  open the PR, post `READY` and report to the orchestrator.
+- The orchestrator groups all open PRs for the next build round, excluding PRs
+  that may conflict or have unresolved dependencies. It merges the selected
+  heads into a `round/<date>` branch, opens one round PR and dispatches the
+  build on that branch.
+- Green round: squash and merge the round PR (multiple commits) or merge it
+  (single commit), mark included issues `FIXED`/`status:done`, close them, close
+  the individual PRs with a link to the round, delete the round and individual
+  branches, and remove local worktrees.
+- Red round: fix on the round/source branch, re-merge and re-dispatch until
+  green. Individual PRs are not built or merged separately.
+- The scheduled build runs twice a week on the default branch as a safety net.
+  Packaging/release is manual opt-in to respect the free Actions allowance.
+- One logical change per issue/PR; include tests, evidence and docs.
 
 ## 11. Work ladder
 
