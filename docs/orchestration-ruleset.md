@@ -116,6 +116,8 @@ Rules:
 
 ```text
 Workspace: /home/alessio/OpenCodeProjects/p4d/ForceCraft
+Board: check `python3 scripts/issueboard.py list`; claim #N before editing;
+       do not touch a claimed issue or its owned files.
 Task: [PENDING] #N <name>
 Goal: <one paragraph>
 Context: <current behavior, relevant files/functions>
