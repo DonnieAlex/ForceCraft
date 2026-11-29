@@ -151,7 +151,7 @@ what remains.
   load.
 - Replication is signed with a bounded timestamp window; replay inside the
   window remains possible, and legacy mode transmits the plain secret.
-  Snapshots carry metadata only; the edge needs its blob store seeded.
+  `p4 pull` hydrates missing blobs; `p4 push` is still metadata-only.
 
 ### Stability / availability
 

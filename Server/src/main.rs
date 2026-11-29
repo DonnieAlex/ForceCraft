@@ -5191,7 +5191,7 @@ fn peer_stream(addr: &str) -> Result<PeerStream, String> {
 }
 
 /// Pull a state snapshot from a master ForceCraft server.
-fn pull_remote_state(addr: &str) -> Result<State, String> {
+fn pull_remote_state(addr: &str, root: &str) -> Result<State, String> {
     let mut stream = peer_stream(addr)?;
     let mut hello = Message::new();
     hello.put("func", "protocol");
@@ -5230,12 +5230,80 @@ fn pull_remote_state(addr: &str) -> Result<State, String> {
                         return Err(format!("rejected state from {addr}: {error}"));
                     }
                 }
-                return serde_json::from_str::<State>(data).map_err(|e| e.to_string());
+                let state: State =
+                    serde_json::from_str(data).map_err(|e| e.to_string())?;
+                // Replicate content as well as metadata: every blob the
+                // snapshot references must exist locally before the pull is
+                // reported as successful.
+                let missing: Vec<String> = blob_ids_in_state(&state)
+                    .into_iter()
+                    .filter(|id| {
+                        blob_path(root, id)
+                            .map(|path| !path.is_file())
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    fetch_remote_blobs(addr, root, &missing)?;
+                }
+                return Ok(state);
             }
             "release" => return Err("master did not return state".to_string()),
             _ => {}
         }
     }
+}
+
+/// Fetch missing CAS blobs from a master over one authenticated connection.
+///
+/// Each request is MAC-signed and carries no secret; every received object is
+/// verified against its SHA-256 id before the atomic publish. The master's
+/// `fc-fetchblob` handler owns the TLS/secret policy.
+fn fetch_remote_blobs(addr: &str, root: &str, ids: &[String]) -> Result<(), String> {
+    let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    let mut stream = peer_stream(addr)?;
+    let mut hello = Message::new();
+    hello.put("func", "protocol");
+    stream
+        .write_all(&encode(&hello))
+        .map_err(|e| e.to_string())?;
+    // Consume the protocol reply before the first blob header; `receive_blob`
+    // expects `fc-blob` as the next frame.
+    loop {
+        let Some(frame) = decode(&mut stream).map_err(|e| e.to_string())? else {
+            return Err("master closed the connection during protocol setup".to_string());
+        };
+        if frame.func() == Some("protocol") {
+            break;
+        }
+    }
+    for id in ids {
+        let request = forcecraft::blobtransfer::fetch_request(&secret, id)
+            .map_err(|e| format!("cannot build blob request: {e}"))?;
+        stream
+            .write_all(&encode(&request))
+            .map_err(|e| e.to_string())?;
+        forcecraft::blobtransfer::receive_blob(&mut stream, root, id)
+            .map_err(|e| format!("fetch blob {id}: {e}"))?;
+        // The master sends a release after each blob body.
+        loop {
+            let Some(frame) = decode(&mut stream).map_err(|e| e.to_string())? else {
+                return Err("master closed the connection during blob transfer".to_string());
+            };
+            match frame.func().unwrap_or("") {
+                "release" => break,
+                "client-Message" => {
+                    let line = frame.get_str("line").unwrap_or("blob transfer rejected");
+                    return Err(format!("fetch blob {id}: {line}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Send this server's state snapshot to a peer.
@@ -5661,6 +5729,7 @@ fn handle_client<S: ClientIo + Send>(
                 // Internal replication endpoints authenticate with the
                 // configured shared secret inside their handler.
                 | "fc-dumpstate"
+                | "fc-fetchblob"
                 | "fc-loadstate"
         );
         let initial_password = matches!(
@@ -5773,6 +5842,45 @@ fn handle_client<S: ClientIo + Send>(
         };
 
         match msg.func().unwrap_or("") {
+            "fc-fetchblob" => {
+                if !stream.is_tls() && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
+                    send_message_line(&mut stream, "805379872", "Replication requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1).", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
+                if secret.is_empty() {
+                    send_message_line(&mut stream, "805379871", "Server has not been configured to provide this service.", &[])?;
+                    send_release(&mut stream)?;
+                    continue;
+                }
+                let id = match forcecraft::blobtransfer::verify_fetch_request(
+                    &secret,
+                    &msg,
+                    forcecraft::repl::window_seconds_from_env(),
+                ) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        eprintln!("forcecraft: rejected fc-fetchblob: {error}");
+                        send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                };
+                if let Err(error) =
+                    forcecraft::blobtransfer::send_blob(&mut stream, root, &id)
+                {
+                    eprintln!("forcecraft: fc-fetchblob {id} failed: {error}");
+                    send_message_line(
+                        &mut stream,
+                        "805379873",
+                        "Blob %id% is not available.",
+                        &[("id", &id)],
+                    )?;
+                }
+                send_release(&mut stream)?;
+            }
+
             "fc-dumpstate" => {
                 if !stream.is_tls() && !env_flag("FORCECRAFT_ALLOW_PLAIN_REPLICATION") {
                     send_message_line(&mut stream, "805379872", "Replication requires TLS (or FORCECRAFT_ALLOW_PLAIN_REPLICATION=1).", &[])?;
@@ -11354,7 +11462,7 @@ fn handle_client<S: ClientIo + Send>(
                 }
                 if let Ok(master) = std::env::var("FORCECRAFT_MASTER") {
                     if !master.is_empty() && !msg.args().iter().any(|a| *a == b"-l".as_slice()) {
-                        match pull_remote_state(&master) {
+                        match pull_remote_state(&master, root) {
                             Ok(mut new_state) => {
                                 mark_metadata_dirty(&mut new_state);
                                 let change = new_state
@@ -14657,7 +14765,7 @@ fn command_is_read_only(func: &str, args: &[String]) -> bool {
         | "user-servers" | "user-repos" | "user-protects" | "user-counters"
         | "user-spec" | "user-list" | "user-review" | "user-reviews"
         | "user-logger" | "user-graph" | "user-unloaded" | "user-streamspec"
-        | "fc-dumpstate" => true,
+        | "fc-dumpstate" | "fc-fetchblob" => true,
         // Spec commands are read-only without write/delete flags.
         "user-client" | "user-user" | "user-group" | "user-label" | "user-branch"
         | "user-stream" | "user-depot" | "user-server" | "user-repo" | "user-job"

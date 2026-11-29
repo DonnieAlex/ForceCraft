@@ -55,14 +55,18 @@ scripts/backup-server.sh --root /srv/forcecraft --dest /srv/bundle
 The replica reads `metadata.db` and CAS blobs exactly like the commit server.
 It must be refreshed by an external process; it does not poll or tail a journal.
 
-### Pull/push carry metadata, not blobs
+### Content transport
 
-`p4 pull` / `p4 push` (`FORCECRAFT_MASTER` / `FORCECRAFT_EDGE`) exchange the
-signed state snapshot: depots, files, revisions, changes, opens, specs and
-configuration. They do **not** copy the content-addressed blob store. A pulled
-edge can list history but cannot `print`/`sync` content until its `blobs/`
-tree is populated from a verified backup or shared storage, as described above.
-Replica content transport is tracked as pending work.
+`p4 pull` (`FORCECRAFT_MASTER`) exchanges the signed state snapshot and then
+fetches every referenced blob that is missing locally over one authenticated
+`fc-fetchblob` connection; each object is SHA-256/size verified before the
+atomic publish. A pulled replica can serve `print`/`sync` without a separate
+blob copy step.
+
+`p4 push` (`FORCECRAFT_EDGE`) still carries the signed snapshot only. The edge
+can obtain content by pulling from the master; reverse blob transport is
+tracked as pending work. A push-only edge whose blobs are empty can list
+history but not serve content.
 
 ## Routing writes and locks to the commit server
 

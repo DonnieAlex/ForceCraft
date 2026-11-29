@@ -1,0 +1,20 @@
+Replica pull content — 2026-11-29
+
+- New `fc-fetchblob` handler: TLS/plain-replication gate, configured secret,
+  signed request verification, `send_blob`, then release. It is exempt from
+  login and classified read-only.
+- `pull_remote_state(addr, root)` now hydrates the CAS: after verifying and
+  parsing the snapshot, it computes every referenced blob id, filters the ones
+  missing locally and fetches them over one authenticated connection.
+- The client consumes the protocol reply and each per-blob release; every object
+  is SHA-256/size verified and atomically published by the blob module.
+
+Live two-server check (plain replication override, shared secret):
+  master: text file + 5 MiB random binary
+  edge pull: metadata + 2 blobs (5,242,895 bytes)
+  edge print text: pulled-content
+  edge print binary: MD5 matched the master
+  logs: no rejection/error
+
+`p4 push` remains metadata-only until a reverse fetch is designed; the edge can
+still pull from its master to obtain content. Docs updated accordingly.
