@@ -29,8 +29,10 @@ scripts/install-server-linux.sh --dry-run --bind 0.0.0.0
 
 `--data-dir`, `--config-dir` and `--port` are optional. The values are written
 to the environment file on the first install and preserved on reinstall; pass
-`--force` to rewrite that file. Use distinct values when several servers share
-one host.
+`--force` to rewrite that file. A reinstall that requests a different bind,
+port or data dir prints a warning naming the preserved value, because without
+`--force` the request is not applied. Use distinct values when several servers
+share one host.
 
 `--open-firewall` adds the TCP port through firewalld or ufw when available.
 Omit it if another firewall manager owns the host.

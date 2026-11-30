@@ -208,6 +208,21 @@ echo "install-server-linux: source=$SOURCE"
 echo "install-server-linux: service=$SERVICE_NAME user=$SERVICE_USER:$SERVICE_GROUP"
 echo "install-server-linux: data=$DATA_DIR config=$CONFIG_DIR"
 
+# An existing environment file is preserved unless --force is given. Point out
+# requested values that will therefore be ignored instead of silently keeping
+# a loopback-only or wrong-port service.
+warn_preserved() {
+    local key=$1 want=$2 have
+    [[ -f $ENV_PATH && $FORCE -eq 0 ]] || return 0
+    have=$(sed -n "s/^${key}=//p" "$ENV_PATH" | tail -n 1)
+    if [[ -n $have && $have != "$want" ]]; then
+        echo "install-server-linux: warning: ${key}=${have} in ${ENV_PATH}; requested '${want}' is NOT applied without --force" >&2
+    fi
+}
+warn_preserved FORCECRAFT_BIND "$BIND_ADDR"
+warn_preserved FORCECRAFT_PORT "$PORT"
+warn_preserved FORCECRAFT_ROOT "$DATA_DIR"
+
 # Service account and directories.
 if ! getent group "$SERVICE_GROUP" >/dev/null 2>&1; then
     run groupadd --system "$SERVICE_GROUP"
