@@ -1096,6 +1096,8 @@ enum Job {
     Submit,
     RevertAll,
     Clients,
+    /// One `user-client -o <name>` per workspace, to read its stored Host.
+    ClientHost,
     Streams,
     /// Archived-object listing for the unloaded surface (`user-unloaded`).
     Unloaded,
@@ -3089,6 +3091,8 @@ struct PendingMove {
     paths: Vec<String>,
     source: u32,
     target: String,
+    /// Description for a changelist created from the dialog. Required for New.
+    description: String,
 }
 
 /// A file target resolved from the active table row or the selected tree node.
@@ -14396,6 +14400,9 @@ struct App {
     pending_move: Option<PendingMove>,
     /// Files waiting for a new numbered changelist before they move into it.
     pending_move_after_create: Option<PendingMove>,
+    /// Set when the workspace list finished loading and the Host column still
+    /// needs the stored values from each client spec.
+    workspace_hosts_pending: bool,
     rename_dialog: Option<RenameDialog>,
     filetype_dialog: Option<FiletypeDialog>,
     typemap_editor: Option<TypemapEditor>,
@@ -16476,6 +16483,7 @@ impl App {
             pending_editor: None,
             pending_move: None,
             pending_move_after_create: None,
+            workspace_hosts_pending: false,
             rename_dialog: None,
             filetype_dialog: None,
             typemap_editor: None,
@@ -20304,6 +20312,7 @@ impl App {
             Job::Submit => "Submitting…",
             Job::RevertAll => "Reverting opened files…",
             Job::Clients => "Listing workspaces…",
+            Job::ClientHost => "Reading workspace hosts…",
             Job::Streams => "Listing streams…",
             Job::Unloaded => "Listing unloaded objects…",
             Job::UnloadObject => "Unloading object…",
@@ -20717,6 +20726,7 @@ impl App {
             Job::Changes => Some(self.changes.len()),
             Job::PendingChanges => Some(self.pending_changes.len()),
             Job::Clients => Some(self.workspaces.len()),
+            Job::ClientHost => None,
             Job::Streams => Some(self.streams.len()),
             Job::Unloaded => Some(self.unloaded.entries.len()),
             Job::ListGroups => Some(self.groups.len()),
@@ -21728,9 +21738,9 @@ impl App {
                                 if entry.owner.is_empty() {
                                     entry.owner = self.user.clone();
                                 }
-                                if entry.host.is_empty() {
-                                    entry.host = net::hostname();
-                                }
+                                // `user-clients` does not carry Host; leave it
+                                // empty and read the spec (ClientHost) instead
+                                // of showing the viewing machine's name.
                                 self.workspaces.push(entry);
                             }
                         }
@@ -21870,6 +21880,19 @@ impl App {
                     self.push(text, error);
                 }
                 UiEvent::Text(data) => {
+                    if self.busy == Some(Job::ClientHost) {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        let spec = parse_client_spec(&text);
+                        if !spec.client.is_empty() {
+                            if let Some(entry) = self
+                                .workspaces
+                                .iter_mut()
+                                .find(|workspace| workspace.name == spec.client)
+                            {
+                                entry.host = spec.host;
+                            }
+                        }
+                    }
                     if self.busy == Some(Job::GetClientSpec) {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         if !text.trim().is_empty() {
@@ -22162,6 +22185,7 @@ impl App {
                         | Job::Opened
                         | Job::Changes
                         | Job::Clients
+                        | Job::ClientHost
                         | Job::Streams
                         | Job::Unloaded
                         | Job::PendingChanges
@@ -22318,6 +22342,13 @@ impl App {
             if job == Job::Submit && self.submit_stage == SubmitStage::Submitting {
                 self.finish_submit_command(error);
                 submit_handled = true;
+            }
+            if job == Job::Clients
+                && !error
+                && self.active_tab == MainTab::Workspaces
+                && !self.workspaces.is_empty()
+            {
+                self.workspace_hosts_pending = true;
             }
             if job == Job::Clients && self.workspace_check {
                 self.workspace_check = false;
@@ -24395,6 +24426,7 @@ impl App {
             paths,
             source,
             target,
+            description: String::new(),
         });
     }
 
@@ -24416,8 +24448,9 @@ impl App {
     fn begin_move_to_new_change(&mut self, mv: PendingMove) {
         let client = self.client.clone();
         let user = self.user.clone();
+        let description = mv.description.trim().replace('\n', "\n\t");
         let text = format!(
-            "Change:\tnew\n\nClient:\t{client}\n\nUser:\t{user}\n\nStatus:\tnew\n\nDescription:\n\tMove files to a new changelist\n"
+            "Change:\tnew\n\nClient:\t{client}\n\nUser:\t{user}\n\nStatus:\tnew\n\nDescription:\n\t{description}\n"
         );
         self.pending_move_after_create = Some(mv);
         self.start_with(
@@ -27807,6 +27840,20 @@ impl App {
             }
         }
         rows
+    }
+
+    /// Read each workspace spec once to fill the Host column. `user-clients`
+    /// has no host field, and the host belongs to the machine that created the
+    /// workspace, not to the machine viewing the list.
+    fn start_workspace_hosts(&mut self) {
+        let arg_sets: Vec<Vec<String>> = self
+            .workspaces
+            .iter()
+            .map(|workspace| vec!["-o".to_string(), workspace.name.clone()])
+            .collect();
+        if !arg_sets.is_empty() {
+            self.start_batch(Job::ClientHost, "user-client", arg_sets);
+        }
     }
 
     fn start_selected_paths(&mut self, job: Job, func: &str, leading: &[&str]) {
@@ -31823,19 +31870,34 @@ impl App {
             Action::ShowUnloaded(section) => self.open_unloaded(section),
             Action::ResolveStream => self.status = STREAM_RESOLVE_REASON.to_string(),
             Action::Checkout | Action::CtxCheckout => {
-                self.start_selected_paths(Job::Edit, "user-edit", &[]);
+                if !self.selection_tracked() {
+                    self.status =
+                        "Check Out is only for tracked files with revisions.".to_string();
+                } else {
+                    self.start_selected_paths(Job::Edit, "user-edit", &[]);
+                }
             }
             Action::Add | Action::CtxMarkAdd => {
-                self.add_open = true;
-                self.add_path = self
-                    .selected_tree
-                    .as_ref()
-                    .filter(|selection| selection.is_file)
-                    .map(|selection| selection.workspace_path.clone())
-                    .unwrap_or_default();
+                if self.selection_tracked() {
+                    self.status =
+                        "This file is already tracked; use Check Out instead.".to_string();
+                } else {
+                    self.add_open = true;
+                    self.add_path = self
+                        .selected_tree
+                        .as_ref()
+                        .filter(|selection| selection.is_file)
+                        .map(|selection| selection.workspace_path.clone())
+                        .unwrap_or_default();
+                }
             }
             Action::Delete | Action::CtxMarkDelete => {
-                self.start_selected_paths(Job::Delete, "user-delete", &[]);
+                if !self.selection_tracked() {
+                    self.status =
+                        "Mark for Delete is only for tracked depot files.".to_string();
+                } else {
+                    self.start_selected_paths(Job::Delete, "user-delete", &[]);
+                }
             }
             Action::EditPendingChange => {
                 let change = self.selected_change.or_else(|| {
@@ -33144,6 +33206,23 @@ impl App {
     // -----------------------------------------------------------------------
     // Toolbar / address / status
     // -----------------------------------------------------------------------
+
+    /// Whether the current selection is a tracked depot file (workspace tree
+    /// file, Files row or pending row). Table selection wins over a stale tree
+    /// selection when the table is active.
+    fn selection_tracked(&self) -> bool {
+        let tab = self.active_tab;
+        if (tab == MainTab::Files || tab == MainTab::Pending)
+            && self.selected_row[tab.index()].is_some()
+        {
+            return true;
+        }
+        self.selected_tree
+            .as_ref()
+            .filter(|selection| selection.is_file)
+            .map(|selection| selection.tracked)
+            .unwrap_or(false)
+    }
 
     /// Why Mark for Add is unavailable for the current selection. A file that
     /// exists in the depot is tracked and must be checked out, never added.
@@ -55952,9 +56031,10 @@ impl App {
                 .map(u32::to_string)
                 .unwrap_or_else(|| "0".to_string());
         }
+        let new_target = mv.target == "new";
         egui::Window::new("Move to Another Changelist")
             .open(&mut open)
-            .fixed_size([420.0, 190.0])
+            .fixed_size([420.0, if new_target { 310.0 } else { 190.0 }])
             .resizable(false)
             .collapsible(false)
             .frame(dialog_frame(ctx))
@@ -55989,6 +56069,23 @@ impl App {
                             );
                         }
                     });
+                if mv.target == "new" {
+                    ui.add_space(6.0);
+                    ui.label("Description:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut mv.description)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if mv.description.trim().is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "A description is required to create a numbered changelist.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                    }
+                }
                 ui.add_space(8.0);
                 let valid_target = mv.target == "new"
                     || mv
@@ -55997,9 +56094,14 @@ impl App {
                         .ok()
                         .is_some_and(|number| number != mv.source);
                 ui.horizontal(|ui| {
+                    let has_description =
+                        mv.target != "new" || !mv.description.trim().is_empty();
                     if ui
                         .add_enabled(
-                            !mv.paths.is_empty() && self.busy.is_none() && valid_target,
+                            !mv.paths.is_empty()
+                                && self.busy.is_none()
+                                && valid_target
+                                && has_description,
                             egui::Button::new("Move"),
                         )
                         .clicked()
@@ -64061,6 +64163,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.workspace_hosts_pending && self.busy.is_none() && self.queued.is_empty() {
+            self.workspace_hosts_pending = false;
+            self.start_workspace_hosts();
+        }
         if let Some(rx) = &self.instance_rx {
             while let Ok(message) = rx.try_recv() {
                 if message.trim() == "focus" {
@@ -67197,6 +67303,17 @@ fn build_live_tree(
                 );
             }
         } else if let Some(relative) = local_relative {
+            let local_abs = format!(
+                "{}/{}",
+                root_path.trim_end_matches('/'),
+                relative.trim_start_matches('/')
+            );
+            let open = opened_by_depot.contains_key(entry.depot.as_str());
+            // The workspace view is the local disk, not the depot. A head
+            // entry appears only after it was synced here or is open.
+            if !open && !std::path::Path::new(&local_abs).is_file() {
+                continue;
+            }
             let parts: Vec<&str> = relative.split('/').collect();
             insert_tree_path(
                 root,
@@ -67599,5 +67716,85 @@ mod submit_gate_tests {
     fn default_changelist_cannot_be_submitted() {
         assert!(App::default_changelist_submit_block(0).is_some());
         assert!(App::default_changelist_submit_block(7).is_none());
+    }
+}
+
+#[cfg(test)]
+mod workspace_tree_tests {
+    use super::*;
+
+    fn empty_node() -> TreeNode {
+        TreeNode {
+            id: String::new(),
+            name: String::new(),
+            suffix: String::new(),
+            icon: "folder",
+            workspace_path: String::new(),
+            depot_path: String::new(),
+            is_file: false,
+            status: None,
+            stale: false,
+            meta: TreeMeta::default(),
+            children: Vec::new(),
+        }
+    }
+
+    fn contains(node: &TreeNode, name: &str) -> bool {
+        node.name == name || node.children.iter().any(|child| contains(child, name))
+    }
+
+    fn file(depot: &str) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev: 1,
+            change: 1,
+            action: "add".to_string(),
+            kind: "text".to_string(),
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn workspace_tree_lists_only_local_files() {
+        let root_dir =
+            std::env::temp_dir().join(format!("fc-ws-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(root_dir.join("sub")).unwrap();
+        let view = vec![ClientViewLine {
+            depot: "//depot/...".to_string(),
+            client: "//ws/...".to_string(),
+            exclude: false,
+        }];
+        let files = vec![file("//depot/sub/a.txt"), file("//depot/sub/b.txt")];
+
+        let mut tree = empty_node();
+        build_live_tree(
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root_dir.to_str().unwrap(),
+            &view,
+            &mut tree,
+        );
+        assert!(!contains(&tree, "a.txt"), "unsynced file must not be in the workspace tree");
+
+        std::fs::write(root_dir.join("sub/a.txt"), b"x").unwrap();
+        let mut tree = empty_node();
+        build_live_tree(
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root_dir.to_str().unwrap(),
+            &view,
+            &mut tree,
+        );
+        assert!(contains(&tree, "a.txt"), "synced file must be in the workspace tree");
+        assert!(!contains(&tree, "b.txt"), "missing sibling must stay out");
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

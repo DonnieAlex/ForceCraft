@@ -7405,6 +7405,38 @@ fn handle_client<S: ClientIo + Send>(
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .filter(|a| !a.starts_with('-'))
                     .collect();
+                // `p4 sync dir` means every file under dir. Normalize a
+                // directory (depot or workspace spelling) to dir/... so a
+                // folder selection transfers its contents.
+                let patterns: Vec<String> = {
+                    let st = state.read_ok();
+                    let mut expanded = Vec::new();
+                    for pattern in patterns {
+                        if pattern.starts_with('@') {
+                            expanded.push(pattern);
+                            continue;
+                        }
+                        let depot = if pattern.starts_with("//") {
+                            pattern.clone()
+                        } else {
+                            depot_for(&cwd, &pattern)
+                        };
+                        let trimmed = depot.trim_end_matches('/');
+                        let has_children = st
+                            .files
+                            .keys()
+                            .any(|path| path.starts_with(&format!("{trimmed}/")));
+                        if !trimmed.ends_with("...")
+                            && !trimmed.contains('*')
+                            && has_children
+                        {
+                            expanded.push(format!("{trimmed}/..."));
+                        } else {
+                            expanded.push(depot);
+                        }
+                    }
+                    expanded
+                };
                 // `sync @label` checks out the revisions recorded in a label.
                 if let Some(lbl) = patterns.iter().find(|p| p.starts_with('@')).cloned() {
                     let name = lbl[1..].to_string();
