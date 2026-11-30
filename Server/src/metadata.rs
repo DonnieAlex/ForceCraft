@@ -18,8 +18,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files (
@@ -414,14 +415,203 @@ pub fn effective_limits(root: &str, user: &str, depot: &str) -> io::Result<Limit
     })
 }
 
+/// Metadata feature flags. M0 only reports them; M1/M2 consume the first two.
+#[derive(Clone, Copy, Debug)]
+pub struct Flags {
+    pub lazy_revisions: bool,
+    pub store: bool,
+    pub shadow: bool,
+    pub shadow_sample: usize,
+    pub stats_secs: u64,
+}
+
+impl Flags {
+    pub fn from_env() -> Self {
+        let flag = |name: &str| {
+            std::env::var(name)
+                .map(|value| !value.is_empty() && value != "0")
+                .unwrap_or(false)
+        };
+        Self {
+            lazy_revisions: flag("FORCECRAFT_METADATA_LAZY_REVISIONS"),
+            store: flag("FORCECRAFT_METADATA_STORE"),
+            shadow: flag("FORCECRAFT_METADATA_SHADOW"),
+            shadow_sample: std::env::var("FORCECRAFT_METADATA_SHADOW_SAMPLE")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(1000)
+                .max(1),
+            stats_secs: std::env::var("FORCECRAFT_METADATA_STATS_SECS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0),
+        }
+    }
+
+    pub fn log(&self) {
+        println!(
+            "forcecraft: metadata flags lazy_revisions={} store={} shadow={} shadow_sample={} stats_secs={}",
+            self.lazy_revisions, self.store, self.shadow, self.shadow_sample, self.stats_secs
+        );
+    }
+}
+
+/// Process-wide metadata counters. Gauges are the last load; counters are
+/// monotonic since start.
+#[derive(Default)]
+pub struct Metrics {
+    load_rows: AtomicU64,
+    load_revisions: AtomicU64,
+    load_us: AtomicU64,
+    listings: AtomicU64,
+    listing_rows: AtomicU64,
+    listing_us: AtomicU64,
+    shadow_checked: AtomicU64,
+    shadow_mismatches: AtomicU64,
+}
+
+impl Metrics {
+    pub fn record_load(&self, rows: usize, revisions: usize, elapsed: Duration) {
+        self.load_rows.store(rows as u64, Ordering::Relaxed);
+        self.load_revisions
+            .store(revisions as u64, Ordering::Relaxed);
+        self.load_us
+            .store(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_listing(&self, rows: usize, elapsed: Duration) {
+        self.listings.fetch_add(1, Ordering::Relaxed);
+        self.listing_rows
+            .fetch_add(rows as u64, Ordering::Relaxed);
+        self.listing_us
+            .fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_shadow(&self, checked: u64, mismatches: u64) {
+        self.shadow_checked.fetch_add(checked, Ordering::Relaxed);
+        self.shadow_mismatches
+            .fetch_add(mismatches, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> String {
+        format!(
+            "load_rows={} load_revisions={} load_ms={} listings={} listing_rows={} listing_ms={} shadow_checked={} shadow_mismatches={}",
+            self.load_rows.load(Ordering::Relaxed),
+            self.load_revisions.load(Ordering::Relaxed),
+            self.load_us.load(Ordering::Relaxed) / 1000,
+            self.listings.load(Ordering::Relaxed),
+            self.listing_rows.load(Ordering::Relaxed),
+            self.listing_us.load(Ordering::Relaxed) / 1000,
+            self.shadow_checked.load(Ordering::Relaxed),
+            self.shadow_mismatches.load(Ordering::Relaxed),
+        )
+    }
+}
+
+static METRICS: OnceLock<Metrics> = OnceLock::new();
+
+pub fn metrics() -> &'static Metrics {
+    METRICS.get_or_init(Metrics::default)
+}
+
+/// Sample the legacy in-memory map against the rows in `metadata.db`. M0 uses
+/// this to prove the two views agree before any read path is migrated.
+pub fn shadow_compare(state: &State, root: &str, sample: usize) {
+    let path = db_path(root);
+    let Ok(conn) = Connection::open(&path) else {
+        eprintln!("forcecraft: metadata shadow could not open {}", path.display());
+        return;
+    };
+    let total = state.files.len();
+    let step = (total / sample.max(1)).max(1);
+    let mut checked = 0u64;
+    let mut mismatches = 0u64;
+    for (index, (depot, record)) in state.files.iter().enumerate() {
+        if index % step != 0 {
+            continue;
+        }
+        if checked as usize >= sample {
+            break;
+        }
+        checked += 1;
+        let body: Option<String> = conn
+            .query_row(
+                "SELECT body FROM files WHERE depot = ?1",
+                params![depot],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        let Some(body) = body else {
+            mismatches += 1;
+            eprintln!("forcecraft: metadata shadow missing {depot}");
+            continue;
+        };
+        let Ok(db) = serde_json::from_str::<FileRecord>(&body) else {
+            mismatches += 1;
+            eprintln!("forcecraft: metadata shadow unreadable body for {depot}");
+            continue;
+        };
+        // Revision bodies live in their own table; the files.body row carries
+        // the head fields only.
+        let db_revisions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM revisions WHERE depot = ?1",
+                params![depot],
+                |row| row.get(0),
+            )
+            .unwrap_or(-1);
+        if db.head_rev != record.head_rev
+            || db.head_action != record.head_action
+            || db.head_change != record.head_change
+            || db.head_type != record.head_type
+            || db_revisions as usize != record.revisions.len()
+        {
+            mismatches += 1;
+            eprintln!(
+                "forcecraft: metadata shadow mismatch {depot}: mem rev/action/change/type/revs={}/{}/{}/{}/{} db={}/{}/{}/{}/{}",
+                record.head_rev,
+                record.head_action,
+                record.head_change,
+                record.head_type,
+                record.revisions.len(),
+                db.head_rev,
+                db.head_action,
+                db.head_change,
+                db.head_type,
+                db_revisions
+            );
+        }
+    }
+    metrics().record_shadow(checked, mismatches);
+    println!(
+        "forcecraft: metadata shadow checked={checked} mismatches={mismatches} sample={} total={total}",
+        sample
+    );
+}
+
 pub fn load(root: &str) -> Option<State> {
     let path = db_path(root);
     if !path.is_file() {
         return None;
     }
     secure_db_files(root);
+    let started = Instant::now();
     match load_from(&path) {
-        Ok(Some(state)) => Some(state),
+        Ok(Some(state)) => {
+            let rows = state.files.len();
+            let revisions = state
+                .files
+                .iter()
+                .map(|(_, record)| record.revisions.len())
+                .sum();
+            metrics().record_load(rows, revisions, started.elapsed());
+            println!(
+                "forcecraft: metadata loaded rows={rows} revisions={revisions} in {} ms",
+                started.elapsed().as_millis()
+            );
+            Some(state)
+        }
         Ok(None) => {
             eprintln!(
                 "forcecraft: {} has no state row; falling back to state.json",

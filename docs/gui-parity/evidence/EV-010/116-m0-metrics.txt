@@ -1,0 +1,25 @@
+M0 metadata instrumentation — 2026-12-01
+
+Flags (report-only in M0)
+  FORCECRAFT_METADATA_LAZY_REVISIONS   reserved for M1
+  FORCECRAFT_METADATA_STORE            reserved for M2
+  FORCECRAFT_METADATA_SHADOW           startup shadow compare
+  FORCECRAFT_METADATA_SHADOW_SAMPLE    rows compared (default 1000)
+  FORCECRAFT_METADATA_STATS_SECS       metrics log interval (0 = off)
+
+Sample run (small seeded root, 2 files/2 revisions)
+
+  forcecraft: metadata flags lazy_revisions=false store=false shadow=true shadow_sample=10 stats_secs=0
+  forcecraft: metadata loaded rows=2 revisions=2 in 1 ms
+  forcecraft: metadata shadow checked=2 mismatches=0 sample=10 total=2
+
+  forcecraft: metadata stats load_rows=2 load_revisions=2 load_ms=0 listings=1 listing_rows=2 listing_ms=0 shadow_checked=2 shadow_mismatches=0
+
+Notes
+  - The shadow compares depot/head rev/action/change/type and the revision count
+    from the revisions table; the files.body row intentionally has no revision
+    list.
+  - No handler behavior changed; this is the measurement/flag layer for M1/M2.
+
+Baseline to compare against (1M rows, 2026-11-29)
+  startup RSS 1,313 MiB; targeted fstat 179/s; mixed 54.6/s; add+submit 9 ms.

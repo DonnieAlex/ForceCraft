@@ -3107,6 +3107,15 @@ fn run_server() -> std::io::Result<()> {
     let tls_config = load_tls_config(&root)?;
     set_blob_root(&root);
     clean_stale_spools(&root);
+    let metadata_flags = metadata::Flags::from_env();
+    metadata_flags.log();
+    if metadata_flags.stats_secs > 0 {
+        let secs = metadata_flags.stats_secs;
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            println!("forcecraft: metadata stats {}", metadata::metrics().snapshot());
+        });
+    }
     eprintln!(
         "forcecraft: listening on {}:{} (root {}{}{})",
         bind_addr,
@@ -4381,6 +4390,10 @@ fn load_state(root: &str) -> State {
                 if let Err(error) = metadata::save(root, &mut state) {
                     eprintln!("forcecraft: failed to persist normalized legacy opens: {error}");
                 }
+            }
+            let flags = metadata::Flags::from_env();
+            if flags.shadow {
+                metadata::shadow_compare(&state, root, flags.shadow_sample);
             }
             return state;
         }
@@ -16720,6 +16733,7 @@ fn send_files(
         head_change: u32,
         head_type: String,
     }
+    let listing_started = std::time::Instant::now();
     let mut selected: Vec<FileListRow> = {
         let st = state.read_ok();
         st.files
@@ -16743,6 +16757,7 @@ fn send_files(
     selected.sort_by(|a, b| a.depot.cmp(&b.depot));
     let had_match = !selected.is_empty();
     selected.truncate(max);
+    metadata::metrics().record_listing(selected.len(), listing_started.elapsed());
     if selected.is_empty() {
         if had_match {
             return send_release(stream);
