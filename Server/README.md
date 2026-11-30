@@ -190,9 +190,10 @@ FORCECRAFT_REPL_SECRET=change-me scripts/repl-sign.py verify --payload-file snap
 FORCECRAFT_REPL_SECRET=change-me scripts/repl-sign.py sign --payload fc-dumpstate
 ```
 
-The state snapshot is metadata only. `p4 pull`/`p4 push` do not copy the CAS
-blob store; populate the peer's `blobs/` tree from a backup or shared storage
-before serving `print`/`sync` from it.
+`p4 pull` fetches missing CAS blobs after the signed snapshot. `p4 push`
+includes the master's advertised address and the edge fetches missing blobs
+before applying the state; set `FORCECRAFT_ADVERTISE_ADDR` when the master is
+not reachable at its local socket address.
 
 ### Security settings
 

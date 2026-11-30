@@ -1,0 +1,52 @@
+Compact file-listing rows — 1M full-listing memory — 2026-11-29
+
+Issue #8. `send_files` no longer clones full `FileRecord`s (with revision
+histories) into the response buffer. It collects only the five fields the
+listing prints: depot path, head rev, head action, head change and head type.
+This file records the 1M-file verification on the pruned dataset.
+
+Environment
+  host            32 logical CPUs, 187 GiB RAM, 31 GiB swap
+  server          target/release/forcecraft (built with the compact rows)
+  dataset         1,000,000 files in //depot, one seed blob, 918 MB metadata.db
+  client          official p4 client, P4PORT=127.0.0.1:20263, P4USER=admin
+  query           p4 files '//depot/...' (full depot listing)
+
+Procedure
+  The metadata database was populated directly with 1M file rows and revision
+  rows, then the server was started on that root and the listing was timed.
+  Peak server memory is VmHWM from /proc/<pid>/status. Each phase used a fresh
+  server process so the peak belongs to that phase only.
+
+Results
+  phase                          wall time    RSS after    peak (VmHWM)
+  single full listing            2.85-3.01 s  1,499 MiB    1,536 MiB
+  10 concurrent full listings    < 120 s ea   2,567 MiB    3,645 MiB
+  255 concurrent (300 issued)    < 120 s ea   28,252 MiB   51,449 MiB
+
+  All 10 concurrent clients completed. Of the 300 issued, 255 were served and
+  45 were rejected with the documented per-IP connection limit:
+  "forcecraft: per-IP connection limit 256 reached". That cap is deliberate;
+  the 255 served listings all completed within the 120 s client timeout.
+
+Before the fix
+  The same 1M full listing at 300 concurrent requests reached a 186 GiB peak
+  because every request cloned full `FileRecord`s, including revision
+  histories. The compact rows reduced the same nominal load to 51.4 GiB peak
+  (about 3.6x less), with all served requests completing.
+
+Residual and hand-off
+  The remaining memory is the buffered row vector and its sort, roughly 200 MB
+  per in-flight 1M-row listing. That is inherent to buffering the full result
+  before writing it. Issue #9 (M5) owns streaming and pagination, which removes
+  the per-request buffer entirely.
+
+Checks
+  cargo check -p forcecraft                                    ok
+  cargo test -p forcecraft -- --list (listing filters)          no dedicated
+                                                                send_files unit
+                                                                test exists
+  live 1M listing, single/10/255 concurrent                    as above
+
+Server/README.md records the replication/listing note; no protocol change and
+no vendor code or assets are involved.

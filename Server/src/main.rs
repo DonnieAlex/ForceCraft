@@ -7859,6 +7859,41 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
+                    // Add is only for a path that is not in the depot and is
+                    // not already open. Never turn a checked-out file into an
+                    // add, and never add over a tracked file.
+                    let (tracked, open_action) = {
+                        let st = state.write_ok();
+                        (
+                            st.files.contains_key(&depot),
+                            st.opened
+                                .values()
+                                .find(|opened| {
+                                    opened.depot_file == depot && opened.client == client
+                                })
+                                .map(|opened| opened.action.clone()),
+                        )
+                    };
+                    if tracked {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "%depotFile% - can't add existing file",
+                            &[("depotFile", &depot)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                    if let Some(action) = open_action {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "%depotFile% - can't add (already open for %action%)",
+                            &[("depotFile", &depot), ("action", &action)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     let filetype = explicit_type.clone().unwrap_or_else(|| {
                         let st = state.write_ok();
                         typemap_lookup(&st.typemap, &depot).unwrap_or_else(|| "text".to_string())
@@ -16643,7 +16678,17 @@ fn send_files(
         }
         return send_release(stream);
     }
-    let mut selected: Vec<(String, FileRecord)> = {
+    // Keep only the fields the listing prints. Cloning full `FileRecord`s
+    // (with their revision histories) here made a 1M-file listing consume
+    // hundreds of MiB per concurrent request.
+    struct FileListRow {
+        depot: String,
+        head_rev: u32,
+        head_action: String,
+        head_change: u32,
+        head_type: String,
+    }
+    let mut selected: Vec<FileListRow> = {
         let st = state.read_ok();
         st.files
             .iter()
@@ -16654,10 +16699,16 @@ fn send_files(
                         .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
             })
             .filter(|(depot, _)| has_list_access(&st, user, depot))
-            .map(|(depot, record)| (depot.clone(), record.without_content()))
+            .map(|(depot, record)| FileListRow {
+                depot: depot.clone(),
+                head_rev: record.head_rev,
+                head_action: record.head_action.clone(),
+                head_change: record.head_change,
+                head_type: record.head_type.clone(),
+            })
             .collect()
     };
-    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    selected.sort_by(|a, b| a.depot.cmp(&b.depot));
     let had_match = !selected.is_empty();
     selected.truncate(max);
     if selected.is_empty() {
@@ -16674,7 +16725,7 @@ fn send_files(
         }
         return send_release(stream);
     }
-    for (depot_path, rec) in &selected {
+    for rec in &selected {
         if exclude_deleted && rec.head_action == "delete" {
             continue;
         }
@@ -16685,7 +16736,7 @@ fn send_files(
             "352327915",
             "%depotFile%%depotRev% - %action% %change% (%type%)",
             &[
-                ("depotFile", depot_path.as_str()),
+                ("depotFile", rec.depot.as_str()),
                 ("depotRev", rev.as_str()),
                 ("action", rec.head_action.as_str()),
                 ("change", change.as_str()),
