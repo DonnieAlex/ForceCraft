@@ -14,8 +14,15 @@ cargo build --release -p forcecraft
 sudo scripts/install-server-linux.sh \
   --bind 0.0.0.0 \
   --superuser admin \
-  --open-firewall
+  --open-firewall \
+  --data-dir /srv/forcecraft \
+  --port 1666
 ```
+
+`--data-dir` and `--port` are optional; omit them for the defaults
+`/var/lib/forcecraft` and `1666`. Use a distinct data dir and port when several
+servers share a host (for example a container series). `--config-dir` likewise
+defaults to `/etc/forcecraft`.
 
 Windows (from a source checkout, elevated PowerShell; Windows release archives
 are not published):
@@ -51,27 +58,36 @@ build the desktop client from source (required on Windows):
 cargo build --release -p forcecraft-gui
 ```
 
-Start the client and open **Connection > Open Connection**:
+Start the client and open **Connection > Open Connection...**:
 
 | Field | Example |
 |---|---|
 | Server | `SERVER-HOST:1666` (or `ssl:SERVER-HOST:1666` with TLS) |
 | User | `admin` |
 | Workspace | `admin-ws` |
-| Workspace root | `/home/admin/admin-ws` or `C:\work\admin-ws` |
 | Password | leave empty for the initial `security=0` bootstrap |
 
 Click **OK**. If the workspace does not exist, use **Connection > New
-Workspace...**, enter `admin-ws` and the local root, then click **Create**.
+Workspace...**, enter `admin-ws`, the local root (`/home/admin/admin-ws`) and
+the `//depot/...` mapping, then save the workspace.
 
 Populate the depot:
 
 1. Create a local file under the workspace root.
-2. Use **Add** on the toolbar, enter the file path, and confirm.
-3. Open **Pending**, select the default changelist, and use **Submit** with a
-   description.
-4. Open **Files** and confirm the new revision appears.
-5. Select the file and use **Get Latest** to verify a round trip.
+2. Select it in the workspace tree, right-click, and choose **Mark for Add...**
+   (new files are never added with Check Out).
+3. Open **Pending**. Create a numbered changelist with **New Pending
+   Changelist...** (or Ctrl+N), give it a description, and **Save**.
+4. Right-click the **default** changelist and choose **Move All Files to
+   Another Changelist...**, select the numbered changelist, and **Move**.
+   The default changelist cannot be submitted.
+5. Select the numbered changelist and use **Submit...** with a description.
+6. Open **Files** and confirm the new revision appears.
+7. Select the file and use **Get Latest Revision** to verify a round trip.
+
+Action semantics: **Check Out** is for files that already exist in the depot
+and have revisions; **Mark for Add** is only for untracked files not in the
+depot; **Mark for Delete** is only for tracked depot files.
 
 ## 3. Second client machine
 
