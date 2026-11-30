@@ -100,9 +100,15 @@ Connect to the same server with a different identity:
 | Workspace | `alice-ws` |
 | Workspace root | `/home/alice/alice-ws` or `C:\work\alice-ws` |
 
-Create the workspace if needed, then use **Files** and **Get Latest** to sync
-the depot. Add and submit a second file. Both machines should now see each
-other's submitted revisions.
+Create the workspace if needed, then use **Files** and **Get Latest Revision**
+to sync the depot. Add and submit a second file. Both machines should now see
+each other's submitted revisions.
+
+Use a **different workspace name** on every machine. Workspace names are global
+on the server and the `have` list belongs to the workspace, so reusing the first
+machine's name makes sync report `file(s) up-to-date` on the second machine
+without transferring anything (and the stored root points at the first machine).
+The same applies to two workspaces on one host: give each its own name and root.
 
 ## 4. Reset the first super user and security
 
