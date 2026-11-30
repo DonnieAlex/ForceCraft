@@ -20,9 +20,17 @@ Linux (from a checkout; a release tarball puts the script at the archive root):
 
 ```sh
 sudo scripts/install-server-linux.sh --bind 0.0.0.0 --superuser admin --open-firewall
+# custom state directory and port (defaults: /var/lib/forcecraft and 1666):
+sudo scripts/install-server-linux.sh --bind 0.0.0.0 --superuser admin \
+  --data-dir /srv/forcecraft --port 1666
 # or preview only:
 scripts/install-server-linux.sh --dry-run --bind 0.0.0.0
 ```
+
+`--data-dir`, `--config-dir` and `--port` are optional. The values are written
+to the environment file on the first install and preserved on reinstall; pass
+`--force` to rewrite that file. Use distinct values when several servers share
+one host.
 
 `--open-firewall` adds the TCP port through firewalld or ufw when available.
 Omit it if another firewall manager owns the host.
@@ -297,7 +305,7 @@ or, in proxy-terminates-TLS mode, without `, TLS`.
 
 ### 5a. Windows native service
 
-On Windows, extract the release zip to a directory such as
+On Windows, from a source checkout with the release binary built, use a directory such as
 `C:\ForceCraft`, open an elevated PowerShell, and run the installer from the
 repository or the extracted package:
 
