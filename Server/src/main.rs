@@ -14647,12 +14647,15 @@ fn handle_client<S: ClientIo + Send>(
                     )?;
                     send_release(&mut stream)?;
                 } else {
-                    // `-o` (or plain `client`): emit the spec.
+                    // `-o <name>` (or plain `client`): emit that workspace's
+                    // spec. Reading another workspace must not return the
+                    // connection's current client.
+                    let name = last_nonflag_arg(&msg).unwrap_or_else(|| client.clone());
                     let existing = {
                         let store = state.read_ok();
-                        store.clients.get(&client).cloned()
+                        store.clients.get(&name).cloned()
                     };
-                    send_client_spec(&mut stream, &host, &user, &client, &cwd, existing.as_deref())?;
+                    send_client_spec(&mut stream, &host, &user, &name, &cwd, existing.as_deref())?;
                 }
             }
 
