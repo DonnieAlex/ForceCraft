@@ -21945,7 +21945,14 @@ impl App {
                     {
                         self.note_connection_lost();
                     }
-                    self.push(text, error);
+                    // p4 prints an empty open list as a warning on stderr but
+                    // exits 0; do not turn it into an Errors entry.
+                    let informational = matches!(
+                        text.trim(),
+                        "File(s) not opened on this client."
+                            | "File(s) not opened anywhere."
+                    );
+                    self.push(text, error && !informational);
                 }
                 UiEvent::Text(data) => {
                     if self.busy == Some(Job::ClientHost) {

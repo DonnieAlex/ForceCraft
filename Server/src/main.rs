@@ -18554,8 +18554,9 @@ fn send_opened(
         } else {
             "File(s) not opened on this client."
         };
-        // Informational, like p4: an empty open list is not an error.
-        send_message_line(stream, "3145741", message, &[])?;
+        // Reference clients print this to stderr with exit 0; keep the
+        // warning id for parity and let the GUI classify it as informational.
+        send_message_line(stream, "554768759", message, &[])?;
     }
     send_release(stream)
 }
