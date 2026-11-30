@@ -1098,6 +1098,8 @@ enum Job {
     Clients,
     /// One `user-client -o <name>` per workspace, to read its stored Host.
     ClientHost,
+    /// `user-client -d <name>` from the Workspaces context menu.
+    DeleteClient,
     Streams,
     /// Archived-object listing for the unloaded surface (`user-unloaded`).
     Unloaded,
@@ -1694,6 +1696,12 @@ enum Action {
     Logout,
     EditClientSpec,
     EditWorkspace,
+    ViewWorkspace,
+    SwitchWorkspace,
+    CloneWorkspace,
+    RenameWorkspace,
+    DeleteWorkspace,
+    GetRevision,
     SelectTab(MainTab),
     SelectLeft(LeftTab),
     CloseTab(MainTab),
@@ -9658,6 +9666,26 @@ fn parse_job_list_entry(line: &str) -> Option<SpecListEntry> {
     Some(entry)
 }
 
+/// Rewrite a client spec for a rename: the Client field and the client side of
+/// every view mapping must use the new workspace name.
+fn rename_client_spec(raw: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    let mut saw_client = false;
+    for line in raw.lines() {
+        if line.trim_start().starts_with("Client:") && !saw_client {
+            out.push_str(&format!("Client:\t{to}"));
+            saw_client = true;
+        } else {
+            out.push_str(&line.replace(&format!("//{from}/"), &format!("//{to}/")));
+        }
+        out.push('\n');
+    }
+    if !saw_client {
+        out.insert_str(0, &format!("Client:\t{to}\n"));
+    }
+    out
+}
+
 fn parse_client_spec(raw: &str) -> ClientSpecForm {
     ClientSpecForm {
         raw: raw.to_string(),
@@ -14440,6 +14468,19 @@ struct App {
     created_change: Option<u32>,
     deleting_change: Option<u32>,
     confirm_delete: Option<String>,
+    /// Workspace awaiting delete confirmation, and the one being deleted.
+    confirm_delete_workspace: Option<String>,
+    deleting_workspace: Option<String>,
+    get_revision_open: bool,
+    get_revision_path: String,
+    rename_workspace_from: Option<String>,
+    rename_workspace_to: String,
+    /// Workspace whose spec is being cloned into the New Workspace editor.
+    pending_clone_workspace: Option<String>,
+    /// (old, new) while a rename fetches the source spec.
+    pending_rename_workspace: Option<(String, String)>,
+    /// Old workspace to remove after a rename save succeeds.
+    pending_delete_after_save: Option<String>,
     add_open: bool,
     add_path: String,
     connection_open: bool,
@@ -16517,6 +16558,15 @@ impl App {
             created_change: None,
             deleting_change: None,
             confirm_delete: None,
+            confirm_delete_workspace: None,
+            deleting_workspace: None,
+            get_revision_open: false,
+            get_revision_path: String::new(),
+            rename_workspace_from: None,
+            rename_workspace_to: String::new(),
+            pending_clone_workspace: None,
+            pending_rename_workspace: None,
+            pending_delete_after_save: None,
             add_open: false,
             add_path: String::new(),
             connection_open: !configured,
@@ -20313,6 +20363,7 @@ impl App {
             Job::RevertAll => "Reverting opened files…",
             Job::Clients => "Listing workspaces…",
             Job::ClientHost => "Reading workspace hosts…",
+            Job::DeleteClient => "Deleting workspace…",
             Job::Streams => "Listing streams…",
             Job::Unloaded => "Listing unloaded objects…",
             Job::UnloadObject => "Unloading object…",
@@ -21895,25 +21946,7 @@ impl App {
                     }
                     if self.busy == Some(Job::GetClientSpec) {
                         let text = String::from_utf8_lossy(&data).into_owned();
-                        if !text.trim().is_empty() {
-                            let parsed = parse_client_spec(&text);
-                            if parsed.client.trim() == self.client {
-                                self.client_spec_root = (!parsed.root.trim().is_empty())
-                                    .then(|| parsed.root.trim().to_string());
-                                self.client_view = parsed.view.clone();
-                                self.tree_dirty = true;
-                            }
-                            if let Some(editor) = self.workspace_editor.as_mut() {
-                                editor.original_raw = text;
-                                editor.form = parsed;
-                                editor.loading = false;
-                                editor.load_error = None;
-                            }
-                        } else if let Some(editor) = self.workspace_editor.as_mut() {
-                            editor.load_error =
-                                Some("The server returned an empty client spec.".to_string());
-                            editor.loading = false;
-                        }
+                        self.handle_workspace_spec_text(&text);
                     } else if self.busy == Some(Job::TypemapRead) {
                         let text = String::from_utf8_lossy(&data).into_owned();
                         if let Some(editor) = self.typemap_editor.as_mut() {
@@ -23021,6 +23054,32 @@ impl App {
                         "Save failed. The server error is shown in the Log; the editor keeps your changes."
                             .to_string(),
                     );
+                }
+            }
+            if job == Job::SaveClientSpec && error {
+                self.pending_delete_after_save = None;
+            }
+            if job == Job::SaveClientSpec && !error {
+                if let Some(old) = self.pending_delete_after_save.take() {
+                    self.deleting_workspace = Some(old.clone());
+                    self.enqueue_command(QueuedCommand {
+                        job: Job::DeleteClient,
+                        func: "user-client".to_string(),
+                        args: vec!["-d".to_string(), old],
+                        input_spec: None,
+                        client: None,
+                        cwd: None,
+                        batch: None,
+                    });
+                }
+            }
+            if job == Job::DeleteClient {
+                let name = self.deleting_workspace.take();
+                if !error {
+                    if let Some(name) = name {
+                        self.workspaces.retain(|workspace| workspace.name != name);
+                        self.status = format!("Deleted workspace '{name}'.");
+                    }
                 }
             }
             if matches!(job, Job::Add | Job::Delete | Job::Edit | Job::Revert | Job::Submit)
@@ -31956,6 +32015,33 @@ impl App {
                     Some(name) => self.open_workspace_editor(Some(name), false),
                     None => self.status = "Select a workspace row first".to_string(),
                 }
+            }
+            Action::ViewWorkspace => match self.selected_workspace_name() {
+                Some(name) => self.open_workspace_editor(Some(name), false),
+                None => self.status = "Select a workspace row first".to_string(),
+            },
+            Action::SwitchWorkspace => match self.selected_workspace_name() {
+                Some(name) => self.switch_workspace(&name),
+                None => self.status = "Select a workspace row first".to_string(),
+            },
+            Action::CloneWorkspace => match self.selected_workspace_name() {
+                Some(name) => self.begin_clone_workspace(&name),
+                None => self.status = "Select a workspace row first".to_string(),
+            },
+            Action::RenameWorkspace => match self.selected_workspace_name() {
+                Some(name) => {
+                    self.rename_workspace_from = Some(name);
+                    self.rename_workspace_to.clear();
+                }
+                None => self.status = "Select a workspace row first".to_string(),
+            },
+            Action::DeleteWorkspace => match self.selected_workspace_name() {
+                Some(name) => self.confirm_delete_workspace = Some(name),
+                None => self.status = "Select a workspace row first".to_string(),
+            },
+            Action::GetRevision => {
+                self.get_revision_open = true;
+                self.get_revision_path.clear();
             }
         }
     }
@@ -51142,22 +51228,38 @@ impl App {
             }
             CtxKind::WorkspaceRow => vec![
                 item(
-                    format!("Edit Workspace '{}'...", menu.name),
-                    Action::EditWorkspace,
-                ),
-                item("New Workspace...", Action::NewWorkspace),
-                item_sc_reason(
-                    format!("Unload Workspace '{}'...", menu.name),
-                    "",
-                    Action::UnloadObject(UnloadKind::Workspace),
-                    self.unload_blocker(UnloadKind::Workspace, &menu.name),
+                    format!("View Workspace '{}'", menu.name),
+                    Action::ViewWorkspace,
                 ),
                 item(
-                    "Open Unloaded Workspaces...",
-                    Action::ShowUnloaded(UnloadKind::Workspace),
+                    format!("Switch to Workspace '{}'", menu.name),
+                    Action::SwitchWorkspace,
+                ),
+                item("Get Revision...", Action::GetRevision),
+                separator(),
+                item("New Workspace...", Action::NewWorkspace),
+                item(
+                    format!("Create/Update Workspace from '{}'...", menu.name),
+                    Action::CloneWorkspace,
+                ),
+                item(
+                    format!("Edit Workspace '{}'", menu.name),
+                    Action::EditWorkspace,
+                ),
+                item(
+                    format!("Rename Workspace '{}'", menu.name),
+                    Action::RenameWorkspace,
+                ),
+                item(
+                    format!("Delete Workspace '{}'...", menu.name),
+                    Action::DeleteWorkspace,
                 ),
                 separator(),
-                item("Refresh", Action::Refresh),
+                item("Refresh All Workspaces", Action::Refresh),
+                item(
+                    format!("Refresh Workspace '{}'", menu.name),
+                    Action::Refresh,
+                ),
             ],
             CtxKind::SubmittedRow => vec![
                 item("View Changelist", Action::ViewChangelist),
@@ -51553,6 +51655,30 @@ impl App {
                 } else {
                     self.open_workspace_editor(Some(menu.name.clone()), false);
                 }
+            }
+            Action::ViewWorkspace => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a workspace first".to_string();
+                } else {
+                    self.open_workspace_editor(Some(menu.name.clone()), false);
+                }
+            }
+            Action::SwitchWorkspace => self.switch_workspace(&menu.name),
+            Action::CloneWorkspace => self.begin_clone_workspace(&menu.name),
+            Action::RenameWorkspace => {
+                self.rename_workspace_from = Some(menu.name.clone());
+                self.rename_workspace_to.clear();
+            }
+            Action::DeleteWorkspace => {
+                if menu.name.trim().is_empty() {
+                    self.status = "Select a workspace first".to_string();
+                } else {
+                    self.confirm_delete_workspace = Some(menu.name.clone());
+                }
+            }
+            Action::GetRevision => {
+                self.get_revision_open = true;
+                self.get_revision_path.clear();
             }
             Action::NewSpec(spec) => self.open_spec_editor(spec, None, true),
             Action::EditSpec(spec) => {
@@ -59476,6 +59602,131 @@ impl App {
         );
     }
 
+    /// Handle a `user-client -o` reply: normal editor load, a clone source, or
+    /// a rename source. The fetch always uses a per-command client override.
+    fn handle_workspace_spec_text(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            if let Some(editor) = self.workspace_editor.as_mut() {
+                editor.load_error =
+                    Some("The server returned an empty client spec.".to_string());
+                editor.loading = false;
+            }
+            return;
+        }
+        let parsed = parse_client_spec(text);
+        if let Some(source) = self.pending_clone_workspace.clone() {
+            if parsed.client.trim() == source {
+                self.pending_clone_workspace = None;
+                let new_name = format!("{source}-copy");
+                let mut form = parsed;
+                form.client = new_name.clone();
+                for line in &mut form.view {
+                    line.client = line
+                        .client
+                        .replace(&format!("//{source}/"), &format!("//{new_name}/"));
+                }
+                form.raw = render_client_spec(&form);
+                self.workspace_editor = Some(WorkspaceEditor {
+                    form,
+                    original_raw: String::new(),
+                    editing_name: String::new(),
+                    is_new: true,
+                    switch_after: false,
+                    loading: false,
+                    saving: false,
+                    load_error: None,
+                    confirm_stream_save: false,
+                    advanced: false,
+                });
+                return;
+            }
+        }
+        if let Some((from, to)) = self.pending_rename_workspace.clone() {
+            if parsed.client.trim() == from {
+                self.pending_rename_workspace = None;
+                let spec = rename_client_spec(text, &from, &to);
+                if self.client == from {
+                    self.client = to.clone();
+                    self.workspace_choice = to.clone();
+                    self.client_root = None;
+                    self.client_spec_root = None;
+                    self.tree_dirty = true;
+                    self.address = "//...".to_string();
+                }
+                self.pending_delete_after_save = Some(from);
+                self.start_with_client(
+                    Job::SaveClientSpec,
+                    "user-client",
+                    vec!["-i".to_string()],
+                    Some(spec),
+                    Some(to),
+                );
+                return;
+            }
+        }
+        if parsed.client.trim() == self.client {
+            self.client_spec_root =
+                (!parsed.root.trim().is_empty()).then(|| parsed.root.trim().to_string());
+            self.client_view = parsed.view.clone();
+            self.tree_dirty = true;
+        }
+        if let Some(editor) = self.workspace_editor.as_mut() {
+            editor.original_raw = text.to_string();
+            editor.form = parsed;
+            editor.loading = false;
+            editor.load_error = None;
+        }
+    }
+
+    fn begin_clone_workspace(&mut self, source: &str) {
+        self.pending_clone_workspace = Some(source.to_string());
+        self.start_with_client(
+            Job::GetClientSpec,
+            "user-client",
+            vec!["-o".to_string(), source.to_string()],
+            None,
+            Some(source.to_string()),
+        );
+    }
+
+    fn begin_rename_workspace(&mut self, from: &str, to: &str) {
+        self.pending_rename_workspace = Some((from.to_string(), to.to_string()));
+        self.start_with_client(
+            Job::GetClientSpec,
+            "user-client",
+            vec!["-o".to_string(), from.to_string()],
+            None,
+            Some(from.to_string()),
+        );
+    }
+
+    fn switch_workspace(&mut self, name: &str) {
+        if name.trim().is_empty() {
+            self.status = "Select a workspace first".to_string();
+            return;
+        }
+        self.client = name.to_string();
+        self.workspace_choice = name.to_string();
+        self.client_root = None;
+        self.client_spec_root = None;
+        self.client_view.clear();
+        self.files.clear();
+        self.have.clear();
+        self.pending.clear();
+        self.tree_dirty = true;
+        self.address = "//...".to_string();
+        self.status = format!("Switching to workspace '{name}'...");
+        self.start_with_client(
+            Job::GetClientSpec,
+            "user-client",
+            vec!["-o".to_string(), name.to_string()],
+            None,
+            Some(name.to_string()),
+        );
+        self.start(Job::Info, "user-info", vec![]);
+        self.start(Job::Clients, "user-clients", vec![]);
+    }
+
     fn reload_workspace_editor(&mut self) {
         let Some(editor) = self.workspace_editor.as_ref() else {
             return;
@@ -59585,6 +59836,154 @@ impl App {
             Some(spec),
             Some(target),
         );
+    }
+
+    fn delete_workspace_dialog(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.confirm_delete_workspace.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut delete = false;
+        let mut force = false;
+        egui::Window::new("Delete Workspace")
+            .open(&mut open)
+            .fixed_size([460.0, 175.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(format!("Delete workspace '{name}'?"));
+                ui.label(
+                    RichText::new(
+                        "The workspace spec is removed. Files already on disk are not deleted.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete_workspace = None;
+                    }
+                    if ui
+                        .button("Delete")
+                        .on_hover_text("Refused if the workspace has open files")
+                        .clicked()
+                    {
+                        delete = true;
+                    }
+                    if ui
+                        .button("Force delete")
+                        .on_hover_text("Revert open files and delete the workspace")
+                        .clicked()
+                    {
+                        force = true;
+                    }
+                });
+            });
+        if delete || force {
+            self.confirm_delete_workspace = None;
+            self.deleting_workspace = Some(name.clone());
+            let mut args = vec!["-d".to_string()];
+            if force {
+                args.push("-f".to_string());
+            }
+            args.push(name);
+            self.start(Job::DeleteClient, "user-client", args);
+        } else if !open {
+            self.confirm_delete_workspace = None;
+        }
+    }
+
+    fn rename_workspace_dialog(&mut self, ctx: &egui::Context) {
+        let Some(from) = self.rename_workspace_from.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        egui::Window::new("Rename Workspace")
+            .open(&mut open)
+            .fixed_size([440.0, 165.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label(format!("Rename workspace '{from}' to:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rename_workspace_to)
+                        .desired_width(400.0),
+                );
+                ui.label(
+                    RichText::new(
+                        "The spec and its view mappings are rewritten; the old workspace is deleted.",
+                    )
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let name = self.rename_workspace_to.trim().to_string();
+                    if ui
+                        .add_enabled(
+                            !name.is_empty() && name != from && self.busy.is_none(),
+                            egui::Button::new("Rename"),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.rename_workspace_from = None;
+                    }
+                });
+            });
+        if apply {
+            let to = self.rename_workspace_to.trim().to_string();
+            self.rename_workspace_from = None;
+            self.begin_rename_workspace(&from, &to);
+        } else if !open {
+            self.rename_workspace_from = None;
+        }
+    }
+
+    fn get_revision_dialog(&mut self, ctx: &egui::Context) {
+        if !self.get_revision_open {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        egui::Window::new("Get Revision")
+            .open(&mut open)
+            .fixed_size([460.0, 165.0])
+            .resizable(false)
+            .collapsible(false)
+            .frame(dialog_frame(ctx))
+            .show(ctx, |ui| {
+                ui.label("Depot or workspace path to sync:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.get_revision_path)
+                        .desired_width(420.0)
+                        .hint_text("//depot/dir/file.txt#3 or /workspace/path"),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let path = self.get_revision_path.trim().to_string();
+                    if ui
+                        .add_enabled(!path.is_empty() && self.busy.is_none(), egui::Button::new("Get"))
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.get_revision_open = false;
+                    }
+                });
+            });
+        if apply {
+            let path = self.get_revision_path.trim().to_string();
+            self.get_revision_open = false;
+            self.start(Job::Sync, "user-sync", vec!["-f".to_string(), path]);
+        } else if !open {
+            self.get_revision_open = false;
+        }
     }
 
     fn client_spec_dialog(&mut self, ctx: &egui::Context) {
@@ -64493,6 +64892,9 @@ impl eframe::App for App {
         self.submit_dialog(ctx);
         self.pending_edit_dialog(ctx);
         self.pending_move_dialog(ctx);
+        self.delete_workspace_dialog(ctx);
+        self.rename_workspace_dialog(ctx);
+        self.get_revision_dialog(ctx);
         self.rename_move_dialog(ctx);
         self.change_filetype_dialog(ctx);
         self.typemap_editor_dialog(ctx);
