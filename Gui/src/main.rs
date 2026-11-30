@@ -55902,7 +55902,7 @@ impl App {
                 .map(u32::to_string)
                 .unwrap_or_else(|| "0".to_string());
         }
-        egui::Window::new("Move Files to Changelist")
+        egui::Window::new("Move to Another Changelist")
             .open(&mut open)
             .fixed_size([420.0, 190.0])
             .resizable(false)
