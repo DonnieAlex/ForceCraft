@@ -91,9 +91,12 @@ def request(method: str, path: str, data: dict | None = None, allow_missing: boo
             payload = response.read()
             return json.loads(payload) if payload else None
     except urllib.error.HTTPError as error:
-        if allow_missing and error.code == 404:
-            return None
         detail = error.read().decode(errors="replace")
+        if allow_missing and (
+            error.code == 404
+            or (error.code == 422 and "Reference does not exist" in detail)
+        ):
+            return None
         raise ApiError(f"{method} {path}: HTTP {error.code}: {detail[:600]}")
 
 
