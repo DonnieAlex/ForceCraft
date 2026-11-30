@@ -33214,10 +33214,10 @@ impl App {
                         Action::Checkout,
                     ),
                     (
-                        "Add",
+                        "Mark for Add",
                         "add",
-                        38.0,
-                        "Mark for add",
+                        91.0,
+                        "Mark for add (new files only)",
                         !busy && is_file,
                         Action::Add,
                     ),
@@ -55476,14 +55476,14 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Add Files")
+        egui::Window::new("Mark for Add")
             .open(&mut open)
             .fixed_size([520.0, 165.0])
             .resizable(false)
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                ui.label("Local file or directory to add:");
+                ui.label("Local file or directory to mark for add:");
                 ui.add_sized(
                     [480.0, 25.0],
                     egui::TextEdit::singleline(&mut self.add_path),
@@ -55503,7 +55503,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 !path.is_empty() && self.busy.is_none(),
-                                egui::Button::new("Add"),
+                                egui::Button::new("Mark for Add"),
                             )
                             .clicked()
                         {
