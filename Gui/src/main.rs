@@ -14229,6 +14229,12 @@ struct App {
     insecure: bool,
 
     files: Vec<FileEntry>,
+    /// Staging buffers: refresh jobs fill these and swap them into the live
+    /// stores on success, so the tree never flashes empty or "local".
+    files_pending: Vec<FileEntry>,
+    opened_pending: Vec<FileEntry>,
+    have_pending: BTreeMap<String, u32>,
+    have_local_pending: BTreeMap<String, String>,
     pending: Vec<FileEntry>,
     pending_changes: Vec<ChangeEntry>,
     have: BTreeMap<String, u32>,
@@ -16358,6 +16364,10 @@ impl App {
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             files: Vec::new(),
+            files_pending: Vec::new(),
+            opened_pending: Vec::new(),
+            have_pending: BTreeMap::new(),
+            have_local_pending: BTreeMap::new(),
             pending: Vec::new(),
             pending_changes: Vec::new(),
             have: BTreeMap::new(),
@@ -20438,7 +20448,7 @@ impl App {
         .to_string();
         match job {
             Job::Files => {
-                self.files.clear();
+                self.files_pending.clear();
             }
             Job::FindFiles => {
                 self.find.results.clear();
@@ -20451,12 +20461,12 @@ impl App {
                 if self.pending_reselect.is_none() {
                     self.pending_reselect = self.selected_change;
                 }
-                self.pending.clear();
+                self.opened_pending.clear();
                 self.selected_change = None;
             }
             Job::Have => {
-                self.have.clear();
-                self.have_local.clear();
+                self.have_pending.clear();
+                self.have_local_pending.clear();
             }
             Job::Changes => {
                 self.changes.clear();
@@ -21605,7 +21615,7 @@ impl App {
                     match self.busy {
                         Some(Job::Files) => {
                             if let Some(entry) = parse_file_entry(&text) {
-                                self.files.push(entry);
+                                self.files_pending.push(entry);
                             }
                         }
                         Some(Job::FindFiles) => {
@@ -21624,15 +21634,15 @@ impl App {
                                 {
                                     self.selected_change = Some(entry.change);
                                 }
-                                self.pending.push(entry);
+                                self.opened_pending.push(entry);
                             }
                         }
                         Some(Job::Have) => {
                             if let Some((depot, rev, local)) = parse_have_entry_full(&text) {
                                 if !local.is_empty() {
-                                    self.have_local.insert(depot.clone(), local);
+                                    self.have_local_pending.insert(depot.clone(), local);
                                 }
-                                self.have.insert(depot, rev);
+                                self.have_pending.insert(depot, rev);
                             }
                         }
                         Some(Job::Filelog) => {
@@ -22391,6 +22401,32 @@ impl App {
             if job == Job::DeleteShelf && self.shelf_stage == ShelfStage::DeletingShelf {
                 self.finish_delete_shelf(error);
                 shelf_handled = true;
+            }
+            if job == Job::Files {
+                if !error {
+                    self.files = std::mem::take(&mut self.files_pending);
+                    self.tree_dirty = true;
+                } else {
+                    self.files_pending.clear();
+                }
+            }
+            if job == Job::Opened {
+                if !error {
+                    self.pending = std::mem::take(&mut self.opened_pending);
+                    self.tree_dirty = true;
+                } else {
+                    self.opened_pending.clear();
+                }
+            }
+            if job == Job::Have {
+                if !error {
+                    self.have = std::mem::take(&mut self.have_pending);
+                    self.have_local = std::mem::take(&mut self.have_local_pending);
+                    self.tree_dirty = true;
+                } else {
+                    self.have_pending.clear();
+                    self.have_local_pending.clear();
+                }
             }
             if job == Job::SubmitCheck {
                 self.flush_submit_fstat();
