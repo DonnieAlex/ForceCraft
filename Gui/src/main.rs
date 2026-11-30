@@ -12179,6 +12179,7 @@ struct TreeSelection {
     depot_path: String,
     is_file: bool,
     tracked: bool,
+    pending_action: String,
 }
 
 #[derive(Clone)]
@@ -33400,11 +33401,50 @@ impl App {
         {
             return true;
         }
-        self.selected_tree
+        if let Some(selection) = self
+            .selected_tree
             .as_ref()
             .filter(|selection| selection.is_file)
-            .map(|selection| selection.tracked)
-            .unwrap_or(false)
+        {
+            if !selection.pending_action.is_empty() {
+                return !matches!(
+                    selection.pending_action.as_str(),
+                    "add" | "branch" | "move/add"
+                );
+            }
+            return selection.tracked;
+        }
+        false
+    }
+
+    /// The pending action of the selected file, if it is already open.
+    fn selection_open_action(&self) -> Option<String> {
+        if let Some(selection) = self
+            .selected_tree
+            .as_ref()
+            .filter(|selection| selection.is_file)
+        {
+            if !selection.pending_action.is_empty() {
+                return Some(selection.pending_action.clone());
+            }
+        }
+        let tab = self.active_tab;
+        if tab == MainTab::Files {
+            if let Some(index) = self.selected_row[tab.index()] {
+                if let Some(path) = self
+                    .visible_rows(tab)
+                    .get(index)
+                    .and_then(|row| row.path.clone())
+                {
+                    return self
+                        .pending
+                        .iter()
+                        .find(|file| file.depot == path)
+                        .map(|file| file.action.clone());
+                }
+            }
+        }
+        None
     }
 
     /// Why Mark for Add is unavailable for the current selection. A file that
@@ -33466,6 +33506,7 @@ impl App {
                     || (self.active_tab == MainTab::Files
                         && self.selected_row[MainTab::Files.index()].is_some());
                 let tracked = self.selection_tracked();
+                let open_action = self.selection_open_action();
                 let buttons: [(&str, &str, f32, &str, bool, Action); 11] = [
                     (
                         "Refresh",
@@ -33496,7 +33537,7 @@ impl App {
                         "checkout",
                         71.0,
                         "Check out (Ctrl+E)",
-                        !busy && has && tracked,
+                        !busy && has && tracked && open_action.is_none(),
                         Action::Checkout,
                     ),
                     (
@@ -33512,7 +33553,7 @@ impl App {
                         "delete",
                         54.0,
                         "Mark for delete",
-                        !busy && is_file && tracked,
+                        !busy && is_file && tracked && open_action.is_none(),
                         Action::Delete,
                     ),
                     (
@@ -68136,6 +68177,7 @@ fn tree_selection(node: &TreeNode) -> TreeSelection {
         depot_path: node.depot_path.clone(),
         is_file: node.is_file,
         tracked: node.meta.tracked,
+        pending_action: node.meta.pending_action.clone(),
     }
 }
 
