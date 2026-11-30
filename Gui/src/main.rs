@@ -8252,7 +8252,13 @@ fn paint_status_overlay(
                 FileStatus::CheckedOut | FileStatus::MarkedAdd => Vec2::new(6.0, -6.0),
                 _ => Vec2::new(6.0, 6.0),
             };
-            icon_image(overlay, 18.0).paint_at(
+            let image = icon_image(overlay, 18.0);
+            let image = if matches!(status, FileStatus::CheckedOut) {
+                image.tint(Color32::from_rgb(0x7F, 0xE8, 0xF0))
+            } else {
+                image
+            };
+            image.paint_at(
                 ui,
                 Rect::from_center_size(icon_center + offset, Vec2::splat(18.0)),
             );
@@ -16397,7 +16403,7 @@ impl App {
             thumb_tx,
             thumb_rx,
             thumb_max_mb: THUMB_DEFAULT_MAX_MB,
-            workspace_choice: String::new(),
+            workspace_choice: setting("workspace_choice", String::new()),
             depot_type: 0,
             expanded_changes: BTreeSet::new(),
             history_root_expanded: true,
@@ -16724,6 +16730,9 @@ impl App {
             dashboard_recent_limit: DASH_RECENT_DEFAULT,
             ctx,
         };
+        if app.workspace_choice.trim().is_empty() {
+            app.workspace_choice = app.client.clone();
+        }
         // Load saved layout/tabs/per-view state before the first frame. Missing
         // or malformed values are ignored, leaving the defaults above intact.
         app.restore_ui_state(&settings);
@@ -16772,6 +16781,10 @@ impl App {
         values.insert("user".to_string(), self.user.clone());
         values.insert("client".to_string(), self.client.clone());
         values.insert("cwd".to_string(), self.cwd.clone());
+        values.insert(
+            "workspace_choice".to_string(),
+            self.workspace_choice.clone(),
+        );
         values.insert(
             "insecure".to_string(),
             if self.insecure { "1" } else { "0" }.to_string(),
@@ -23142,6 +23155,9 @@ impl App {
                 && !shelf_handled
                 && !rename_handled
             {
+                self.tree_dirty = true;
+                self.tree_cache = None;
+                self.refresh_status_after_sync = true;
                 self.active_tab = MainTab::Pending;
                 self.refresh_active();
             }
@@ -31059,12 +31075,22 @@ impl App {
         match action {
             DoubleClickAction::Default => {
                 if node.is_file {
-                    self.open_external(&node.workspace_path);
+                    let target = if !node.workspace_path.is_empty() {
+                        node.workspace_path.clone()
+                    } else {
+                        node.depot_path.clone()
+                    };
+                    self.open_external(&target);
                 }
             }
             DoubleClickAction::Open => {
                 if node.is_file {
-                    self.open_external(&node.workspace_path);
+                    let target = if !node.workspace_path.is_empty() {
+                        node.workspace_path.clone()
+                    } else {
+                        node.depot_path.clone()
+                    };
+                    self.open_external(&target);
                 } else if !self.expanded.remove(&node.id) {
                     self.expanded.insert(node.id.clone());
                 }
@@ -31708,17 +31734,7 @@ impl App {
                     .map(|workspace| workspace.name.clone());
                 if let Some(name) = name {
                     self.persist_job_views_now();
-                    self.workspace_choice = name.clone();
-                    self.client = name;
-                    self.client_root = None;
-                    self.client_spec_root = None;
-                    self.client_view.clear();
-                    self.tree_dirty = true;
-                    self.tree_cache = None;
-                    let settings = load_settings();
-                    self.restore_job_views(&settings);
-                    self.persist_settings();
-                    self.refresh_active();
+                    self.switch_workspace(&name);
                 }
             }
             Action::ShowDashboard => {
@@ -34362,6 +34378,16 @@ impl App {
 
     fn draw_tree(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let depot = self.left_tab == LeftTab::Depot;
+        if !depot && self.selected_workspace_root().is_none() {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "No workspace selected or its root is not on this machine.",
+                FontId::proportional(12.0),
+                TEXT_DIM,
+            );
+            return;
+        }
         self.ensure_tree(depot);
         let row_height = 23.0;
         let footer_height = 20.0;
@@ -35137,11 +35163,48 @@ impl App {
         });
     }
 
+    /// Resolve a depot or relative path to the local file path in this
+    /// workspace. Depot paths are mapped through the client view; a path that
+    /// is not present locally yields None instead of a UNC-looking `//depot`
+    /// path (KDE opens those as `smb://`).
+    fn local_path_for(&self, path: &str) -> Option<String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return None;
+        }
+        if path.starts_with("//") {
+            let client_path = resolve_client_view(&self.client_view, path).ok()?;
+            let (root, _) = self.workspace_root();
+            if root.trim().is_empty() {
+                return None;
+            }
+            return Some(client_path_to_local(&root, &client_path));
+        }
+        if path.starts_with('/') {
+            return Some(path.to_string());
+        }
+        let (root, _) = self.workspace_root();
+        if root.trim().is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{}/{}",
+                root.trim_end_matches('/'),
+                path.trim_start_matches('/')
+            ))
+        }
+    }
+
     fn open_external(&mut self, path: &str) {
-        if path.is_empty() || !std::path::Path::new(path).is_file() {
-            self.status = format!("File is not available locally: {path}");
+        let Some(local) = self.local_path_for(path) else {
+            self.status = format!("File is not in this workspace: {path}");
+            return;
+        };
+        if !std::path::Path::new(&local).is_file() {
+            self.status = format!("File is not available locally: {local}");
             return;
         }
+        let path = local.as_str();
         if self.try_default_association(path) {
             return;
         }
@@ -35163,6 +35226,17 @@ impl App {
     /// configured root; the loaded client spec is the next best source, and
     /// the process cwd is only the last resort.
     fn workspace_root(&self) -> (String, &'static str) {
+        let selected = if !self.workspace_choice.trim().is_empty() {
+            self.workspace_choice.trim()
+        } else {
+            self.client.trim()
+        };
+        if let Some(workspace) = self.workspaces.iter().find(|w| w.name == selected) {
+            let root = self.absolute_root(&workspace.root);
+            if !root.is_empty() && std::path::Path::new(&root).is_dir() {
+                return (root, "selected workspace root");
+            }
+        }
         if let Some(root) = self
             .client_root
             .as_ref()
@@ -51791,7 +51865,16 @@ impl App {
                 };
                 self.show_in_tree(tab, target);
             }
-            Action::ShowInBrowser => self.open_file_browser(&menu.workspace_path),
+            Action::ShowInBrowser => {
+                let path = if !menu.workspace_path.trim().is_empty()
+                    && !menu.workspace_path.starts_with("//")
+                {
+                    menu.workspace_path.clone()
+                } else {
+                    menu.depot_path.clone()
+                };
+                self.open_file_browser(&path);
+            }
             Action::EditWorkspace => {
                 if menu.name.trim().is_empty() {
                     self.status = "Select a workspace first".to_string();
@@ -52884,8 +52967,22 @@ impl App {
     }
 
     fn open_file_browser(&mut self, path: &str) {
-        let path = if path.is_empty() { &self.cwd } else { path };
-        let target = std::path::Path::new(path);
+        let requested = if path.trim().is_empty() {
+            self.selected_workspace_root().unwrap_or_default()
+        } else {
+            path.to_string()
+        };
+        let Some(local) = self.local_path_for(&requested) else {
+            self.status = format!(
+                "File is not in this workspace: {requested}. Sync it or select a workspace with a local root."
+            );
+            return;
+        };
+        let target = std::path::Path::new(&local);
+        if !target.exists() {
+            self.status = format!("File is not available locally: {local}");
+            return;
+        }
         let directory = if target.is_dir() {
             target.to_path_buf()
         } else {
@@ -52942,6 +53039,10 @@ impl App {
                 .workspaces
                 .iter()
                 .enumerate()
+                .filter(|(_, workspace)| {
+                    let root = self.absolute_root(&workspace.root);
+                    !root.is_empty() && std::path::Path::new(&root).is_dir()
+                })
                 .map(|(index, workspace)| {
                     item(
                         format!("{} ({})", workspace.name, workspace.owner),
@@ -59876,6 +59977,38 @@ impl App {
         );
     }
 
+    /// The selected workspace root, but only when it exists on this disk.
+    fn selected_workspace_root(&self) -> Option<String> {
+        let name = if !self.workspace_choice.trim().is_empty() {
+            self.workspace_choice.trim()
+        } else {
+            self.client.trim()
+        };
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(workspace) = self.workspaces.iter().find(|w| w.name == name) {
+            let root = self.absolute_root(&workspace.root);
+            return (!root.is_empty() && std::path::Path::new(&root).is_dir()).then_some(root);
+        }
+        let root = self
+            .client_root
+            .clone()
+            .or_else(|| self.client_spec_root.clone())
+            .unwrap_or_default();
+        (!root.is_empty() && std::path::Path::new(&root).is_dir()).then_some(root)
+    }
+
+    fn persist_workspace_choice(&mut self) {
+        let mut values = load_settings();
+        values.insert(
+            "workspace_choice".to_string(),
+            self.workspace_choice.clone(),
+        );
+        values.insert("client".to_string(), self.client.clone());
+        let _ = save_settings(&values);
+    }
+
     fn switch_workspace(&mut self, name: &str) {
         if name.trim().is_empty() {
             self.status = "Select a workspace first".to_string();
@@ -59891,6 +60024,7 @@ impl App {
         self.pending.clear();
         self.tree_dirty = true;
         self.address = "//...".to_string();
+        self.persist_workspace_choice();
         self.status = format!("Switching to workspace '{name}'...");
         self.start_with_client(
             Job::GetClientSpec,
