@@ -14428,9 +14428,13 @@ struct App {
     pending_move: Option<PendingMove>,
     /// Files waiting for a new numbered changelist before they move into it.
     pending_move_after_create: Option<PendingMove>,
+    /// Files waiting for an existing changelist description update, then move.
+    pending_move_after_update: Option<PendingMove>,
     /// Set when the workspace list finished loading and the Host column still
     /// needs the stored values from each client spec.
     workspace_hosts_pending: bool,
+    /// Refresh Files/Have/Opened after a sync so the stale markers clear.
+    refresh_status_after_sync: bool,
     rename_dialog: Option<RenameDialog>,
     filetype_dialog: Option<FiletypeDialog>,
     typemap_editor: Option<TypemapEditor>,
@@ -16524,7 +16528,9 @@ impl App {
             pending_editor: None,
             pending_move: None,
             pending_move_after_create: None,
+            pending_move_after_update: None,
             workspace_hosts_pending: false,
+            refresh_status_after_sync: false,
             rename_dialog: None,
             filetype_dialog: None,
             typemap_editor: None,
@@ -21205,7 +21211,17 @@ impl App {
 
     fn manual_refresh(&mut self) {
         self.reset_refresh_timer();
-        self.refresh_active();
+        self.tree_dirty = true;
+        if !self.address.trim().starts_with("//") {
+            self.address = self.depot_target();
+        }
+        let address = self.address.trim().to_string();
+        self.start(Job::Files, "user-files", vec![address]);
+        self.start(Job::Have, "user-have", vec![]);
+        self.start(Job::Opened, "user-opened", vec![]);
+        if !matches!(self.active_tab, MainTab::Files | MainTab::Pending) {
+            self.refresh_active();
+        }
         if self.dashboard_open && self.bottom_tab == BottomTab::Dashboard {
             self.refresh_dashboard();
         }
@@ -22532,6 +22548,9 @@ impl App {
             if job == Job::FolderDiffRight {
                 self.finish_folder_diff_right(error);
             }
+            if job == Job::Sync && !error {
+                self.refresh_status_after_sync = true;
+            }
             if job == Job::Sync && error {
                 self.refresh_after_history_sync = false;
             }
@@ -22619,6 +22638,34 @@ impl App {
                         false,
                     );
                     select = Some(number);
+                }
+                if let Some(mv) = self.pending_move_after_update.take() {
+                    if let Ok(target) = mv.target.parse::<u32>() {
+                        let arg_sets: Vec<Vec<String>> = mv
+                            .paths
+                            .iter()
+                            .map(|path| {
+                                vec!["-c".to_string(), target.to_string(), path.clone()]
+                            })
+                            .collect();
+                        self.enqueue_command(QueuedCommand {
+                            job: Job::Reopen,
+                            func: "user-reopen".to_string(),
+                            args: Vec::new(),
+                            input_spec: None,
+                            client: None,
+                            cwd: None,
+                            batch: Some(arg_sets),
+                        });
+                        self.push(
+                            format!(
+                                "Updated changelist {target}; moving {} file(s)",
+                                mv.paths.len()
+                            ),
+                            false,
+                        );
+                        select = Some(target);
+                    }
                 }
                 self.refresh_pending(select);
             }
@@ -24500,6 +24547,24 @@ impl App {
             .collect();
         // The server parses `-c` as a number; default is changelist 0.
         self.start_batch(Job::Reopen, "user-reopen", arg_sets);
+    }
+
+    /// Update an existing changelist's description first, then queue the move
+    /// behind it. Used when the dialog's description differs.
+    fn begin_move_to_existing_change(&mut self, mv: PendingMove, target: u32) {
+        let client = self.client.clone();
+        let user = self.user.clone();
+        let description = mv.description.trim().replace('\n', "\n\t");
+        let text = format!(
+            "Change:\t{target}\n\nClient:\t{client}\n\nUser:\t{user}\n\nStatus:\tpending\n\nDescription:\n\t{description}\n"
+        );
+        self.pending_move_after_update = Some(mv);
+        self.start_with(
+            Job::SaveChange,
+            "user-change",
+            vec!["-i".to_string()],
+            Some(text),
+        );
     }
 
     /// Create a numbered changelist first, then queue the move behind it. The
@@ -31668,7 +31733,39 @@ impl App {
             }
             Action::ErrorWindow => self.open_error_window(),
             Action::GetLatest => {
-                self.start_selected_paths(Job::Sync, "user-sync", &["-f"]);
+                if self.active_tab == MainTab::Workspaces {
+                    let root = self
+                        .client_root
+                        .clone()
+                        .or_else(|| self.client_spec_root.clone())
+                        .unwrap_or_else(|| self.cwd.clone());
+                    if root.trim().is_empty() {
+                        self.status =
+                            "No workspace root; open or create a workspace first.".to_string();
+                    } else {
+                        self.start(Job::Sync, "user-sync", vec!["-f".to_string(), root]);
+                    }
+                } else {
+                    let paths = self.selection_paths(self.active_tab);
+                    let root = self
+                        .client_root
+                        .clone()
+                        .or_else(|| self.client_spec_root.clone())
+                        .unwrap_or_default();
+                    let outside = paths.iter().find(|path| {
+                        path.starts_with('/')
+                            && !root.is_empty()
+                            && !path.starts_with(root.trim_end_matches('/'))
+                    });
+                    match outside {
+                        Some(path) => {
+                            self.status = format!(
+                                "{path} is outside the current workspace root {root}."
+                            );
+                        }
+                        None => self.start_selected_paths(Job::Sync, "user-sync", &["-f"]),
+                    }
+                }
             }
             Action::SubmitDialog => self.open_submit_dialog(),
             Action::RenameMove => self.open_rename_dialog(),
@@ -33368,16 +33465,7 @@ impl App {
                 let is_file = self.selected_tree_is_file()
                     || (self.active_tab == MainTab::Files
                         && self.selected_row[MainTab::Files.index()].is_some());
-                let tracked = if self.active_tab == MainTab::Files
-                    || self.active_tab == MainTab::Pending
-                {
-                    is_file
-                } else {
-                    self.selected_tree
-                        .as_ref()
-                        .map(|selection| selection.tracked)
-                        .unwrap_or(false)
-                };
+                let tracked = self.selection_tracked();
                 let buttons: [(&str, &str, f32, &str, bool, Action); 11] = [
                     (
                         "Refresh",
@@ -40301,7 +40389,14 @@ impl App {
                                             &workspace.owner
                                         }),
                                     ),
-                                    ("host", cell(&workspace.host)),
+                                    (
+                                        "host",
+                                        if workspace.host.trim().is_empty() {
+                                            cell_colored("not recorded", TEXT_DIM)
+                                        } else {
+                                            cell(&workspace.host)
+                                        },
+                                    ),
                                     ("root", cell(&workspace.root)),
                                 ],
                             ),
@@ -56157,10 +56252,17 @@ impl App {
                 .map(u32::to_string)
                 .unwrap_or_else(|| "0".to_string());
         }
-        let new_target = mv.target == "new";
+        let descriptions: BTreeMap<u32, String> = self
+            .pending_change_numbers()
+            .into_iter()
+            .filter_map(|number| {
+                let (_, description, _, _) = self.pending_change_meta(number);
+                (!description.is_empty()).then_some((number, description))
+            })
+            .collect();
         egui::Window::new("Move to Another Changelist")
             .open(&mut open)
-            .fixed_size([420.0, if new_target { 310.0 } else { 190.0 }])
+            .fixed_size([460.0, 320.0])
             .resizable(false)
             .collapsible(false)
             .frame(dialog_frame(ctx))
@@ -56174,6 +56276,7 @@ impl App {
                         format!("change {}", mv.source)
                     }
                 ));
+                let target_before = mv.target.clone();
                 egui::ComboBox::from_id_salt("pending-move-target")
                     .selected_text(match mv.target.as_str() {
                         "0" => "default".to_string(),
@@ -56195,22 +56298,42 @@ impl App {
                             );
                         }
                     });
-                if mv.target == "new" {
-                    ui.add_space(6.0);
-                    ui.label("Description:");
+                if mv.target != target_before {
+                    if mv.target == "new" {
+                        mv.description.clear();
+                    } else if let Ok(number) = mv.target.parse::<u32>() {
+                        mv.description = descriptions
+                            .get(&number)
+                            .cloned()
+                            .unwrap_or_default();
+                    } else {
+                        mv.description.clear();
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label("Description:");
+                let description_enabled = mv.target != "0";
+                ui.add_enabled_ui(description_enabled, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut mv.description)
                             .desired_rows(3)
                             .desired_width(f32::INFINITY),
                     );
-                    if mv.description.trim().is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "A description is required to create a numbered changelist.",
-                            )
-                            .color(TEXT_DIM),
-                        );
-                    }
+                });
+                if mv.target == "new" && mv.description.trim().is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "A description is required to create a numbered changelist.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                } else if mv.target == "0" {
+                    ui.label(
+                        RichText::new(
+                            "The default changelist has no description.",
+                        )
+                        .color(TEXT_DIM),
+                    );
                 }
                 ui.add_space(8.0);
                 let valid_target = mv.target == "new"
@@ -56244,7 +56367,12 @@ impl App {
                 self.begin_move_to_new_change(mv);
             } else {
                 let target = mv.target.parse::<u32>().unwrap_or(0);
-                self.apply_pending_move(mv.paths, target);
+                let current = self.pending_change_meta(target).1;
+                if target > 0 && mv.description.trim() != current.trim() {
+                    self.begin_move_to_existing_change(mv, target);
+                } else {
+                    self.apply_pending_move(mv.paths, target);
+                }
             }
         } else if !cancel && open {
             self.pending_move = Some(mv);
@@ -64562,6 +64690,17 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.refresh_status_after_sync && self.busy.is_none() && self.queued.is_empty() {
+            self.refresh_status_after_sync = false;
+            self.tree_dirty = true;
+            if !self.address.trim().starts_with("//") {
+                self.address = self.depot_target();
+            }
+            let address = self.address.trim().to_string();
+            self.start(Job::Files, "user-files", vec![address]);
+            self.start(Job::Have, "user-have", vec![]);
+            self.start(Job::Opened, "user-opened", vec![]);
+        }
         if self.workspace_hosts_pending && self.busy.is_none() && self.queued.is_empty() {
             self.workspace_hosts_pending = false;
             self.start_workspace_hosts();

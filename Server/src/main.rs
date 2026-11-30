@@ -8365,17 +8365,14 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     if action == "add" || action == "branch" || action == "move/add" {
+                        // Revert of an add keeps the local file; it becomes an
+                        // untracked file. Only Delete Local File removes it.
                         send_message_line(
                             &mut stream,
-                            "318773564",
-                            "%depotFile%%haveRev% - was %action%, deleted",
+                            "318773565",
+                            "%depotFile%%haveRev% - was %action%, reverted",
                             &[("depotFile", &depot), ("haveRev", "#none"), ("action", &action)],
                         )?;
-                        if !preview {
-                            let mut df = Message::new();
-                            df.put("path", local.as_str()).put("func", "client-DeleteFile");
-                            send(&mut stream, &df)?;
-                        }
                     } else if preview {
                         send_message_line(
                             &mut stream,
@@ -18557,7 +18554,8 @@ fn send_opened(
         } else {
             "File(s) not opened on this client."
         };
-        send_message_line(stream, "554768759", message, &[])?;
+        // Informational, like p4: an empty open list is not an error.
+        send_message_line(stream, "3145741", message, &[])?;
     }
     send_release(stream)
 }
