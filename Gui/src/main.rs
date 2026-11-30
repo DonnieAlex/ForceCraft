@@ -14393,6 +14393,8 @@ struct App {
     move_source_locals: BTreeMap<String, String>,
     pending_editor: Option<PendingEditor>,
     pending_move: Option<PendingMove>,
+    /// Files waiting for a new numbered changelist before they move into it.
+    pending_move_after_create: Option<PendingMove>,
     rename_dialog: Option<RenameDialog>,
     filetype_dialog: Option<FiletypeDialog>,
     typemap_editor: Option<TypemapEditor>,
@@ -16472,6 +16474,7 @@ impl App {
             move_source_locals: BTreeMap::new(),
             pending_editor: None,
             pending_move: None,
+            pending_move_after_create: None,
             rename_dialog: None,
             filetype_dialog: None,
             typemap_editor: None,
@@ -22522,7 +22525,36 @@ impl App {
                         }
                     }
                 }
-                let select = created.or_else(|| self.pending_editor.as_ref().map(|e| e.target));
+                let mut select =
+                    created.or_else(|| self.pending_editor.as_ref().map(|e| e.target));
+                if let (Some(number), Some(mv)) =
+                    (created, self.pending_move_after_create.take())
+                {
+                    let arg_sets: Vec<Vec<String>> = mv
+                        .paths
+                        .iter()
+                        .map(|path| {
+                            vec!["-c".to_string(), number.to_string(), path.clone()]
+                        })
+                        .collect();
+                    self.enqueue_command(QueuedCommand {
+                        job: Job::Reopen,
+                        func: "user-reopen".to_string(),
+                        args: Vec::new(),
+                        input_spec: None,
+                        client: None,
+                        cwd: None,
+                        batch: Some(arg_sets),
+                    });
+                    self.push(
+                        format!(
+                            "Created changelist {number}; moving {} file(s)",
+                            mv.paths.len()
+                        ),
+                        false,
+                    );
+                    select = Some(number);
+                }
                 self.refresh_pending(select);
             }
             if job == Job::DeleteChange {
@@ -24378,6 +24410,23 @@ impl App {
         self.start_batch(Job::Reopen, "user-reopen", arg_sets);
     }
 
+    /// Create a numbered changelist first, then queue the move behind it. The
+    /// number comes from the `change -i` reply (`created_change`).
+    fn begin_move_to_new_change(&mut self, mv: PendingMove) {
+        let client = self.client.clone();
+        let user = self.user.clone();
+        let text = format!(
+            "Change:\tnew\n\nClient:\t{client}\n\nUser:\t{user}\n\nStatus:\tnew\n\nDescription:\n\tMove files to a new changelist\n"
+        );
+        self.pending_move_after_create = Some(mv);
+        self.start_with(
+            Job::SaveChange,
+            "user-change",
+            vec!["-i".to_string()],
+            Some(text),
+        );
+    }
+
     fn open_delete_change_dialog(&mut self, number: u32) {
         if number == 0 {
             self.status = "The default changelist cannot be deleted".to_string();
@@ -24446,6 +24495,12 @@ impl App {
 
     /// Build the submit working copy from the current selection and the Pending
     /// model, then start the non-mutating `fstat` validation pass.
+    fn default_changelist_submit_block(change: u32) -> Option<&'static str> {
+        (change == 0).then_some(
+            "The default changelist cannot be submitted. Move its files to a numbered changelist first.",
+        )
+    }
+
     fn open_submit_dialog(&mut self) {
         let selected_paths = self.selection_paths(self.active_tab);
         let selected_pending: Vec<FileEntry> = selected_paths
@@ -24471,6 +24526,11 @@ impl App {
         } else {
             path_changes.iter().next().copied().unwrap_or(0)
         };
+
+        if let Some(reason) = Self::default_changelist_submit_block(target) {
+            self.status = reason.to_string();
+            return;
+        }
 
         let mut files = Vec::new();
         let mut seen = BTreeSet::new();
@@ -24691,6 +24751,9 @@ impl App {
     fn submit_validation(&self, state: &SubmitState) -> SubmitValidation {
         let mut validation = SubmitValidation::default();
         validation.total = state.files.len();
+        if let Some(reason) = Self::default_changelist_submit_block(state.change) {
+            validation.blockers.push(reason.to_string());
+        }
         validation.included = state.files.iter().filter(|file| file.included).count();
         if state.description.trim().is_empty() {
             validation
@@ -33151,10 +33214,10 @@ impl App {
                         Action::Checkout,
                     ),
                     (
-                        "Add",
+                        "Mark for Add",
                         "add",
-                        38.0,
-                        "Mark for add",
+                        91.0,
+                        "Mark for add (new files only)",
                         !busy && is_file,
                         Action::Add,
                     ),
@@ -40340,6 +40403,11 @@ impl App {
         }
         for number in self.shelves.keys() {
             changes.entry(*number).or_default();
+        }
+        // The default changelist always exists once connected, even with no
+        // open files.
+        if self.connected {
+            changes.entry(0).or_default();
         }
         for (change, files) in changes {
             let expanded = self.expanded_changes.contains(&change);
@@ -50612,7 +50680,12 @@ impl App {
                     resolve_context_reason.clone()
                 };
                 vec![
-                    item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
+                    item_sc_reason(
+                        "Submit...",
+                        "Ctrl+S",
+                        Action::SubmitDialog,
+                        Self::default_changelist_submit_block(number).map(str::to_string),
+                    ),
                     item(
                         format!("View Pending Changelist '{}'", menu.name),
                         Action::EditPendingChange,
@@ -55403,14 +55476,14 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Add Files")
+        egui::Window::new("Mark for Add")
             .open(&mut open)
             .fixed_size([520.0, 165.0])
             .resizable(false)
             .collapsible(false)
             .frame(dialog_frame(ctx))
             .show(ctx, |ui| {
-                ui.label("Local file or directory to add:");
+                ui.label("Local file or directory to mark for add:");
                 ui.add_sized(
                     [480.0, 25.0],
                     egui::TextEdit::singleline(&mut self.add_path),
@@ -55430,7 +55503,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 !path.is_empty() && self.busy.is_none(),
-                                egui::Button::new("Add"),
+                                egui::Button::new("Mark for Add"),
                             )
                             .clicked()
                         {
@@ -55461,7 +55534,7 @@ impl App {
         let idle = self.busy.is_none();
         let can_delete = self.can_delete_pending_change(editor.target);
         let owned = self.pending_change_owned(editor.target);
-        let editable = editor.target == 0 || owned;
+        let editable = editor.target > 0 && owned;
         let title = if editor.create {
             "Pending Changelist: New".to_string()
         } else if editor.target == 0 {
@@ -55703,6 +55776,14 @@ impl App {
                             .color(TEXT_DIM),
                     );
                 }
+                if editor.target == 0 {
+                    ui.label(
+                        RichText::new(
+                            "The default changelist is read-only; create a numbered changelist to submit files.",
+                        )
+                        .color(TEXT_DIM),
+                    );
+                }
             });
 
         if close {
@@ -55821,7 +55902,7 @@ impl App {
                 .map(u32::to_string)
                 .unwrap_or_else(|| "0".to_string());
         }
-        egui::Window::new("Move Files to Changelist")
+        egui::Window::new("Move to Another Changelist")
             .open(&mut open)
             .fixed_size([420.0, 190.0])
             .resizable(false)
@@ -55838,13 +55919,18 @@ impl App {
                     }
                 ));
                 egui::ComboBox::from_id_salt("pending-move-target")
-                    .selected_text(if mv.target == "0" {
-                        "default".to_string()
-                    } else {
-                        mv.target.clone()
+                    .selected_text(match mv.target.as_str() {
+                        "0" => "default".to_string(),
+                        "new" => "New changelist...".to_string(),
+                        other => other.to_string(),
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut mv.target, "0".to_string(), "default");
+                        ui.selectable_value(
+                            &mut mv.target,
+                            "new".to_string(),
+                            "New changelist...",
+                        );
                         for number in &numbers {
                             ui.selectable_value(
                                 &mut mv.target,
@@ -55854,12 +55940,16 @@ impl App {
                         }
                     });
                 ui.add_space(8.0);
+                let valid_target = mv.target == "new"
+                    || mv
+                        .target
+                        .parse::<u32>()
+                        .ok()
+                        .is_some_and(|number| number != mv.source);
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            !mv.paths.is_empty()
-                                && self.busy.is_none()
-                                && mv.target.parse::<u32>().ok() != Some(mv.source),
+                            !mv.paths.is_empty() && self.busy.is_none() && valid_target,
                             egui::Button::new("Move"),
                         )
                         .clicked()
@@ -55872,8 +55962,12 @@ impl App {
                 });
             });
         if apply {
-            let target = mv.target.parse::<u32>().unwrap_or(0);
-            self.apply_pending_move(mv.paths, target);
+            if mv.target == "new" {
+                self.begin_move_to_new_change(mv);
+            } else {
+                let target = mv.target.parse::<u32>().unwrap_or(0);
+                self.apply_pending_move(mv.paths, target);
+            }
         } else if !cancel && open {
             self.pending_move = Some(mv);
         }
@@ -67443,5 +67537,16 @@ mod help_redaction_tests {
             redact_settings_value("ui.current_tab", "files"),
             "files"
         );
+    }
+}
+
+#[cfg(test)]
+mod submit_gate_tests {
+    use super::*;
+
+    #[test]
+    fn default_changelist_cannot_be_submitted() {
+        assert!(App::default_changelist_submit_block(0).is_some());
+        assert!(App::default_changelist_submit_block(7).is_none());
     }
 }
