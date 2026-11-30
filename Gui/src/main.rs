@@ -12146,6 +12146,7 @@ struct TreeSelection {
     workspace_path: String,
     depot_path: String,
     is_file: bool,
+    tracked: bool,
 }
 
 #[derive(Clone)]
@@ -32490,7 +32491,7 @@ impl App {
                 "",
                 "Checking out and opening in one step is not implemented; use Check Out, then Open.",
             ),
-            item("Mark for Add...", Action::Add),
+            item_sc_reason("Mark for Add...", "", Action::Add, self.mark_add_reason()),
             item("Mark for Delete...", Action::Delete),
             separator(),
             item_sc("Submit...", "Ctrl+S", Action::SubmitDialog),
@@ -33081,6 +33082,28 @@ impl App {
     // Toolbar / address / status
     // -----------------------------------------------------------------------
 
+    /// Why Mark for Add is unavailable for the current selection. A file that
+    /// exists in the depot is tracked and must be checked out, never added.
+    fn mark_add_reason(&self) -> Option<String> {
+        let is_file = self.selected_tree_is_file()
+            || (self.active_tab == MainTab::Files
+                && self.selected_row[MainTab::Files.index()].is_some());
+        if !is_file {
+            return Some("Select an untracked file to mark for add.".to_string());
+        }
+        let tracked = if self.active_tab == MainTab::Files
+            || self.active_tab == MainTab::Pending
+        {
+            true
+        } else {
+            self.selected_tree
+                .as_ref()
+                .map(|selection| selection.tracked)
+                .unwrap_or(false)
+        };
+        tracked.then(|| "This file is already tracked; use Check Out instead.".to_string())
+    }
+
     fn toolbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("toolbar")
             .exact_height(66.0)
@@ -33117,6 +33140,16 @@ impl App {
                 let is_file = self.selected_tree_is_file()
                     || (self.active_tab == MainTab::Files
                         && self.selected_row[MainTab::Files.index()].is_some());
+                let tracked = if self.active_tab == MainTab::Files
+                    || self.active_tab == MainTab::Pending
+                {
+                    is_file
+                } else {
+                    self.selected_tree
+                        .as_ref()
+                        .map(|selection| selection.tracked)
+                        .unwrap_or(false)
+                };
                 let buttons: [(&str, &str, f32, &str, bool, Action); 11] = [
                     (
                         "Refresh",
@@ -33147,7 +33180,7 @@ impl App {
                         "checkout",
                         71.0,
                         "Check out (Ctrl+E)",
-                        !busy && has,
+                        !busy && has && tracked,
                         Action::Checkout,
                     ),
                     (
@@ -33163,7 +33196,7 @@ impl App {
                         "delete",
                         54.0,
                         "Mark for delete",
-                        !busy && is_file,
+                        !busy && is_file && tracked,
                         Action::Delete,
                     ),
                     (
@@ -39161,7 +39194,14 @@ impl App {
                                 clicked_additive = ctrl;
                                 clicked_shift = shift;
                             }
-                            if response.secondary_clicked() {
+                            if response.secondary_clicked()
+                                || (response.hovered()
+                                    && ui.input(|input| {
+                                        input.pointer.button_pressed(
+                                            egui::PointerButton::Secondary,
+                                        )
+                                    }))
+                            {
                                 secondary = Some((index, cell_rect));
                             }
                             if response.hovered() {
@@ -39410,7 +39450,14 @@ impl App {
                                 clicked_additive = ctrl;
                                 clicked_shift = shift;
                             }
-                            if response.secondary_clicked() {
+                            if response.secondary_clicked()
+                                || (response.hovered()
+                                    && ui.input(|input| {
+                                        input.pointer.button_pressed(
+                                            egui::PointerButton::Secondary,
+                                        )
+                                    }))
+                            {
                                 secondary = Some((index, row_rect));
                             }
                         }
@@ -49934,7 +49981,10 @@ impl App {
         }
         if pressed {
             if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
-                if !rects.iter().any(|rect| rect.contains(position)) {
+                // The click that opens the menu is at the menu origin; do not
+                // close the menu on that same frame.
+                let opening_click = position.distance(menu.pos) < 14.0;
+                if !opening_click && !rects.iter().any(|rect| rect.contains(position)) {
                     return;
                 }
             }
@@ -67333,6 +67383,7 @@ fn tree_selection(node: &TreeNode) -> TreeSelection {
         workspace_path: node.workspace_path.clone(),
         depot_path: node.depot_path.clone(),
         is_file: node.is_file,
+        tracked: node.meta.tracked,
     }
 }
 

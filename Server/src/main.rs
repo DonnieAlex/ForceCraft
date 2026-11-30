@@ -7859,6 +7859,41 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
+                    // Add is only for a path that is not in the depot and is
+                    // not already open. Never turn a checked-out file into an
+                    // add, and never add over a tracked file.
+                    let (tracked, open_action) = {
+                        let st = state.write_ok();
+                        (
+                            st.files.contains_key(&depot),
+                            st.opened
+                                .values()
+                                .find(|opened| {
+                                    opened.depot_file == depot && opened.client == client
+                                })
+                                .map(|opened| opened.action.clone()),
+                        )
+                    };
+                    if tracked {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "%depotFile% - can't add existing file",
+                            &[("depotFile", &depot)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                    if let Some(action) = open_action {
+                        send_message_line(
+                            &mut stream,
+                            "805379477",
+                            "%depotFile% - can't add (already open for %action%)",
+                            &[("depotFile", &depot), ("action", &action)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     let filetype = explicit_type.clone().unwrap_or_else(|| {
                         let st = state.write_ok();
                         typemap_lookup(&st.typemap, &depot).unwrap_or_else(|| "text".to_string())
