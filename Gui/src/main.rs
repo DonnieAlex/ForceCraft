@@ -3429,6 +3429,9 @@ enum SubmitStage {
 enum ShelfStage {
     Idle,
     Saving,
+    /// Explicitly moving default-changelist files into a newly created one
+    /// before shelving them (the server no longer auto-joins).
+    Moving,
     Shelving,
     Reverting,
     Unshelving,
@@ -22376,6 +22379,24 @@ impl App {
                 self.finish_shelve_save(error);
                 shelf_handled = true;
             }
+            if job == Job::Reopen && self.shelf_stage == ShelfStage::Moving {
+                self.shelf_stage = ShelfStage::Idle;
+                if error {
+                    let message =
+                        self.take_shelf_errors("The server rejected the move into the new changelist.");
+                    if let Some(dialog) = self.shelve.as_mut() {
+                        dialog.error = Some(message);
+                    }
+                } else {
+                    let number = self.shelve.as_ref().map(|dialog| dialog.target).unwrap_or(0);
+                    for file in &mut self.pending {
+                        if file.change == 0 {
+                            file.change = number;
+                        }
+                    }
+                    self.start_shelve_command(number);
+                }
+            }
             if job == Job::Shelve && self.shelf_stage == ShelfStage::Shelving {
                 self.finish_shelve(error);
                 shelf_handled = true;
@@ -25592,14 +25613,33 @@ impl App {
             dialog.target = number;
             dialog.error = None;
         }
-        // The server moved every default-changelist file into the new change.
-        // Keep the working copy aligned so a failed shelve can be retried.
-        for file in &mut self.pending {
-            if file.change == 0 {
-                file.change = number;
+        // The server no longer moves default opens into a new changelist.
+        // Reopen them explicitly, then shelve the numbered change.
+        let paths: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|file| file.change == 0)
+            .map(|file| file.depot.clone())
+            .collect();
+        if paths.is_empty() {
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error =
+                    Some("No default-changelist files remain to shelve.".to_string());
+            }
+            return;
+        }
+        let arg_sets: Vec<Vec<String>> = paths
+            .into_iter()
+            .map(|path| vec!["-c".to_string(), number.to_string(), path])
+            .collect();
+        self.shelf_stage = ShelfStage::Moving;
+        self.start_batch(Job::Reopen, "user-reopen", arg_sets);
+        if self.busy.is_none() {
+            self.shelf_stage = ShelfStage::Idle;
+            if let Some(dialog) = self.shelve.as_mut() {
+                dialog.error = Some("Could not start the move into the new changelist.".to_string());
             }
         }
-        self.start_shelve_command(number);
     }
 
     fn finish_shelve(&mut self, error: bool) {
@@ -56134,7 +56174,7 @@ impl App {
                     "Files ({selected} of {} selected):{}",
                     files.len(),
                     if editor.create {
-                        "  (default changelist files will join this new changelist)"
+                        "  (empty changelist; move files explicitly)"
                     } else {
                         ""
                     }

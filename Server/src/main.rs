@@ -14665,21 +14665,9 @@ fn handle_client<S: ClientIo + Send>(
                     let num = if change_field == "new" || change_field.is_empty() {
                         let n = st.next_change;
                         st.next_change += 1;
-                        // Files opened in this workspace's default changelist join it.
-                        let keys: Vec<String> = st
-                            .opened
-                            .iter()
-                            .filter(|(_, of)| {
-                                of.change == 0
-                                    && (of.client.is_empty() || of.client == client)
-                            })
-                            .map(|(key, _)| key.clone())
-                            .collect();
-                        for key in keys {
-                            if let Some(of) = st.opened.get_mut(&key) {
-                                of.change = n;
-                            }
-                        }
+                        // Creating a changelist is side-effect free: default
+                        // opens stay in the default changelist until an
+                        // explicit `reopen -c N`.
                         st.changes.insert(
                             n,
                             ChangeRecord {
