@@ -51,8 +51,10 @@ The default depot named `depot` is created by the server on first use.
 
 ## 2. First client machine
 
-Use `forcecraft-gui-linux-x86_64.tar.gz` from the Linux release artifacts, or
-build the desktop client from source (required on Windows):
+The single `forcecraft-linux-x86_64.tar.gz` release contains the server,
+proxy, broker, fcc and `forcecraft-gui`, plus the installer and installation
+guide. Unpack it on each machine and use the binaries for that host. To build
+the desktop client from source instead (required on Windows):
 
 ```sh
 cargo build --release -p forcecraft-gui

@@ -329,7 +329,13 @@ def cmd_build_run(repo_name: str, args) -> int:
     request(
         "POST",
         f"/repos/{repo_name}/actions/workflows/build.yaml/dispatches",
-        {"ref": args.ref, "inputs": {"packaging": "false", "release": "false"}},
+        {
+            "ref": args.ref,
+            "inputs": {
+                "packaging": "true" if args.packaging else "false",
+                "release": "true" if args.release else "false",
+            },
+        },
     )
     print(f"dispatched build.yaml on {args.ref}")
     if args.wait <= 0:
@@ -739,6 +745,8 @@ def main() -> int:
     build_sub = build.add_subparsers(dest="build_command", required=True)
     p = build_sub.add_parser("run", help="dispatch build.yaml on a branch (round)")
     p.add_argument("--ref", required=True)
+    p.add_argument("--packaging", action="store_true", help="build the release tarball")
+    p.add_argument("--release", action="store_true", help="publish the tarball as a release")
     p.add_argument("--wait", type=int, default=0, help="seconds to wait for completion")
     p.set_defaults(func=cmd_build_run)
     p = build_sub.add_parser("status", help="inspect one workflow run")
