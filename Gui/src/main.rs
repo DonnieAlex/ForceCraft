@@ -10179,10 +10179,16 @@ fn parse_workspace_entry(line: &str) -> Option<WorkspaceEntry> {
     } else {
         String::new()
     };
+    // `user-clients -h` appends host=<spec Host> after the quoted description.
+    let host = line
+        .rsplit_once(" host=")
+        .map(|(_, value)| value.trim().to_string())
+        .unwrap_or_default();
     Some(WorkspaceEntry {
         name,
         accessed,
         root,
+        host,
         ..Default::default()
     })
 }
@@ -22950,7 +22956,7 @@ impl App {
                 }
                 if self.refresh_workspaces_after_streams && self.busy.is_none() {
                     self.refresh_workspaces_after_streams = false;
-                    self.start(Job::Clients, "user-clients", vec![]);
+                    self.start(Job::Clients, "user-clients", vec!["-h".to_string()]);
                 }
             }
             if job == Job::Unloaded {
@@ -23282,7 +23288,7 @@ impl App {
             MainTab::Submitted => {
                 self.start(Job::Changes, "user-changes", vec![])
             }
-            MainTab::Workspaces => self.start(Job::Clients, "user-clients", vec![]),
+            MainTab::Workspaces => self.start(Job::Clients, "user-clients", vec!["-h".to_string()]),
             MainTab::Streams => self.start(Job::Streams, "user-streams", vec![]),
             MainTab::Branches => {
                 self.start(Job::ListSpec(SpecType::Branch), "user-branches", vec![])
@@ -23350,7 +23356,7 @@ impl App {
     fn refresh_object_list(&mut self, kind: UnloadKind) {
         match kind {
             UnloadKind::Workspace => {
-                self.start_or_queue(Job::Clients, "user-clients", vec![])
+                self.start_or_queue(Job::Clients, "user-clients", vec!["-h".to_string()])
             }
             UnloadKind::Label => self.start_or_queue(
                 Job::ListSpec(SpecType::Label),
@@ -24310,7 +24316,7 @@ impl App {
         };
         self.workspace_check = true;
         self.active_tab = MainTab::Files;
-        self.start(Job::Clients, "user-clients", vec![]);
+        self.start(Job::Clients, "user-clients", vec!["-h".to_string()]);
         if self.unloaded_open && self.unloaded.refresh_pending {
             self.unloaded.refresh_pending = false;
             self.refresh_unloaded();
@@ -28073,6 +28079,7 @@ impl App {
         let arg_sets: Vec<Vec<String>> = self
             .workspaces
             .iter()
+            .filter(|workspace| workspace.host.trim().is_empty())
             .map(|workspace| vec!["-o".to_string(), workspace.name.clone()])
             .collect();
         if !arg_sets.is_empty() {
@@ -60110,7 +60117,7 @@ impl App {
             Some(name.to_string()),
         );
         self.start(Job::Info, "user-info", vec![]);
-        self.start(Job::Clients, "user-clients", vec![]);
+        self.start(Job::Clients, "user-clients", vec!["-h".to_string()]);
     }
 
     fn reload_workspace_editor(&mut self) {

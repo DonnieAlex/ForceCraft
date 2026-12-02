@@ -14468,6 +14468,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let user_filter = flag_value(&args, "-u");
+                let with_host = args.iter().any(|a| *a == b"-h".as_slice());
                 let max = flag_value(&args, "-m").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
                 let (_, date) = utc_now();
                 let show_all = {
@@ -14494,10 +14495,16 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     let root = spec_field(spec, "Root").unwrap_or_default();
                     let desc = spec_field(spec, "Description").unwrap_or_default();
+                    let client_host = spec_field(spec, "Host").unwrap_or_default();
+                    let format = if with_host {
+                        "%domainType% %domainName% %updateDate% %'root'% %domainMount% '%description%' host=%clientHost%"
+                    } else {
+                        "%domainType% %domainName% %updateDate% %'root'% %domainMount% '%description%'"
+                    };
                     send_message_line(
                         &mut stream,
                         "352327909",
-                        "%domainType% %domainName% %updateDate% %'root'% %domainMount% '%description%'",
+                        format,
                         &[
                             ("domainType", "Client"),
                             ("domainName", &name),
@@ -14505,6 +14512,7 @@ fn handle_client<S: ClientIo + Send>(
                             ("root", "root"),
                             ("domainMount", &root),
                             ("description", &desc),
+                            ("clientHost", &client_host),
                         ],
                     )?;
                     shown += 1;
