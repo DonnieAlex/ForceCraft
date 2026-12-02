@@ -790,6 +790,35 @@ run_case_keep() {
     save_case_capture "$label"
 }
 
+# Specification forms carry an original comment/help header on ForceCraft and
+# the reference server's own header on p4d. Compare the fields, not the prose.
+strip_spec_comments() {
+    awk '
+        /^#/ { next }
+        {
+            blank = (NF == 0 && index($0, "\t") == 0)
+            if (!seen && blank) next
+            if (blank && last_blank) next
+            print
+            last_blank = blank
+            seen = 1
+        }
+    ' "$1"
+}
+
+run_spec_case() {
+    local label=$1
+    shift
+    capture p4d "$CAP/case.p4d" "$@"
+    capture fc "$CAP/case.fc" "$@"
+    for kind in p4d fc; do
+        strip_spec_comments "$CAP/case.$kind.stdout" >"$CAP/case.$kind.stdout.fields"
+        mv "$CAP/case.$kind.stdout.fields" "$CAP/case.$kind.stdout"
+    done
+    emit_compare "$label"
+    save_case_capture "$label"
+}
+
 # Binary output cannot be canonicalized or line-compared. Require identical
 # stdout/stderr bytes and verify the printed payload against the source file.
 run_binary_print() {
@@ -892,18 +921,18 @@ run_case_keep "streams" streams
 run_case_keep "servers" servers
 run_case_keep "repos" repos
 run_case_keep "protects" protects
-run_case_keep "typemap -o" typemap -o
+run_spec_case "typemap -o" typemap -o
 run_case_keep "configure show" configure show
 
 # Spec prints (templates for objects that do not exist yet).
-run_case_keep "spec client" client -o
-run_case_keep "spec label" label -o "$LABEL_NAME"
-run_case_keep "spec branch" branch -o "$BRANCH_NAME"
-run_case_keep "spec stream" stream -o //depot/main
-run_case_keep "spec job" job -o "$JOB_NAME"
-run_case_keep "spec depot" depot -o depot
-run_case_keep "spec user" user -o "$PARITY_USER"
-run_case_keep "spec group" group -o "$GROUP_NAME"
+run_spec_case "spec client" client -o
+run_spec_case "spec label" label -o "$LABEL_NAME"
+run_spec_case "spec branch" branch -o "$BRANCH_NAME"
+run_spec_case "spec stream" stream -o //depot/main
+run_spec_case "spec job" job -o "$JOB_NAME"
+run_spec_case "spec depot" depot -o depot
+run_spec_case "spec user" user -o "$PARITY_USER"
+run_spec_case "spec group" group -o "$GROUP_NAME"
 
 # Negative cases: missing change, missing stream, missing file.
 run_case_keep "negative change" change -o "$MISSING_CHANGE"

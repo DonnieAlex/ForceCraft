@@ -183,12 +183,32 @@ Every behavioral claim gets numbered evidence under
 - Never present in-flight work as fixed. Distinguish "implemented" from
   "gated and committed".
 
-## 8. Clean-room and branding
+## 8. Clean-room, original prose and branding
 
-No vendor code, icons, stylesheets, translations or copied assets. In prose call
-the vendor implementation **reference software**, **reference client** or
-**reference server**. Compatibility-only exceptions: command/protocol strings
-such as `p4`, `fcc`, environment identifiers and verbatim command output.
+**Compatibility and interoperability are mandatory and legally protected.**
+Keep wire messages, command names, field names/order, accepted values and the
+short functional strings clients parse. Never remove compatibility to avoid
+copying.
+
+**Everything expressive is original ForceCraft prose.** Do not copy vendor help
+text, manuals, form headers, dialogs, UI prose, documentation, comments, icons,
+stylesheets or translations — not even to win a parity diff. Keep the fields,
+change the sentences; if a parity harness needs the reference text, strip or
+normalize the comment/help block instead.
+
+- No vendor code, binaries, icons, screenshots, styles or translations.
+- Black-box observation only; no decompilation.
+- Keep `NOTICE`, `ASSETS.md` and `docs/clean-room.md` current.
+- Every new asset needs a provenance row in `ASSETS.md`.
+- Run `scripts/check-original-prose.sh` before opening a PR.
+
+Call the other implementation **reference software/client/server**, not by a
+product name in prose. `p4`, `P4*`/`FCC*` environment names and short
+compatibility tokens are nominative interoperability references.
+
+Read: [`docs/agents/original-prose.md`](docs/agents/original-prose.md),
+[`docs/clean-room.md`](docs/clean-room.md), [`NOTICE`](NOTICE),
+[`ASSETS.md`](ASSETS.md).
 
 ## 9. Definition of done
 

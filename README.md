@@ -80,9 +80,16 @@ The server accepts either client and treats them identically on the wire:
 
 No proprietary source was decompiled or copied. The protocol implementation and
 both programs were written from black-box observation of traffic between the
-official `p4` client and a running server, plus public documentation. The
-`p4` command names are used only for wire compatibility; the server and client
-never require or bundle reference software code.
+reference `p4` client and a running server, plus public documentation. The
+`p4` command names and field names are used only for wire compatibility; the
+server and client never require or bundle reference software code.
+
+Help text, form headers, documentation, UI prose and visual assets are original
+ForceCraft work. Perforce, P4, P4V and Helix are trademarks of Perforce
+Software, Inc.; this project is not affiliated with or endorsed by Perforce.
+See [`NOTICE`](NOTICE), [`docs/clean-room.md`](docs/clean-room.md),
+[`docs/agents/original-prose.md`](docs/agents/original-prose.md) and
+[`ASSETS.md`](ASSETS.md).
 
 ## License
 

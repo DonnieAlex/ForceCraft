@@ -49,6 +49,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Validate Linux installer syntax
         run: bash -n scripts/install-server-linux.sh
+      - name: Check original helper prose
+        run: scripts/check-original-prose.sh
       - name: Test workspace
         run: cargo test --workspace --exclude forcecraft-gui
       - name: Parity smoke (fcc only)

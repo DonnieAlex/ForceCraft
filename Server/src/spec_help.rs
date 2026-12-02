@@ -1,181 +1,144 @@
-//! Compatibility-only reference text for the standard specification forms.
+//! Independently written headers for the standard specification forms.
 //!
-//! These blocks are verbatim command output required for `p4 <type> -o`
-//! interoperability. They are not ForceCraft branding and must not be surfaced
-//! in the UI or docs.
+//! The field names, their order and the accepted values are compatibility
+//! requirements; the surrounding prose is original ForceCraft text. Never
+//! replace these blocks with vendor help output. See `docs/clean-room.md`.
 //!
-//! The server emits a comment/help block ahead of every `*-o` form. These
-//! blocks are the shipped reference wording (markup already stripped). Only the
-//! eight standard specs that the parity suite exercises are mapped here; any
-//! other form keeps its own header.
-//!
-//! `canonicalize` takes a generated form, recognises a ForceCraft header line,
-//! replaces the header block with the reference block and applies the two
-//! whitespace rules that the reference form writer enforces (one blank line
-//! after the block, exactly one blank line between fields, no extra blank line
-//! at the end).
+//! `canonicalize` installs the maintained header block ahead of a generated
+//! form and applies the form whitespace rules (one blank line after the block,
+//! exactly one blank line between fields, no extra blank line at the end).
 
-pub const CLIENT: &str = "# A Perforce Client Specification.
+pub const CLIENT: &str = "# A ForceCraft Client Specification.
 #
-#  Client:      The client name.
-#  Update:      The date this specification was last modified.
-#  Access:      The date this client was last used in any way.
-#  Owner:       The Perforce user name of the user who owns the client
-#               workspace. The default is the user who created the
-#               client workspace.
-#  Host:        If set, restricts access to the named host.
-#  Description: A short description of the client (optional).
-#  Root:        The base directory of the client workspace.
-#  AltRoots:    Up to two alternate client workspace roots.
-#  Options:     Client options:
+#  Client:      Workspace name.
+#  Update:      Time this form was last written.
+#  Access:      Time the workspace was last used.
+#  Owner:       The user that owns the workspace.
+#  Host:        Optional host name that restricts use of the workspace.
+#  Description: Free-form note for this workspace.
+#  Root:        Local directory that holds the workspace files.
+#  AltRoots:    Up to two alternate local roots.
+#  Options:     Workspace flags:
 #                      [no]allwrite [no]clobber [no]compress
 #                      [un]locked [no]modtime [no]rmdir [no]altsync
 #  SubmitOptions:
 #                      submitunchanged/submitunchanged+reopen
 #                      revertunchanged/revertunchanged+reopen
 #                      leaveunchanged/leaveunchanged+reopen
-#  LineEnd:     Text file line endings on client: local/unix/mac/win/share.
-#  Type:        Type of client: writeable/readonly/graph/partitioned/
+#  LineEnd:     Line-ending mode: local/unix/mac/win/share.
+#  Type:        Workspace type: writeable/readonly/graph/partitioned/
 #                                   partitioned-jnl.
-#  ServerID:    If set, restricts access to the named server.
-#  View:        Lines to map depot files into the client workspace.
-#  ChangeView:  Lines to restrict depot files to specific changelists.
-#  LimitView:   Lines to further restrict the View. May be specified in
-#               client syntax or depot syntax; not a combination of the two.
-#  Stream:      The stream to which this client's view will be dedicated.
-#               (Files in stream paths can be submitted only by dedicated
-#               stream clients.) When this optional field is set, the
-#               View field will be automatically replaced by a stream
-#               view as the client spec is saved.
-#  StreamAtChange:  A changelist number that sets a back-in-time view of a
-#                   stream ( Stream field is required ).
-#                   Changes cannot be submitted when this field is set.
-#
-# Use 'p4 help client' to see more about client views and options.
+#  ServerID:    Optional server binding for the workspace.
+#  View:        Depot-to-workspace mapping lines.
+#  ChangeView:  Optional lines that restrict the workspace to changelists.
+#  LimitView:   Optional extra restriction on the View. Uses client or depot
+#               syntax, not a mixture of both.
+#  Stream:      Optional stream that supplies the workspace view. When set,
+#               the View is replaced by the stream view when the form is saved.
+#  StreamAtChange:  Optional changelist for a back-in-time stream view
+#                   (requires Stream). Submits are disabled in that mode.
 ";
 
-pub const LABEL: &str = "# A Perforce Label Specification.
+pub const LABEL: &str = "# A ForceCraft Label Specification.
 #
-#  Label:       The label name.
-#  Update:      The date this specification was last modified.
-#  Access:      The date of the last 'labelsync' on this label.
-#  Owner:       The user who created this label.
-#  Description: A short description of the label (optional).
-#  Options:     Label update options: [un]locked, [no]autoreload.
-#  Revision:    Optional revision specification to make an automatic label.
-#  ServerID:    If set, restricts access to the named server.
-#  View:        Lines to select depot files for the label.
-#
-# Use 'p4 help label' to see more about label views.
+#  Label:       Label name.
+#  Update:      Time this form was last written.
+#  Access:      Time the label was last synchronized.
+#  Owner:       The user that created the label.
+#  Description: Free-form note for this label.
+#  Options:     Label flags: [un]locked, [no]autoreload.
+#  Revision:    Optional revision range for an automatic label.
+#  ServerID:    Optional server binding for the label.
+#  View:        Depot mapping lines that select label content.
 ";
 
-pub const BRANCH: &str = "# A Perforce Branch Specification.
+pub const BRANCH: &str = "# A ForceCraft Branch Specification.
 #
-#  Branch:      The branch name.
-#  Update:      The date this specification was last modified.
-#  Access:      The date of the last 'integrate' using this branch.
-#  Owner:       The user who created this branch.
-#  Description: A short description of the branch (optional).
-#  Options:     Branch update options: [un]locked.
-#  View:        Lines to map source depot files to target depot files.
-#
-# Use 'p4 help branch' to see more about branch views.
+#  Branch:      Branch name.
+#  Update:      Time this form was last written.
+#  Access:      Time the branch was last used for integration.
+#  Owner:       The user that created the branch.
+#  Description: Free-form note for this branch.
+#  Options:     Branch flags: [un]locked.
+#  View:        Source-to-target depot mapping lines.
 ";
 
-pub const JOB: &str = "# A Perforce Job Specification.
+pub const JOB: &str = "# A ForceCraft Job Specification.
 #
-#  Job:         The job name.  'new' generates a sequenced job number.
-#  Status:      Either 'open', 'closed', or 'suspended'. Can be changed.
-#  User:        The user who created the job. Can be changed.
-#  Date:        The date this specification was last modified.
-#  Description: Comments about the job.  Required.
+#  Job:         Job name. The literal 'new' allocates a sequence number.
+#  Status:      open, closed or suspended; this may be changed.
+#  User:        The user that created the job; this may be changed.
+#  Date:        Time this form was last written.
+#  Description: Required free-form job notes.
 ";
 
-pub const DEPOT: &str = "# A Perforce Depot Specification.
+pub const DEPOT: &str = "# A ForceCraft Depot Specification.
 #
-#  Depot:       The name of the depot.
-#  Owner:       The user who created this depot.
-#  Date:        The date this specification was last modified.
-#  Description: A short description of the depot (optional).
-#  Type:        Whether the depot is 'local', 'remote',
-#               'stream', 'spec', 'archive', 'tangent',
-#               'unload', 'extension', 'trait' or 'graph'.
-#               Default is 'local'.
-#  Address:     Connection address.
-#  Suffix:      Suffix for all saved specs (spec depot only).
-#  StreamDepth: Depth for streams in this depot (stream depots only).
-#  Map:         Path translation information (must have ... in it).
-#  SpecMap:     For spec depot, which specs should be recorded (optional).
-#
-# Use 'p4 help depot' to see more about depot forms.
+#  Depot:       Depot name.
+#  Owner:       The user that created the depot.
+#  Date:        Time this form was last written.
+#  Description: Free-form note for this depot.
+#  Type:        Depot kind: local, remote, stream, spec, archive, tangent,
+#               unload, extension, trait or graph. The default is local.
+#  Address:     Connection address for a remote depot.
+#  Suffix:      Suffix applied to saved specs (spec depots).
+#  StreamDepth: Stream depth for this depot (stream depots).
+#  Map:         Path translation rule; it must contain '...'.
+#  SpecMap:     Optional list of spec kinds recorded in a spec depot.
 ";
 
-pub const USER: &str = "# A Perforce User Specification.
+pub const USER: &str = "# A ForceCraft User Specification.
 #
-#  User:        The user's user name.
-#  Type:        Either 'service', 'operator', or 'standard'.
-#               Default: 'standard'. Read only.
-#  Email:       The user's email address; for email review.
-#  Update:      The date this specification was last modified.
-#  Access:      The date this user was last active.  Read only.
-#  FullName:    The user's real name.
-#  JobView:     Selects jobs for inclusion during changelist creation.
-#  Password:    If set, user must have matching $P4PASSWD on client.
-#  AuthMethod:  'perforce' if using standard authentication or 'ldap' if
-#               this user should use native LDAP authentication.  The '+2fa'
-#               modifier can be added to the AuthMethod, requiring the user to
-#               perform multi factor authentication in addition to password
-#               authentication. For example: 'perforce+2fa'.
-#  Reviews:     Listing of depot files to be reviewed by user.
+#  User:        User name.
+#  Type:        service, operator or standard. The default is standard and the
+#               field is read-only.
+#  Email:       Address used for review mail.
+#  Update:      Time this form was last written.
+#  Access:      Time the user was last active. Read-only.
+#  FullName:    Display name.
+#  JobView:     Job filter used when a changelist is created.
+#  Password:    Optional password; the client must present the same value.
+#  AuthMethod:  Authentication mode: 'perforce' for a local password, 'ldap'
+#               for directory authentication. The '+2fa' suffix requires a
+#               second factor (for example 'perforce+2fa').
+#  Reviews:     Depot files this user reviews.
 ";
 
-pub const GROUP: &str = "# A Perforce Group Specification.
+pub const GROUP: &str = "# A ForceCraft Group Specification.
 #
-#  Group:       The name of the group.
-#  Description: A description for the group (optional).
-#  MaxResults:  Limits the rows (unless 'unlimited' or 'unset') any one
-#               operation can return to the client.
-#               See 'p4 help maxresults'.
-#  MaxScanRows: Limits the rows (unless 'unlimited' or 'unset') any one
-#               operation can scan from any one database table.
-#               See 'p4 help maxresults'.
-#  MaxLockTime: Limits the time (in milliseconds, unless 'unlimited' or
-#               'unset') any one operation can lock any database table when
-#               scanning data. See 'p4 help maxresults'.
+#  Group:       Group name.
+#  Description: Free-form note for this group.
+#  MaxResults:  Cap on rows a single operation may return (unless unlimited
+#               or unset).
+#  MaxScanRows: Cap on rows scanned from one table (unless unlimited or
+#               unset).
+#  MaxLockTime: Cap in milliseconds on table lock time (unless unlimited or
+#               unset).
 #  MaxOpenFiles:
-#               Limits files (unless 'unlimited' or 'unset') any one
-#               operation can open. See 'p4 help maxresults'.
-#  MaxMemory:
-#               Limits the amount of memory a command may consume.
-#               Unit is megabytes.  See 'p4 help maxresults'.
-#  Timeout:     A time (in seconds, unless 'unlimited' or 'unset')
-#               which determines how long a 'p4 login'
-#               session ticket remains valid (default is 12 hours).
-#  IdleTimeout: A time (in seconds, unless 'unlimited' or 'unset')
-#               which determines how long after the last command was run to
-#               invalidate a 'p4 login' session (default is unset).
-#               See 'p4 help group'.
+#               Cap on files one operation may open (unless unlimited or
+#               unset).
+#  MaxMemory:   Cap in megabytes on memory one command may use (unless
+#               unlimited or unset).
+#  Timeout:     Lifetime in seconds of a login ticket (unless unlimited or
+#               unset); the default is 12 hours.
+#  IdleTimeout: Idle seconds before a login session expires (unless unlimited
+#               or unset).
 #  PasswordTimeout:
-#               A time (in seconds, unless 'unlimited' or 'unset')
-#               which determines how long a 'p4 password'
-#               password remains valid (default is unset).
-#  LdapConfig:  The LDAP configuration to use when populating the group's
-#               user list from an LDAP query. See 'p4 help ldap'.
+#               Lifetime in seconds of a password (unless unlimited or unset).
+#  LdapConfig:  LDAP configuration used to fill the member list.
 #  LdapSearchQuery:
-#               The LDAP query used to identify the members of the group.
+#               LDAP query that selects group members.
 #  LdapUserAttribute:
-#               The LDAP attribute that represents the user's username.
+#               LDAP attribute holding a user name.
 #  LdapUserDNAttribute:
-#               The LDAP attribute in the group object that contains the
-#               DN of the user object.
-#  Subgroups:   Other groups automatically included in this group.
-#  Owners:      Users allowed to change this group without requiring super
-#               access permission.
-#  Users:       The users in the group.  One per line.
+#               LDAP attribute on the group object holding the user DN.
+#  Subgroups:   Groups included automatically in this group.
+#  Owners:      Users allowed to change this group without super access.
+#  Users:       Member list, one user per line.
 ";
 
-/// Replace a ForceCraft spec header with the reference block and normalize the
-/// form whitespace. Returns `None` for forms that are not one of the mapped
+/// Install the maintained header block ahead of a generated form and normalize
+/// the form whitespace. Returns `None` for forms that are not one of the mapped
 /// standard specs.
 pub fn canonicalize(data: &str) -> Option<String> {
     let (block, kind) = if data.starts_with("# A ForceCraft Client Specification.") {
@@ -227,9 +190,9 @@ pub fn canonicalize(data: &str) -> Option<String> {
         out.push('\n');
     }
     if kind == "group" {
-        // The reference separates every field by one blank line, including the
-        // three list fields at the end, and does not emit a tab-only line for
-        // an empty description.
+        // The group form separates every field by one blank line, including
+        // the three list fields at the end, and does not emit a tab-only line
+        // for an empty description.
         out = out.replace("\nOwners:\n", "\n\nOwners:\n");
         out = out.replace("\nUsers:\n", "\n\nUsers:\n");
         out = out.replace("Description:\n\t\n", "Description:\n\n");
@@ -240,10 +203,9 @@ pub fn canonicalize(data: &str) -> Option<String> {
     Some(out)
 }
 
-
-/// Lay out stored spec fields with the reference blank-line rule: one empty
-/// line between fields, continuation lines keep their leading tabs, and no
-/// extra blank line at the end.
+/// Lay out stored spec fields with the blank-line rule: one empty line between
+/// fields, continuation lines keep their leading tabs, and no extra blank line
+/// at the end.
 pub fn normalize_fields(data: &str) -> String {
     let mut out = String::new();
     let mut pending_field = false;
@@ -282,9 +244,16 @@ mod tests {
     fn replaces_client_header_and_keeps_fields() {
         let form = "# A ForceCraft Client Specification.\n#\n\nClient:\tws\n\nOwner:\tme\n";
         let out = canonicalize(form).unwrap();
-        assert!(out.starts_with("# A Perforce Client Specification.\n"));
+        assert!(out.starts_with("# A ForceCraft Client Specification.\n"));
         assert!(out.contains("\n\nClient:\tws\n\nOwner:\tme\n"));
-        assert!(!out.contains("ForceCraft"));
+    }
+
+    #[test]
+    fn headers_are_original_prose() {
+        for block in [CLIENT, LABEL, BRANCH, JOB, DEPOT, USER, GROUP] {
+            assert!(!block.contains("Perforce"), "vendor name in header");
+            assert!(!block.contains("p4 help"), "vendor help reference");
+        }
     }
 
     #[test]

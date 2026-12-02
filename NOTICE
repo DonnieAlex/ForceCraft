@@ -1,0 +1,22 @@
+ForceCraft
+Copyright 2026 the ForceCraft contributors
+
+ForceCraft is an independent clean-room implementation of a version-control
+server and client that speak the p4 wire protocol. It was written from
+black-box observation of network traffic and public behavior. It contains no
+vendor source code, object code, icons, stylesheets, translations, help text or
+other copied assets.
+
+ForceCraft is not affiliated with, endorsed by, sponsored by or approved by
+Perforce Software, Inc. “Perforce”, “P4”, “P4V”, “Helix” and “Helix Core” are
+trademarks or registered trademarks of Perforce Software, Inc. References to
+those names in this repository are nominative: they identify the software whose
+wire protocol ForceCraft interoperates with. They do not imply endorsement.
+
+Compatibility strings such as the `p4` command name, `P4*` environment
+variables, protocol field names and a small number of short functional command
+messages are retained only so existing clients and scripts continue to work.
+All descriptive prose, help text, documentation, UI text and visual assets are
+original to ForceCraft.
+
+See `docs/clean-room.md`, `docs/agents/original-prose.md` and `ASSETS.md`.

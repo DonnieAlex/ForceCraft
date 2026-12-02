@@ -10400,8 +10400,8 @@ fn handle_client<S: ClientIo + Send>(
                 } else {
                     let stored = { state.read_ok().typemap.clone() };
                     let mut data = String::from(
-                        // Compatibility-only: verbatim reference output for `p4 typemap -o`.
-                        "# Perforce File Type Mapping Specifications.\n#\n#  TypeMap:\ta list of filetype mappings; one per line.\n#\t\tEach line has two elements:\n#\n#  \t\tFiletype: The filetype to use on 'p4 add'.\n#\n#  \t\tPath:     File pattern which will use this filetype.\n#\n# See 'p4 help typemap' for more information.\n\nTypeMap:\n",
+                        // Compatibility-only form for `p4 typemap -o`; the prose is original.
+                        "# ForceCraft file type mapping form.\n#\n#  TypeMap: one mapping per line. Each line names a file type and a path pattern.\n#\n#  Filetype: the type applied by 'p4 add'.\n#\n#  Path: a depot pattern that selects files for that type.\n\nTypeMap:\n",
                     );
                     for line in stored.lines().filter(|l| !l.trim().is_empty()) {
                         data.push('\t');
