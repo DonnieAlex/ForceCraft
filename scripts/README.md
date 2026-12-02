@@ -83,6 +83,12 @@ FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
 - Create a checkpoint first (`fcc admin checkpoint`) so the bundle is a stable
   point in time. Checkpoints are SQLite snapshots (`checkpoint.N.db`) plus a
   `checkpoint.N.blobs` manifest.
+- `verify-backup.sh` re-checks a bundle before a restore. It is read-only: it
+  opens `metadata.db` through `sqlite3` (or the Python fallback), checks every
+  database-referenced blob against its recorded size and digest, confirms the
+  manifest covers the references, and requires private files to be owner-only.
+  Missing or corrupt entries are listed and the script exits nonzero. Use
+  `--quiet` for exit status only.
 - Restore by stopping the server, replacing `metadata.db` (or legacy
   `state.json`/`state.json.prev`) and `blobs/` with the bundle contents, then
   running `fcc admin verifyblobs`. A restored legacy JSON is migrated to

@@ -282,6 +282,23 @@ p4 -p localhost:1666 depots
 p4 -p localhost:1666 client -o testws
 ```
 
+### Checking a backup bundle
+
+Create a checkpoint (`fcc -u admin admin checkpoint`) and build the bundle with
+`scripts/backup-server.sh`. Before replacing a live root, check the bundle:
+
+```sh
+scripts/verify-backup.sh /path/to/bundle
+```
+
+The verifier reads only the bundle. It checks that `metadata.db` is readable,
+that every database-referenced blob is present under `blobs/` with its recorded
+size and digest, that `blobs.manifest` agrees, and that private files are
+owner-only. It prints a short summary on success; on failure it lists each
+missing, corrupt or exposed entry and exits nonzero. Use `--quiet` when only the
+exit status matters. After restoring a verified bundle and starting the server,
+run `fcc admin verifyblobs`.
+
 ## Why "ForceCraft"
 
 A nod to the version-control lineage ("force") and the ArtCraft application
