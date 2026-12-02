@@ -1,0 +1,96 @@
+<p align="center">
+  <img src="assets/logo/forcecraft-banner.svg" alt="ForceCraft — version control, forged" width="800">
+</p>
+
+# ForceCraft
+
+Clean-room version-control tooling for the p4 wire protocol, in Rust.
+
+| Directory | Contents |
+|---|---|
+| [`Server/`](Server/) | The ForceCraft server: p4-compatible protocol, depots, history, streams, graph repos, authentication, TLS, replication. |
+| [`Client/`](Client/) | `fcc`, a clean-room command-line client that speaks the wire protocol directly. |
+| [`Gui/`](Gui/) | `forcecraft-gui`, an egui desktop client built on the same client core. |
+
+Both are members of one Cargo workspace:
+
+```sh
+cargo build --release
+# target/release/forcecraft          server
+# target/release/forcecraft-proxy     caching proxy
+# target/release/forcecraft-broker   command broker
+# target/release/fcc                 client
+# target/release/forcecraft-gui      desktop client
+```
+
+Run the server:
+
+```sh
+FORCECRAFT_PORT=1666 FORCECRAFT_ROOT=/tmp/forcecraft ./target/release/forcecraft
+```
+
+Talk to it:
+
+```sh
+target/release/fcc -p localhost:1666 -u alice -c myws info
+target/release/fcc -p localhost:1666 -u alice -c myws add file.txt
+target/release/fcc -p localhost:1666 -u alice -c myws submit -d "first change"
+```
+
+Documentation:
+
+- [Server README](Server/README.md) — protocol, features, TLS, replication.
+- [Server storage, locking and typemap roadmap](docs/server-usability-roadmap.md) — scale, large-asset, typemap UI and locking plan.
+- [Server proxy](Server/SERVER_PROXY.md) — `forcecraft-proxy` cache, TLS, monitoring.
+- [Server broker](Server/SERVER_BROKER.md) — `forcecraft-broker` policies, filters, redirection.
+- [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — automated
+  Linux/Windows service installers, production setup, first super user, users,
+  protections, reverse proxy.
+- [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
+- [Cross-machine test](docs/CROSS_MACHINE_TEST.md) — install, connect two
+  clients, populate a depot, and verify sync/submit end to end.
+- [PARITY.md](PARITY.md) — measured server/client parity against official reference server.
+- [PLAN.md](Server/PLAN.md) — parity roadmap.
+- [docs/agent-status.md](docs/agent-status.md) — current client work, the
+  remaining password-mangling investigation, and hand-off notes.
+
+## Interchangeability with `p4`
+
+The server accepts either client and treats them identically on the wire:
+
+- **Commands** — `p4 info` and `fcc info` do the same thing; user-facing
+  messages use the caller's own program name (`Unknown command. Try 'p4 help'`
+  for `p4`, `'fcc help'` for `fcc`).
+- **Environment** — every `P4*` variable has an interchangeable `FCC*` spelling
+  (`P4USER`/`FCCUSER`, `P4PORT`/`FCCPORT`, `P4CLIENT`/`FCCCLIENT`,
+  `P4PASSWD`/`FCCPASSWD`, `P4TICKETS`/`FCCTICKETS`, `P4CONFIG`/`FCCCONFIG`,
+  `P4ENVIRO`/`FCCENVIRO`, `P4TARGET`/`FCCTARGET`, `P4PCACHE`/`FCCPCACHE`, ...).
+  The `FCC*` form wins when both are set; `P4*` remains a fallback, so existing
+  installations keep working untouched.
+- **Settings files** — `.p4config` / `P4ENVIRO` files accept `FCC*` keys too;
+  `.fccconfig` is discovered alongside `.p4config`.
+- **Companion daemons** — `forcecraft-proxy` and `forcecraft-broker` resolve their
+  `P4*` settings the same way, and trigger/filter child processes receive both
+  spellings (`P4BROKER_PROG` and `FCCBROKER_PROG`, `P4USER` and `FCCUSER`, ...).
+  The legacy `P4P*` proxy variable spellings (`P4PCACHE`, `P4PFSIZE`,
+  `P4POPTIONS`, ...) remain accepted for drop-in compatibility; `FCCP*`/`FCC*`
+  forms are preferred.
+
+## Clean-room
+
+No proprietary source was decompiled or copied. The protocol implementation and
+both programs were written from black-box observation of traffic between the
+reference `p4` client and a running server, plus public documentation. The
+`p4` command names and field names are used only for wire compatibility; the
+server and client never require or bundle reference software code.
+
+Help text, form headers, documentation, UI prose and visual assets are original
+ForceCraft work. Perforce, P4, P4V and Helix are trademarks of Perforce
+Software, Inc.; this project is not affiliated with or endorsed by Perforce.
+See [`NOTICE`](NOTICE), [`docs/clean-room.md`](docs/clean-room.md),
+[`docs/agents/original-prose.md`](docs/agents/original-prose.md) and
+[`ASSETS.md`](ASSETS.md).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

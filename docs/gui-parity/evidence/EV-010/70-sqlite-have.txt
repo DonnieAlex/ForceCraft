@@ -1,0 +1,7 @@
+SQLite have/have_rev normalization — 2026-11-27
+
+- `State.have`/`have_rev` are DirtyMaps backed by an indexed `have` table.
+- Live root: one have row, meta JSON contains none of files/changes/opened/have.
+- After restart `p4 have` and `p4 print` returned the synced revision/content.
+- Tests cover update/remove of one half of the pair, legacy meta migration, and
+  dirty-only save.

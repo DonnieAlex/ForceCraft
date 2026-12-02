@@ -1,0 +1,50 @@
+name: Round close
+
+# Proposal 6: when a round PR merges, mark every issue it closes as FIXED with
+# status:done. GitHub already closes "Closes #N" issues; this adds the board
+# state and the merge SHA comment. Manual `issueboard.py fixed` remains the
+# fallback when Actions is unavailable.
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  mark-fixed:
+    if: >-
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'round/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.merge_commit_sha }}
+      BODY: ${{ github.event.pull_request.body }}
+    steps:
+      - name: Mark linked issues fixed
+        run: |
+          set -euo pipefail
+          issues=$(printf '%s\n' "$BODY" \
+            | grep -oiE '(closes|fixes|resolves)[[:space:]]+#[0-9]+' \
+            | grep -oE '[0-9]+' | sort -u || true)
+          if [ -z "$issues" ]; then
+            echo "No linked issues in the round PR body." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          for n in $issues; do
+            gh issue comment "$n" --body "FIXED
+
+          Merged in build round #${PR} (${SHA})."
+            gh issue edit "$n" --add-label status:done || true
+            for label in status:in-progress status:review status:blocked status:claimed; do
+              gh issue edit "$n" --remove-label "$label" >/dev/null 2>&1 || true
+            done
+            gh issue close "$n" --reason completed || true
+            echo "Marked #$n fixed." >> "$GITHUB_STEP_SUMMARY"
+          done

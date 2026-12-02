@@ -1,0 +1,9 @@
+SQLite changes/opened normalization — 2026-11-27
+
+- `State.changes` and `State.opened` now use DirtyMap and dedicated SQLite
+  tables with indexes on client/depot/status.
+- Live root: tables files/revisions/changes/opened/meta; meta JSON contains none
+  of files/changes/opened; restart restored the pending edit and changelist.
+- Tests: 10,000 files + 5,000 changes + 10,000 opened; mutating one of each
+  writes one file, one change and one opened row (<=12 SQL changes total).
+- Shelved content bytes remain out of the change body.

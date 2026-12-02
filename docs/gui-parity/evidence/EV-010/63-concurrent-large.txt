@@ -1,0 +1,16 @@
+Concurrent large-transfer acceptance — 2026-11-27
+
+Server connection threads use a bounded 1 MiB stack (256 KiB overflowed under
+large concurrent uploads; 1 MiB is stable).
+
+Four clients, 50 MiB binary each, submitted concurrently:
+  elapsed: ~0.83 s
+  peak server RSS: ~9.94 MiB
+  state.json: 15,736 bytes
+  blobs: 4
+  leftover tmp spools: 0
+
+Concurrent sync -f + print -q for all four:
+  elapsed: ~0.24 s
+  all four SHA-256 values matched
+  peak RSS remained ~9.94 MiB

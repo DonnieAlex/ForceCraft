@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Top-right status overlay: file is marked for add. -->
+  <path d="M92 16v40" stroke="#E06C75" stroke-width="13"/>
+  <path d="M72 36h40" stroke="#E06C75" stroke-width="13"/>
+</svg>

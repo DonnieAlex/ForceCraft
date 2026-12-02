@@ -1,0 +1,450 @@
+//! Replay and tamper protection for the internal replication endpoints.
+//!
+//! `fc-dumpstate`/`fc-loadstate` used to authenticate with a static shared
+//! secret. A passive attacker (or a compromised peer log) could replay a
+//! captured `fc-loadstate` body forever. Every signed replication body now
+//! carries a timestamp and an HMAC-SHA256 tag over that timestamp and the
+//! payload:
+//!
+//! ```text
+//! signed_input = ASCII(decimal timestamp) || 0x3A (":") || payload bytes
+//! mac          = HMAC-SHA256(key = FORCECRAFT_REPL_SECRET, signed_input)
+//! ```
+//!
+//! `timestamp` and `mac` travel as separate wire fields so the exact payload
+//! bytes are hashed without re-serializing JSON. The payload is the JSON `data`
+//! for state frames and the fixed literal [`DUMP_REQUEST_PAYLOAD`] for
+//! `fc-dumpstate` requests. The tag is lowercase hex (64 characters). Receivers
+//! also require the timestamp to be within [`window_seconds_from_env`] seconds
+//! of their own clock. **Signed frames never carry the shared secret.**
+//!
+//! Legacy unsigned frames (which do carry the plain secret) can be accepted
+//! temporarily with `FORCECRAFT_REPL_ALLOW_LEGACY=1`; that switches replay and
+//! tamper protection off and is intended only for a rolling upgrade.
+
+use crate::protocol::Message;
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Default accepted clock skew, in seconds, for signed replication frames.
+pub const DEFAULT_WINDOW_SECONDS: u64 = 300;
+
+/// Fixed payload signed by an `fc-dumpstate` request.
+///
+/// The request has no state body of its own, so it signs this literal string
+/// instead. The MAC therefore never covers (and the frame never carries) the
+/// shared secret.
+pub const DUMP_REQUEST_PAYLOAD: &str = "fc-dumpstate";
+
+/// Current Unix time in whole seconds.
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Accepted timestamp window, in seconds. `FORCECRAFT_REPL_WINDOW_SECONDS`
+/// overrides the 300-second default; unparsable values keep the default.
+pub fn window_seconds_from_env() -> u64 {
+    std::env::var("FORCECRAFT_REPL_WINDOW_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WINDOW_SECONDS)
+}
+
+/// Build the exact bytes covered by the MAC.
+///
+/// The timestamp is rendered as plain decimal ASCII followed by one colon
+/// byte; the payload (JSON `data` or the fixed dump literal) follows. Because
+/// the timestamp is decimal digits only, the first colon is an unambiguous
+/// delimiter.
+pub fn signed_input(timestamp: u64, payload: &str) -> Vec<u8> {
+    let mut input = timestamp.to_string().into_bytes();
+    input.push(b':');
+    input.extend_from_slice(payload.as_bytes());
+    input
+}
+
+/// Compute the lowercase-hex HMAC-SHA256 tag for one replication frame.
+pub fn compute_mac(secret: &str, timestamp: u64, payload: &str) -> String {
+    let tag = hmac_sha256(secret.as_bytes(), &signed_input(timestamp, payload));
+    tag.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Timestamp and MAC to attach to a replication frame carrying `payload`.
+///
+/// Callers put the returned values in the frame's `ts` and `mac` fields next to
+/// the payload they signed. This is the one place that decides what "now"
+/// means; it is shared by the dump snapshot, the outgoing loadstate, and the
+/// inbound verifier.
+pub fn sign_frame(secret: &str, payload: &str) -> (u64, String) {
+    let timestamp = now_unix();
+    (timestamp, compute_mac(secret, timestamp, payload))
+}
+
+/// Build an `fc-dumpstate` request.
+///
+/// Signed mode sends only `func`, `ts`, and `mac`; the MAC covers
+/// [`DUMP_REQUEST_PAYLOAD`]. `secret` is added **only** when `allow_legacy` is
+/// set so an old peer that still checks the plain secret can serve the request.
+pub fn dump_request(secret: &str, allow_legacy: bool) -> Message {
+    let mut request = Message::new();
+    request.put("func", "fc-dumpstate");
+    if !secret.is_empty() {
+        let (ts, mac) = sign_frame(secret, DUMP_REQUEST_PAYLOAD);
+        request.put("ts", ts.to_string()).put("mac", mac);
+    }
+    if allow_legacy {
+        request.put("secret", secret);
+    }
+    request
+}
+
+/// Build an `fc-loadstate` request carrying `payload` (the snapshot JSON).
+///
+/// Signed mode sends only `data`, `func`, `ts`, and `mac`, with the MAC over the
+/// exact payload bytes. `secret` is added only for the mixed-version legacy
+/// opt-in.
+pub fn loadstate_request(secret: &str, payload: &str, allow_legacy: bool) -> Message {
+    let mut request = Message::new();
+    request.put("data", payload).put("func", "fc-loadstate");
+    if !secret.is_empty() {
+        let (ts, mac) = sign_frame(secret, payload);
+        request.put("ts", ts.to_string()).put("mac", mac);
+    }
+    if allow_legacy {
+        request.put("secret", secret);
+    }
+    request
+}
+
+/// How an inbound replication frame was authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameAuth {
+    /// `ts`/`mac` were present and verified.
+    Signed,
+    /// No signature fields were present and the legacy opt-in allowed them.
+    LegacyUnsigned,
+}
+
+/// Apply the shared signing policy to an inbound replication frame.
+///
+/// A frame with `ts` and/or `mac` is always verified (a partial signature is an
+/// error, never a downgrade). A frame with neither is accepted only when
+/// `allow_legacy` is set. An unconfigured secret fails closed.
+pub fn verify_frame(
+    secret: &str,
+    timestamp: &str,
+    mac: &str,
+    payload: &str,
+    window_seconds: u64,
+    allow_legacy: bool,
+) -> Result<FrameAuth, String> {
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    if !timestamp.trim().is_empty() || !mac.trim().is_empty() {
+        verify_mac(secret, timestamp, payload, mac, window_seconds)?;
+        Ok(FrameAuth::Signed)
+    } else if allow_legacy {
+        Ok(FrameAuth::LegacyUnsigned)
+    } else {
+        Err("missing replication signature (ts/mac)".to_string())
+    }
+}
+
+/// Verify a signed replication frame.
+///
+/// Rejects an empty secret, a missing or malformed timestamp, a missing or
+/// malformed 64-digit MAC, a MAC mismatch (compared in constant time), and a
+/// timestamp outside `window_seconds` on either side of local time. Errors are
+/// deliberately coarse and never contain the secret.
+pub fn verify_mac(
+    secret: &str,
+    timestamp: &str,
+    payload: &str,
+    mac: &str,
+    window_seconds: u64,
+) -> Result<(), String> {
+    if secret.is_empty() {
+        return Err("replication secret is not configured".to_string());
+    }
+    let timestamp = timestamp.trim();
+    if timestamp.is_empty() {
+        return Err("missing replication timestamp".to_string());
+    }
+    let timestamp: u64 = timestamp
+        .parse()
+        .map_err(|_| "invalid replication timestamp".to_string())?;
+    let mac = mac.trim();
+    if mac.is_empty() {
+        return Err("missing replication MAC".to_string());
+    }
+    let received = decode_hex_32(mac).ok_or_else(|| "invalid replication MAC".to_string())?;
+    let expected_hex = compute_mac(secret, timestamp, payload);
+    let expected = decode_hex_32(&expected_hex).expect("computed MAC is always 64 hex digits");
+    if !constant_time_eq(&expected, &received) {
+        return Err("replication MAC mismatch".to_string());
+    }
+    let now = now_unix();
+    if now.abs_diff(timestamp) > window_seconds {
+        return Err(format!(
+            "replication timestamp is outside the {window_seconds}s window"
+        ));
+    }
+    Ok(())
+}
+
+/// HMAC-SHA256 (RFC 2104) over SHA-256 (FIPS 180-4). Implemented locally so
+/// the replication path does not need another crate.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        key_block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner_pad = [0x36u8; BLOCK];
+    let mut outer_pad = [0x5cu8; BLOCK];
+    for index in 0..BLOCK {
+        inner_pad[index] ^= key_block[index];
+        outer_pad[index] ^= key_block[index];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&digest);
+    tag
+}
+
+fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        out[index] = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Compare fixed-size tags without an early-exit timing side channel.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_matches_rfc_4231_case_2() {
+        // RFC 4231, test case 2.
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let hex: String = mac.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn signed_input_is_decimal_timestamp_colon_payload() {
+        assert_eq!(signed_input(1700000000, "{\"a\":1}"), b"1700000000:{\"a\":1}");
+    }
+
+    #[test]
+    fn compute_uses_the_documented_hmac_input() {
+        let timestamp = 1_700_000_000u64;
+        let payload = "{\"next_change\":7}";
+        let expected: String = hmac_sha256(
+            b"unit-test-secret",
+            format!("{timestamp}:{payload}").as_bytes(),
+        )
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+        assert_eq!(
+            compute_mac("unit-test-secret", timestamp, payload),
+            expected
+        );
+    }
+
+    #[test]
+    fn accepts_a_fresh_signed_frame() {
+        let now = now_unix();
+        let payload = "{\"hello\":\"world\"}";
+        let mac = compute_mac("s3cret", now, payload);
+        assert_eq!(
+            verify_mac("s3cret", &now.to_string(), payload, &mac, 300),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rejects_tampered_payload() {
+        let now = now_unix();
+        let mac = compute_mac("s3cret", now, "{\"change\":1}");
+        assert!(verify_mac("s3cret", &now.to_string(), "{\"change\":2}", &mac, 300).is_err());
+    }
+
+    #[test]
+    fn rejects_tampered_timestamp_and_wrong_secret() {
+        let now = now_unix();
+        let mac = compute_mac("s3cret", now, "payload");
+        assert!(verify_mac("s3cret", &(now + 1).to_string(), "payload", &mac, 300).is_err());
+        assert!(verify_mac("other", &now.to_string(), "payload", &mac, 300).is_err());
+    }
+
+    #[test]
+    fn rejects_stale_and_future_timestamps() {
+        let now = now_unix();
+        let payload = "payload";
+        let stale = now.saturating_sub(301);
+        let mac = compute_mac("s3cret", stale, payload);
+        let error = verify_mac("s3cret", &stale.to_string(), payload, &mac, 300)
+            .expect_err("stale frame must be rejected");
+        assert!(error.contains("window"), "{error}");
+
+        let future = now + 301;
+        let mac = compute_mac("s3cret", future, payload);
+        assert!(verify_mac("s3cret", &future.to_string(), payload, &mac, 300).is_err());
+
+        // The same stale frame is acceptable only with a wide enough window.
+        let mac = compute_mac("s3cret", stale, payload);
+        assert_eq!(
+            verify_mac("s3cret", &stale.to_string(), payload, &mac, 86_400),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_malformed_fields() {
+        let now = now_unix();
+        let payload = "payload";
+        let mac = compute_mac("s3cret", now, payload);
+        assert!(verify_mac("s3cret", "", payload, &mac, 300).is_err());
+        assert!(verify_mac("s3cret", "not-a-number", payload, &mac, 300).is_err());
+        assert!(verify_mac("s3cret", &now.to_string(), payload, "", 300).is_err());
+        assert!(verify_mac("s3cret", &now.to_string(), payload, "abcd", 300).is_err());
+        assert!(verify_mac("", &now.to_string(), payload, &mac, 300).is_err());
+    }
+
+    #[test]
+    fn frame_policy_accepts_signed_and_gates_legacy() {
+        let payload = "{\"change\":1}";
+        let (ts, mac) = sign_frame("s3cret", payload);
+        assert_eq!(
+            verify_frame("s3cret", &ts.to_string(), &mac, payload, 300, false),
+            Ok(FrameAuth::Signed)
+        );
+
+        // Unsigned frames are rejected by default and accepted only by opt-in.
+        assert!(verify_frame("s3cret", "", "", payload, 300, false).is_err());
+        assert_eq!(
+            verify_frame("s3cret", "", "", payload, 300, true),
+            Ok(FrameAuth::LegacyUnsigned)
+        );
+
+        // A partial signature is never downgraded to legacy.
+        assert!(verify_frame("s3cret", &ts.to_string(), "", payload, 300, true).is_err());
+        assert!(verify_frame("s3cret", "", &mac, payload, 300, true).is_err());
+    }
+
+    #[test]
+    fn accepts_uppercase_hex_mac() {
+        let now = now_unix();
+        let payload = "payload";
+        let mac = compute_mac("s3cret", now, payload).to_ascii_uppercase();
+        assert_eq!(
+            verify_mac("s3cret", &now.to_string(), payload, &mac, 300),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn dump_request_signs_fixed_payload_without_secret() {
+        let request = dump_request("s3cret", false);
+        assert_eq!(request.get_str("func"), Some("fc-dumpstate"));
+        assert!(request.get(b"secret").is_none(), "signed dump must not carry the secret");
+        let ts = request.get_str("ts").expect("dump request timestamp");
+        let mac = request.get_str("mac").expect("dump request mac");
+        assert_eq!(
+            verify_frame("s3cret", ts, mac, DUMP_REQUEST_PAYLOAD, 300, false),
+            Ok(FrameAuth::Signed)
+        );
+        // The signature is bound to the fixed dump payload, not to a message
+        // field an attacker could vary.
+        assert!(verify_frame("s3cret", ts, mac, "fc-dumpstate ", 300, false).is_err());
+    }
+
+    #[test]
+    fn signed_loadstate_request_omits_secret() {
+        let payload = "{\"next_change\":7}";
+        let request = loadstate_request("s3cret", payload, false);
+        assert!(request.get(b"secret").is_none());
+        let ts = request.get_str("ts").expect("loadstate timestamp");
+        let mac = request.get_str("mac").expect("loadstate mac");
+        assert_eq!(
+            verify_frame("s3cret", ts, mac, payload, 300, false),
+            Ok(FrameAuth::Signed)
+        );
+    }
+
+    #[test]
+    fn legacy_requests_include_secret_alongside_signature() {
+        let dump = dump_request("s3cret", true);
+        assert_eq!(dump.get_str("secret"), Some("s3cret"));
+        assert!(dump.get_str("mac").is_some());
+
+        let load = loadstate_request("s3cret", "payload", true);
+        assert_eq!(load.get_str("secret"), Some("s3cret"));
+        assert!(load.get_str("mac").is_some());
+    }
+
+    #[test]
+    fn signs_and_verifies_an_in_tree_frame() {
+        // Mirrors what push_remote_state sends and pull_remote_state accepts.
+        let payload = "{\"next_change\":7}";
+        let (ts, mac) = sign_frame("unit-test-secret", payload);
+        assert_eq!(
+            verify_frame(
+                "unit-test-secret",
+                &ts.to_string(),
+                &mac,
+                payload,
+                300,
+                false
+            ),
+            Ok(FrameAuth::Signed)
+        );
+    }
+}

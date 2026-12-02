@@ -1,0 +1,11 @@
+Archive mirror hardlink acceptance — 2026-11-27
+
+A 300 MiB binary submit now publishes the CAS blob and links the archive mirror
+to the same inode instead of copying bytes while holding the state write lock.
+
+  archive size: 314,572,800 bytes
+  archive link count: 2 (archive + blob)
+  archive SHA-256: matched source
+  print SHA-256: matched source
+
+Copy fallback remains for cross-device roots.

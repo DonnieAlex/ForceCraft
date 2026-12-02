@@ -1,0 +1,11 @@
+Read-only replica mode — 2026-11-28
+
+- FORCECRAFT_REPLICA=1 (or FORCECRAFT_READ_ONLY=1) starts the server in
+  fail-closed replica mode.
+- Reads: `p4 files` and `p4 print` returned the seeded revision/content.
+- Writes/locks: add, edit and lock were rejected with
+  "This server is a read-only replica; <command> requires the commit server."
+  and non-zero exit status.
+- `p4 opened //depot/...` remained empty: no local open or lock record.
+- Startup log identifies the mode. Broker-based write routing is documented in
+  docs/server-replication.md; no replication transport exists yet.

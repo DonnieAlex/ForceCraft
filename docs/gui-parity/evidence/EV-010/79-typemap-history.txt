@@ -1,0 +1,9 @@
+Typemap audit history — 2026-11-28
+
+- Every accepted `p4 typemap -i` records time, user, previous and next table.
+- Identical submissions add no entry; the trail is bounded to 50 entries.
+- `fcc admin typemaphistory` lists "index date user: before -> after lines".
+- `fcc admin typemaphistory -n N` prints the full previous/current table.
+- Live: two saves produced two entries; entry 2 showed the exact previous and
+  current tables; both entries survived a server restart.
+- Unit: identical save skipped, 60 changes capped at 50, newest retained.

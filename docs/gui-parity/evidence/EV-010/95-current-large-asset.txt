@@ -1,0 +1,14 @@
+Current-code 4.5 GiB transfer — 2026-11-28
+
+Sparse 4,608 MiB binary, official p4 client setup, fcc for transfer:
+  fcc add -t binary + submit: 14 s
+  fcc sync -f: 1 s (tmpfs, 4,831,838,208 bytes, MD5 match)
+  fcc print -q: 2 s
+  server peak RSS: 15.1-15.2 MiB across submit/sync/print
+  temporary spool files: 0
+  blob store bytes: 4,831,838,208
+  MD5 before == after: 99a8ff54e931fa884f05bd98d6f5a8be
+
+This exercises the 4 MiB client upload chunks, 16 MiB inbound frame cap,
+64 KiB outbound frames, spooled/CAS publish, streaming client download and the
+dirty-only save path with a multi-GiB blob.

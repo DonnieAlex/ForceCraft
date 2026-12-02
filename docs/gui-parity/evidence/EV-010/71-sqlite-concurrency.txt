@@ -1,0 +1,10 @@
+SQLite concurrency acceptance — 2026-11-27
+
+Four clients, 10 MiB each, concurrent submit:
+  elapsed ~0.20 s
+  peak RSS ~11.9 MiB
+  metadata rows: files=4, changes=4
+
+60 parallel `fcc files //depot/...` reads (P=20): ~0.14 s
+Four concurrent sync -f: ~0.02 s; all 10 MiB sizes correct
+No SQLite busy/lock errors in the server log.

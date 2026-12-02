@@ -1,0 +1,29 @@
+Final-review fixes — 2026-11-28
+
+- Bootstrap super is honored only while the protections table is empty;
+  installing a table revokes it. Live: after `protect -i`, the former bootstrap
+  user lost admin and a new user could not become super.
+- user-merge/integrate validate both the view destination and the computed
+  local path against the client Root; absolute outside-root destinations are
+  rejected. accept_resolve Source **and Safe** require rec.local inside Root.
+- lock/unlock require write access and an opened entry for this client/depot.
+- Reconcile rejects files outside the client view, caps adds at 10,000, and
+  never overwrites another client's opened entry; large tracked files are
+  compared by streaming MD5 instead of being mislabeled `missing`/delete.
+  Live: a modified 20 MiB tracked file reconciled as edit, not delete.
+- A schema-only metadata DB (first-save crash window) now starts as fresh;
+  corrupt state with no verified snapshot still refuses.
+- Unauthenticated login frames no longer mark state dirty; client specs are not
+  auto-created before authentication at security >= 1 (the deferred challenge
+  frame re-runs registration with auth_ok).
+- Streaming fcc/GUI downloads: 300 MiB fcc sync matched MD5 with no temp files.
+  Diff buffers are capped in the actual `client-WriteDiff` handler.
+- Reconcile counts every response (no stall), normalizes a trailing-slash Root,
+  and guards both edit and add inserts against another client's open. Live:
+  trailing-slash Root reconcile/edit and in-root merge both work.
+- `FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1` still enables the local
+  initial-password bootstrap, matching the documented first-login path.
+- Submit/shelve persistence failure is fail-stop after reporting the error, so
+  a later save cannot commit a change the client was told failed.
+- Remote workspace I/O override works again for trusted shared-FS deployments.
+- Tests: server 113, client 24+4; client parity 69/69; server parity 73/73.

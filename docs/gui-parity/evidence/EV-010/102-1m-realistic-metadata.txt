@@ -1,0 +1,21 @@
+1M-file metadata re-test with realistic bodies — 2026-11-28
+
+Seeded 1,000,001 rows with a head revision each, all sharing a 5-byte blob but
+carrying real content ids, sizes and MD5 digests (the same shape produced by a
+normal submit).
+
+  startup RSS           1,313 MiB
+  peak RSS              1,324 MiB
+  files //depot/dir0/...  132 ms (10,000 lines)
+  targeted sync           109 ms (pattern scan over 1M rows)
+  add + submit            9 ms
+  print (one small file)  113 ms
+
+The earlier 565 MiB/780 MiB figures came from a metadata-light seed (no content
+ids/digests/revision payload per row). The remaining cost is the in-memory
+`files`/`revisions` maps: roughly 1.2 KiB per file with realistic metadata.
+Bodies are not loaded at startup.
+
+Known next scale step: move revision/file metadata behind indexed SQLite
+queries (or lazily load revisions) so startup memory is not linear in file
+count. Targeted commands already avoid cloning the whole map.

@@ -1,0 +1,36 @@
+Group-commit persistence — 2026-11-29
+
+Releases now request durability with a ticket instead of racing a synchronous
+save:
+
+- Writer requests are `Wake` (background flush, reserved) or
+  `Commit(SyncSender<CommitOutcome>)`.
+- The writer sleeps `FORCECRAFT_GROUP_COMMIT_MS` (default 2 ms, cap 1000) after
+  the first request, drains the queue, performs one save and replies to every
+  ticket. `Committed` is sent only after the SQLite transaction commits.
+- `send_release` waits up to 5 s for its ticket. `Failed` prints the existing
+  persistence warning; `Deferred`/timeout/release without a save keeps the old
+  fallback (writer owns the flush). The writer probes `try_write` for 200 ms,
+  then retries every 50 ms, so it never pins a release on a busy state lock.
+- The dispatch-time and direct-login `Wake` calls were removed: a normal
+  mutating request pays one release commit, not a wake save plus a release save.
+- Connection-end save still covers a handler that exits without a release.
+- Explicit submit/shelve fail-stop paths are unchanged.
+
+Correctness tests (7 persistence tests): committed ticket implies reload sees
+the mutation; release commits before the frame; 8 concurrent tickets → exactly
+1 save; busy-lock deferral then background save; 8 concurrent connection
+mutations/releases → 1 save and all reload; corrupt DB reports an error and
+keeps the dirty flag; a no-release connection persists at connection end.
+
+Full load profile (64 clients, 1 MiB seed), 2 ms window:
+  reads   5439/s, p99 63 ms
+  submits 596/s, p99 97 ms
+  syncs   2739/s, p99 30 ms
+  peak RSS 45 MiB
+With `FORCECRAFT_GROUP_COMMIT_MS=0`: submits 607/s. Previous full-profile
+baseline was ~314-450 submits/s.
+
+Tests: 144 bin + 121 lib (265 server); full gate green, client 69/69, server
+81/81. Caveats: `Deferred` keeps the historical crash window; durability still
+follows `FORCECRAFT_SYNC`; the 2 ms window adds latency to a committing release.

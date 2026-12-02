@@ -1,0 +1,29 @@
+Load harness and stability pass — 2026-11-28
+
+Harness: scripts/load-server.py (real client processes, read/submit/sync,
+p50/p95/p99, RSS, CPU, metadata counts).
+
+Before fixes (64 clients, 128-way reads, 1 MiB files):
+  read 72.7 req/s, p50 1999 ms; submit 1.6/s; sync 2.6/s
+  peak RSS 23,164 MiB; CPU 543 s
+
+After metadata-only read clones:
+  peak RSS 815 MiB
+
+After 64 KiB lazy-body threshold:
+  peak RSS 83 MiB; read 4,316 req/s; submit 407/s; sync 975/s
+
+After persistence writer + TCP_NODELAY (published):
+  p4:  read 4,518 req/s p50 19.5 ms; submit 399/s p50 106.7 ms; sync 1,019/s; RSS 64.6 MiB
+  fcc: read 5,118 req/s p50 18.3 ms; submit 452/s p50 93.1 ms; sync 1,067/s; RSS 53.7 MiB
+  p4 256-way small-file reads: 5,308 req/s p50 39.6 ms p99 107.8 ms; RSS 38.2 MiB
+  fcc quick: 4,042 read/s, 457 submit/s, 1,572 sync/s; RSS 7.6 MiB
+
+Latency fix: accepted server sockets set TCP_NODELAY. fcc info/files/fstat/
+changes/print went from ~42 ms to ~1 ms per command; p4 stayed ~2 ms.
+
+Persistence: a coalescing writer saves within ~20 ms of mutating commands;
+transfer frames are non-mutating; the final connection-end save remains.
+Broken-pipe/reset/EOF disconnects no longer log as server errors.
+
+All 9 workspace suites pass; client parity 69/69; server parity 73/73.

@@ -1,0 +1,1694 @@
+//! One protocol session: command framing, prompts, file transfer, and spec
+//! exchange. A session is opened per command, matching the server's model.
+
+use crate::net::{self, Conn, ServerAddr, TicketStore, TrustStore};
+use crate::protocol::{decode, encode, Message};
+use crate::ui::Ui;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// In-memory diff ceiling. `FORCECRAFT_MAX_DIFF_BYTES` overrides the 256 MiB
+/// default; `0` removes the limit (the caller then owns the memory risk).
+fn max_diff_buffer() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        match std::env::var("FORCECRAFT_MAX_DIFF_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            Some(0) => usize::MAX,
+            Some(value) => value,
+            None => 256 * 1024 * 1024,
+        }
+    })
+}
+
+fn diff_buffer_limit_text() -> String {
+    let limit = max_diff_buffer();
+    if limit == usize::MAX {
+        "unlimited".to_string()
+    } else if limit >= 1024 * 1024 {
+        format!("{} MiB", limit / (1024 * 1024))
+    } else {
+        format!("{limit} bytes")
+    }
+}
+
+/// Upload frames stay well below the protocol's 256 MiB frame limit.
+const UPLOAD_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Streaming MD5 of a whole file: size and uppercase digest without loading
+/// the body into memory.
+fn md5_file(path: &Path) -> Result<(u64, String), String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut context = md5::Context::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        context.consume(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((size, format!("{:X}", context.compute())))
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub addr: ServerAddr,
+    pub user: String,
+    pub client: String,
+    pub cwd: String,
+    pub host: String,
+    pub insecure: bool,
+    pub password: Option<String>,
+    pub input_spec: Option<String>,
+    pub verbose: bool,
+    pub tickets: PathBuf,
+    pub trust: PathBuf,
+}
+
+pub struct Outcome {
+    pub spec: Option<String>,
+    pub error: bool,
+}
+
+#[derive(Default)]
+struct Download {
+    path: String,
+    perms: String,
+    data: Vec<u8>,
+    diff_flags: Option<String>,
+    file: Option<fs::File>,
+    temp: Option<PathBuf>,
+    target: Option<PathBuf>,
+    bytes: u64,
+    rejected: bool,
+    expected_size: Option<u64>,
+    expected_digest: String,
+    md5: Option<md5::Context>,
+    /// Server asked for an explicit resolve acknowledgement.
+    ack_resolve: bool,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if let Some(temp) = self.temp.take() {
+            let _ = fs::remove_file(temp);
+        }
+    }
+}
+
+pub struct Session<'a> {
+    cfg: &'a Config,
+    ui: &'a mut dyn Ui,
+    conn: Conn,
+    ticket: Option<String>,
+    spec: Option<String>,
+    downloads: HashMap<String, Download>,
+    deferred: VecDeque<Message>,
+    error: bool,
+    received: u64,
+    tracked: Vec<String>,
+}
+
+
+impl<'a> Session<'a> {
+    pub fn open(cfg: &'a Config, ui: &'a mut dyn Ui) -> Result<Self, String> {
+        let pinned = if cfg.addr.tls {
+            TrustStore::load_from(&cfg.trust).get(&cfg.addr.key())
+        } else {
+            None
+        };
+        let policy = net::TrustPolicy::Verify {
+            pinned,
+            insecure: cfg.insecure,
+        };
+        let mut link = net::connect(&cfg.addr, policy)?;
+        net::greet(&mut link.conn, &cfg.addr, &cfg.user, &cfg.client, &cfg.cwd)?;
+
+        let tickets = TicketStore::load_from(&cfg.tickets);
+        let ticket = tickets.get(&cfg.addr.key(), &cfg.user);
+        Ok(Self {
+            cfg,
+            ui,
+            conn: link.conn,
+            ticket,
+            spec: None,
+            downloads: HashMap::new(),
+            deferred: VecDeque::new(),
+            error: false,
+            received: 0,
+            tracked: Vec::new(),
+        })
+    }
+
+    /// Run one command and drive the server's follow-up messages.
+    pub fn run(mut self, func: &str, args: &[String]) -> Result<Outcome, String> {
+        let mut cmd = Message::new();
+        for arg in args {
+            cmd.put("", arg.as_str());
+        }
+        cmd.put("version", "2026.1/FCC/LINUX26X86_64/1")
+            .put("prog", "fcc")
+            .put("client", self.cfg.client.as_str())
+            .put("cwd", self.cfg.cwd.as_str())
+            .put("host", self.cfg.host.as_str())
+            .put("os", "UNIX")
+            .put("locale", "C")
+            .put("user", self.cfg.user.as_str())
+            .put("charset", "1")
+            .put("utf8bom", "1")
+            .put("clientCase", "0")
+            .put("func", func);
+
+        if func == "user-resolve" {
+            // Ask the server to stream accepted-source content back as a
+            // normal download instead of writing a local path server-side, and
+            // confirm the local write so the server only marks the record
+            // resolved after the file is on disk.
+            cmd.put("resolveCallback", "1").put("resolveAck", "1");
+        }
+        self.send(&cmd)?;
+        self.drive()?;
+
+        Ok(Outcome {
+            spec: self.spec,
+            error: self.error,
+        })
+    }
+
+    fn drive(&mut self) -> Result<(), String> {
+        loop {
+            let msg = match self.deferred.pop_front() {
+                Some(msg) => msg,
+                None => match decode(&mut self.conn) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => return Err("server closed the connection".to_string()),
+                    Err(e) => return Err(format!("read from server: {e}")),
+                },
+            };
+            if self.cfg.verbose {
+                self.ui
+                    .debug(&format!("<- {}", msg.func().unwrap_or("(none)")));
+            }
+            let func = msg.func().unwrap_or("").to_string();
+            match func.as_str() {
+                "release" => {
+                    self.send_simple("release2")?;
+                    return Ok(());
+                }
+                "release2" => return Ok(()),
+                "flush1" => self.answer_flush(&msg)?,
+                "flush2" | "client-Stats" => {}
+                "client-Message" => self.show_message(&msg),
+                "client-OutputText" | "client-OutputBinary" => {
+                    if let Some(data) = msg.get(b"data") {
+                        self.ui.text(data);
+                    }
+                }
+                "client-OutputData" => {
+                    if let Some(data) = msg.get(b"data") {
+                        self.spec = Some(String::from_utf8_lossy(data).into_owned());
+                    }
+                }
+                "client-FstatInfo" => self.show_fstat(&msg),
+                "client-Prompt" => self.answer_prompt(&msg)?,
+                "client-SetPassword" => self.take_ticket(&msg),
+                "client-Crypto" => self.answer_crypto(&msg)?,
+                "client-InputData" => self.send_input_data(&msg)?,
+                "client-OpenFile" => self.open_download(&msg),
+                "client-WriteFile" => self.write_download(&msg),
+                "client-CloseFile" => self.close_download(&msg)?,
+                "client-DeleteFile" => self.delete_local(&msg),
+                "client-ChmodFile" => self.chmod_local(&msg),
+                "client-CheckFile" => self.answer_check_file(&msg)?,
+                "client-SendFile" => self.send_file(&msg)?,
+                "client-Ack" => self.answer_ack(&msg)?,
+                "client-OpenDiff" => self.open_diff(&msg),
+                "client-WriteDiff" => self.write_diff(&msg),
+                "client-CloseDiff" => self.close_diff(&msg),
+                "client-ReconcileEdit" => self.answer_reconcile_edit(&msg)?,
+                "client-ReconcileAdd" => self.answer_reconcile_add(&msg)?,
+                "client-ReconcileFlush" => {}
+                other if other.starts_with("dm-") => {
+                    // Follow-ups we do not need to answer.
+                    if self.cfg.verbose {
+                        self.ui.debug(&format!("fcc: ignoring {other}"));
+                    }
+                }
+                other => {
+                    if self.cfg.verbose {
+                        self.ui
+                            .debug(&format!("fcc: unhandled server message '{other}'"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, msg: &Message) -> Result<(), String> {
+        if self.cfg.verbose {
+            self.ui
+                .debug(&format!("-> {}", msg.func().unwrap_or("(none)")));
+        }
+        self.conn
+            .write_all(&encode(msg))
+            .map_err(|e| format!("send to server: {e}"))?;
+        self.conn.flush().ok();
+        Ok(())
+    }
+
+    fn send_simple(&mut self, func: &str) -> Result<(), String> {
+        let mut m = Message::new();
+        m.put("func", func);
+        self.send(&m)
+    }
+
+    /// Acknowledge a server flush. Submit uses the final fseq to release.
+    fn answer_flush(&mut self, msg: &Message) -> Result<(), String> {
+        let mut m = Message::new();
+        m.put("himark", msg.get_str("himark").unwrap_or("0"))
+            .put("fseq", msg.get_str("fseq").unwrap_or("0"))
+            .put("func", "flush2");
+        self.send(&m)
+    }
+
+    fn show_message(&mut self, msg: &Message) {
+        let code = msg.get_str("code0").unwrap_or("");
+        let fmt = msg.get_str("fmt0").unwrap_or("");
+        if fmt.is_empty() {
+            return;
+        }
+        // p4 classifies server records by their message id: warnings (5...) and
+        // errors (8...) go to stderr, informational records (2..., 3..., 4...)
+        // go to stdout. The exit status still follows the error flag only.
+        let warning_or_error = code.starts_with('5') || code.starts_with('8');
+        if code.starts_with('8') {
+            self.error = true;
+        }
+        // p4 indents history, affected-file, and streamlog continuation records,
+        // nested stream fields by two levels.
+        let indent = match code {
+            "335694874" => 2,
+            "402725097" | "318839001" | "369171432" => 1,
+            _ => 0,
+        };
+        let prefix = "... ".repeat(indent);
+        let line = format!("{prefix}{}", render(fmt, msg));
+        self.ui.line(&line, warning_or_error);
+    }
+
+    fn show_fstat(&mut self, msg: &Message) {
+        for (key, value) in &msg.fields {
+            if key.is_empty() || key == b"func" {
+                continue;
+            }
+            let key = String::from_utf8_lossy(key);
+            let value = String::from_utf8_lossy(value);
+            let line = if value.is_empty() {
+                format!("... {key} ")
+            } else {
+                format!("... {key} {value}")
+            };
+            self.ui.line(&line, false);
+        }
+        // p4 separates records with a blank line, including after the last one.
+        self.ui.line("", false);
+    }
+
+    fn answer_prompt(&mut self, msg: &Message) -> Result<(), String> {
+        let confirm = msg.get_str("confirm").unwrap_or("dm-Login").to_string();
+        let prompt = msg.get_str("fmt0").unwrap_or("Password: ").to_string();
+        // The prompt's user is the account the reply belongs to; for
+        // `passwd otheruser` it is not the connecting user.
+        let prompt_user = msg
+            .get_str("user")
+            .unwrap_or(&self.cfg.user)
+            .to_string();
+        let password = match &self.cfg.password {
+            Some(p) => p.clone(),
+            None => self.ui.password(&prompt)?,
+        };
+
+        // The server may ask for a mangled password. Its `mangle` field is the
+        // seed, and `user` names the account whose key is used (a superuser
+        // setting someone else's password gets that other user here).
+        let data = match msg.get(b"mangle") {
+            Some(raw_seed) => {
+                let seed = std::str::from_utf8(raw_seed).map_err(|_| {
+                    "server sent a non-UTF-8 mangle seed; refusing to send a plaintext password"
+                        .to_string()
+                })?;
+                let bytes = password.as_bytes();
+                let bytes = if msg.get(b"truncate").is_some() && bytes.len() > 16 {
+                    &bytes[..16]
+                } else {
+                    bytes
+                };
+                crate::mangle::mangle_bytes(bytes, &prompt_user, seed)
+            }
+            None => password.clone(),
+        };
+
+        let mut reply = Message::new();
+        reply
+            .put("data", data.as_str())
+            .put("user", prompt_user.as_str())
+            .put("client", self.cfg.client.as_str())
+            .put("cwd", self.cfg.cwd.as_str())
+            .put("os", "UNIX")
+            .put("func", confirm.as_str());
+        self.send(&reply)
+    }
+
+    fn take_ticket(&mut self, msg: &Message) {
+        let data = msg.get_str("data").unwrap_or("").to_string();
+        let action = msg.get_str("data2").unwrap_or("");
+        if action == "logout" {
+            let mut store = TicketStore::load_from(&self.cfg.tickets);
+            store.remove(&self.cfg.addr.key(), &self.cfg.user);
+            self.ticket = None;
+            return;
+        }
+        if !data.is_empty() {
+            self.ticket = Some(data.clone());
+            let mut store = TicketStore::load_from(&self.cfg.tickets);
+            store.set(&self.cfg.addr.key(), &self.cfg.user, &data);
+        }
+    }
+
+    fn answer_crypto(&mut self, msg: &Message) -> Result<(), String> {
+        let challenge = msg.get_str("token").unwrap_or("").to_string();
+        let response = match &self.ticket {
+            Some(ticket) => ticket_response(ticket, &challenge),
+            None => {
+                self.error = true;
+                self.ui.line(
+                    &format!(
+                        "fcc: no ticket for {}; run `fcc login` (security level requires one)",
+                        self.cfg.user
+                    ),
+                    true,
+                );
+                String::new()
+            }
+        };
+        let mut reply = Message::new();
+        reply
+            .put("token", response.as_str())
+            .put("daddr", self.cfg.addr.key().as_str())
+            .put("user", self.cfg.user.as_str())
+            .put("func", "crypto");
+        self.send(&reply)
+    }
+
+    fn send_input_data(&mut self, msg: &Message) -> Result<(), String> {
+        let Some(spec) = self.cfg.input_spec.clone() else {
+            self.error = true;
+            self.ui
+                .line("fcc: this command needs a spec on standard input (use -i)", true);
+            let mut reply = Message::new();
+            reply.put("func", "dm-AbortCommand");
+            return self.send(&reply);
+        };
+        let confirm = msg.get_str("confirm").unwrap_or("client-InputData").to_string();
+        let mut reply = Message::new();
+        reply
+            .put("data", spec.as_str())
+            .put("func2", msg.get_str("func2").unwrap_or(""))
+            .put("user", self.cfg.user.as_str())
+            .put("client", self.cfg.client.as_str())
+            .put("cwd", self.cfg.cwd.as_str())
+            .put("os", "UNIX")
+            .put("func", confirm.as_str());
+        self.send(&reply)
+    }
+
+    fn safe_workspace_path(&self, path: &str) -> Option<PathBuf> {
+        safe_local_in(Path::new(&self.cfg.cwd), path)
+    }
+
+    fn open_download(&mut self, msg: &Message) {
+        if self.downloads.len() >= 64 {
+            self.error = true;
+            self.ui
+                .line("fcc: too many concurrent download handles", true);
+            return;
+        }
+        let handle = msg.get_str("handle").unwrap_or("dl").to_string();
+        let path = msg.get_str("path").unwrap_or("").to_string();
+        let perms = msg.get_str("perms").unwrap_or("ro").to_string();
+        let target = self.safe_workspace_path(&path);
+        let expected_size = msg
+            .get_str("fileSize")
+            .or_else(|| msg.get_str("serverSize"))
+            .and_then(|value| value.parse::<u64>().ok());
+        let expected_digest = msg.get_str("digest").unwrap_or("").to_string();
+        let mut file = None;
+        let mut temp = None;
+        let mut rejected = target.is_none();
+        if let Some(target_path) = target.as_ref() {
+            if target_path.is_dir() {
+                rejected = true;
+            } else if let Some(parent) = target_path.parent() {
+                if fs::create_dir_all(parent).is_err() {
+                    rejected = true;
+                } else {
+                    let mut created = false;
+                    // Retry around stale temp names left by a killed process with
+                    // a recycled PID.
+                    for _ in 0..16 {
+                        let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let temp_path = parent.join(format!(
+                            ".forcecraft-dl-{}-{seq}.part",
+                            std::process::id()
+                        ));
+                        let mut options = fs::OpenOptions::new();
+                        options.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            options.mode(0o600);
+                        }
+                        match options.open(&temp_path) {
+                            Ok(opened) => {
+                                file = Some(opened);
+                                temp = Some(temp_path);
+                                created = true;
+                                break;
+                            }
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                            {
+                                // Remove a temp left by a killed process whose
+                                // PID was recycled; recent files may belong to
+                                // a live transfer and are left alone.
+                                let stale = fs::metadata(&temp_path)
+                                    .and_then(|meta| meta.modified())
+                                    .ok()
+                                    .and_then(|modified| modified.elapsed().ok())
+                                    .map(|age| age > std::time::Duration::from_secs(86_400))
+                                    .unwrap_or(false);
+                                if stale {
+                                    let _ = fs::remove_file(&temp_path);
+                                }
+                                continue;
+                            }
+                            Err(_) => {
+                                rejected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !created && !rejected {
+                        rejected = true;
+                    }
+                }
+            } else {
+                rejected = true;
+            }
+        }
+        let md5 = if file.is_some() {
+            Some(md5::Context::new())
+        } else {
+            None
+        };
+        if rejected {
+            self.error = true;
+            self.ui.line(
+                &format!("fcc: refusing unsafe download path '{path}'"),
+                true,
+            );
+        }
+        self.downloads.insert(
+            handle,
+            Download {
+                path,
+                perms,
+                data: Vec::new(),
+                diff_flags: None,
+                file,
+                temp,
+                target,
+                bytes: 0,
+                rejected,
+                expected_size,
+                expected_digest,
+                md5,
+                ack_resolve: msg.get_str("resolveAck") == Some("1"),
+            },
+        );
+    }
+
+    fn write_download(&mut self, msg: &Message) {
+        let handle = msg.get_str("handle").unwrap_or("dl");
+        if let (Some(dl), Some(data)) = (self.downloads.get_mut(handle), msg.get(b"data")) {
+            if dl.rejected {
+                return;
+            }
+            if let Some(file) = dl.file.as_mut() {
+                if dl
+                    .expected_size
+                    .map(|expected| dl.bytes.saturating_add(data.len() as u64) > expected)
+                    .unwrap_or(false)
+                {
+                    dl.rejected = true;
+                    self.error = true;
+                    self.ui.line(
+                        &format!("fcc: {} exceeds the advertised size", dl.path),
+                        true,
+                    );
+                    return;
+                }
+                match file.write_all(data) {
+                    Ok(()) => {
+                        dl.bytes += data.len() as u64;
+                        if let Some(context) = dl.md5.as_mut() {
+                            context.consume(data);
+                        }
+                    }
+                    Err(error) => {
+                        dl.rejected = true;
+                        self.error = true;
+                        self.ui.line(
+                            &format!("fcc: write {}: {error}", dl.path),
+                            true,
+                        );
+                    }
+                }
+            } else {
+                // Diff bodies stay in memory; bound them rather than letting a
+                // hostile server exhaust the client.
+                let limit = max_diff_buffer();
+                if limit != usize::MAX
+                    && dl.data.len().saturating_add(data.len()) > limit
+                {
+                    dl.rejected = true;
+                    self.error = true;
+                    self.ui.line(
+                        &format!("fcc: diff output exceeds the {} limit", diff_buffer_limit_text()),
+                        true,
+                    );
+                } else {
+                    dl.data.extend_from_slice(data);
+                }
+            }
+        }
+    }
+
+    fn close_download(&mut self, msg: &Message) -> Result<(), String> {
+        let handle = msg.get_str("handle").unwrap_or("dl").to_string();
+        if let Some(mut dl) = self.downloads.remove(&handle) {
+            let ack_resolve = dl.ack_resolve;
+            if dl.rejected {
+                if let Some(temp) = dl.temp.take() {
+                    let _ = fs::remove_file(temp);
+                }
+                if ack_resolve {
+                    self.ack_resolve(false)?;
+                }
+                return Ok(());
+            }
+            if let Some(target) = dl.target.clone() {
+                if let Some(file) = dl.file.take() {
+                    file.sync_all()
+                        .map_err(|e| format!("sync {}: {e}", target.display()))?;
+                }
+                let size_ok = dl
+                    .expected_size
+                    .map(|expected| dl.bytes == expected)
+                    .unwrap_or(true);
+                let digest_ok = if dl.expected_digest.is_empty() {
+                    true
+                } else {
+                    let actual = dl
+                        .md5
+                        .take()
+                        .map(|context| format!("{:X}", context.compute()))
+                        .unwrap_or_default();
+                    actual.eq_ignore_ascii_case(&dl.expected_digest)
+                };
+                if !size_ok || !digest_ok {
+                    if let Some(temp) = dl.temp.take() {
+                        let _ = fs::remove_file(temp);
+                    }
+                    self.error = true;
+                    self.ui.line(
+                        &format!(
+                            "fcc: download verification failed for {} (size {} / {})",
+                            target.display(),
+                            dl.bytes,
+                            dl.expected_size.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string())
+                        ),
+                        true,
+                    );
+                    if ack_resolve {
+                        self.ack_resolve(false)?;
+                    }
+                    return Ok(());
+                }
+                if target.exists() {
+                    set_perms(&target, "rw");
+                }
+                let written = if let Some(temp) = dl.temp.take() {
+                    fs::rename(&temp, &target).map_err(|e| {
+                        let _ = fs::remove_file(&temp);
+                        format!("rename {}: {e}", target.display())
+                    })
+                } else {
+                    fs::write(&target, &dl.data)
+                        .map_err(|e| format!("write {}: {e}", target.display()))
+                };
+                match written {
+                    Ok(()) => {
+                        set_perms(&target, &dl.perms);
+                        self.received += dl.bytes.max(dl.data.len() as u64);
+                        if ack_resolve {
+                            self.ack_resolve(true)?;
+                        }
+                    }
+                    Err(error) => {
+                        self.error = true;
+                        self.ui.line(&format!("fcc: {error}"), true);
+                        if ack_resolve {
+                            self.ack_resolve(false)?;
+                        }
+                    }
+                }
+            } else {
+                self.error = true;
+                self.ui.line(
+                    &format!("fcc: refusing unsafe server path '{}'", dl.path),
+                    true,
+                );
+                if ack_resolve {
+                    self.ack_resolve(false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ack_resolve(&mut self, ok: bool) -> Result<(), String> {
+        let mut ack = Message::new();
+        ack.put("func", "client-ResolveAck")
+            .put("status", if ok { "ok" } else { "error" })
+            .put("handle", "resolve");
+        self.send(&ack)
+    }
+
+    fn delete_local(&mut self, msg: &Message) {
+        if let Some(path) = msg.get_str("path").and_then(|p| self.safe_workspace_path(p)) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn chmod_local(&mut self, msg: &Message) {
+        if let (Some(path), Some(perms)) = (msg.get_str("path"), msg.get_str("perms")) {
+            if let Some(path) = self.safe_workspace_path(path) {
+                set_perms(&path, perms);
+            }
+        }
+    }
+
+    fn answer_check_file(&mut self, msg: &Message) -> Result<(), String> {
+        let confirm = msg.get_str("confirm").unwrap_or("dm-OpenFile").to_string();
+        let path = msg.get_str("path").unwrap_or("").to_string();
+        let mut reply = Message::new();
+
+        if confirm == "server-ReleaseFile" {
+            let digest = msg.get_str("digest").unwrap_or("").to_string();
+            let status = match self.safe_workspace_path(&path) {
+                Some(safe) => match md5_file(&safe) {
+                    Ok((_, actual)) if actual == digest => "same",
+                    Ok(_) => "modified",
+                    Err(_) => "missing",
+                },
+                None => "missing",
+            };
+            reply
+                .put("path", path.as_str())
+                .put("type", msg.get_str("type").unwrap_or("000"))
+                .put("handle", msg.get_str("handle").unwrap_or("revert"))
+                .put("digest", digest.as_str())
+                .put("status", status)
+                .put("func2", msg.get_str("func2").unwrap_or(""))
+                .put("confirm", confirm.as_str())
+                .put("func", confirm.as_str());
+        } else {
+            let meta = self.safe_workspace_path(&path).and_then(|safe| fs::metadata(safe).ok());
+            let status = if meta.is_some() { "exists" } else { "missing" };
+            let size = meta.map(|m| m.len()).unwrap_or(0);
+            reply
+                .put("path", path.as_str())
+                .put("type", msg.get_str("type").unwrap_or("text"))
+                .put("fileSize", size.to_string())
+                .put("status", status)
+                .put("func2", msg.get_str("func2").unwrap_or(""))
+                .put("workRec", msg.get_str("workRec").unwrap_or(""))
+                .put("sendFileSize", "")
+                .put("ignore", "")
+                .put("diffFlags", msg.get_str("diffFlags").unwrap_or(""))
+                .put("confirm", confirm.as_str())
+                .put("func", confirm.as_str());
+        }
+        self.send(&reply)
+    }
+
+    fn send_file(&mut self, msg: &Message) -> Result<(), String> {
+        let path = msg.get_str("path").unwrap_or("").to_string();
+        let handle = msg.get_str("handle").unwrap_or("submit").to_string();
+        let open = msg.get_str("open").unwrap_or("dm-LbrOpen").to_string();
+        let write = msg.get_str("write").unwrap_or("lbr-WriteFile").to_string();
+        let confirm = msg.get_str("confirm").unwrap_or("dm-SubmitFile").to_string();
+        // Only ask for an offset when the server explicitly advertises
+        // support. A reference server sends no reply and must not be waited on.
+        let resume_supported = msg.get_str("resumeSupported") == Some("1");
+        let Some(safe_path) = self.safe_workspace_path(&path) else {
+            self.error = true;
+            self.ui.line(
+                &format!("fcc: refusing path outside the workspace: {path}"),
+                true,
+            );
+            let mut abort = Message::new();
+            abort.put("func", "dm-AbortCommand");
+            return self.send(&abort);
+        };
+        let (size, digest) = match md5_file(&safe_path) {
+            Ok(value) => value,
+            Err(error) => return self.abort_unreadable(&path, &error),
+        };
+
+        let mut opened = Message::new();
+        opened
+            .put("path", path.as_str())
+            .put("handle", handle.as_str())
+            .put("func2", msg.get_str("func2").unwrap_or(""))
+            .put("type", msg.get_str("type").unwrap_or("000"))
+            .put("perms", msg.get_str("perms").unwrap_or("ro"))
+            .put("depotRec", msg.get_str("depotRec").unwrap_or(""))
+            .put("workRec", msg.get_str("workRec").unwrap_or(""))
+            .put("open", open.as_str())
+            .put("write", write.as_str())
+            .put("confirm", confirm.as_str())
+            .put("decline", msg.get_str("decline").unwrap_or("lbr-ForsakeFile"));
+        if resume_supported {
+            opened
+                .put("resume", "1")
+                .put("fileSize", size.to_string())
+                .put("digest", digest.as_str());
+        }
+        opened.put("func", open.as_str());
+        self.send(&opened)?;
+
+        let mut offset = 0u64;
+        if resume_supported {
+            let reply = self.read_open_reply()?;
+            offset = reply
+                .get_str("offset")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(size);
+        }
+
+        if size == 0 {
+            let mut body = Message::new();
+            body.put("data", b"".as_slice())
+                .put("handle", handle.as_str())
+                .put("func", write.as_str());
+            self.send(&body)?;
+        } else if offset < size {
+            let mut file = match fs::File::open(&safe_path) {
+                Ok(file) => file,
+                Err(error) => return self.abort_unreadable(&path, &error.to_string()),
+            };
+            if offset > 0 {
+                if let Err(error) = file.seek(SeekFrom::Start(offset)) {
+                    return self.abort_unreadable(&path, &error.to_string());
+                }
+            }
+            let mut remaining = size - offset;
+            let mut buffer = vec![0u8; UPLOAD_CHUNK];
+            while remaining > 0 {
+                let want = remaining.min(UPLOAD_CHUNK as u64) as usize;
+                let mut filled = 0usize;
+                while filled < want {
+                    match file.read(&mut buffer[filled..want]) {
+                        Ok(0) => break,
+                        Ok(read) => filled += read,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                            continue;
+                        }
+                        Err(error) => {
+                            return self.abort_unreadable(&path, &error.to_string());
+                        }
+                    }
+                }
+                if filled == 0 {
+                    break;
+                }
+                let mut body = Message::new();
+                body.put("data", &buffer[..filled])
+                    .put("handle", handle.as_str())
+                    .put("func", write.as_str());
+                self.send(&body)?;
+                remaining -= filled as u64;
+            }
+        }
+
+        let mut done = Message::new();
+        done.put("data", b"".as_slice())
+            .put("path", path.as_str())
+            .put("fileSize", size.to_string())
+            .put("digest", digest.as_str())
+            .put("type", msg.get_str("type").unwrap_or("000"))
+            .put("perms", msg.get_str("perms").unwrap_or("ro"))
+            .put("handle", handle.as_str())
+            .put("func2", msg.get_str("func2").unwrap_or(""))
+            .put("depotRec", msg.get_str("depotRec").unwrap_or(""))
+            .put("workRec", msg.get_str("workRec").unwrap_or(""))
+            .put("open", open.as_str())
+            .put("write", write.as_str())
+            .put("confirm", confirm.as_str())
+            .put("decline", msg.get_str("decline").unwrap_or("lbr-ForsakeFile"))
+            .put("func", confirm.as_str());
+        self.send(&done)
+    }
+
+    fn abort_unreadable(&mut self, path: &str, error: &str) -> Result<(), String> {
+        self.error = true;
+        self.ui
+            .line(&format!("fcc: cannot read {path}: {error}"), true);
+        let mut abort = Message::new();
+        abort.put("func", "dm-AbortCommand");
+        self.send(&abort)
+    }
+
+    /// Wait for the server's `dm-LbrOpen`/`dm-ShelveOpen` resume reply while
+    /// handling protocol chatter that may arrive first.
+    fn read_open_reply(&mut self) -> Result<Message, String> {
+        for _ in 0..10_000 {
+            let msg = match decode(&mut self.conn) {
+                Ok(Some(msg)) => msg,
+                Ok(None) => return Err("server closed the connection".to_string()),
+                Err(error) => return Err(format!("read from server: {error}")),
+            };
+            if self.cfg.verbose {
+                self.ui
+                    .debug(&format!("<- {}", msg.func().unwrap_or("(none)")));
+            }
+            let func = msg.func().unwrap_or("").to_string();
+            match func.as_str() {
+                "dm-LbrOpen" | "dm-ShelveOpen" => return Ok(msg),
+                "release" => return Err("server released the upload".to_string()),
+                "client-Message" => self.show_message(&msg),
+                "client-OutputText" | "client-OutputBinary" => {
+                    if let Some(data) = msg.get(b"data") {
+                        self.ui.text(data);
+                    }
+                }
+                "flush1" => self.answer_flush(&msg)?,
+                "flush2" | "client-Stats" => {}
+                // A multi-file submit sends every client-SendFile up front.
+                // Keep later files queued for drive instead of dropping them.
+                other if other.starts_with("client-") => {
+                    self.deferred.push_back(msg);
+                }
+                other => {
+                    if self.cfg.verbose {
+                        self.ui.debug(&format!(
+                            "fcc: ignoring {other} while awaiting upload offset"
+                        ));
+                    }
+                }
+            }
+        }
+        Err("no upload-open reply from server".to_string())
+    }
+
+    fn answer_ack(&mut self, msg: &Message) -> Result<(), String> {
+        let confirm = msg.get_str("confirm").unwrap_or("").to_string();
+        let func = match confirm.as_str() {
+            "dm-CommitSubmit" => "dm-CommitSubmit",
+            "dm-TookFile" => "dm-TookFile",
+            "dm-ReleaseFile" => "dm-ReleaseFile",
+            "dm-OpenFile" => "dm-OpenFile",
+            other if other.starts_with("dm-") => other,
+            _ => return Ok(()),
+        };
+
+        let mut reply = Message::new();
+        for (key, value) in &msg.fields {
+            if key == b"func" {
+                continue;
+            }
+            reply.put(key.clone(), value.clone());
+        }
+        if func == "dm-CommitSubmit" {
+            reply.put("os", "UNIX");
+        }
+        if func == "dm-TookFile" {
+            reply.put("syncTime", crate::now_secs().to_string());
+        }
+        reply.put("func", func);
+        self.send(&reply)
+    }
+
+    // Local `p4 diff`: the server ships its revision, and the client diffs it
+    // against the workspace file. Stored under the "diff" handle.
+    fn open_diff(&mut self, msg: &Message) {
+        let handle = msg.get_str("handle").unwrap_or("diff").to_string();
+        let path = msg.get_str("path").unwrap_or("").to_string();
+        self.downloads.insert(
+            handle,
+            Download {
+                path,
+                perms: "ro".to_string(),
+                data: Vec::new(),
+                diff_flags: Some(msg.get_str("diffFlags").unwrap_or("").to_string()),
+                file: None,
+                temp: None,
+                target: None,
+                bytes: 0,
+                rejected: false,
+                expected_size: None,
+                expected_digest: String::new(),
+                md5: None,
+                ack_resolve: false,
+            },
+        );
+    }
+
+    fn write_diff(&mut self, msg: &Message) {
+        let handle = msg.get_str("handle").unwrap_or("diff");
+        if let (Some(dl), Some(data)) = (self.downloads.get_mut(handle), msg.get(b"data")) {
+            let limit = max_diff_buffer();
+            if dl.rejected {
+                return;
+            }
+            if limit != usize::MAX && dl.data.len().saturating_add(data.len()) > limit {
+                dl.rejected = true;
+                self.error = true;
+                self.ui.line(
+                    &format!("fcc: diff output exceeds the {} limit", diff_buffer_limit_text()),
+                    true,
+                );
+            } else {
+                dl.data.extend_from_slice(data);
+            }
+        }
+    }
+
+    fn close_diff(&mut self, msg: &Message) {
+        let handle = msg.get_str("handle").unwrap_or("diff").to_string();
+        if let Some(dl) = self.downloads.remove(&handle) {
+            if dl.rejected {
+                return;
+            }
+            let local = self
+                .safe_workspace_path(&dl.path)
+                .filter(|safe| fs::metadata(safe).map(|m| m.len() <= 16 * 1024 * 1024).unwrap_or(false))
+                .and_then(|safe| fs::read(safe).ok())
+                .unwrap_or_default();
+            let server_text = String::from_utf8_lossy(&dl.data);
+            let local_text = String::from_utf8_lossy(&local);
+            let unified = dl.diff_flags.as_deref() == Some("u");
+            // The server's header names the depot revision first and the
+            // workspace file second, so the depot revision is the old side.
+            let rendered = diff_text(&server_text, &local_text, unified);
+            self.ui.text(rendered.as_bytes());
+        }
+    }
+
+    fn answer_reconcile_edit(&mut self, msg: &Message) -> Result<(), String> {
+        let path = msg.get_str("path").unwrap_or("").to_string();
+        let digest = msg.get_str("digest").unwrap_or("").to_string();
+        self.tracked.push(path.clone());
+        // Stream the digest: a large tracked file must not be reported as
+        // "missing", which the server would turn into a delete.
+        let status = match self.safe_workspace_path(&path) {
+            Some(safe) => match md5_file(&safe) {
+                Ok((_, actual)) if actual == digest => "same",
+                Ok(_) => "modified",
+                Err(_) => "missing",
+            },
+            None => "missing",
+        };
+        let mut reply = Message::new();
+        reply
+            .put("path", path.as_str())
+            .put("digest", digest.as_str())
+            .put("status", status)
+            .put("type", msg.get_str("type").unwrap_or("000"))
+            .put("handle", msg.get_str("handle").unwrap_or("reconcile"))
+            .put("index", msg.get_str("index").unwrap_or("0"))
+            .put("count", msg.get_str("count").unwrap_or("0"))
+            .put("func2", msg.get_str("func2").unwrap_or(""))
+            .put("confirm", msg.get_str("confirm").unwrap_or("server-ReconcileFile"))
+            .put("func", "server-ReconcileFile");
+        self.send(&reply)
+    }
+
+    fn answer_reconcile_add(&mut self, msg: &Message) -> Result<(), String> {
+        let requested = msg
+            .get_str("dir")
+            .filter(|d| !d.is_empty())
+            .unwrap_or(&self.cfg.cwd)
+            .to_string();
+        let Some(dir_path) = self.safe_workspace_path(&requested) else {
+            let mut reply = Message::new();
+            reply
+                .put("dir", requested.as_str())
+                .put("handle", msg.get_str("handle").unwrap_or("reconcile"))
+                .put("func2", msg.get_str("func2").unwrap_or(""))
+                .put("confirm", msg.get_str("confirm").unwrap_or("server-ReconcileAdds"))
+                .put("func", "server-ReconcileAdds");
+            return self.send(&reply);
+        };
+        let dir = dir_path.to_string_lossy().into_owned();
+        let mut files = Vec::new();
+        collect_files(&dir_path, &mut files, 10_000);
+        let tracked: std::collections::HashSet<String> = self.tracked.iter().cloned().collect();
+        let skip_tickets = self.cfg.tickets.to_string_lossy().into_owned();
+        let skip_trust = self.cfg.trust.to_string_lossy().into_owned();
+        files.retain(|f| !tracked.contains(f) && *f != skip_tickets && *f != skip_trust);
+        files.sort();
+
+        let mut reply = Message::new();
+        for (i, file) in files.iter().enumerate() {
+            reply.put(format!("file{i}"), file.as_str());
+        }
+        reply
+            .put("dir", dir.as_str())
+            .put("handle", msg.get_str("handle").unwrap_or("reconcile"))
+            .put("func2", msg.get_str("func2").unwrap_or(""))
+            .put("confirm", msg.get_str("confirm").unwrap_or("server-ReconcileAdds"))
+            .put("func", "server-ReconcileAdds");
+        self.send(&reply)
+    }
+}
+
+/// Response to the ticket challenge: `MD5(ticket + ":" + challenge)` in
+/// uppercase hex. The server derives the expected value from the ticket and the
+/// fresh per-connection challenge, so this is replay-resistant as long as the
+/// challenge is unique. The official client's algorithm is accepted too.
+pub fn ticket_response(ticket: &str, challenge: &str) -> String {
+    md5_hex(format!("{ticket}:{challenge}").as_bytes())
+}
+
+pub fn md5_hex(data: &[u8]) -> String {
+    md5::compute(data)
+        .0
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
+}
+
+/// Resolve a server-supplied path only when it stays inside the workspace
+/// root. This blocks a malicious/compromised server from writing, deleting,
+/// chmodding, hashing or uploading arbitrary local files.
+fn safe_local_in(root: &Path, path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    // If the target exists, canonicalize it so a symlink to an outside file is
+    // rejected rather than followed by write/delete/chmod.
+    if path.exists() {
+        let full = path.canonicalize().ok()?;
+        return full.starts_with(&root).then_some(full);
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    // Canonicalize the nearest existing ancestor so symlinked intermediates
+    // cannot escape the root.
+    let mut ancestor = path.parent()?;
+    while !ancestor.exists() {
+        ancestor = ancestor.parent()?;
+    }
+    let ancestor = ancestor.canonicalize().ok()?;
+    if !ancestor.starts_with(&root) {
+        return None;
+    }
+    let relative = path.strip_prefix(&ancestor).ok()?;
+    Some(ancestor.join(relative))
+}
+
+fn set_perms(path: &Path, perms: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if perms == "rw" { 0o644 } else { 0o444 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, perms);
+    }
+}
+
+/// Find an opening `%'` that begins a quoted literal block. A `%'` that is
+/// actually the trailing quote of a `'%key%'` substitution (preceded by the
+/// key name) is not a literal opener, and an opener must have a `'%` closer.
+fn literal_block_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(index) = text[from..].find("%'") {
+        let position = from + index;
+        let unquoted = position == 0 || {
+            let previous = bytes[position - 1];
+            !(previous.is_ascii_alphanumeric() || previous == b'_')
+        };
+        if unquoted && text[position + 2..].contains("'%") {
+            return Some(position);
+        }
+        from = position + 1;
+    }
+    None
+}
+
+/// Render a server format string: `%key%` substitutions and `[one|many]`
+/// plural groups. A group uses its single-value form when the first
+/// substitution inside it is present and non-empty, and the alternative form
+/// when it is absent or empty. That is why `"[%argc% - no|No] such stream."`
+/// renders as `"No such stream."` with no argument and
+/// `"name - no such stream."` with one.
+pub fn render(fmt: &str, msg: &Message) -> String {
+    let mut out = String::new();
+    let mut rest = fmt;
+    loop {
+        // Quoted literal blocks (`%'...'%`) may contain brackets, pipes, and
+        // percent signs that are not format syntax (for example the dbstat and
+        // grep usage text). Detect them before bracket groups so their content
+        // is emitted verbatim.
+        let literal = literal_block_start(rest);
+        let bracket = rest.find('[');
+        if let (Some(start), bracket) = (literal, bracket) {
+            if bracket.map(|b| start < b).unwrap_or(true) {
+                out.push_str(&substitute(&rest[..start], msg));
+                let after = &rest[start + 2..];
+                let Some(end) = after.find("'%") else {
+                    out.push_str(&substitute(&rest[start..], msg));
+                    return out;
+                };
+                out.push_str(&after[..end]);
+                rest = &after[end + 2..];
+                continue;
+            }
+        }
+        let Some(start) = bracket else {
+            out.push_str(&substitute(rest, msg));
+            return out;
+        };
+        out.push_str(&substitute(&rest[..start], msg));
+        let after = &rest[start + 1..];
+        let Some(end) = after.find(']') else {
+            out.push_str(&substitute(&rest[start..], msg));
+            return out;
+        };
+        let body = &after[..end];
+        let chosen = match body.split_once('|') {
+            Some((one, many)) if first_value_empty(one, msg) => many,
+            Some((one, _)) => one,
+            None if first_value_empty(body, msg) => "",
+            None => body,
+        };
+        out.push_str(&substitute(chosen, msg));
+        rest = &after[end + 1..];
+    }
+}
+
+/// True when the first `%key%` in `template` is absent or empty. Templates
+/// without a substitution always keep their single-value form.
+fn first_value_empty(template: &str, msg: &Message) -> bool {
+    let Some(start) = template.find('%') else {
+        return false;
+    };
+    let after = &template[start + 1..];
+    let Some(end) = after.find('%') else {
+        return false;
+    };
+    let key = after[..end].trim_matches('\'');
+    match msg.get(key.as_bytes()) {
+        Some(value) => value.is_empty(),
+        None => true,
+    }
+}
+
+fn substitute(template: &str, msg: &Message) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push('%');
+            out.push_str(after);
+            return out;
+        };
+        let key = &after[..end];
+        let key = key
+            .strip_prefix('\'')
+            .and_then(|k| k.strip_suffix('\''))
+            .unwrap_or(key);
+        match msg.get(key.as_bytes()) {
+            Some(value) => out.push_str(&String::from_utf8_lossy(value)),
+            None => {
+                // A missing substitution is left visible, which makes protocol
+                // mismatches easy to spot instead of silently empty.
+                out.push('%');
+                out.push_str(key);
+                out.push('%');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Recursively collect regular files under `dir`, skipping hidden entries and
+/// symbolic links. Used by `status`, `reconcile`, and `clean`.
+fn collect_files(dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= limit {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_files(&path, out, limit);
+        } else if meta.is_file() {
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Edit<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+/// Longest-common-subsequence line diff. Files larger than the table limit fall
+/// back to a line-by-line comparison rather than allocating unbounded memory.
+fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Edit<'a>> {
+    let n = a.len();
+    let m = b.len();
+    let mut out = Vec::with_capacity(n + m);
+    if n.saturating_mul(m) > 4_000_000 {
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if a[i] == b[j] {
+                out.push(Edit::Equal(a[i]));
+                i += 1;
+                j += 1;
+            } else {
+                out.push(Edit::Delete(a[i]));
+                out.push(Edit::Insert(b[j]));
+                i += 1;
+                j += 1;
+            }
+        }
+        out.extend(a[i..].iter().map(|l| Edit::Delete(l)));
+        out.extend(b[j..].iter().map(|l| Edit::Insert(l)));
+        return out;
+    }
+
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(Edit::Equal(a[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(Edit::Delete(a[i]));
+            i += 1;
+        } else {
+            out.push(Edit::Insert(b[j]));
+            j += 1;
+        }
+    }
+    out.extend(a[i..].iter().map(|l| Edit::Delete(l)));
+    out.extend(b[j..].iter().map(|l| Edit::Insert(l)));
+    out
+}
+
+/// Render a p4-style diff. `a` is the depot revision (old), `b` the local file.
+fn diff_text(local: &str, server: &str, unified: bool) -> String {
+    if local == server {
+        return String::new();
+    }
+    let a: Vec<&str> = local.lines().collect();
+    let b: Vec<&str> = server.lines().collect();
+    let script = edit_script(&a, &b);
+    if unified {
+        unified_hunks(&script)
+    } else {
+        normal_hunks(&script)
+    }
+}
+
+fn normal_hunks(script: &[Edit<'_>]) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    // 1-based line numbers of the next old/new line.
+    let (mut old_line, mut new_line) = (1usize, 1usize);
+    while i < script.len() {
+        match script[i] {
+            Edit::Equal(_) => {
+                old_line += 1;
+                new_line += 1;
+                i += 1;
+            }
+            _ => {
+                let hunk_start = i;
+                let mut deletes = Vec::new();
+                let mut inserts = Vec::new();
+                while i < script.len() {
+                    match script[i] {
+                        Edit::Equal(_) => break,
+                        Edit::Delete(line) => deletes.push(line),
+                        Edit::Insert(line) => inserts.push(line),
+                    }
+                    i += 1;
+                }
+                let old_start = old_line;
+                let new_start = new_line;
+                let old_count = deletes.len();
+                let new_count = inserts.len();
+                if old_count > 0 && new_count > 0 {
+                    out.push_str(&format!(
+                        "{}c{}",
+                        line_range(old_start, old_count),
+                        line_range(new_start, new_count)
+                    ));
+                } else if old_count > 0 {
+                    out.push_str(&format!(
+                        "{}d{}",
+                        line_range(old_start, old_count),
+                        new_start.saturating_sub(1)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{}a{}",
+                        old_start.saturating_sub(1),
+                        line_range(new_start, new_count)
+                    ));
+                }
+                out.push('\n');
+                for line in &deletes {
+                    out.push_str(&format!("< {line}\n"));
+                }
+                if old_count > 0 && new_count > 0 {
+                    out.push_str("---\n");
+                }
+                for line in &inserts {
+                    out.push_str(&format!("> {line}\n"));
+                }
+                old_line += old_count;
+                new_line += new_count;
+                let _ = hunk_start;
+            }
+        }
+    }
+    out
+}
+
+fn line_range(start: usize, count: usize) -> String {
+    if count == 1 {
+        start.to_string()
+    } else {
+        format!("{start},{count}")
+    }
+}
+
+fn unified_hunks(script: &[Edit<'_>]) -> String {
+    let tags: Vec<(char, &str)> = script
+        .iter()
+        .map(|e| match e {
+            Edit::Equal(l) => (' ', *l),
+            Edit::Delete(l) => ('-', *l),
+            Edit::Insert(l) => ('+', *l),
+        })
+        .collect();
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < tags.len() {
+        if tags[i].0 == ' ' {
+            i += 1;
+            continue;
+        }
+        let start = i.saturating_sub(3);
+        let mut end = i;
+        let mut j = i;
+        while j < tags.len() {
+            if tags[j].0 != ' ' {
+                end = j + 1;
+                j += 1;
+                continue;
+            }
+            // Include up to three context lines, then stop at the next change.
+            let mut k = j;
+            while k < tags.len() && tags[k].0 == ' ' && k - j < 3 {
+                k += 1;
+            }
+            if k < tags.len() && tags[k].0 != ' ' {
+                j = k;
+                end = k;
+                continue;
+            }
+            break;
+        }
+        let end = (end + 3).min(tags.len());
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                i = end;
+                continue;
+            }
+        }
+        ranges.push((start, end));
+        i = end;
+    }
+
+    let mut out = String::new();
+    for (start, end) in ranges {
+        let old_before = tags[..start].iter().filter(|(t, _)| *t != '+').count();
+        let new_before = tags[..start].iter().filter(|(t, _)| *t != '-').count();
+        let old_count = tags[start..end].iter().filter(|(t, _)| *t != '+').count();
+        let new_count = tags[start..end].iter().filter(|(t, _)| *t != '-').count();
+        let old_start = if old_count == 0 { old_before } else { old_before + 1 };
+        let new_start = if new_count == 0 { new_before } else { new_before + 1 };
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_start, old_count, new_start, new_count
+        ));
+        for (tag, line) in &tags[start..end] {
+            out.push(*tag);
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(pairs: &[(&str, &str)]) -> Message {
+        let mut m = Message::new();
+        for (k, v) in pairs {
+            m.put(*k, *v);
+        }
+        m
+    }
+
+    #[test]
+    fn renders_substitutions_and_plural_groups() {
+        let m = msg(&[
+            ("path", "//depot/a.txt"),
+            ("fileSize", "12"),
+            ("blockCount", ""),
+            ("domainType", "Client"),
+            ("root", "root"),
+            ("domainMount", "/tmp/ws"),
+        ]);
+        assert_eq!(
+            render("%path% - no such file(s).", &m),
+            "//depot/a.txt - no such file(s)."
+        );
+        assert_eq!(
+            render("%path% %fileSize% bytes [%blockCount% blocks]", &m),
+            "//depot/a.txt 12 bytes "
+        );
+        assert_eq!(
+            render("%domainType% %'root'% %domainMount%", &m),
+            "Client root /tmp/ws"
+        );
+        assert_eq!(render("[%fileSize% - file(s)|File(s)]", &m), "12 - file(s)");
+        assert_eq!(
+            render("[%missing% - no|No] such stream.", &m),
+            "No such stream."
+        );
+        assert_eq!(
+            render("[%blockCount% - no|No] such stream.", &m),
+            "No such stream."
+        );
+        assert_eq!(
+            render("[%fileSize% - no|No] such file(s).", &m),
+            "12 - no such file(s)."
+        );
+    }
+
+    #[test]
+    fn renders_quoted_literals_without_treating_them_as_format_syntax() {
+        let m = msg(&[("depot", "depot")]);
+        assert_eq!(
+            render(
+                "Usage: %'dbstat [ -h -f | -p [ -w worklevel ] ] { -a | dbtable ... }\n       dbstat -s'%",
+                &m
+            ),
+            "Usage: dbstat [ -h -f | -p [ -w worklevel ] ] { -a | dbtable ... }\n       dbstat -s"
+        );
+        assert_eq!(
+            render("Depot type for '%depot%' must be 'stream'.", &m),
+            "Depot type for 'depot' must be 'stream'."
+        );
+        assert_eq!(render("%'root'%", &msg(&[("root", "ignored")])), "root");
+    }
+
+    #[test]
+    fn ticket_response_is_deterministic() {
+        let a = ticket_response("TICKET", "challenge");
+        let b = ticket_response("TICKET", "challenge");
+        assert_eq!(a, b);
+        assert_ne!(a, ticket_response("TICKET", "other"));
+        assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn normal_diff_marks_changes() {
+        let out = diff_text("a\nB\nc\n", "a\nb\nc\n", false);
+        assert!(out.contains("2c2"), "{out}");
+        assert!(out.contains("< B"), "{out}");
+        assert!(out.contains("> b"), "{out}");
+    }
+
+    #[test]
+    fn unified_diff_includes_a_hunk() {
+        let out = diff_text("a\nB\nc\n", "a\nb\nc\n", true);
+        assert!(out.starts_with("@@ -1,3 +1,3 @@"), "{out}");
+        assert!(out.contains("-B"), "{out}");
+        assert!(out.contains("+b"), "{out}");
+    }
+
+    #[test]
+    fn diff_handles_insertions_and_deletions() {
+        let insert = diff_text("a\nc\n", "a\nb\nc\n", false);
+        assert!(insert.contains("1a2"), "{insert}");
+        let delete = diff_text("a\nb\nc\n", "a\nc\n", false);
+        assert!(delete.contains("2d1"), "{delete}");
+    }
+
+    #[test]
+    fn md5_matches_known_digest() {
+        assert_eq!(md5_hex(b"hello\n"), "B1946AC92492D2347C6235B4D2611184");
+    }
+
+    #[test]
+    fn server_paths_outside_the_workspace_are_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "forcecraft-safe-path-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let inside = root.join("file.txt");
+        std::fs::write(&inside, b"x").unwrap();
+        assert!(safe_local_in(&root, inside.to_str().unwrap()).is_some());
+        assert!(safe_local_in(&root, "/etc/passwd").is_none());
+        assert!(safe_local_in(
+            &root,
+            root.join("../escape.txt").to_str().unwrap()
+        )
+        .is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = root.join("dangling");
+            symlink("/definitely/not/here", &link).unwrap();
+            assert!(safe_local_in(&root, link.to_str().unwrap()).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn md5_file_matches_in_memory_digest() {
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-md5-file-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = vec![b'x'; 100_000];
+        std::fs::write(&path, &data).unwrap();
+        let (size, digest) = md5_file(&path).unwrap();
+        assert_eq!(size, data.len() as u64);
+        assert_eq!(digest, md5_hex(&data));
+        let _ = std::fs::remove_file(&path);
+    }
+}

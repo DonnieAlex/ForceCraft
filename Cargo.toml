@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["Server", "Client", "Gui"]
+default-members = ["Server", "Client"]
+
+[profile.release]
+strip = true

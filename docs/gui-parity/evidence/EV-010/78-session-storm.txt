@@ -1,0 +1,18 @@
+Connection storm — 2026-11-28
+
+fccload opens sessions from one process, waits until all peers connect, then
+runs one command per session. session-storm.sh starts a fresh server, seeds one
+file, and samples server RSS/threads.
+
+  user-files, 1000 sessions: 0 errors, p50 0.09 ms, p99 0.39 ms,
+    max 0.57 ms, peak threads 990, peak RSS 42 MiB
+  user-fstat, 1000 sessions: 0 errors, p50 0.09 ms, p99 0.28 ms,
+    peak threads 987, peak RSS 44 MiB
+  user-files, 500 sessions x 10 iterations: 5,000 commands, 0 errors,
+    p50 0.05 ms, p99 0.18 ms, peak threads 504, peak RSS 27 MiB
+
+elapsed_s includes connection establishment and the barrier wait; latency
+columns measure the command round-trip after all connections are open.
+
+This validates the 1,000-simultaneous-connection target. The reference protocol
+uses one command per connection, so it is not a persistent multiplexed session.

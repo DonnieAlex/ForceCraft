@@ -1,0 +1,20 @@
+Default authorization fix — 2026-11-28
+
+Before: an empty protections table at security=0 returned "super" for every
+user, so any connection could install triggers (sh -c as the server user) or
+run admin commands.
+
+After:
+  - Empty protections -> "none" (fail closed).
+  - The protections table stays empty (reference parity); at security 0 it
+    grants ordinary write access, not super.
+  - The first registered account becomes a hidden bootstrap super.
+  - FORCECRAFT_SUPERUSER chooses the super account when set.
+  - Default bind is 127.0.0.1; 0.0.0.0 must be explicit.
+
+Live (fresh loopback server, no env superuser):
+  p4 protect -o: empty table
+  first user admin verifymeta: "Metadata verified: 44 top-level sections match."
+  second user files: readable
+  second user admin: rc 1, "You don't have permission for this operation."
+  startup log: listening on 127.0.0.1:20092

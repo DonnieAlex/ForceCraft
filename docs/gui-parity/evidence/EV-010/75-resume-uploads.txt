@@ -1,0 +1,25 @@
+Resumable / chunked uploads — 2026-11-28
+
+Fresh fcc upload past the old single-frame ceiling:
+  300 MiB binary add via fcc: 6.26 s
+  restart, p4 sync -f: 314,572,800 bytes
+  local MD5 == server MD5 (0d97a9cd8bbd7ce75a2a76bb06258915)
+  tmp leftovers: 0
+
+Interrupted/resumed 800 MiB fcc upload:
+  killed the client at 62,914,560 bytes of the server spool
+  re-ran submit (server allocated change 2; key is user+client+depot)
+  part size during retry: min 62,914,560 (never truncated), max 536,870,912
+  submit rc 0; p4 sync content MD5 matched; tmp leftovers: 0
+
+Other live checks:
+  fcc multi-file add/submit (a.txt,b.txt,c.txt) -> all three at #1
+  fcc shelve on an edited file succeeded
+  reference p4 add/submit of 300 MiB -> #1; sync size 314,572,800
+
+Compatibility note:
+  fcc against the reference p4d could not be exercised because `fcc info`
+  already hangs against that server with the pre-change client too (separate
+  handshake/auth incompatibility). The no-resume fallback is therefore
+  code-verified: the client only sends resume fields and waits when the
+  server's client-SendFile carries resumeSupported=1.

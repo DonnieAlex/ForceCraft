@@ -1,0 +1,9 @@
+Durable submit/shelve — 2026-11-28
+
+- Submit: state is saved before "Change N submitted." is sent. SIGKILL of the
+  server immediately after the client returned, then restart: the change and
+  file content were present.
+- Shelve: save is issued before "files shelved."; the same background writer
+  covers the remaining commands within ~20 ms.
+- Full profile cost: submit p50 106.7 -> 112.7 ms, throughput 399 -> 342/s;
+  read 4,644/s, sync 975/s, peak RSS 55.3 MiB.

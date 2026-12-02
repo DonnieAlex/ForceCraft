@@ -1,0 +1,30 @@
+Large proxy objects, submit retry and configurable ceilings — 2026-11-28
+
+Proxy cache objects above 64 MiB
+- Cache hits are now streamed from disk (`Cache::lookup`) instead of loading the
+  body into memory; the per-object ceiling is policy-only:
+  `FORCECRAFT_PROXY_MAX_CACHE_OBJECT_BYTES` (default 8 GiB, 0 removes it).
+- `proxy.maxfilesize` / `-e` still decide what is eligible, and
+  `proxy.maxcachesize` still bounds total disk use.
+- 100 MiB binary through the proxy: first miss wrote a 104,857,600-byte cache
+  object at 3.5 MiB RSS; the second request served it from disk at 6.6 MiB RSS
+  with a matching MD5.
+- Submit-side cache deposits still buffer at most 16 MiB per submitting
+  connection because the digest is only sent on the closing frame.
+
+Failed submit and retry
+- An unresolved submit allocates (or uses) the pending change, moves the opens
+  into it, and prints the reference messages on the same streams.
+- `changes -s pending` lists the change and `change -o N` now includes a
+  `Files:` section for pending/new changes (not for submitted changes).
+- Retry flow verified: failed submit -> `resolve -at` -> `submit -c N` succeeds
+  and clears the pending change.
+
+Configurable ceilings
+- `FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES` (default 256 MiB, 0 unlimited):
+  101-byte text print refused at 10 bytes, succeeded at 0.
+- `FORCECRAFT_MAX_DIFF_BYTES` (default 256 MiB, 0 unlimited): 1-byte cap rejected
+  the diff with "exceeds the 1 bytes limit"; 0 printed it.
+- `FORCECRAFT_SYNC=normal` store submitted and restarted cleanly.
+- GUI resolve parsers accept both the reference local-path form and the legacy
+  depot-first form; 14 GUI tests pass.

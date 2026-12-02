@@ -1,0 +1,250 @@
+# Server security model
+
+Status: current controls and explicit limitations
+
+ForceCraft assumes **remote clients are untrusted**, **administrators are
+trusted**, and the server root is not a shared client filesystem. This document
+lists the controls that enforce that model and the places where behaviour
+intentionally degrades for remote clients.
+
+## Authentication and authorization
+
+- `security` follows the reference levels. `security=0` is explicitly
+  unauthenticated and logs a startup warning; any client can claim a user name.
+  Set `security>=2` or place the server behind a trusted network.
+- The reference leaves a fresh protections table empty. At `security=0` an
+  empty table allows ordinary read/write access (reference semantics) but does
+  **not** make every user super. The first registered account becomes a hidden
+  bootstrap super user; `FORCECRAFT_SUPERUSER` chooses that account explicitly.
+  The table itself stays empty, so `p4 protect -o` matches the reference. At
+  `security>=1` an empty table denies until an administrator installs one. The
+  server binds to `127.0.0.1` by default and warns when a non-loopback bind has
+  no explicit super user.
+- Super/admin gates use `require_super`/`require_admin`. Commands that change
+  protections, users, groups, depots, triggers, typemaps, quotas, checkpoints,
+  journals and other server configuration are gated.
+- Passwords are stored as one-way hashes; tickets are validated against a
+  connection challenge, not against a client-supplied replay value.
+- Protections, ownership checks and `+l` exclusive locks are enforced in the
+  handlers that open, edit, delete, move, integrate and submit.
+- Initial-password bootstrap is off by default. For a local-only server set
+  `FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP=1` (or
+  `FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1`) while the peer is loopback. A
+  forwarded remote client looks loopback, so never enable it behind a broker or
+  reverse proxy. `FORCECRAFT_ALLOW_REMOTE_INITIAL_PASSWORD=1` is the explicit
+  remote override. Otherwise set passwords locally before exposing the port.
+- Client names are not identities. A workspace whose `Owner` differs from the
+  authenticated user is refused for non-super connections, client deletion
+  checks the target owner, and `clients`/`opened -a` only list other workspaces
+  for super users. Revert/reopen/lock/unlock also require the open to belong to
+  the session client, and merge/reconcile validate paths through the client
+  view before storing an open or resolve record.
+- The visible bootstrap super only applies while the protections table is empty;
+  installing a table revokes it.
+
+## Workspace file I/O (local clients only)
+
+Workspace paths belong to the client. The server never reads or writes them for
+a remote connection. This closes two classes of abuse:
+
+1. **File oracle:** a remote client could otherwise create an open whose
+   `local_file` is `/etc/shadow` and ask `fstat -T fileSize,digest` for its size
+   and MD5.
+2. **Arbitrary write:** a remote client could otherwise place a resolve record
+   whose `local_file` points anywhere writable by the server and accept the
+   source revision to overwrite it.
+
+The gate is:
+
+```text
+peer is loopback AND FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO=1
+```
+
+`FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` is a separate explicit override for a
+trusted shared filesystem. **Do not set either variable behind a broker, reverse
+proxy or TLS terminator on the same host:** every remote client then appears as
+a loopback peer. The server cannot distinguish a local GUI from a forwarded
+remote client, so workspace I/O is off by default.
+
+For remote clients without the override:
+
+- `fstat -T fileSize,digest` does not read the workspace; pending-add size and
+  digest are omitted rather than computed from a server-side path.
+- `integrate`/`merge` cannot prove the workspace is clean, so a resolve record
+  is always created instead of risking a clobber.
+- `revert -a` keeps files open when it cannot compare workspace content, rather
+  than reverting unseen edits.
+- `-at` (accept source/theirs) streams the source revision to a client that
+  advertises `resolveCallback=1` (fcc/GUI), which writes it inside its own
+  workspace; the server never touches the path. `-ay` and `-am` record the
+  decision only. Safe resolve (`-as`) is refused remotely because it must compare
+  the workspace body; sync/fetch and resolve locally instead.
+
+For trusted shared-filesystem deployments (client and server on the same host,
+or a shared root), set `FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` to restore the
+full server-side workspace behaviour.
+
+## Paths and storage
+
+- Depot/archive paths are split into components; empty, `.`, `..`, backslash,
+  colon and NUL components are rejected before a filesystem write.
+- CAS blob ids must be exactly 64 hex characters; arbitrary ids are not turned
+  into paths.
+- SQLite statements use bound parameters; no user value is interpolated into
+  SQL text.
+- Metadata database, WAL and spool files are created mode `0600`; the state root
+  is mode `0700`. TLS private keys are not chmodded by the server, but startup
+  warns if group/other bits are set.
+- Upload spools use a stable name derived from user, client and depot, with a
+  whole-file digest/size sidecar. A changed local file restarts the spool
+  instead of appending to a stale prefix.
+- Quotas are checked before the submit ACK and again under the write lock before
+  mutation; the alternate revision paths that are not checked are listed in
+  `server-quotas.md`.
+
+## Connection and request limits
+
+- `FORCECRAFT_MAX_CONNECTIONS` (default 4096) caps concurrent connections and
+  `FORCECRAFT_MAX_CONNECTIONS_PER_IP` (default 256, 0 disables) caps one source
+  address in the server, proxy and broker. The accept loop rejects excess
+  sockets and logs the limit.
+- A single wire frame is capped at 16 MiB. Text output is emitted in 64 KiB
+  UTF-8-safe `client-OutputText` frames; binary transfers are already chunked.
+- After the handshake the read timeout is 1800 seconds, so an idle client cannot
+  pin a worker forever.
+- Text-oriented commands (diff, annotate, grep, text print) refuse to
+  materialize a body above `FORCECRAFT_MAX_TEXT_MATERIALIZE_BYTES` (default
+  256 MiB, 0 removes the ceiling) and report the limit instead of OOMing.
+  `fcc`/GUI downloads stream to a private temp file and rename on close, so a
+  multi-GiB sync does not grow client memory.
+
+## Client workspace paths
+
+The `fcc`/GUI client refuses server-supplied paths outside the declared
+workspace root. The check canonicalizes the nearest existing ancestor, rejects
+`..`, and applies to downloads, writes, deletes, chmod, hashes and uploads. A
+compromised or plaintext server cannot use the client to read or overwrite
+arbitrary local files.
+
+## Metadata authority and fallback
+
+An existing `metadata.db` is authoritative. If it fails the integrity check or
+cannot be loaded, the server refuses to start; it does not silently migrate a
+stale `state.json` over newer rows. `FORCECRAFT_METADATA_ALLOW_JSON_FALLBACK=1`
+is an explicit recovery override. A `state.json` checksum sidecar must match
+when present; a mismatch is rejected, never rewritten.
+
+## Protection matching
+
+Protection paths use segment-aware matching: `*` matches within one path
+component, `...` matches zero or more components, and a trailing `...` remains
+recursive. A grant such as `//depot/public/*` therefore does not cover
+`//depot/public/secret/file`.
+
+## Spools, quotas and submit durability
+
+- Resumable upload keys are serialized with an in-process lock; a concurrent
+  writer for the same user/client/depot is rejected instead of interleaving or
+  publishing a part another writer still holds.
+- Quota enforcement is described in `server-quotas.md`; fail-closed behavior is
+  used for configured limits.
+- Every mutating command attempts a synchronous save before its `release`
+  frame; if a handler still holds the state lock, the coalescing writer takes
+  over. A submit or shelve is acknowledged only after the committed state is
+  written. If persistence fails, the client receives an error and the server
+  fails stop rather than allowing a later save to commit a change the client
+  was told failed.
+- Checkpoint databases, backup bundles and manifest files are mode `0600`; the
+  root is `0700`.
+
+## Remaining resource and abuse controls
+
+- `FORCECRAFT_MAX_SPOOL_BYTES` optionally caps total in-progress upload bytes;
+  persisted parts remain charged until commit/abort or the hourly 24-hour stale
+  sweeper, and a resumed part is not double-counted. Exceeding the budget aborts
+  the submit/shelve with a clear retry message. Zero keeps the historical
+  unlimited behaviour.
+- Login failures are counted per user+host; after five failures the server
+  applies an exponential delay (1–64 s) before another attempt. The failure map
+  is capped and pruned; account existence is not disclosed beyond the existing
+  reference messages.
+- Git graph output is bounded (`log -n 1000`, `rev-list --max-count=10000`) and
+  a `cat-file` blob larger than the text materialization ceiling is refused
+  before reading it.
+- Backups independently verify every blob id referenced by the copied SQLite
+  snapshot (files, revisions, shelves and undo blobs), not just the
+  server-generated manifest.
+
+## Review-2 hardening details
+
+- A loopback peer is not proof of a local client when a broker, proxy or TLS
+  terminator runs on the same host. Workspace I/O and initial-password
+  bootstrap are therefore explicit opt-ins (`FORCECRAFT_ALLOW_LOCAL_WORKSPACE_IO`,
+  `FORCECRAFT_ALLOW_INITIAL_PASSWORD_BOOTSTRAP`) and the server does not infer
+  trust from `peer.ip().is_loopback()` alone.
+- `opened`/`have` operations are scoped to the session client: `-C` filtering,
+  revert/reopen ownership, and default `diff` selection no longer expose another
+  workspace. The server-side `opened` key remains the local path, which is why
+  every mutation now verifies `OpenedFile.client`.
+- The client confines reconcile, diff, check-file and release paths to the
+  declared workspace root, rejects dangling final symlinks, and caps diff /
+  reconcile reads.
+- Connection slots use an RAII guard; TLS setup failures, spawn failures and
+  panics cannot permanently exhaust the connection cap.
+- A database with schema but no state row is treated as a fresh first-save
+  window. A `state.json` that exists but does not verify refuses to start rather
+  than silently creating an empty server.
+- Protection globs anchor literal suffixes; the hidden bootstrap super is
+  cleared when a real protections table is installed.
+- Outbound frames obey the same 16 MiB cap; diffs are streamed in 64 KiB
+  `client-WriteDiff` frames, `cat-file` is capped to the frame budget, and
+  populate plans metadata-only records.
+- A blob-manifest write failure after a committed database save is logged, not
+  reported as a failed submit.
+
+## Mutual TLS and audit logging
+
+- `FORCECRAFT_TLS_CLIENT_CA=<ca.pem>` requires a client certificate signed by
+  that CA. `FORCECRAFT_TLS_CLIENT_CERT_MAP=<file>` maps SHA-256 DER fingerprints
+  (with or without colons) to users; a mapped certificate binds the connection
+  to that user and satisfies the ticket challenge. An unmapped certificate falls
+  back to tickets. Clients send a certificate with
+  `FORCECRAFT_TLS_CLIENT_CERT` and `FORCECRAFT_TLS_CLIENT_KEY`.
+- `FORCECRAFT_AUDIT_LOG=<path>` appends one JSON line per mutating-classified
+  request (time, user, client, func, peer IP, positional args truncated to
+  4 KiB, and `result` = `state-changed` or `no-state-change`). The file is
+  created `0600`; field values such as passwords are never logged. `result`
+  describes whether tracked state changed, not whether authorization passed.
+  Pre-dispatch refusals and failed logins are not audited.
+- `FORCECRAFT_AUDIT_SHIP=udp://host:port` or `tcp://host:port` forwards each
+  audit line to an external collector through a bounded non-blocking queue
+  (`FORCECRAFT_AUDIT_SHIP_QUEUE`, default 8192). It works with or without the
+  local file. Delivery is best effort: a full queue or process exit can drop
+  lines. Tamper protection and retention belong to the collector.
+
+## Triggers and monitors
+
+Trigger commands are administrator-authored and run through `sh -c` with the
+server account's privileges. `%user%`, `%client%` and `%depotFile%` are
+single-quoted, but the command itself is code: only administrators should be
+able to edit the trigger table. Treat trigger configuration as equivalent to
+shell access on the server host.
+
+## Replication
+
+Replicas run with `FORCECRAFT_REPLICA=1`, serve reads only, and reject every
+write or lock decision before its handler. See `server-replication.md`. There
+is no journal transport, so a replica must be populated from a verified backup
+or shared snapshot; it never decides locks locally.
+
+## Known limitations
+
+- TLS uses server certificates only; there is no client-certificate
+  authentication. Use tickets/security levels for user authentication.
+- Trust-on-first-use pins a certificate, but the first connection is trust on
+  first use by definition. Distribute the expected fingerprint out of band.
+- Remote clients lose server-side resolve/fstat convenience (see above) because
+  the clean-room server does not implement the reference client's local
+  workspace callbacks for those paths.
+- The server is single-node. It is not a hardened multi-tenant sandbox; run it
+  under a dedicated account and restrict filesystem access to its root.

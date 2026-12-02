@@ -1,0 +1,168 @@
+name: Build
+
+on:
+  # Twice-weekly free-allowance build (Tuesday and Thursday). Do not build
+  # every commit or every PR; the orchestrator dispatches a round build on the
+  # integration branch.
+  schedule:
+    - cron: '17 3 * * 2,4'
+  workflow_dispatch:
+    inputs:
+      packaging:
+        description: 'Build the release packages'
+        type: boolean
+        default: false
+      release:
+        description: 'Publish the packaged artifacts as a release'
+        type: boolean
+        default: false
+
+# A build in progress finishes rather than being cancelled; one newer run waits.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # A monotonic version: 0.1.<commits on master>, so every build is newer than the last.
+  gate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: check
+        run: echo "version=0.1.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+
+  # End-to-end parity smoke test. CI images do not ship the official p4 client,
+  # so this runs every case through the server and fcc with --fcc-only. The
+  # comparison against p4 runs locally or anywhere P4BIN is available.
+  parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate Linux installer syntax
+        run: bash -n scripts/install-server-linux.sh
+      - name: Check original helper prose
+        run: scripts/check-original-prose.sh
+      - name: Test workspace
+        run: cargo test --workspace --exclude forcecraft-gui
+      - name: Parity smoke (fcc only)
+        run: scripts/parity.sh --fcc-only
+      - name: Authorization parity smoke (fcc only)
+        run: scripts/parity-authz.sh --fcc-only
+      - name: Daemon pass-through smoke
+        run: scripts/daemons.sh
+      - name: Integrated topology smoke
+        run: scripts/topology.sh
+
+  gui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libx11-dev libgl1-mesa-dev libegl1-mesa-dev
+      - name: Test desktop client
+        run: cargo test -p forcecraft-gui
+      - name: Build desktop client
+        run: cargo build --release -p forcecraft-gui
+      - name: Stage desktop binary
+        run: |
+          mkdir -p gui-dist
+          cp target/release/forcecraft-gui gui-dist/
+          tar -czf gui-bin.tar.gz -C gui-dist forcecraft-gui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gui-binary
+          path: gui-bin.tar.gz
+
+  # One portable tarball: server, proxy, broker, fcc and the desktop client.
+  # The non-GUI binaries are built on Rocky 8 (oldest glibc here); the GUI is
+  # built on ubuntu-24.04 and combined in.
+  portable:
+    needs: [gate, gui]
+    if: github.event_name == 'workflow_dispatch' && inputs.packaging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: rockylinux:8
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    steps:
+      - name: Install prerequisites
+        run: dnf install -y --setopt=install_weak_deps=False --nobest gcc git tar
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - name: Download desktop client
+        uses: actions/download-artifact@v4
+        with:
+          name: gui-binary
+          path: dist
+      - name: Package the single tarball
+        run: |
+          tar -xzf dist/gui-bin.tar.gz -C dist
+          rm -f dist/gui-bin.tar.gz
+          cp target/release/forcecraft target/release/forcecraft-proxy target/release/forcecraft-broker target/release/fcc dist/
+          cp scripts/install-server-linux.sh dist/
+          cp Server/INSTALLATION_INSTRUCTIONS.md dist/
+          chmod +x dist/forcecraft dist/forcecraft-proxy dist/forcecraft-broker dist/fcc dist/forcecraft-gui
+          tar -czf forcecraft-linux-x86_64.tar.gz -C dist \
+            forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui \
+            install-server-linux.sh INSTALLATION_INSTRUCTIONS.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forcecraft-linux-x86_64
+          path: forcecraft-linux-x86_64.tar.gz
+
+  # Packaging/release is manual opt-in only: it is the expensive part of the
+  # workflow and must not consume the free allowance on every round.
+  release:
+    needs: [gate, gui, portable]
+    if: >-
+      always() && needs.gate.result == 'success'
+      && needs.portable.result == 'success'
+      && github.event_name == 'workflow_dispatch'
+      && inputs.packaging && inputs.release
+      && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.gate.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Create release
+        run: |
+          shopt -s nullglob
+          files=(forcecraft-*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No artifacts to release." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+              --title "ForceCraft $GITHUB_REF_NAME" --notes "Release $GITHUB_REF_NAME"
+          else
+            tag="v$VERSION"
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" \
+                --title "ForceCraft $VERSION" --notes "Rolling build $VERSION"
+            fi
+          fi

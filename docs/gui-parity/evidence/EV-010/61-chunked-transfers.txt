@@ -1,0 +1,15 @@
+Chunked transfer acceptance — 2026-11-27
+
+Client: official p4 2025.2, ForceCraft server, 300 MiB random binary.
+
+OpenFile now includes fileSize (and type=000), matching what the reference
+client needs to accept multi-frame bodies.
+
+  sync -f:  full 300 MiB, SHA-256 matched
+  print -q: full 300 MiB, SHA-256 matched
+
+WriteFile is sent in 64 KiB frames; OutputBinary chunks and marks commit on the
+last frame. Inbound lbr-WriteFile chunks append per depot path.
+
+Remaining: revisions are still held in memory; bounded-memory/lazy blob
+streaming and >4 GiB practical tests remain.

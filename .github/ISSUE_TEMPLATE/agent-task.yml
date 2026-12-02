@@ -1,0 +1,101 @@
+name: Agent task
+description: One executable workstream with file ownership, dependencies and gates.
+title: "[M?] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One issue = one branch = one worktree = one owner. Read the epic, all
+        comments, linked issues and the ownership map before editing. Post
+        CLAIM before starting and STATUS/READY at the milestones described in
+        `docs/plans/parallel-work-methodology.md`.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: One paragraph describing the observable deliverable.
+      placeholder: Implement ...
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-goals
+      description: What this issue must not change or expand into.
+      placeholder: No schema change; no GUI work; ...
+    validations:
+      required: true
+  - type: input
+    id: depends_on
+    attributes:
+      label: Depends on
+      description: Issue numbers that must merge first.
+      placeholder: "#12, #15"
+  - type: input
+    id: blocks
+    attributes:
+      label: Blocks
+      description: Issues waiting on this one.
+      placeholder: "#20, #21"
+  - type: textarea
+    id: owns
+    attributes:
+      label: Owns (files/modules)
+      description: The only paths this owner may edit.
+      placeholder: |
+        Server/src/metadata.rs
+        Server/src/main.rs (files handler region)
+    validations:
+      required: true
+  - type: textarea
+    id: off_limits
+    attributes:
+      label: Off-limits
+      description: Hotspot files or another owner's paths.
+      placeholder: |
+        Server/src/lib.rs
+        GUI/
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable behavior, failure paths and compatibility.
+      placeholder: |
+        - ...
+        - On failure, ...
+        - Parity unchanged.
+    validations:
+      required: true
+  - type: textarea
+    id: checks
+    attributes:
+      label: Checks allowed
+      description: Targeted commands the owner may run.
+      placeholder: cargo test -p forcecraft <filter>
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Where measurements/logs/evidence will be recorded.
+      placeholder: docs/gui-parity/evidence/EV-010/...
+  - type: input
+    id: branch
+    attributes:
+      label: Branch / worktree
+      description: Proposed branch name.
+      placeholder: issue/123-metadata-store
+  - type: checkboxes
+    id: protocol
+    attributes:
+      label: Protocol
+      options:
+        - label: I will post CLAIM before editing.
+          required: true
+        - label: I will not edit off-limits or another owner's files.
+          required: true
+        - label: I will not merge; the orchestrator gates and merges.
+          required: true
+        - label: No secrets or vendor code will be posted.
+          required: true

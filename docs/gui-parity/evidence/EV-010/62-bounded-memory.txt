@@ -1,0 +1,17 @@
+Bounded-memory large-asset acceptance — 2026-11-27
+
+300 MiB random binary, official p4 client, ForceCraft server.
+
+Submit:
+  peak server RSS (VmHWM): 8.46 MiB
+  state.json:               4,635 bytes
+  blob:                     314,572,800 bytes
+  leftover tmp spools:      0
+
+Restart, sync -f + print -q:
+  both SHA-256 matched the source
+  peak server RSS: ~9.04 MiB
+
+Implementation: uploads spool to tmp and publish a SHA-256 blob; bodies >8 MiB
+stay lazy with stored size/MD5; sync/print stream 64 KiB frames from the blob.
+Large text diff/grep/annotate remain materialized by design.

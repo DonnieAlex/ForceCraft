@@ -1,0 +1,13 @@
+Concurrent read acceptance — 2026-11-27
+
+State now uses Arc<RwLock<State>>. Read-only commands take shared guards;
+mutations take exclusive guards. Guards are released before response I/O.
+
+Seed: 300 files submitted.
+
+  40 serial `fcc files //depot/...`:    1.82 s
+  40 parallel queries (P=20):           0.10 s
+  Mixed files/fstat/changes/opened/clients (P=5): all succeeded
+  Edit + submit after the read burst:   succeeded
+
+Server tests pass (including read-guard coexistence) and fcc parity is 69/69.

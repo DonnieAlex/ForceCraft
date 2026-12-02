@@ -1,0 +1,23 @@
+Per-IP caps and streaming proxy misses — 2026-11-28
+
+Per-IP connection admission
+- New `forcecraft::limits::IpLimiter` used by the server, proxy and broker.
+- `FORCECRAFT_MAX_CONNECTIONS_PER_IP` default 256; 0 disables.
+- Guards are RAII: spawn failure, panic or disconnect releases the slot.
+- Live server test: limit 2, two idle sockets held, third got EOF; closing one
+  allowed a new connection. The rejection is logged with the peer address.
+- Live proxy test through a real `p4 add/submit/print`: third concurrent socket
+  was rejected; normal commands still worked.
+
+Streaming proxy cache misses
+- A miss now appends `client-WriteFile` chunks to a private temp object instead
+  of a `Vec`; the frame is forwarded immediately.
+- `commit` verifies the advertised `serverSize` and p4 MD5 (or gzip framing)
+  before the atomic rename. Aborted/failed writes remove the temp file.
+- Objects above the 64 MiB cache ceiling are not buffered at all.
+- 100 MiB download through the proxy: not cached, proxy peak RSS 3.6 MiB.
+- 40 MiB download: cached (41,943,040 bytes), peak RSS 3.6 MiB, 0 `.part`
+  files left, client content accepted.
+
+Submit-side cache deposits still buffer at most 16 MiB per submitting
+connection (`min(max_size, MAX_FRAME_SIZE)`).

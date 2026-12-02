@@ -1,0 +1,18 @@
+Final acceptance — 2026-11-28
+
+Full load profile after all hardening (64 clients, 128-way reads, 1 MiB):
+  read   2,000/2,000 ok, p50 17.9 ms, p99 69.1 ms, 5,198 req/s
+  submit    64/64 ok, p50 130.6 ms, p99 178.7 ms, 328 req/s
+  sync     128/128 ok, p50 48.7 ms, p99 95.7 ms, 872 req/s
+  peak RSS 63.6 MiB, server CPU 1.82 s
+
+1,000-session storm:
+  1,000/1,000 ok, zero errors, p50 0.076 ms, p99 0.19 ms
+  peak 992 server threads, 46 MiB RSS
+
+Gate:
+  workspace tests: 10 suites ok (server 112 tests, client tests included)
+  client parity: 69/69
+  server parity: 73/73
+  300 MiB p4 transfer after the 16 MiB frame cap: checksum match
+  20 MiB text print: checksum match

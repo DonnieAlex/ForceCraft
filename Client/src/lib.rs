@@ -1,0 +1,19 @@
+//! ForceCraft clean-room client core.
+//!
+//! The `fcc` binary and the GUI both build on these modules: framing, transport,
+//! trust/tickets, password mangling, and one-shot command sessions.
+
+pub mod config;
+pub mod mangle;
+pub mod net;
+pub mod protocol;
+pub mod session;
+pub mod ui;
+
+/// Seconds since the Unix epoch, used by protocol follow-ups.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

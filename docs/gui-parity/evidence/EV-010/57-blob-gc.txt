@@ -1,0 +1,8 @@
+Blob lifecycle acceptance — 2026-11-27
+
+- Submitted file blob was kept by `fcc admin gcblobs`.
+- A synthetic unreferenced blob older than the 1-hour grace was removed.
+- A synthetic unreferenced blob younger than the grace was kept.
+- `fcc admin checkpoint` wrote `blobs.manifest` containing the referenced ids.
+
+Result: removed 1 unreferenced blob; referenced blob and young blob remained.

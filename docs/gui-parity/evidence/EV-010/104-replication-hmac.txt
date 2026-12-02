@@ -1,0 +1,27 @@
+Replication HMAC and replay guard — 2026-11-29
+
+Signed frames
+- HMAC-SHA256 over `ASCII(ts) || ":" || payload`; lowercase hex; constant-time
+  compare; `FORCECRAFT_REPL_WINDOW_SECONDS` (default 300).
+- Signed `fc-dumpstate` requests sign the literal `fc-dumpstate` payload.
+  Signed `fc-loadstate` requests sign the JSON `data` bytes. Signed frames carry
+  no `secret` field.
+- `FORCECRAFT_REPL_ALLOW_LEGACY=1` accepts fully unsigned frames and adds the
+  plain secret to outgoing push/pull requests for mixed-version peers; a partial
+  signature is never downgraded.
+- `fc-dumpstate` verifies the request signature; `fc-state` responses carry
+  `data`/`ts`/`mac`; `fc-loadstate` verifies before applying.
+- `push_remote_state`/`pull_remote_state` use the shared builders and verify the
+  returned state.
+- Helper: `scripts/repl-sign.py sign|verify` (stdlib HMAC).
+
+Tests: 14 replication tests, including RFC 4231 case 2, tamper, stale/future,
+missing/partial signatures, uppercase hex, dump-request policy, and no-secret
+signed frames. Full gate: 10 suites, client 69/69, server 81/81.
+
+Live two-server check (loopback, `FORCECRAFT_ALLOW_PLAIN_REPLICATION=1`,
+shared secret, `p4 pull`/`p4 push`): metadata replicated both directions
+(`files` listed the pulled/pushed revisions). Content blobs are **not**
+transported: `print` on the edge reports the blob missing until the root is
+populated from a backup/shared store. This is a pre-existing transport gap now
+tracked as pending replica content transport, not a signature failure.

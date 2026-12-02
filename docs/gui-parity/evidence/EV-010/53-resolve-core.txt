@@ -1,0 +1,35 @@
+Server-owned resolve acceptance — 2026-11-27
+
+Setup: //depot/src.txt and //depot/tgt.txt submitted; tgt.txt synced, opened
+for edit and locally modified.
+
+Integrate over local edit:
+  fcc integrate //depot/src.txt //depot/tgt.txt
+  -> //depot/tgt.txt#1 - must resolve branch from //depot/src.txt#1
+  -> workspace unchanged: "target local"
+
+Preview:
+  fcc resolve -n
+  -> //depot/tgt.txt#1 - merging //depot/src.txt#1 (branch)
+
+Submit before resolve:
+  -> //depot/tgt.txt#1 - must resolve from //depot/src.txt#1 before submit.
+  -> submit aborted (no change created)
+
+Accept source:
+  fcc resolve -at tgt.txt
+  -> //depot/tgt.txt#1 - resolved (source)
+  -> workspace now "source"
+
+Submit after resolve: succeeds.
+
+Persistence: unresolved record survived a server restart and was still shown
+by `fcc resolve -n` (allowing for the server's end-of-connection save delay).
+
+GUI: selecting the file and opening Resolve shows
+  "1 unresolved file(s) reported by the client core"
+with the record, source path, diff and Accept Source/Target/Merged controls.
+Screenshot: 52-resolve-gui.png.
+
+Limitations: merged content remains client-authored; official p4 interactive
+resolve still needs binary client-ResolveFile records.

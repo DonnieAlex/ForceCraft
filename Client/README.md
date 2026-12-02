@@ -1,0 +1,235 @@
+# `fcc` — ForceCraft clean-room client
+
+`fcc` is a command-line client for the p4 binary wire protocol. It links no
+vendor library: framing, prompts, tickets, TLS trust, and file transfer are all
+implemented here from observed wire behavior.
+
+It is the base for a complete clean-room replacement client and is developed
+against the ForceCraft server in [`../Server`](../Server).
+
+## Build
+
+From the repository root:
+
+```sh
+cargo build --release -p forcecraft-client
+# binary: target/release/fcc
+```
+
+Or build the whole workspace (server and client):
+
+```sh
+cargo build --release
+```
+
+## Quick start
+
+Start a server (see [`../Server/README.md`](../Server/README.md)) and point
+`fcc` at it:
+
+```sh
+export P4PORT=localhost:1666
+export P4USER=alice
+export P4CLIENT=myws
+
+fcc info
+fcc client -o                       # print the client spec
+fcc add file.txt
+fcc submit -d "first change"
+fcc files //...
+fcc print //depot/file.txt
+```
+
+The client determines its workspace root from the current directory. A client
+spec is registered automatically on the first workspace command, mapping
+`//depot/...` to that directory under the client name.
+
+## Global options
+
+Global options go **before** the command, so command flags such as
+`submit -d "text"` keep their meaning.
+
+| Option | Meaning |
+|---|---|
+| `-p, --port ADDR` | `host:port` or `ssl:host:port` (env `P4PORT`) |
+| `-u, --user NAME` | user name (env `P4USER`) |
+| `-c, --client NAME` | client/workspace name (env `P4CLIENT`) |
+| `-d, --cwd PATH` | working directory reported to the server |
+| `-P, --password PASS` | password for `login`/`passwd` (env `P4PASSWD`) |
+| `--insecure` | accept any TLS certificate (testing only) |
+| `-v, --verbose` | print wire message names to stderr |
+| `-h, --help` | help; `fcc help <command>` for one command |
+| `-V, --version` | version |
+
+Environment: `P4PORT`, `P4USER`, `P4CLIENT`, `P4PASSWD`, `P4TICKETS`,
+`FORCECRAFT_TRUST`.
+
+## Commands
+
+Workspace and history:
+
+```
+info, login [-s], logout, passwd [user]
+files, fstat, print [-q] [-a], sync [-f] [-n] [-q]
+add, edit, open, delete, move, revert, opened
+submit [-d text] [-c change], changes, describe
+where, have, dirs, status, sizes, filelog, annotate, grep
+diff, diff2, lock, unlock, integrate, copy, merge, resolve
+shelve, unshelve, resubmit, reshelve, reopen, switch
+populate, prune, undo, clean, reconcile, flush
+```
+
+Server inventory and administration:
+
+```
+depots, clients, users, groups, jobs, labels, branches, streams, servers, repos
+protect, protects, triggers, typemap, configure
+admin, key, keys, property, counters, dbstat, monitor
+archive, restore, pull, push, fetch
+```
+
+Spec commands accept `-o` to print a spec and `-i` to read one from standard
+input:
+
+```sh
+fcc client -o > my.client
+fcc client -i < my.client
+
+fcc user -i <<'EOF'
+User:	bob
+Email:	bob@example.com
+FullName:	Bob Brown
+EOF
+
+fcc depot -i <<'EOF'
+Depot:	tools
+Description:
+	Internal tools
+Type:	local
+Map:	tools/...
+EOF
+```
+
+When a spec command sends `-i`, the client reads all of stdin before opening
+the connection and supplies it when the server asks.
+
+## Workspace scan: status, reconcile, clean
+
+`status`, `reconcile`, and `clean` scan the client root and compare it with the
+files the server says the workspace has:
+
+```sh
+fcc status              # preview edits, deletes, and adds
+fcc reconcile           # open the necessary files for edit/delete/add
+fcc clean -n            # preview deletion of untracked files
+fcc clean               # delete untracked files
+```
+
+The scan skips hidden entries (`.git`, `.p4config`, and similar) and symbolic
+links. `fcc status` and `fcc clean -n` are read-only; `reconcile` and `clean`
+change the workspace.
+
+## Configuration files
+
+`P4CONFIG` names a per-directory settings file (default `.p4config`). `fcc`
+searches from the working directory upward and reads the first match.
+`P4ENVIRO` names one machine-wide settings file; on Unix, `~/.p4enviro` is read
+when it exists. Both use `NAME=value` lines; for example:
+
+```ini
+P4PORT=ssl:p4.example.com:1666
+P4USER=alice
+P4CLIENT=alice-ws
+```
+
+Precedence is command line, then environment, then `P4CONFIG`, then
+`P4ENVIRO`, then built-in defaults.
+
+## TLS and trust
+
+TLS uses trust-on-first-use, like the reference client. The server certificate
+fingerprint is stored in `~/.forcecraft_trust` (override with
+`FORCECRAFT_TRUST`).
+
+```sh
+# Show the fingerprint without trusting it yet
+fcc -p ssl:p4.example.com:1666 trust
+
+# Pin it
+fcc -p ssl:p4.example.com:1666 trust -y
+
+# List pins, or remove one
+fcc trust -l
+fcc trust -d
+
+# Now use the server
+fcc -p ssl:p4.example.com:1666 info
+```
+
+A different certificate for a pinned server is refused with a fingerprint
+mismatch. `--insecure` bypasses pinning for throwaway local tests and should
+not be used against a real server.
+
+TLS 1.2 and 1.3 are offered; the ForceCraft server currently negotiates TLS
+1.2 for `p4` client compatibility.
+
+IPv4, hostnames, and bracketed IPv6 literals are accepted:
+
+```sh
+fcc -p '[2001:db8::10]:1666' info
+fcc -p 'ssl:[2001:db8::10]:1666' trust -y
+```
+
+## Tickets
+
+`login` obtains a ticket and stores it in the ticket file:
+`$P4TICKETS` if set, otherwise `~/.forcecraft_tickets`. The format is the
+familiar `host:port=user:ticket` line format.
+
+```sh
+fcc login                          # prompts without echo
+fcc -P 'secret' login              # automation
+fcc login -s                       # ticket status
+fcc logout
+```
+
+At `security=1` and above commands require authentication; from `security=2`
+on, every command is challenged for a valid ticket. The client answers the
+challenge from the stored ticket; a missing or forged ticket produces
+`Your session has expired, please login again.`
+
+## File transfer
+
+`sync` and `revert` implement the server's file-transfer callbacks
+(`client-OpenFile` / `client-WriteFile` / `client-CloseFile`), create parent
+directories, and set read-only/read-write permissions. `submit` and `shelve`
+stream local file contents back to the server and complete the commit
+handshake.
+
+Server-supplied paths are checked before writing: relative paths and paths with
+`..` components are refused.
+
+## Limits and caveats
+
+- **Password encoding.** `fcc` mangles passwords the same way as the official
+  `p4` client, using the `mangle` seed the server sends in its password prompt,
+  so passwords set with `fcc passwd` work with `p4 login` and vice versa. The
+  derived algorithm and its verification are documented in
+  [`MANGLE.md`](MANGLE.md). One prompt variant remains unimplemented: if a
+  server asks for a `digest`-style prompt instead of `mangle`, `fcc` falls back
+  to sending the password as typed. No server exercised here uses it.
+- **Diff direction.** `fcc diff` compares the depot revision (old) with the
+  workspace file (new), matching the server's `--- depot` / `+++ workspace`
+  header. A large file falls back to a linear diff rather than allocating an
+  unbounded LCS table. Non-text files are still compared as text, so bytes
+  that are not valid UTF-8 appear as replacement characters; `p4 diff` skips
+  them unless `-t` is given.
+- **Reconcile scan.** Hidden files and symbolic links are skipped; there is no
+  `.p4ignore` pattern support yet, so build artifacts under visible directories
+  are reported as untracked.
+- Replication commands (`pull`, `push`, `fetch`) assume the server side has
+  been configured with `FORCECRAFT_REPL_SECRET` and peer addresses.
+
+## License
+
+Apache-2.0. See [`../LICENSE`](../LICENSE).

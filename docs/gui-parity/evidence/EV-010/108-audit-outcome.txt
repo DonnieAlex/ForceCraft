@@ -1,0 +1,29 @@
+Audit outcome field — 2026-11-29
+
+Each mutating-classified request now writes one audit line with:
+
+  "result": "state-changed" | "no-state-change"
+
+- `AuditGuard` is created before dispatch and writes in `Drop`, so early
+  releases, `continue`, error returns, panics and connection end all write
+  exactly once with the handler's final state.
+- Tracking uses a per-thread mutation epoch so another connection cannot turn a
+  denied request into `state-changed`. DirtyMap/DirtySet insert/remove/get_mut/
+  retain/iter_mut/entry and the identified scalar mutation sites advance it;
+  persistence bookkeeping is excluded with a restore guard.
+- Direct login and fc-loadstate records carry an explicit result. Failed logins
+  and pre-dispatch refusals are still not audited (unchanged).
+- The field is not an authorization verdict; potential-write signals
+  (`get_mut`, `entry`, re-inserting an equal record) can report `state-changed`.
+
+Live run (security 0):
+  dm-UpdateClientSpec   state-changed
+  user-add              state-changed
+  user-submit           no-state-change   (the dm-CommitSubmit request changes state)
+  dm-CommitSubmit       state-changed
+  identical typemap x2  no-state-change
+  p4 files              not audited
+  no password/secret text in the file
+
+Tests: 96 lib + 135 server binary tests (231); full gate green, client 69/69,
+server 81/81.

@@ -1,0 +1,13 @@
+Reference parity after SQLite/quota/resume — 2026-11-28
+
+  scripts/parity-client.sh: 69 passed, 0 failed
+  scripts/parity-server.sh: 73 passed, 0 failed (P4D_BIN=helix-core-server)
+
+fstat compatibility:
+  Default fstat now matches the reference field set; the ForceCraft-only
+  fileSize/digest fields are returned only when -T requests them.
+  The GUI's properties and submit-check paths request the explicit
+  FSTAT_FIELDS list, so they still receive size/digest/locks.
+  The parity harness normalizes fstat headTime/headModTime epoch seconds,
+  which differ only because the two independent servers submit at different
+  wall-clock seconds.

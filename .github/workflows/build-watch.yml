@@ -1,0 +1,56 @@
+name: Build watch
+
+# Proposal 5: the twice-weekly scheduled build is the safety net. If it fails,
+# open (or update) one [OPS] issue so the next round owns the fix. This job is
+# intentionally tiny: it only runs after a scheduled Build failure.
+on:
+  workflow_run:
+    workflows: ["Build"]
+    types: [completed]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  report-failure:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      REF: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Open or update the OPS issue
+        run: |
+          set -euo pipefail
+          title="[OPS] Scheduled build failed"
+          body=$(cat <<EOF
+          ## Impact
+
+          The twice-weekly scheduled build on \`${BRANCH}\` failed. This is the
+          safety net, so the default branch may be red until the next round.
+
+          - Run: ${RUN_URL}
+          - Commit: \`${REF}\`
+
+          ## Required
+
+          Fix it in the next build round (or a hotfix round). Do not rewrite the
+          default branch; revert forward if needed.
+          EOF
+          )
+          existing=$(gh issue list --state open --search "Scheduled build failed in:title" \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "Still failing: ${RUN_URL}"
+          else
+            gh issue create --title "$title" --body "$body" \
+              --label kind:bug --label status:blocked --label priority:P0
+          fi

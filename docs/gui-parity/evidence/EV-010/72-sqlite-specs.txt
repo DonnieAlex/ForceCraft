@@ -1,0 +1,10 @@
+SQLite specs/admin normalization — 2026-11-28
+
+- Generic `specs(kind,id,body)` table stores clients, users, groups, labels,
+  jobs, streams, depots, branches, config, tickets, resolves, archives and
+  other admin maps/sets with dirty-row writes.
+- Live root after label/group/user/job creation: 11 spec rows across 8 kinds;
+  meta JSON contained none of the normalized fields.
+- Restart preserved labels, groups, jobs and users.
+- Tests cover roundtrip/update/remove, legacy meta migration and dirty-only
+  writes.

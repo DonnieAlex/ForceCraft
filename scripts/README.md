@@ -1,0 +1,313 @@
+# Scripts
+
+## Server installers
+
+- `install-server-linux.sh` installs the server, service account, directories,
+  environment file, and systemd unit. Run `--help` for options and `--dry-run`
+  to preview without changing the host.
+- `install-server-windows.ps1` performs the equivalent Windows installation and
+  creates a native `ForceCraft` service. Run it from an elevated PowerShell;
+  use `-WhatIf` to preview. `install-server-windows.cmd` is a double-click /
+  elevated-prompt wrapper.
+
+Only one server process should own a given state directory.
+
+# Load harness
+
+`load-server.py` starts a fresh server, creates real client workspaces, seeds
+files, and runs concurrent read, submit and sync phases. It reports latency
+percentiles, throughput, error counts, peak RSS, CPU time and metadata rows.
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+scripts/load-server.py --profile quick
+scripts/load-server.py --profile full --out /tmp/load-p4
+scripts/load-server.py --profile full --client fcc --out /tmp/load-fcc
+```
+
+Published results and methodology are in
+[`docs/load-benchmarks.md`](../docs/load-benchmarks.md). Override phase sizes
+with `--clients`, `--reads`, `--read-concurrency`, `--submits`,
+`--submit-concurrency`, `--syncs`, `--sync-concurrency`, `--seed-files` and
+`--file-size`. The harness needs the official `p4` binary for workspace setup.
+
+# Session storm
+
+`session-storm.sh` opens many simultaneous protocol connections from one
+process (via `fccload`) and reports command latency, errors, server peak RSS
+and peak thread count. It seeds one file so read commands are meaningful.
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+scripts/session-storm.sh --sessions 1000
+scripts/session-storm.sh --sessions 500 --iterations 10
+scripts/session-storm.sh --sessions 1000 --command user-fstat --arg //depot/seed.txt
+scripts/session-storm.sh --sessions 1000 --mixed   # half reads, half user-add
+```
+
+Results are published in [`docs/load-benchmarks.md`](../docs/load-benchmarks.md).
+
+# Metadata migration tooling
+
+`metadata-sqlite.py` is an offline schema/migration/benchmark tool for the
+SQLite metadata transition. It exports a `state.json` into normalized tables
+(files/revisions/changes/opened/have/entities/meta), imports it back, verifies
+canonical equality, and benchmarks JSON versus SQLite. It does not touch a
+running server.
+
+# Replication signing
+
+`repl-sign.py` (standard library only) produces or verifies the `ts`/`mac`
+fields of internal replication frames. The MAC is HMAC-SHA256 under
+`FORCECRAFT_REPL_SECRET` over `ASCII(ts) + ":" + payload`; payload bytes are used
+verbatim unless `--strip-trailing-newline` is passed. State frames sign the JSON
+`data`; `fc-dumpstate` requests sign the fixed literal `fc-dumpstate`. Signed
+frames do not contain the secret.
+
+```sh
+FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload-file state.json
+FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py verify --payload-file state.json \
+    --ts 1795949815 --mac 390422826fb0a621fde5c637b8285770829d48264cb3b9dc16330093328766d6
+FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
+```
+
+# Backup and restore
+
+- `backup-server.sh` copies a checkpoint (or the current state) plus exactly the
+  referenced content-addressed blobs into a root-shaped destination and verifies
+  every blob by size and SHA-256. Use `--checkpoint checkpoint.N`, `--force`
+  for a non-empty destination, and `--no-verify` only for trusted local copies.
+- The primary metadata store is `metadata.db` (SQLite, WAL). The script copies
+  it with `sqlite3 ... ".backup"` when available (otherwise as a database plus
+  `-wal`/`-shm`); legacy `state.json` roots are still accepted as a fallback.
+- Create a checkpoint first (`fcc admin checkpoint`) so the bundle is a stable
+  point in time. Checkpoints are SQLite snapshots (`checkpoint.N.db`) plus a
+  `checkpoint.N.blobs` manifest.
+- Restore by stopping the server, replacing `metadata.db` (or legacy
+  `state.json`/`state.json.prev`) and `blobs/` with the bundle contents, then
+  running `fcc admin verifyblobs`. A restored legacy JSON is migrated to
+  `metadata.db` on the next server start.
+
+# Parity harness
+
+`scripts/parity.sh` checks that the ForceCraft server behaves the same for the
+official `p4` client and for `fcc`. It starts one disposable server, registers
+one user/client/workspace, runs the same commands through both clients, and
+fails on any difference in stdout, stderr, or exit status.
+
+This is a verification tool: it does not build fixtures into the server and it
+does not change Rust sources.
+
+## Quick start
+
+```sh
+scripts/parity.sh                 # compare p4 and fcc
+scripts/parity.sh --fcc-only      # smoke-test server + fcc without p4
+scripts/parity.sh --keep          # keep the sandbox and logs for inspection
+scripts/parity.sh --timeout 30    # per-command timeout in seconds
+```
+
+The defaults assume the release binaries are in `target/release`. If either is
+missing, the script runs `cargo build --release` from the repository root. It
+also adds `$HOME/.cargo/bin` to `PATH`. Existing binaries are used as-is, so
+rebuild (`cargo build --release`) after changing Rust sources before trusting a
+local parity run.
+
+The official client is resolved from `P4BIN`, or from `p4` on `PATH`:
+
+```sh
+P4BIN=/path/to/p4 scripts/parity.sh
+```
+
+## Options and environment
+
+| Option / variable | Meaning |
+|---|---|
+| `--fcc-only` | Smoke test: run every case through `fcc`, check exit status and key output, and never invoke `p4`. |
+| `--keep` | Leave the temporary sandbox (server log, captures) on disk. |
+| `--timeout SECONDS` | Per-command timeout; default `20` (also `PARITY_TIMEOUT`). |
+| `P4BIN` | Path to the official `p4` client. |
+| `FCC` | Path to the `fcc` binary. |
+| `SERVER_BIN` | Path to the `forcecraft` server binary. |
+| `PARITY_TMPDIR` | Parent directory for the sandbox; default `/tmp`. |
+
+If `p4` is missing and `--fcc-only` was not passed, the script explains how to
+fix it and exits with status 2 rather than silently skipping the comparison.
+
+## What it runs
+
+After registering a user spec and a client spec rooted at the sandbox
+workspace, the script creates two files and submits them with `fcc`, then runs
+each of these through both clients and compares the results:
+
+- `info`, `depots`, `clients`, `users`, `groups`, `dirs`, `files`, `fstat`
+- `changes`, `opened`, `have`, `where`, `sizes`, `counters`
+- `labels`, `branches`, `streams`, `servers`, `repos`
+- `protects`, `typemap -o`, `configure show`
+- spec prints: `client`, `label`, `branch`, `stream`, `job`, `depot`, `user`,
+  `group`
+- negative cases: a missing changelist, a missing stream, and a missing file
+- `print`, `filelog`, `describe`, `annotate`, `sync`
+- an edit, `opened`, a modified-file `diff`, `diff -u`, and `revert`
+
+`revert` is stateful, so the harness gives each client the same starting
+condition: it captures `p4 revert`, re-opens the file, then captures
+`fcc revert`.
+
+## Authorization parity harness
+
+`scripts/parity-authz.sh` is a companion suite for protection and ownership
+behavior. It starts its own fresh server and sandbox (and can run while
+`parity.sh` is running), creates a super user and an unprivileged user, and
+installs a protection table that covers:
+
+- list versus read (`files`, `fstat`, `dirs` versus `print`/`sizes`)
+- open versus write (`edit` versus `lock`/`submit`)
+- `=read`, `=open`, `=write`, and `=branch` right denials
+- path exclusions, host rules (`127.0.0.1`, `127.0.0.0/8`, and a non-matching
+  `10.0.0.0/8`), and group membership versus group ownership
+- label, branch, client-spec, changelist, and shelf ownership
+- counter and key access
+- admin-only `verify`, `dbstat`, `configure`, `protects`, and `monitor`
+  argument restrictions
+
+It has the same options and environment as `parity.sh`:
+
+```sh
+scripts/parity-authz.sh                 # compare p4 and fcc
+scripts/parity-authz.sh --fcc-only      # CI smoke without the official client
+scripts/parity-authz.sh --keep          # keep the sandbox and captures
+```
+
+Read and denial cases are compared with the same normalization policy and the
+same stdout/stderr/exit-status rules as `parity.sh`. Action cases (edit, lock,
+submit, integrate, spec deletion, monitor, and so on) assert that p4 and fcc
+agree on allow versus deny and, for denials, that a permission denial is
+actually reported. Only one additional normalization is applied: the two
+harness-created client names per side are rewritten to `<CLIENT>` (and the
+duplicate clients to `<DUPCLIENT>`), because mutating actions need independent
+client workspaces and therefore cannot share one client name.
+
+The unprivileged user's two workspaces keep stateful actions independent: p4
+always runs in `ws-p4` with the `...-p4` client, fcc in `ws-fcc` with the
+`...-fcc` client. Errors that merely differ because of that (client names in
+messages) are the only text normalized for this reason.
+
+## Safety and isolation
+
+- A fresh server is started on a dynamically chosen free loopback port. Ports
+  1666, 1667, 1910, 1950, and 1961 are avoided, and startup is retried if a
+  race loses the port.
+- The server root, workspace, home, ticket file, and logs live in a unique
+  `mktemp` sandbox under `/tmp`.
+- A `trap` always stops the server the script started. It never uses
+  `pkill`/`killall` and never touches processes it did not start, so it is safe
+  to run beside other test daemons.
+- The server and both clients run in an empty environment (`env -i`) with
+  explicit `P4PORT`, `P4USER`, `P4CLIENT`, `P4TICKETS`, `P4ENVIRO`, and
+  `P4CONFIG`, so inherited user or daemon configuration cannot change the
+  result.
+- Every client invocation has a timeout; a hung command is a failure, not a
+  silent wait.
+
+## Normalization rules
+
+Only genuinely environment-dependent text is rewritten. Each capture is
+normalized before comparison:
+
+| Pattern | Replacement |
+|---|---|
+| Word `p4` or `fcc` in messages | `CLIENT` |
+| Hostname (short, FQDN, `uname -n`) | `<HOST>` |
+| Sandbox, workspace, server root, home, temp, ticket, enviro paths | `<SANDBOX>`, `<WORKSPACE>`, `<SERVERROOT>`, `<HOME>`, `<TMPDIR>`, `<TICKETS>`, `<ENVIRO>` |
+| `Peer address`, `Client address`, `Server address` values | `<ADDRESS>` |
+| Server/client port in addresses and `P4PORT=` | `<PORT>` |
+| `YYYY/MM/DD` and `YYYY-MM-DD` | `<DATE>` |
+| Clock times, including fractional seconds and server uptime | `<TIME>` |
+| Time-zone suffix on the server date | `<TZ>` |
+
+Nothing else is normalized. In particular, the harness keeps and compares:
+
+- stdout and stderr **separately** (stream placement is behavior)
+- exit status
+- wording, punctuation, and capitalization
+- counts and numeric fields
+- spacing and trailing blank lines
+- fields such as `sizes` units or `filelog`/`describe` prefixes
+
+## Known-divergence policy
+
+There is no allowlist. A divergence fails the run even if it is understood.
+
+- Fix divergences in the client or server sources; do not relax the harness.
+- Add a normalization rule only when the text is genuinely environment
+  dependent (like a port or a timestamp), keep it as narrow as possible, and
+  document it in the table above.
+- Never normalize a whole message, drop a field, merge stdout and stderr, or
+  discard an exit status to make a case pass.
+- If a known divergence is temporarily acceptable, keep it visible: track it in
+  an issue and either leave the parity run red or restrict CI to `--fcc-only`,
+  which runs the server and `fcc` without comparing against `p4`. Do not hide
+  it inside normalization.
+
+## CI
+
+`.github/workflows/build.yaml` has a `parity` job on `ubuntu-24.04` with an
+explicit timeout. It runs `cargo test --workspace`, then
+`scripts/parity.sh --fcc-only`, because the packaging images do not include the
+official `p4` client. The existing packaging and release jobs are unchanged.
+
+## Daemon smoke test
+
+`scripts/daemons.sh` starts a disposable server and checks that `fcc` can talk
+through the proxy and through a no-rule broker, including the greeting
+handshake and broker audit line. It needs the release binaries
+(`SERVER_BIN`, `PROXY_BIN`, `BROKER_BIN`, `FCC` override the defaults) and runs
+without the official client, so CI uses it after the parity smoke tests.
+
+## Topology smoke test
+
+`scripts/topology.sh` chains client -> broker -> proxy -> server: it registers a
+workspace through the whole chain, submits a file, cold-syncs it (populating the
+proxy cache), verifies the warm sync reports a cache hit, and checks that the
+broker audited the commands. It also runs the official `p4` client through the
+chain when `P4BIN` exists. `SERVER_BIN`, `PROXY_BIN`, `BROKER_BIN`, and `FCC`
+override the release binary defaults.
+
+## Issue board (`issueboard.py`, `board-bootstrap.py`)
+
+`scripts/issueboard.py` is the agent-facing GitHub issue-board CLI. It uses the
+repository's `github.com` git credential (or `GH_TOKEN`/`GITHUB_TOKEN`) and the
+REST API, so it works without `gh`. It never prints the token.
+
+```sh
+python3 scripts/issueboard.py setup
+python3 scripts/issueboard.py list
+python3 scripts/issueboard.py show 12
+python3 scripts/issueboard.py claim 12 --owner agent --branch issue/12-slug \
+  --worktree ../fc-wt-12 --plan "..." --eta 2026-12-05 --assign
+python3 scripts/issueboard.py status 12 --body "done: ..."
+python3 scripts/issueboard.py blocked 12 --reason "needs #9" --needs "#9"
+python3 scripts/issueboard.py ready 12 --pr 34 --evidence docs/...
+python3 scripts/issueboard.py close 12
+python3 scripts/issueboard.py pr merge 34 --method auto --delete-branch  # round PR
+python3 scripts/issueboard.py round --date 2026-11-29 --included 16,18 --defer 19:needs #9
+python3 scripts/issueboard.py build run --ref round/2026-11-29 --wait 3600
+python3 scripts/issueboard.py build status --run 123456789
+python3 scripts/issueboard.py build budget --days 30
+python3 scripts/issueboard.py build report --run 123456789
+python3 scripts/issueboard.py protect
+python3 scripts/issueboard.py fixed 12 --pr 34 --delete-branch issue/12-slug \
+  --local-branch issue/12-slug --worktree ../fc-wt-12
+```
+
+`pr checks` is for orchestrator troubleshooting only; agents do not run checks
+on their own PRs. The orchestrator groups open PRs into a build round, merges
+them into a round branch and uses `build run` to dispatch the scheduled
+workflow on that branch.
+
+`scripts/board-bootstrap.py` creates or repairs the coordination issue, the
+metadata scale epic and its M0–M8 workstreams, the current listing hotfix and
+the external epics. It is idempotent by title. See
+`docs/plans/parallel-work-methodology.md` for the claim/status protocol and
+`AGENTS.md` for the contributor entry point.
