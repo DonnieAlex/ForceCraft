@@ -488,6 +488,12 @@ mod tests {
             received,
             vec!["{\"first\":1}".to_string(), "{\"second\":2}".to_string()]
         );
+        // The send counter is updated after the datagram is handed to the OS;
+        // the receiver can observe it first. Wait briefly, but still require 2.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while shipper.stats().sent < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(shipper.stats().sent, 2);
     }
 
