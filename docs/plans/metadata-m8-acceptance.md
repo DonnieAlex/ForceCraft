@@ -1,0 +1,164 @@
+# M8 large-metadata acceptance harness
+
+Issue: #12. Status: `[PENDING]`; the harness is implemented and smoke-tested,
+while the 1M and 10M runs stay manual and operator-driven. Parent plan:
+[`metadata-scale-plan.md`](metadata-scale-plan.md).
+
+## 1. Purpose
+
+M8 checks that the metadata work is usable at production row counts, not only
+in unit tests. The harness in [`../../scripts/acceptance-1m.sh`](../../scripts/acceptance-1m.sh)
+builds a disposable server root, seeds one real file through the clean-room
+client, replaces the metadata store with synthetic rows cloned from that real
+revision, and then exercises the read and recovery paths the scale plan calls
+out.
+
+It measures, it does not certify. A run exits non-zero when a command fails or
+a row count is wrong; memory and latency numbers are printed for a human to
+compare against the plan targets. The harness never builds, never runs the
+parity suites or the GUI, never calls CI, and never contacts the network.
+
+## 2. How to run
+
+Build the release binaries first; the harness refuses to build:
+
+```sh
+cargo build --release -p forcecraft --bins
+cargo build --release -p forcecraft-client
+```
+
+Smoke test (seconds, a few MiB):
+
+```sh
+scripts/acceptance-1m.sh --files 1000 --timeout 120
+```
+
+Full 1M acceptance run:
+
+```sh
+scripts/acceptance-1m.sh --files 1000000 --timeout 600 --keep
+```
+
+Opt-in 10M run:
+
+```sh
+scripts/acceptance-1m.sh --files 10000000 --timeout 1800 --keep
+```
+
+`SERVER_BIN` and `FCC` override the binaries. They default to
+`<repo>/target/release/forcecraft` and `<repo>/target/release/fcc`; a missing or
+non-executable binary is a clear error before any work starts.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--files N` | `1000000` | synthetic file/revision rows to add on top of the real seed file |
+| `--port PORT` | free loopback port | port for the main server |
+| `--timeout SECS` | `600` | hard limit for one external command |
+| `--root DIR` | mktemp sandbox | explicit server root; it must be absent or empty |
+| `--keep` | off | keep the sandbox, logs and summary after the run |
+| `--help` | | print usage and exit |
+
+Without `--root`, every artifact is written under a fresh `mktemp` directory
+(preferring `/tmp/opencode`). With `--root`, a non-empty directory is rejected
+rather than reused. No system service is touched and nothing listens beyond the
+loopback ports the harness picks.
+
+## 3. What is measured
+
+The run performs these steps in order and records each result:
+
+1. **Seed through the client.** Start the server with
+   `FORCECRAFT_SUPERUSER=admin`, register a client spec, add one text file and
+   submit it. This produces a real `FileRecord` body and a real `Revision` body
+   in `metadata.db`. Stop the server.
+2. **Synthetic metadata.** Read the real template rows and insert `N` cloned
+   files and revisions with Python's `sqlite3`. Every clone keeps the real
+   content id, size and digest, so the seed blob stays valid; only the depot
+   path changes (`//depot/dirN/fileN.bin`). The seed file remains, so the store
+   holds `N + 1` file rows and `N + 1` revision rows.
+3. **Seeded startup.** Restart and record the time until the first successful
+   client command, plus `VmRSS` and `VmHWM` from `/proc/<pid>/status`.
+4. **Full listing.** Time one `files //depot/...`, count the returned lines and
+   record the server `VmHWM` after the listing.
+5. **Bounded listing.** Time `files -m 1000` and check that it stops at 1,000
+   rows.
+6. **Targeted reads.** Run `fstat` on 20 evenly spread synthetic paths and
+   report the success count, total and average time.
+7. **Restart.** Stop and start the same root again; record startup time, RSS
+   and HWM.
+8. **Backup and restore.** Stop the server, copy the whole root (database,
+   blobs and all), start a second server from the copy on a free port and check
+   that `files -m 1 //depot/...` returns exactly one row.
+9. **Summary.** Print a TSV block and an equivalent JSON object, append the
+   same text to `acceptance-summary.log` under the sandbox, and remove the
+   sandbox unless `--keep` was given.
+
+Each external command runs under `timeout`, so a stuck server or client fails
+the run instead of hanging it. Every failure increments a counter and the
+process exits non-zero after the summary is written.
+
+## 4. Expected baseline at 1M
+
+The plan's 2026-11-29 baseline is the reference point for a 1M run:
+
+| Measurement | Baseline |
+|---|---:|
+| 1M realistic rows, startup RSS | 1,313 MiB |
+| Single full listing | 2.85-3.01 s |
+| Single full listing, peak `VmHWM` | 1,536 MiB |
+| Targeted `fstat` storm | 179/s at 300 sessions |
+
+The G1 target is under 300 MiB at 1M and under 1 GiB at 10M. The harness records
+the current values; it does not enforce those targets because M8 is the
+acceptance measurement and the operator compares the result with the milestone
+that is actually being tested.
+
+A 1,000-row smoke run is expected to be small: single-digit MiB RSS, a few
+milliseconds for a listing, and tens of milliseconds for 20 `fstat` calls. The
+checked-in smoke evidence is
+[`../gui-parity/evidence/EV-010/117-m8-acceptance.txt`](../gui-parity/evidence/EV-010/117-m8-acceptance.txt).
+
+## 5. Why 10M is opt-in
+
+The default stays at 1M because 10M multiplies the cost of every phase:
+
+- the synthetic database and its WAL grow to several GiB before checkpointing;
+- the server loads 10M rows on every start, restart and restore start, which
+  needs a large host and takes much longer than the 1M load;
+- the full listing writes millions of lines and can stress client and disk even
+  though the harness redirects it;
+- the run is a manual acceptance exercise, not a per-commit check.
+
+The harness accepts `--files 10000000`, but an operator should choose a timeout
+and host that fit the machine rather than treating it as a routine command.
+
+## 6. Limitations
+
+- **Synthetic metadata.** Clones share one real blob and one revision body.
+  They exercise row count, listing and targeted reads, not multi-revision
+  histories, lazy bodies, large files or real content variety.
+- **No long soak.** The run is a short functional sequence. It does not hold
+  hundreds of sessions, repeat submits for hours, or measure memory drift.
+- **No concurrency or load profile.** The separate load harness owns the
+  hundred-session and group-commit profiles; M8 does not replace it.
+- **No TLS.** Everything is plain loopback TCP.
+- **No quota, resolve, replication or parity checks.** Those stay with their
+  own issues.
+- **Wall-clock timings.** Startup is measured until the first successful client
+  command, which includes executable start, metadata load and listener startup.
+  Numbers are useful for comparison on the same host, not as a portable
+  benchmark.
+- **Restore is a root copy.** The backup path copies the whole root; it is not
+  a test of `scripts/backup-server.sh` bundle semantics.
+- **Memory includes SQLite and the runtime.** `VmRSS`/`VmHWM` are whole-process
+  figures, not a breakdown of the metadata maps or the listing buffer.
+
+## 7. Safety rules
+
+- Refuse a missing server or client binary instead of building one.
+- Refuse a non-empty explicit root; otherwise create a fresh `mktemp` sandbox.
+- Run only on loopback ports chosen by the harness or supplied with `--port`.
+- No system services, no package installation and no outbound network.
+- Stop every server process on exit, including on failure, and remove the
+  sandbox unless `--keep` is set.
+- The harness never invokes the parity scripts, the GUI or GitHub Actions.

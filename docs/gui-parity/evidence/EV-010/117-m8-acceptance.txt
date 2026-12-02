@@ -1,0 +1,117 @@
+M8 large-metadata acceptance harness — 2026-12-02
+
+Issue #12. The harness scripts/acceptance-1m.sh was smoke-tested at 1,000
+synthetic rows against the existing release binaries. This file is the smoke
+record; the 1M and 10M acceptance runs are manual and were not executed here.
+
+Environment
+  host          Linux 6.12 x86_64, 32 logical CPUs, 187.7 GiB RAM
+  server        target/release/forcecraft (existing release build)
+  client        target/release/fcc (existing release build)
+  checkout      issue/12-m8-acceptance, branch base 6e70d2a
+  dataset       1,000 synthetic rows cloned from one real submitted revision,
+                plus the real seed file (1,001 file rows, 1,001 revisions)
+  transport     plain loopback TCP on a harness-chosen port
+
+Command
+  SERVER_BIN=target/release/forcecraft FCC=target/release/fcc \
+    scripts/acceptance-1m.sh --files 1000 --timeout 120
+
+Result
+  exit status 0, all steps passed
+
+Output
+acceptance-1m: sandbox /tmp/opencode/forcecraft-acceptance-0XFgfV
+acceptance-1m: root /tmp/opencode/forcecraft-acceptance-0XFgfV/root port 50849 files 1000
+acceptance-1m: seeded files=1001 revisions=1001 ms=7
+acceptance-1m: startup 7ms rss 9.5 MiB hwm 9.5 MiB
+acceptance-1m: full listing 5ms lines=1001 hwm=10.0 MiB
+acceptance-1m: files -m 1000 7ms lines=1000
+acceptance-1m: fstat 20/20 total 27ms
+acceptance-1m: restart 7ms rss 9.5 MiB hwm 9.5 MiB
+acceptance-1m: restore files -m 1 ok (2ms)
+# ForceCraft M8 large-metadata acceptance summary
+# date: 2026-12-02T21:14:12Z
+# server: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft
+# client: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc
+# files: 1000
+# timeout_s: 120
+
+# TSV
+metric	value	unit
+seed_startup_ms	2	ms
+seed_metadata_ms	23	ms
+startup_ms	7	ms
+startup_rss_mib	9.5	MiB
+startup_hwm_mib	9.5	MiB
+full_listing_ms	5	ms
+full_listing_lines	1001	lines
+full_listing_hwm_mib	10.0	MiB
+files_m_1000_ms	7	ms
+files_m_1000_lines	1000	lines
+fstat_samples	20	count
+fstat_ok	20	count
+fstat_total_ms	27	ms
+fstat_avg_ms	1.4	ms
+restart_ms	7	ms
+restart_rss_mib	9.5	MiB
+restart_hwm_mib	9.5	MiB
+backup_copy_ms	1	ms
+backup_ok	1	bool
+restore_files_m1_ok	1	bool
+restore_files_m1_ms	2	ms
+failures	0	count
+
+# JSON
+{
+  "backup_copy_ms": {"unit": "ms", "value": 1},
+  "backup_ok": {"unit": "bool", "value": 1},
+  "failures": {"unit": "count", "value": 0},
+  "files_m_1000_lines": {"unit": "lines", "value": 1000},
+  "files_m_1000_ms": {"unit": "ms", "value": 7},
+  "fstat_avg_ms": {"unit": "ms", "value": 1.4},
+  "fstat_ok": {"unit": "count", "value": 20},
+  "fstat_samples": {"unit": "count", "value": 20},
+  "fstat_total_ms": {"unit": "ms", "value": 27},
+  "full_listing_hwm_mib": {"unit": "MiB", "value": 10},
+  "full_listing_lines": {"unit": "lines", "value": 1001},
+  "full_listing_ms": {"unit": "ms", "value": 5},
+  "restart_hwm_mib": {"unit": "MiB", "value": 9.5},
+  "restart_ms": {"unit": "ms", "value": 7},
+  "restart_rss_mib": {"unit": "MiB", "value": 9.5},
+  "restore_files_m1_ms": {"unit": "ms", "value": 2},
+  "restore_files_m1_ok": {"unit": "bool", "value": 1},
+  "seed_metadata_ms": {"unit": "ms", "value": 23},
+  "seed_startup_ms": {"unit": "ms", "value": 2},
+  "startup_hwm_mib": {"unit": "MiB", "value": 9.5},
+  "startup_ms": {"unit": "ms", "value": 7},
+  "startup_rss_mib": {"unit": "MiB", "value": 9.5}
+}
+
+acceptance-1m: summary log: /tmp/opencode/forcecraft-acceptance-0XFgfV/acceptance-summary.log
+acceptance-1m: all steps passed
+
+Checks exercised by the smoke run
+  register client and submit a real file through fcc          ok
+  clone the real file/revision body into 1,000 rows           ok
+  seeded row counts (files/revisions)                         1001 / 1001
+  seeded startup, RSS and VmHWM                               ok
+  full files //depot/... listing and line count               1001 lines
+  files -m 1000 early stop                                    1000 lines
+  fstat on 20 sampled paths                                   20 / 20
+  second restart, RSS and VmHWM                               ok
+  copy root including blobs, start from the copy              ok
+  files -m 1 on the restored root                             1 line
+
+Note on the JSON block
+  The saved stdout was reformatted to one line per metric above; the values
+  are unchanged from the run. The harness itself prints indented JSON.
+
+Additional check outside the recorded run
+  A 200-row run also passed, which exercises the bounded-listing expectation
+  when the depot holds fewer than 1,000 files.
+
+Not run here
+  A 1,000,000-row or 10,000,000-row run. The operator runs those manually with
+  --keep and compares the printed memory and latency with the plan baseline
+  (1,313 MiB startup at 1M). See docs/plans/metadata-m8-acceptance.md.
