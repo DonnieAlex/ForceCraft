@@ -56,7 +56,8 @@ where you prefer to install the unit/service by hand.
 > **Important:** the `p4` protocol is a custom binary TCP protocol, **not HTTP**.
 > A normal HTTP virtual-host reverse proxy will not work. Use a **Layer-4 TCP**
 > proxy (HAProxy `mode tcp`, nginx `stream { ... }`, or equivalent), either
-> passing TLS through or terminating TLS at the proxy.
+> passing TLS through or terminating TLS at the proxy. The end-to-end guide is
+> [`docs/tls-reverse-proxy.md`](../docs/tls-reverse-proxy.md).
 
 ---
 
