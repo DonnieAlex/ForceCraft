@@ -1371,7 +1371,9 @@ impl MainTab {
             MainTab::Files => vec![
                 Column::new("file", "File", 343.0),
                 Column::new("revision", "Revision", 100.0),
-                Column::new("date_modified", "Date Modified", 100.0),
+                // Date Modified and Size describe the mapped workspace file.
+                // Both stay empty when the file is not present locally.
+                Column::new("date_modified", "Date Modified", 150.0),
                 Column::new("size", "Size", 100.0),
                 Column::new("ext", "Ext.", 100.0),
                 Column::flex("filetype", "FileType", 200.0),
@@ -1380,6 +1382,11 @@ impl MainTab {
                 Column::new("revision_status", "Revision Status", 110.0),
                 Column::new("pending_action", "Pending Action", 100.0),
                 Column::new("latest_changelist", "Latest Changelist", 110.0),
+                // Appended after the original schema so the positional-width
+                // migration keeps old saved layouts aligned.
+                Column::new("local_path", "Local Path", 260.0),
+                Column::new("checked_out_by", "Checked Out By", 120.0),
+                Column::new("locked", "Locked", 80.0),
             ],
             MainTab::Pending => vec![
                 Column::new("change", "Change", 100.0),
@@ -10869,6 +10876,19 @@ fn copy_workspace_file(from: &str, to: &str, overwrite: bool) -> Result<(), Stri
     std::fs::copy(from_path, to_path)
         .map(|_| ())
         .map_err(|error| format!("copy {from} to {to}: {error}"))
+}
+
+/// Metadata for an existing local workspace file. A missing path, a directory
+/// or an unreadable file yields None so callers leave the cell empty rather
+/// than showing a guessed path or a zero size.
+fn local_file_metadata(local: Option<&str>) -> Option<std::fs::Metadata> {
+    let path = local?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
 }
 
 /// Format a Unix timestamp from fstat. The server stores whole seconds; the
@@ -40504,16 +40524,64 @@ impl App {
                             .get(&entry.depot)
                             .map(|rev| format!("#{rev}"))
                             .unwrap_or_default();
-                        // TODO(P0-14): local path, file date/size, checked-out
-                        // and locked-by data are not in the `files`/`have`
-                        // replies, so those columns stay empty rather than
-                        // guessing from the client spec.
-                        let pending_action = self
+                        // Local metadata comes from the mapped workspace
+                        // file; the have list is authoritative, and the
+                        // client view resolves the rest. A missing file
+                        // leaves the local cells empty instead of showing a
+                        // guessed path or a zero size.
+                        let local = self
+                            .have_local
+                            .get(&entry.depot)
+                            .cloned()
+                            .or_else(|| self.local_path_for(&entry.depot));
+                        let metadata = local_file_metadata(local.as_deref());
+                        let local_path = metadata
+                            .as_ref()
+                            .and(local.as_deref())
+                            .unwrap_or("")
+                            .to_string();
+                        let local_modified = metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.modified().ok())
+                            .and_then(|modified| {
+                                modified
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .ok()
+                            })
+                            .map(|duration| {
+                                let seconds = duration.as_secs().to_string();
+                                let display =
+                                    self.display_unix_timestamp(&seconds);
+                                cell_with_raw(display, seconds)
+                            })
+                            .unwrap_or_else(|| cell(""));
+                        let local_size = metadata
+                            .as_ref()
+                            .map(|metadata| {
+                                cell_with_raw(
+                                    format!("{} bytes", metadata.len()),
+                                    metadata.len().to_string(),
+                                )
+                            })
+                            .unwrap_or_else(|| cell(""));
+                        let opened = self
                             .pending
                             .iter()
-                            .find(|opened| opened.depot == entry.depot)
+                            .find(|opened| opened.depot == entry.depot);
+                        let pending_action = opened
                             .map(|opened| opened.action.clone())
                             .unwrap_or_default();
+                        // The `opened` reply lists this client's files only,
+                        // so an open file belongs to the signed-in user.
+                        let checked_out_by = match opened {
+                            Some(_) if !self.user.trim().is_empty() => {
+                                self.user.trim().to_string()
+                            }
+                            _ => String::new(),
+                        };
+                        let locked = opened
+                            .map(|opened| if opened.locked { "yes" } else { "no" })
+                            .unwrap_or("");
                         let latest_changelist = if entry.change > 0 {
                             entry.change.to_string()
                         } else {
@@ -40528,6 +40596,8 @@ impl App {
                                         "revision",
                                         cell(format!("#{}/{}", entry.rev, entry.rev)),
                                     ),
+                                    ("date_modified", local_modified),
+                                    ("size", local_size),
                                     ("ext", cell(extension(&name).to_uppercase())),
                                     ("filetype", cell(&entry.kind)),
                                     ("depot_location", cell(&entry.depot)),
@@ -40538,6 +40608,9 @@ impl App {
                                     ),
                                     ("pending_action", cell(pending_action)),
                                     ("latest_changelist", cell(latest_changelist)),
+                                    ("local_path", cell(local_path)),
+                                    ("checked_out_by", cell(checked_out_by)),
+                                    ("locked", cell(locked)),
                                 ],
                             ),
                             Some(file_icon(&name)),
@@ -68603,5 +68676,39 @@ mod workspace_tree_tests {
         assert!(!contains(&tree, "b.txt"), "missing sibling must stay out");
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+}
+
+#[cfg(test)]
+mod file_column_tests {
+    use super::local_file_metadata;
+
+    #[test]
+    fn missing_local_files_have_no_metadata() {
+        assert!(local_file_metadata(None).is_none());
+        assert!(local_file_metadata(Some("   ")).is_none());
+        let missing = std::env::temp_dir().join(format!(
+            "fc-missing-local-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert!(local_file_metadata(missing.to_str()).is_none());
+    }
+
+    #[test]
+    fn existing_local_file_reports_its_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "fc-local-columns-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        let metadata = local_file_metadata(path.to_str()).unwrap();
+        assert_eq!(metadata.len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
