@@ -9,7 +9,7 @@
 //! black-box wire capture against official `p4`/`p4d`, and Ghidra confirmation
 //! of non-obvious paths in the shipped reference proxy (see `SERVER_PROXY.md`).
 
-use crate::cache::{AnonymousCacheWriter, Cache, CacheWriter, GateGuard};
+use crate::cache::{AnonymousCacheWriter, Cache, CacheStats, CacheWriter, GateGuard};
 use crate::limits::IpLimiter;
 use crate::protocol::Message;
 use crate::relay::{
@@ -505,6 +505,18 @@ struct MonitorFile {
     bytes_total: u64,
     connections: Vec<ConnectionRecord>,
     transfers: Vec<TransferRecord>,
+    #[serde(default)]
+    cache_hits: u64,
+    #[serde(default)]
+    cache_misses: u64,
+    #[serde(default)]
+    cache_bytes_served: u64,
+    #[serde(default)]
+    cache_bytes_stored: u64,
+    #[serde(default)]
+    cache_bytes_on_disk: u64,
+    #[serde(default)]
+    cache_files_on_disk: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -727,10 +739,17 @@ impl Monitor {
         }
     }
 
-    fn write_snapshot(&self) {
+    fn write_snapshot(&self, stats: &CacheStats) {
+        let cache = stats.snapshot();
         let snapshot = match self.state.lock() {
             Ok(mut state) => {
                 state.updated = now_epoch();
+                state.cache_hits = cache.hits;
+                state.cache_misses = cache.misses;
+                state.cache_bytes_served = cache.bytes_served;
+                state.cache_bytes_stored = cache.bytes_stored;
+                state.cache_bytes_on_disk = cache.bytes_on_disk;
+                state.cache_files_on_disk = cache.files_on_disk;
                 state.clone()
             }
             Err(_) => return,
@@ -805,6 +824,15 @@ fn print_monitor_transfers(state: &MonitorFile, summary: bool) {
         };
         println!(
             "File transfers: {active_count} active/{total_count} total, bytes: {active} active/{total_bytes} total."
+        );
+        println!(
+            "Cache: {} hits/{} misses, {} bytes served, {} bytes stored, {} bytes on disk in {} files.",
+            state.cache_hits,
+            state.cache_misses,
+            state.cache_bytes_served,
+            state.cache_bytes_stored,
+            state.cache_bytes_on_disk,
+            state.cache_files_on_disk
         );
         return;
     }
@@ -905,7 +933,7 @@ fn start_monitor_writer(state: Arc<ProxyState>) {
     };
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(monitor.interval));
-        monitor.write_snapshot();
+        monitor.write_snapshot(&state.cache.stats);
     });
 }
 
