@@ -1,0 +1,109 @@
+Restore drill from a verified backup — 2026-12-02
+
+Issue #78. scripts/restore-drill.sh was smoke-tested against existing release
+binaries at the M8 smoke size: one real submitted text file, not a 1M dataset.
+No server build, GUI, parity suite or CI run was performed. Every server process
+was stopped and the kept sandbox is listed only as an artifact path.
+
+Environment
+  host          Linux x86_64, loopback TCP only
+  server        /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft
+  client        /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc
+  checkout      issue/78-restore-drill
+  dataset       one text file, "forcecraft restore drill seed\n" (30-byte blob)
+  sandbox       /tmp/opencode/forcecraft-restore-ugxSCY (kept with --keep)
+
+Command
+  SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft \
+  FCC=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc \
+    scripts/restore-drill.sh --timeout 60 --keep
+
+Result
+  exit status 0, all steps passed
+
+Output
+restore-drill: sandbox /tmp/opencode/forcecraft-restore-ugxSCY
+restore-drill: seed root /tmp/opencode/forcecraft-restore-ugxSCY/root port 35921
+restore-drill: checkpoint checkpoint.1
+restore-drill: backup /tmp/opencode/forcecraft-restore-ugxSCY/bundle
+backup-server: wrote 1 blob(s), 30 bytes to /tmp/opencode/forcecraft-restore-ugxSCY/bundle
+backup-server: all copied blobs verified
+restore-drill: verify /tmp/opencode/forcecraft-restore-ugxSCY/bundle
+verify-backup: OK: 1 blob(s) verified (1 database reference(s), 1 manifest entry, 0 extra warning(s))
+restore-drill: restored root /tmp/opencode/forcecraft-restore-ugxSCY/restore-root port 56613
+Verified 1 blob(s): 0 missing, 0 corrupt.
+restore-drill: restored files/fstat/print match the seed
+restore-drill: missing-blob: verify-backup rejected the bundle (exit 1, expected)
+restore-drill: truncated-blob: verify-backup rejected the bundle (exit 1, expected)
+restore-drill: missing-manifest: verify-backup rejected the bundle (exit 1, expected)
+restore-drill: corrupt-metadata: verify-backup rejected the bundle (exit 1, expected)
+restore-drill: corrupt-metadata: server refused to start (exit 1, expected)
+restore-drill: PASS: good bundle restored and served; corrupt bundles rejected
+
+Bundle from backup-server.sh --checkpoint checkpoint.1
+  drwx------  root
+  drwx------  blobs/
+  drwxr-xr-x  blobs/fe/ad/
+  -rw-------  149 bytes  bundle.info
+  -rw-------   30 bytes  blobs/fe/ad/fead...949e8b
+  -rw-------   68 bytes  blobs.manifest
+  -rw------- 90112 bytes  metadata.db
+
+Restored server reads (fresh root, free loopback port)
+  files -m 1 //depot/...
+    //depot/seed.txt#1 - add change 1 (text)
+    one line only
+
+  fstat //depot/seed.txt
+    ... depotFile //depot/seed.txt
+    ... headAction add
+    ... headType text
+    ... headRev 1
+    ... headChange 1
+    ... haveRev 1
+
+  print -q //depot/seed.txt
+    forcecraft restore drill seed
+    byte-for-byte cmp against the submitted workspace file passed
+
+  admin verifyblobs
+    Verified 1 blob(s): 0 missing, 0 corrupt.
+
+Damaged copies (each required to fail, not merely log)
+  missing blob
+    verify-backup: FAILED: 1 problem(s) in .../corrupt-missing-blob
+      - missing blob: blobs/fe/ad/fead...949e8b
+    exit 1
+
+  truncated blob (zero bytes)
+    verify-backup: FAILED: 4 problem(s) in .../corrupt-truncated-blob
+      - size mismatch: database records 30, found 0
+      - database digest mismatch: recorded BCD362DF... computed md5 d41d8cd9...
+      - size mismatch: manifest records 30, found 0
+      - corrupt blob: content SHA-256 is e3b0c442...b855
+    exit 1
+
+  missing blobs.manifest
+    verify-backup: FAILED: 1 problem(s) in .../corrupt-missing-manifest
+      - missing blobs.manifest in bundle
+    exit 1
+
+  corrupt metadata.db
+    verify-backup: FAILED: 1 problem(s) in .../corrupt-metadata
+      - metadata.db cannot be read as a ForceCraft metadata store
+    exit 1
+    restored to a fresh root and started:
+      forcecraft: metadata.db failed integrity check: file is not a database;
+      refusing to start
+    server exited 1 without answering a client
+
+Static checks
+  bash -n scripts/restore-drill.sh                 # ok
+  scripts/restore-drill.sh --help                  # usage printed, exit 0
+  scripts/check-original-prose.sh                  # original-prose: ok
+
+Limitations
+  This is a small smoke run. It does not execute the 1M or 10M M8 datasets, does
+  not measure throughput, and does not test TLS, quotas, replication, resolve or
+  the GUI. It proves the backup bundle can be verified, restored and served, and
+  that missing/truncated/corrupt bundle content is rejected.

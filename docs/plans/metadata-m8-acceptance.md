@@ -89,10 +89,10 @@ The run performs these steps in order and records each result:
 8. **Backup and restore.** Stop the server, copy the whole root (database,
    blobs and all), start a second server from the copy on a free port and check
    that `files -m 1 //depot/...` returns exactly one row. This root copy is not
-   a `backup-server.sh` bundle. When an operator uses such a bundle for the
-   restore, run `scripts/verify-backup.sh` on it first; the verifier checks the
-   database references, blob sizes/digests, manifest and private modes without
-   writing to the bundle.
+   a `backup-server.sh` bundle. Bundle semantics are covered separately by the
+   restore drill in section 8: it runs `scripts/backup-server.sh`, checks the
+   bundle with `scripts/verify-backup.sh`, restores it to a fresh root and
+   serves the seed file from there.
 9. **Summary.** Print a TSV block and an equivalent JSON object, append the
    same text to `acceptance-summary.log` under the sandbox, and remove the
    sandbox unless `--keep` was given.
@@ -152,8 +152,10 @@ and host that fit the machine rather than treating it as a routine command.
   command, which includes executable start, metadata load and listener startup.
   Numbers are useful for comparison on the same host, not as a portable
   benchmark.
-- **Restore is a root copy.** The backup path copies the whole root; it is not
-  a test of `scripts/backup-server.sh` bundle semantics.
+- **Restore is a root copy in this harness.** The M8 backup phase copies the
+  whole root. The separate `scripts/restore-drill.sh` drill owns the
+  `scripts/backup-server.sh` bundle path, including damaged-bundle checks; see
+  section 8.
 - **Memory includes SQLite and the runtime.** `VmRSS`/`VmHWM` are whole-process
   figures, not a breakdown of the metadata maps or the listing buffer.
 
@@ -166,3 +168,51 @@ and host that fit the machine rather than treating it as a routine command.
 - Stop every server process on exit, including on failure, and remove the
   sandbox unless `--keep` is set.
 - The harness never invokes the parity scripts, the GUI or GitHub Actions.
+
+## 8. Restore drill from a verified backup
+
+Issue #78 adds [`../../scripts/restore-drill.sh`](../../scripts/restore-drill.sh),
+which proves that a bundle produced by the repository backup path can actually
+be restored and served. It is separate from the M8 root-copy restore above: the
+drill exercises `scripts/backup-server.sh` and `scripts/verify-backup.sh`, then
+starts a server from the restored bundle.
+
+The drill never builds. Point it at existing release binaries when they are not
+in the checkout's `target/release`:
+
+```sh
+SERVER_BIN=target/release/forcecraft FCC=target/release/fcc \
+  scripts/restore-drill.sh --timeout 120
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--timeout SECS` | `120` | hard limit for one external command |
+| `--port PORT` | free loopback port | port for the seed server; the restored server picks a fresh free port |
+| `--keep` | off | keep the sandbox, bundles, logs and restored root |
+| `--help` | | print usage and exit |
+
+The run performs these steps and fails on the first unmet check:
+
+1. **Seed.** Start a disposable server root, register a client, submit one text
+   file and confirm it is listed. Everything is loopback and temporary.
+2. **Checkpoint and bundle.** Run `fcc admin checkpoint`, then
+   `scripts/backup-server.sh --root ROOT --dest BUNDLE --checkpoint
+   checkpoint.N`. The bundle contains `metadata.db`, `blobs.manifest`,
+   `bundle.info` and the referenced CAS blob.
+3. **Verify.** Run `scripts/verify-backup.sh BUNDLE` and require exit 0.
+4. **Restore and serve.** Copy the bundle into a fresh root, start a second
+   server there, and require exactly one row from `files -m 1 //depot/...`,
+   a `fstat` that reports the seed path and `headRev 1`, and a `print -q` whose
+   bytes match the submitted file. `admin verifyblobs` must report zero missing
+   and zero corrupt.
+5. **Reject damage.** Copy the good bundle and remove a blob, truncate a blob,
+   remove `blobs.manifest`, and replace `metadata.db` with garbage. Each
+   verification must exit non-zero with a `FAILED` report. The garbage database
+   is also restored to a fresh root and the server must refuse to start.
+
+Each external command runs under `timeout`, so a stuck server or client fails
+the drill. The sandbox is removed unless `--keep` is given; no system service,
+package installation or outbound network is involved. The checked-in smoke
+record is
+[`../gui-parity/evidence/EV-010/101-restore-drill.txt`](../gui-parity/evidence/EV-010/101-restore-drill.txt).
