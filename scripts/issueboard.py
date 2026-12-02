@@ -306,6 +306,22 @@ def cmd_fixed(repo_name: str, args) -> None:
             allow_missing=True,
         )
         print(f"issueboard: deleted remote branch {args.delete_branch}")
+    # Remove the worktree first: a branch checked out in a worktree cannot be
+    # deleted. Preserve a dirty worktree and report it instead of forcing.
+    if args.worktree:
+        result = subprocess.run(
+            ["git", "worktree", "remove", args.worktree],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            print(
+                f"issueboard: could not remove worktree {args.worktree}: "
+                f"{result.stderr.strip()}",
+                file=sys.stderr,
+            )
+        subprocess.run(["git", "worktree", "prune"], check=False)
     if args.local_branch:
         current = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"], text=True, capture_output=True
@@ -317,10 +333,18 @@ def cmd_fixed(repo_name: str, args) -> None:
                 file=sys.stderr,
             )
         else:
-            subprocess.run(["git", "branch", "-D", args.local_branch], check=False)
-    if args.worktree:
-        subprocess.run(["git", "worktree", "remove", args.worktree], check=False)
-        subprocess.run(["git", "worktree", "prune"], check=False)
+            result = subprocess.run(
+                ["git", "branch", "-D", args.local_branch],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                print(
+                    f"issueboard: could not delete local branch {args.local_branch}: "
+                    f"{result.stderr.strip()}",
+                    file=sys.stderr,
+                )
     return 0
 
 
@@ -332,7 +356,7 @@ def cmd_build_run(repo_name: str, args) -> int:
         {
             "ref": args.ref,
             "inputs": {
-                "packaging": "true" if args.packaging else "false",
+                "packaging": "true" if (args.packaging or args.release) else "false",
                 "release": "true" if args.release else "false",
             },
         },
@@ -746,7 +770,11 @@ def main() -> int:
     p = build_sub.add_parser("run", help="dispatch build.yaml on a branch (round)")
     p.add_argument("--ref", required=True)
     p.add_argument("--packaging", action="store_true", help="build the release tarball")
-    p.add_argument("--release", action="store_true", help="publish the tarball as a release")
+    p.add_argument(
+        "--release",
+        action="store_true",
+        help="publish the tarball as a release (implies --packaging)",
+    )
     p.add_argument("--wait", type=int, default=0, help="seconds to wait for completion")
     p.set_defaults(func=cmd_build_run)
     p = build_sub.add_parser("status", help="inspect one workflow run")
