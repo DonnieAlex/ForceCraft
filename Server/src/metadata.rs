@@ -43,6 +43,11 @@ CREATE TABLE IF NOT EXISTS revisions (
     content_digest TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (depot, rev)
 );
+-- Revision history is ordered by `rev` under the primary key; these indexes
+-- answer per-depot and cross-depot change filters (filelog @change, submitted
+-- sets) without scanning the table.
+CREATE INDEX IF NOT EXISTS revisions_depot_change ON revisions(depot, change);
+CREATE INDEX IF NOT EXISTS revisions_change ON revisions(change);
 CREATE TABLE IF NOT EXISTS changes (
     number INTEGER PRIMARY KEY,
     body   TEXT NOT NULL,
@@ -1052,6 +1057,285 @@ fn file_body(record: &FileRecord) -> io::Result<String> {
         object.remove("revisions");
     }
     serde_json::to_string(&value).map_err(io_err)
+}
+
+// The read boundary below lands before its consumers: M3/M4 switch handlers to
+// it in later issues. Until then the binary does not construct it, so silence
+// dead-code warnings without hiding the interface.
+/// One `files` row before its revision history is attached.
+#[allow(dead_code)]
+struct FileRow {
+    depot: String,
+    body: String,
+    head_rev: i64,
+    head_type: String,
+    content_id: String,
+    content_size: i64,
+    content_digest: String,
+}
+
+#[allow(dead_code)]
+impl FileRow {
+    /// Rebuild the head record exactly as `load_from` does: the JSON body wins,
+    /// the indexed columns fill in fields an older body omitted, and the
+    /// revision list always comes from the `revisions` table.
+    fn into_record(self) -> io::Result<FileRecord> {
+        let mut record: FileRecord = if self.body.trim().is_empty() {
+            FileRecord::default()
+        } else {
+            serde_json::from_str(&self.body).map_err(io_err)?
+        };
+        record.revisions.clear();
+        if record.head_rev == 0 {
+            record.head_rev = self.head_rev.max(0) as u32;
+        }
+        if record.head_type.is_empty() {
+            record.head_type = self.head_type;
+        }
+        if record.content_id.is_empty() {
+            record.content_id = self.content_id;
+        }
+        if record.content_size == 0 {
+            record.content_size = self.content_size.max(0) as u64;
+        }
+        if record.content_digest.is_empty() {
+            record.content_digest = self.content_digest;
+        }
+        Ok(record)
+    }
+}
+
+/// One `revisions` row before it becomes a `Revision`.
+#[allow(dead_code)]
+struct RevisionRow {
+    body: String,
+    rev: i64,
+    change: i64,
+    action: String,
+    content_id: String,
+    content_size: i64,
+    content_digest: String,
+}
+
+#[allow(dead_code)]
+impl RevisionRow {
+    fn into_revision(self) -> io::Result<Revision> {
+        let mut revision: Revision = if self.body.trim().is_empty() {
+            Revision::default()
+        } else {
+            serde_json::from_str(&self.body).map_err(io_err)?
+        };
+        if revision.rev == 0 {
+            revision.rev = self.rev.max(0) as u32;
+        }
+        if revision.change == 0 {
+            revision.change = self.change.max(0) as u32;
+        }
+        if revision.action.is_empty() {
+            revision.action = self.action;
+        }
+        if revision.content_id.is_empty() {
+            revision.content_id = self.content_id;
+        }
+        if revision.content_size == 0 {
+            revision.content_size = self.content_size.max(0) as u64;
+        }
+        if revision.content_digest.is_empty() {
+            revision.content_digest = self.content_digest;
+        }
+        Ok(revision)
+    }
+}
+
+#[allow(dead_code)]
+fn file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
+    Ok(FileRow {
+        depot: row.get(0)?,
+        body: row.get(1)?,
+        head_rev: row.get(2)?,
+        head_type: row.get(3)?,
+        content_id: row.get(4)?,
+        content_size: row.get(5)?,
+        content_digest: row.get(6)?,
+    })
+}
+
+#[allow(dead_code)]
+fn revision_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RevisionRow> {
+    revision_row_at(row, 0)
+}
+
+#[allow(dead_code)]
+fn revision_depot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, RevisionRow)> {
+    Ok((row.get(0)?, revision_row_at(row, 1)?))
+}
+
+#[allow(dead_code)]
+fn revision_row_at(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<RevisionRow> {
+    Ok(RevisionRow {
+        body: row.get(offset)?,
+        rev: row.get(offset + 1)?,
+        change: row.get(offset + 2)?,
+        action: row.get(offset + 3)?,
+        content_id: row.get(offset + 4)?,
+        content_size: row.get(offset + 5)?,
+        content_digest: row.get(offset + 6)?,
+    })
+}
+
+/// Smallest string greater than every string that starts with `prefix`, or
+/// `None` when the prefix has no successor. Used to turn a prefix into a
+/// half-open SQLite range.
+#[allow(dead_code)]
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = char::from_u32(last as u32 + 1) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// Read-only boundary over the authoritative `metadata.db`.
+///
+/// The store exposes indexed file/revision lookups for one SQLite connection.
+/// It does not mutate rows: [`load`] and [`save`] remain the whole-state
+/// snapshot and commit paths, and handler wiring is a later workstream.
+#[allow(dead_code)]
+pub struct MetadataStore {
+    conn: Connection,
+}
+
+#[allow(dead_code)]
+impl MetadataStore {
+    /// Open or create the database for `root` and apply the idempotent schema
+    /// and index batch.
+    pub fn open(root: &str) -> io::Result<Self> {
+        let conn = open(root)?;
+        Ok(Self { conn })
+    }
+
+    /// One file head with its full revision history, or `None` when the depot
+    /// path has no row.
+    pub fn file(&self, depot: &str) -> io::Result<Option<FileRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT depot, body, head_rev, head_type, content_id, content_size, content_digest \
+                 FROM files WHERE depot = ?1",
+                params![depot],
+                file_row,
+            )
+            .optional()
+            .map_err(io_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut record = row.into_record()?;
+        record.revisions = self.revisions(depot)?;
+        Ok(Some(record))
+    }
+
+    /// Files whose depot path starts with `prefix`, ordered by path and with
+    /// history attached.
+    ///
+    /// A trailing `...` is removed first, so `//depot/...` covers everything
+    /// below the depot root. The query uses half-open bounds (`>= prefix`,
+    /// `< successor`) so SQLite walks the `files(depot)` primary-key index
+    /// instead of scanning the table.
+    pub fn files_in(&self, prefix: &str) -> io::Result<Vec<(String, FileRecord)>> {
+        let prefix = prefix.strip_suffix("...").unwrap_or(prefix);
+        let upper = prefix_upper_bound(prefix);
+
+        let mut rows: Vec<FileRow> = Vec::new();
+        {
+            let sql = if upper.is_some() {
+                "SELECT depot, body, head_rev, head_type, content_id, content_size, content_digest \
+                 FROM files WHERE depot >= ?1 AND depot < ?2 ORDER BY depot"
+            } else {
+                "SELECT depot, body, head_rev, head_type, content_id, content_size, content_digest \
+                 FROM files WHERE depot >= ?1 ORDER BY depot"
+            };
+            let mut stmt = self.conn.prepare(sql).map_err(io_err)?;
+            let mapped = match upper.as_deref() {
+                Some(upper) => stmt
+                    .query_map(params![prefix, upper], file_row)
+                    .map_err(io_err)?,
+                None => stmt.query_map(params![prefix], file_row).map_err(io_err)?,
+            };
+            for row in mapped {
+                rows.push(row.map_err(io_err)?);
+            }
+        }
+
+        // Load the whole range's revisions in one indexed query, then attach
+        // each depot's ordered history to its head row.
+        let mut histories: HashMap<String, Vec<Revision>> = HashMap::new();
+        {
+            let sql = if upper.is_some() {
+                "SELECT depot, body, rev, change, action, content_id, content_size, content_digest \
+                 FROM revisions WHERE depot >= ?1 AND depot < ?2 ORDER BY depot, rev"
+            } else {
+                "SELECT depot, body, rev, change, action, content_id, content_size, content_digest \
+                 FROM revisions WHERE depot >= ?1 ORDER BY depot, rev"
+            };
+            let mut stmt = self.conn.prepare(sql).map_err(io_err)?;
+            let mapped = match upper.as_deref() {
+                Some(upper) => stmt
+                    .query_map(params![prefix, upper], revision_depot_row)
+                    .map_err(io_err)?,
+                None => stmt
+                    .query_map(params![prefix], revision_depot_row)
+                    .map_err(io_err)?,
+            };
+            for row in mapped {
+                let (depot, revision) = row.map_err(io_err)?;
+                histories
+                    .entry(depot)
+                    .or_default()
+                    .push(revision.into_revision()?);
+            }
+        }
+
+        let mut files = Vec::with_capacity(rows.len());
+        for row in rows {
+            let depot = row.depot.clone();
+            let mut record = row.into_record()?;
+            record.revisions = histories.remove(&depot).unwrap_or_default();
+            files.push((depot, record));
+        }
+        Ok(files)
+    }
+
+    /// One file's revisions, oldest first. A missing file yields an empty list.
+    pub fn revisions(&self, depot: &str) -> io::Result<Vec<Revision>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT body, rev, change, action, content_id, content_size, content_digest \
+                 FROM revisions WHERE depot = ?1 ORDER BY rev",
+            )
+            .map_err(io_err)?;
+        let rows = stmt
+            .query_map(params![depot], revision_row)
+            .map_err(io_err)?;
+        let mut revisions = Vec::new();
+        for row in rows {
+            revisions.push(row.map_err(io_err)?.into_revision()?);
+        }
+        Ok(revisions)
+    }
+
+    /// Number of file rows in the store.
+    pub fn count_files(&self) -> io::Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .map_err(io_err)?;
+        Ok(count.max(0) as usize)
+    }
 }
 
 /// Counts of entity rows written by one save. Used by the cutover benchmark and
@@ -2784,6 +3068,127 @@ mod tests {
         set_quota(&root_s, "user", "carol", 10, 20).unwrap();
         assert_eq!(list_quotas(&root_s).unwrap().len(), 1);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_reads_files_prefix_history_and_counts() {
+        let root = scratch("store-read");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+
+        let digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut multi = record(2, &"a".repeat(64), digest);
+        multi.head_action = "edit".to_string();
+        multi.head_change = 2;
+        multi.revisions = vec![
+            Revision {
+                rev: 1,
+                action: "add".to_string(),
+                change: 1,
+                content_id: "a".repeat(64),
+                content_size: 7,
+                content_digest: digest.to_string(),
+                ..Default::default()
+            },
+            Revision {
+                rev: 2,
+                action: "edit".to_string(),
+                change: 2,
+                content_id: "a".repeat(64),
+                content_size: 8,
+                content_digest: digest.to_string(),
+                ..Default::default()
+            },
+        ];
+
+        state.files.insert("//depot/proj/a.txt".to_string(), multi);
+        state.files.insert(
+            "//depot/proj/b.txt".to_string(),
+            record(1, &"b".repeat(64), "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+        );
+        state.files.insert(
+            "//depot/proj/sub/c.txt".to_string(),
+            record(1, &"c".repeat(64), "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"),
+        );
+        // Same textual prefix but a different path component: a `proj/` range
+        // must not include it.
+        state.files.insert(
+            "//depot/proj2/d.txt".to_string(),
+            record(1, &"d".repeat(64), "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"),
+        );
+
+        save(&root_s, &mut state).unwrap();
+
+        let store = MetadataStore::open(&root_s).unwrap();
+        assert_eq!(store.count_files().unwrap(), 4);
+
+        let head = store.file("//depot/proj/a.txt").unwrap().expect("a.txt");
+        assert_eq!(head.head_rev, 2);
+        assert_eq!(head.head_action, "edit");
+        assert_eq!(head.head_change, 2);
+        assert_eq!(head.revisions.len(), 2);
+        assert_eq!(head.revisions[0].rev, 1);
+        assert_eq!(head.revisions[0].change, 1);
+        assert_eq!(head.revisions[1].rev, 2);
+        assert_eq!(head.revisions[1].change, 2);
+        assert_eq!(head.revisions[1].content_size, 8);
+
+        assert!(store.file("//depot/proj/missing.txt").unwrap().is_none());
+        assert!(store
+            .revisions("//depot/proj/missing.txt")
+            .unwrap()
+            .is_empty());
+
+        let listed = store.files_in("//depot/proj/...").unwrap();
+        let paths: Vec<&str> = listed.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "//depot/proj/a.txt",
+                "//depot/proj/b.txt",
+                "//depot/proj/sub/c.txt"
+            ]
+        );
+        assert_eq!(listed[0].1.revisions.len(), 2);
+        assert_eq!(listed[1].1.revisions.len(), 1);
+
+        // The explicit path-boundary prefix returns the same rows; `proj2` is
+        // outside the half-open range.
+        let boundary = store.files_in("//depot/proj/").unwrap();
+        assert_eq!(boundary.len(), 3);
+        assert!(!boundary.iter().any(|(path, _)| path.contains("proj2")));
+
+        let history = store.revisions("//depot/proj/a.txt").unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].action, "add");
+        assert_eq!(history[1].action, "edit");
+
+        // Reopening is idempotent and installs the lookup indexes.
+        drop(store);
+        let store = MetadataStore::open(&root_s).unwrap();
+        assert_eq!(store.count_files().unwrap(), 4);
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let index_names: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' \
+                     AND name IN ('revisions_depot_change', 'revisions_change') \
+                     ORDER BY name",
+                )
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            index_names,
+            vec!["revisions_change", "revisions_depot_change"]
+        );
+
+        drop(conn);
+        drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
