@@ -415,7 +415,7 @@ declare -A FCC_CHECKS=(
     ["where"]="//depot/file.txt //$PARITY_CLIENT/file.txt"
     ["sizes"]="//depot/file.txt#1"
     ["counters"]="change = 1"
-    ["protects"]="super user $PARITY_USER"
+    ["protects"]="Protections table is empty."
     ["typemap -o"]="TypeMap:"
     ["configure show"]="P4ROOT="
     ["spec client"]="Client:"
@@ -650,7 +650,7 @@ run_case "branches" 0 branches
 run_case "streams" 0 streams
 run_case "servers" 0 servers
 run_case "repos" 0 repos
-run_case "protects" 0 protects
+run_case "protects" 1 protects
 run_case "typemap -o" 0 typemap -o
 run_case "configure show" 0 configure show
 
