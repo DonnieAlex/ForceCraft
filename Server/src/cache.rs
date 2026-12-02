@@ -541,7 +541,10 @@ impl CacheWriter<'_> {
         // anything else must match the digest the server advertised.
         let digest_ok = self.body.is_gzip()
             || self.body.digest_hex().eq_ignore_ascii_case(digest);
-        if bytes == 0 || !size_ok || !digest_ok {
+        // Apply the same stored-size policy as `put` and `commit_as`. The
+        // relay checks the advertised size before calling `begin`, but the
+        // cache API must not publish a body the policy rejects.
+        if bytes == 0 || !size_ok || !digest_ok || !self.cache.should_cache_size(bytes) {
             self.body.abort();
             return Ok(false);
         }
@@ -868,6 +871,7 @@ fn digest_for_name(digest: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn temp_root(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -898,6 +902,359 @@ mod tests {
             }
         }
         found
+    }
+
+    /// Ground truth on disk: every published object and its length.
+    fn object_map(cache: &Cache) -> BTreeMap<PathBuf, u64> {
+        cache
+            .objects()
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.path, entry.size))
+            .collect()
+    }
+
+    /// Compare the live counters against a fresh directory scan and, when
+    /// given, the configured total-size ceiling.
+    fn assert_accounting(cache: &Cache, limit: Option<u64>) {
+        let map = object_map(cache);
+        let bytes: u64 = map.values().sum();
+        let files = map.len() as u64;
+        let snapshot = cache.stats().snapshot();
+        assert_eq!(
+            snapshot.bytes_on_disk, bytes,
+            "bytes_on_disk does not match the object tree"
+        );
+        assert_eq!(
+            snapshot.files_on_disk, files,
+            "files_on_disk does not match the object tree"
+        );
+        if let Some(limit) = limit {
+            assert!(
+                bytes <= limit,
+                "cache uses {bytes} bytes, above the {limit}-byte ceiling"
+            );
+        }
+    }
+
+    /// Bodies that the per-object policy rejects must leave the cache exactly
+    /// as it was: no object, no temporary file, no counter movement.
+    #[test]
+    fn per_object_limit_bypasses_without_leaking_state() {
+        let root = temp_root("object-limit-soak");
+        let cache = Cache::open(&root, 0, Some(16), Some(1024)).unwrap();
+        let baseline = cache.stats().snapshot();
+        let data = vec![7u8; 17];
+        let digest = format!("{:X}", md5::compute(&data));
+
+        assert!(!cache.put(&digest, &data).unwrap());
+        assert!(cache.get(&digest).unwrap().is_none());
+        assert!(cache.lookup(&digest).is_none());
+        assert!(leftover_temp_files(&root).is_empty());
+
+        // The streaming path stops at the same ceiling and removes its part.
+        {
+            let mut writer = cache.begin(&digest).unwrap().expect("writer");
+            assert!(!writer.append(&data).unwrap());
+        }
+        assert!(cache.get(&digest).unwrap().is_none());
+        assert!(leftover_temp_files(&root).is_empty());
+
+        // Repeated rejections under load must not accumulate anything.
+        for _ in 0..64 {
+            assert!(!cache.put(&digest, &data).unwrap());
+        }
+
+        let after = cache.stats().snapshot();
+        assert_eq!(after.bytes_on_disk, baseline.bytes_on_disk);
+        assert_eq!(after.files_on_disk, baseline.files_on_disk);
+        assert_eq!(after.bytes_stored, baseline.bytes_stored);
+        assert_eq!(after.files_stored, baseline.files_stored);
+        assert_eq!(after.files_evicted, baseline.files_evicted);
+        assert_eq!(after.bytes_evicted, baseline.bytes_evicted);
+        assert_eq!(after.errors, baseline.errors);
+        assert_accounting(&cache, Some(1024));
+        assert!(leftover_temp_files(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A streaming writer must apply the same stored-size policy as `put` and
+    /// `commit_as`; a body below the minimum is discarded at commit time.
+    #[test]
+    fn streaming_writer_rejects_body_below_minimum_size() {
+        let root = temp_root("stream-min");
+        let cache = Cache::open(&root, 16, None, Some(1024)).unwrap();
+        let data = b"tiny";
+        let digest = format!("{:X}", md5::compute(data));
+
+        let mut writer = cache.begin(&digest).unwrap().expect("writer");
+        assert!(writer.append(data).unwrap());
+        assert!(
+            !writer.commit(&digest, data.len() as u64).unwrap(),
+            "a body below the minimum size must not be published"
+        );
+        assert!(cache.get(&digest).unwrap().is_none());
+        assert_accounting(&cache, Some(1024));
+        assert!(leftover_temp_files(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Hundreds of inserts into a small cache: every write evicts the oldest
+    /// objects, the accounting tracks the object tree exactly, and eviction
+    /// counters match the files that actually disappeared.
+    #[test]
+    fn soak_insertion_evicts_oldest_and_keeps_accounting() {
+        let root = temp_root("soak-evict");
+        let per_object = 128u64;
+        let total = 4096u64;
+        let cache = Cache::open(&root, 0, Some(per_object), Some(total)).unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let count = 300u64;
+        let mut inserted: Vec<(String, u64)> = Vec::with_capacity(count as usize);
+        let mut previous = object_map(&cache);
+
+        for i in 0..count {
+            let size = 24 + (i % 56) as usize; // 24..=79, all below the per-object cap
+            let mut data = vec![0u8; size];
+            data[..8].copy_from_slice(&i.to_be_bytes());
+            let digest = format!("{:X}", md5::compute(&data));
+
+            let before_stats = cache.stats().snapshot();
+            assert!(cache.put(&digest, &data).unwrap());
+
+            // Give the new object a deterministic position in the age order.
+            let path = cache.object_path(&digest).unwrap();
+            set_times(&path, base + Duration::from_secs(i));
+
+            let current = object_map(&cache);
+            let evicted: Vec<u64> = previous
+                .iter()
+                .filter(|(path, _)| !current.contains_key(*path))
+                .map(|(_, size)| *size)
+                .collect();
+            let after_stats = cache.stats().snapshot();
+            assert_eq!(
+                after_stats.files_stored - before_stats.files_stored,
+                1,
+                "iteration {i}"
+            );
+            assert_eq!(
+                after_stats.bytes_stored - before_stats.bytes_stored,
+                size as u64,
+                "iteration {i}"
+            );
+            assert_eq!(
+                after_stats.files_evicted - before_stats.files_evicted,
+                evicted.len() as u64,
+                "iteration {i}: files_evicted must match removed files"
+            );
+            assert_eq!(
+                after_stats.bytes_evicted - before_stats.bytes_evicted,
+                evicted.iter().sum::<u64>(),
+                "iteration {i}: bytes_evicted must match removed bytes"
+            );
+
+            inserted.push((digest, size as u64));
+            previous = current;
+            assert_accounting(&cache, Some(total));
+            assert!(
+                leftover_temp_files(&root).is_empty(),
+                "temporary file left after iteration {i}"
+            );
+        }
+
+        // With 300 objects averaging ~51 bytes into a 4 KiB cache, the oldest
+        // entries must have been forced out.
+        let snapshot = cache.stats().snapshot();
+        assert!(snapshot.files_evicted > 0);
+        assert_eq!(
+            snapshot.files_on_disk,
+            snapshot.files_stored - snapshot.files_evicted,
+            "no replacements or discards happened, so stored - evicted must be resident"
+        );
+        assert_eq!(
+            snapshot.bytes_on_disk,
+            snapshot.bytes_stored - snapshot.bytes_evicted,
+            "no replacements or discards happened, so stored - evicted must be resident"
+        );
+
+        // Hits and misses: `lookup` is the hit primitive the relay counts. A
+        // hit must agree with `get`, and oldest-first eviction leaves a suffix
+        // of the insertion order resident.
+        let present: Vec<bool> = inserted
+            .iter()
+            .map(|(digest, _)| cache.lookup(digest).is_some())
+            .collect();
+        for ((digest, _), hit) in inserted.iter().zip(&present) {
+            assert_eq!(
+                cache.get(digest).unwrap().is_some(),
+                *hit,
+                "get and lookup disagree for {digest}"
+            );
+        }
+        let first_present = present
+            .iter()
+            .position(|hit| *hit)
+            .expect("the newest object must remain");
+        assert!(first_present > 0, "the oldest objects must be evicted");
+        assert!(
+            present[..first_present].iter().all(|hit| !*hit),
+            "evicted objects must be a prefix of the insertion order"
+        );
+        assert!(
+            present[first_present..].iter().all(|hit| *hit),
+            "retained objects must be a suffix of the insertion order"
+        );
+        assert!(*present.last().unwrap(), "the newest object must remain");
+
+        let hits = present.iter().filter(|hit| **hit).count() as u64;
+        let misses = present.len() as u64 - hits;
+        assert_eq!(hits + misses, count);
+        assert_eq!(hits, snapshot.files_on_disk, "one hit per resident object");
+        assert_eq!(
+            snapshot.bytes_on_disk,
+            inserted
+                .iter()
+                .zip(&present)
+                .filter(|(_, hit)| **hit)
+                .map(|((_, size), _)| *size)
+                .sum::<u64>(),
+            "resident bytes must be the retained insertions"
+        );
+
+        // Rebuilding the counters from the directory must agree with the live
+        // ones and must not evict anything further.
+        drop(cache);
+        let reopened = Cache::open(&root, 0, Some(per_object), Some(total)).unwrap();
+        let rebuilt = reopened.stats().snapshot();
+        assert_eq!(rebuilt.bytes_on_disk, snapshot.bytes_on_disk);
+        assert_eq!(rebuilt.files_on_disk, snapshot.files_on_disk);
+        assert_accounting(&reopened, Some(total));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Replacement and discard churn against a small cache. Each step checks
+    /// the eviction counters against the files that actually vanished, and the
+    /// final counters against the directory scan.
+    #[test]
+    fn soak_replace_and_discard_churn_keeps_accounting() {
+        let root = temp_root("soak-churn");
+        let per_object = 256u64;
+        let total = 4096u64;
+        let cache = Cache::open(&root, 0, Some(per_object), Some(total)).unwrap();
+        // Drive `put` directly: the same-digest, different-length case is the
+        // replacement path that must not double-count bytes or files.
+        let digests: Vec<String> = (0..80u64)
+            .map(|i| format!("{:X}", md5::compute(format!("seed-{i}"))))
+            .collect();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let start = cache.stats().snapshot();
+        let mut previous = object_map(&cache);
+        let mut new_publishes = 0u64;
+        let mut discards = 0u64;
+
+        for i in 0..500u64 {
+            let rotated = &digests[((i * 7) % digests.len() as u64) as usize];
+            let before_stats = cache.stats().snapshot();
+            let before_map = previous;
+
+            // On a discard turn, pick a digest that is actually resident so
+            // the churn also removes live entries rather than only missing.
+            let discard_target = if i % 9 == 0 {
+                digests
+                    .iter()
+                    .find(|digest| cache.lookup(digest.as_str()).is_some())
+            } else {
+                None
+            };
+
+            if let Some(digest) = discard_target {
+                let removed = cache.discard(digest).unwrap();
+                assert!(removed, "the chosen discard target must be resident");
+                discards += 1;
+                let after_map = object_map(&cache);
+                let after_stats = cache.stats().snapshot();
+                assert_eq!(
+                    after_stats.files_evicted, before_stats.files_evicted,
+                    "discard must not count as eviction"
+                );
+                assert_eq!(
+                    after_stats.bytes_evicted, before_stats.bytes_evicted,
+                    "discard must not count as eviction"
+                );
+                let removed_bytes: u64 = before_map
+                    .iter()
+                    .filter(|(path, _)| !after_map.contains_key(*path))
+                    .map(|(_, size)| *size)
+                    .sum();
+                assert_eq!(
+                    after_stats.bytes_on_disk + removed_bytes,
+                    before_stats.bytes_on_disk,
+                    "iteration {i}: discard accounting"
+                );
+                previous = after_map;
+            } else {
+                let digest = rotated;
+                let size = 40 + (i as usize % 89); // 40..=128, below the per-object cap
+                let mut data = vec![(i % 251) as u8; size];
+                data[..8].copy_from_slice(&i.to_be_bytes());
+                let existed = cache.lookup(digest).is_some();
+                assert!(cache.put(digest, &data).unwrap());
+                if !existed {
+                    new_publishes += 1;
+                }
+                let path = cache.object_path(digest).unwrap();
+                set_times(&path, base + Duration::from_secs(i));
+
+                let after_map = object_map(&cache);
+                let evicted: Vec<u64> = before_map
+                    .iter()
+                    .filter(|(path, _)| !after_map.contains_key(*path))
+                    .map(|(_, size)| *size)
+                    .collect();
+                let after_stats = cache.stats().snapshot();
+                assert_eq!(
+                    after_stats.files_stored - before_stats.files_stored,
+                    1,
+                    "iteration {i}"
+                );
+                assert_eq!(
+                    after_stats.bytes_stored - before_stats.bytes_stored,
+                    size as u64,
+                    "iteration {i}"
+                );
+                assert_eq!(
+                    after_stats.files_evicted - before_stats.files_evicted,
+                    evicted.len() as u64,
+                    "iteration {i}: files_evicted must match removed files"
+                );
+                assert_eq!(
+                    after_stats.bytes_evicted - before_stats.bytes_evicted,
+                    evicted.iter().sum::<u64>(),
+                    "iteration {i}: bytes_evicted must match removed bytes"
+                );
+                previous = after_map;
+            }
+
+            assert_accounting(&cache, Some(total));
+            assert!(
+                leftover_temp_files(&root).is_empty(),
+                "temporary file left after iteration {i}"
+            );
+        }
+
+        let end = cache.stats().snapshot();
+        assert!(end.files_evicted > start.files_evicted, "churn must evict");
+        assert!(discards > 0, "churn must discard");
+        assert_eq!(
+            end.files_on_disk as i64 - start.files_on_disk as i64,
+            new_publishes as i64
+                - (end.files_evicted - start.files_evicted) as i64
+                - discards as i64,
+            "every new file must be accounted for by eviction or discard"
+        );
+        assert_accounting(&cache, Some(total));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
