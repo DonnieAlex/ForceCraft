@@ -420,32 +420,54 @@ pub fn effective_limits(root: &str, user: &str, depot: &str) -> io::Result<Limit
     })
 }
 
-/// Metadata feature flags. M0 only reports them; M1/M2 consume the first two.
+/// Interpret a feature-flag environment value. Unset, empty and `0` mean off;
+/// every other value means on.
+fn flag_value(value: Option<&str>) -> bool {
+    matches!(value, Some(value) if !value.is_empty() && value != "0")
+}
+
+/// Interpret a sample-size environment value. Missing or unparsable values use
+/// `default`, and the result never drops below one row.
+fn sample_value(value: Option<&str>, default: usize) -> usize {
+    value
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(default)
+        .max(1)
+}
+
+/// Metadata feature flags. M0 reports them; the shadow flags add report-only
+/// startup comparisons and the first two are reserved for later workstreams.
 #[derive(Clone, Copy, Debug)]
 pub struct Flags {
     pub lazy_revisions: bool,
     pub store: bool,
     pub shadow: bool,
     pub shadow_sample: usize,
+    pub shadow_store: bool,
+    pub shadow_store_sample: usize,
     pub stats_secs: u64,
 }
 
 impl Flags {
     pub fn from_env() -> Self {
-        let flag = |name: &str| {
-            std::env::var(name)
-                .map(|value| !value.is_empty() && value != "0")
-                .unwrap_or(false)
-        };
+        let flag = |name: &str| flag_value(std::env::var(name).ok().as_deref());
         Self {
             lazy_revisions: flag("FORCECRAFT_METADATA_LAZY_REVISIONS"),
             store: flag("FORCECRAFT_METADATA_STORE"),
             shadow: flag("FORCECRAFT_METADATA_SHADOW"),
-            shadow_sample: std::env::var("FORCECRAFT_METADATA_SHADOW_SAMPLE")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(1000)
-                .max(1),
+            shadow_sample: sample_value(
+                std::env::var("FORCECRAFT_METADATA_SHADOW_SAMPLE")
+                    .ok()
+                    .as_deref(),
+                1000,
+            ),
+            shadow_store: flag("FORCECRAFT_METADATA_SHADOW_STORE"),
+            shadow_store_sample: sample_value(
+                std::env::var("FORCECRAFT_METADATA_SHADOW_STORE_SAMPLE")
+                    .ok()
+                    .as_deref(),
+                1000,
+            ),
             stats_secs: std::env::var("FORCECRAFT_METADATA_STATS_SECS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
@@ -455,8 +477,14 @@ impl Flags {
 
     pub fn log(&self) {
         println!(
-            "forcecraft: metadata flags lazy_revisions={} store={} shadow={} shadow_sample={} stats_secs={}",
-            self.lazy_revisions, self.store, self.shadow, self.shadow_sample, self.stats_secs
+            "forcecraft: metadata flags lazy_revisions={} store={} shadow={} shadow_sample={} shadow_store={} shadow_store_sample={} stats_secs={}",
+            self.lazy_revisions,
+            self.store,
+            self.shadow,
+            self.shadow_sample,
+            self.shadow_store,
+            self.shadow_store_sample,
+            self.stats_secs
         );
     }
 }
@@ -1396,6 +1424,31 @@ impl MetadataStore {
             .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
             .map_err(io_err)?;
         Ok(count.max(0) as usize)
+    }
+}
+
+/// Compare the loaded snapshot with [`MetadataStore`] at startup. This is a
+/// report-only M2 check: an open or comparison error is logged and startup
+/// continues, and no read path changes.
+pub fn shadow_compare_store(state: &State, root: &str, sample: usize) {
+    let store = match MetadataStore::open(root) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("forcecraft: metadata store shadow could not open {root}: {error}");
+            return;
+        }
+    };
+    match store.compare_with_state(state, sample) {
+        Ok(result) => {
+            metrics().record_shadow(result.checked as u64, result.mismatches as u64);
+            println!(
+                "forcecraft: metadata store shadow checked={} mismatches={} missing={} examples={:?}",
+                result.checked, result.mismatches, result.missing, result.different
+            );
+        }
+        Err(error) => {
+            eprintln!("forcecraft: metadata store shadow failed on {root}: {error}");
+        }
     }
 }
 
@@ -3130,6 +3183,20 @@ mod tests {
         assert_eq!(list_quotas(&root_s).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn metadata_flag_values_parse_off_on_and_sample_bounds() {
+        assert!(!flag_value(None));
+        assert!(!flag_value(Some("")));
+        assert!(!flag_value(Some("0")));
+        assert!(flag_value(Some("1")));
+        assert!(flag_value(Some("true")));
+
+        assert_eq!(sample_value(None, 1000), 1000);
+        assert_eq!(sample_value(Some("250"), 1000), 250);
+        assert_eq!(sample_value(Some("0"), 1000), 1);
+        assert_eq!(sample_value(Some("not-a-number"), 1000), 1000);
     }
 
     #[test]

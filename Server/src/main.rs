@@ -4395,6 +4395,9 @@ fn load_state(root: &str) -> State {
             if flags.shadow {
                 metadata::shadow_compare(&state, root, flags.shadow_sample);
             }
+            if flags.shadow_store {
+                metadata::shadow_compare_store(&state, root, flags.shadow_store_sample);
+            }
             return state;
         }
         if metadata::is_pristine(root) {
