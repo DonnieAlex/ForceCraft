@@ -88,7 +88,11 @@ The run performs these steps in order and records each result:
    and HWM.
 8. **Backup and restore.** Stop the server, copy the whole root (database,
    blobs and all), start a second server from the copy on a free port and check
-   that `files -m 1 //depot/...` returns exactly one row.
+   that `files -m 1 //depot/...` returns exactly one row. This root copy is not
+   a `backup-server.sh` bundle. When an operator uses such a bundle for the
+   restore, run `scripts/verify-backup.sh` on it first; the verifier checks the
+   database references, blob sizes/digests, manifest and private modes without
+   writing to the bundle.
 9. **Summary.** Print a TSV block and an equivalent JSON object, append the
    same text to `acceptance-summary.log` under the sandbox, and remove the
    sandbox unless `--keep` was given.

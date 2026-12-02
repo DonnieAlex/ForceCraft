@@ -1,0 +1,69 @@
+Backup bundle verification — 2026-12-02
+
+`scripts/verify-backup.sh` was exercised against bundles made by the existing
+`scripts/backup-server.sh`. No server build or CI was run. The real-root check
+restarted a disposable loopback server only long enough to submit one file and
+create a checkpoint; every process was stopped afterwards.
+
+Real disposable root (release binaries from the main worktree):
+
+  FORCECRAFT_ROOT=$TMP/root FORCECRAFT_PORT=$PORT FORCECRAFT_SUPERUSER=admin
+    target/release/forcecraft
+  cd $TMP/ws
+  fcc client -o > client.spec && fcc client -i < client.spec
+  printf 'real backup payload\n' > seed.txt
+  fcc add seed.txt && fcc submit -d "verify-backup real smoke"
+  fcc -u admin admin checkpoint
+  # stop server
+  scripts/backup-server.sh --root $TMP/root --dest $TMP/bundle
+  scripts/verify-backup.sh $TMP/bundle
+
+  backup-server: wrote 1 blob(s), 20 bytes to .../bundle
+  backup-server: all copied blobs verified
+  verify-backup: OK: 1 blob(s) verified (1 database reference(s), 1 manifest
+  entry, 0 extra warning(s))
+
+Small synthetic root (metadata.db with files/revisions, a shelved change, an
+undo blob and an archived blob; three CAS blobs; manifest; backup script):
+
+  backup-server: wrote 3 blob(s), 39 bytes to .../bundle
+  backup-server: all copied blobs verified
+  verify-backup: OK: 3 blob(s) verified (3 database reference(s),
+  3 manifest entries, 0 extra warning(s))
+
+Missing blob (removed the shelved change's blob from a copied bundle):
+
+  verify-backup: FAILED: 1 problem(s) in .../bad-missing
+    - missing blob: blobs/ba/6e/ba6e350b90c07c7c28e2add4c2d0fa4b7dd017e1fe8bab6b33c91d2645d01b71
+  exit=1
+
+Truncated blob (truncated a file blob to three bytes):
+
+  verify-backup: FAILED: 4 problem(s) in .../bad-truncated
+    - size mismatch ... database records 13, found 3
+    - database digest mismatch ... recorded 1CE119... computed md5 46356a...
+    - size mismatch ... manifest records 13, found 3
+    - corrupt blob ... content SHA-256 is d6a81f...
+  exit=1
+
+World-readable private file (chmod 644 bundle.info):
+
+  verify-backup: FAILED: 1 problem(s) in .../bad-mode
+    - bundle file is not private:
+      .../bad-mode/bundle.info has mode 0644 (expected 0600)
+  exit=1
+
+Python sqlite3 fallback (a fake `sqlite3` earlier on PATH exits 1):
+
+  verify-backup: OK: 3 blob(s) verified (3 database reference(s),
+  3 manifest entries, 0 extra warning(s))
+  exit=0
+
+Quiet mode on a good bundle prints nothing and exits 0. Missing arguments exit
+2 with a usage hint. A missing metadata.db and a missing blobs.manifest both
+exit 1 and are named in the failure list.
+
+Static checks:
+
+  bash -n scripts/verify-backup.sh                 # ok
+  scripts/check-original-prose.sh                  # original-prose: ok
