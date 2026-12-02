@@ -1204,6 +1204,18 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
 /// It does not mutate rows: [`load`] and [`save`] remain the whole-state
 /// snapshot and commit paths, and handler wiring is a later workstream.
 #[allow(dead_code)]
+/// Result of a legacy-state vs store sample comparison.
+#[derive(Debug, Default, Clone)]
+pub struct Comparison {
+    pub checked: usize,
+    pub mismatches: usize,
+    pub missing: usize,
+    /// First few divergent paths, for a log line.
+    pub different: Vec<String>,
+}
+
+const COMPARISON_EXAMPLES: usize = 20;
+
 pub struct MetadataStore {
     conn: Connection,
 }
@@ -1307,6 +1319,55 @@ impl MetadataStore {
             files.push((depot, record));
         }
         Ok(files)
+    }
+
+    /// Compare a deterministic sample of the loaded state with the store.
+    /// Used by the M2/M3 shadow verification before read paths are switched.
+    pub fn compare_with_state(&self, state: &State, sample: usize) -> io::Result<Comparison> {
+        let sample = sample.max(1);
+        let total = state.files.len();
+        let step = (total / sample).max(1);
+        let mut result = Comparison::default();
+        for (index, (depot, record)) in state.files.iter().enumerate() {
+            if index % step != 0 {
+                continue;
+            }
+            if result.checked >= sample {
+                break;
+            }
+            result.checked += 1;
+            let Some(stored) = self.file(depot)? else {
+                result.missing += 1;
+                if result.different.len() < COMPARISON_EXAMPLES {
+                    result.different.push(format!("{depot}: missing"));
+                }
+                continue;
+            };
+            let revisions_differ = stored.revisions.len() != record.revisions.len()
+                || stored
+                    .revisions
+                    .iter()
+                    .zip(record.revisions.iter())
+                    .any(|(left, right)| {
+                        left.rev != right.rev
+                            || left.change != right.change
+                            || left.action != right.action
+                    });
+            if stored.head_rev != record.head_rev
+                || stored.head_action != record.head_action
+                || stored.head_change != record.head_change
+                || stored.head_type != record.head_type
+                || revisions_differ
+            {
+                result.mismatches += 1;
+                if result.different.len() < COMPARISON_EXAMPLES {
+                    result
+                        .different
+                        .push(format!("{depot}: head/revision mismatch"));
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// One file's revisions, oldest first. A missing file yields an empty list.
@@ -3069,6 +3130,41 @@ mod tests {
         assert_eq!(list_quotas(&root_s).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_shadow_compare_detects_head_and_missing_rows() {
+        let root = scratch("store-shadow");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/proj/shadow.txt".to_string(),
+            record(1, &"e".repeat(64), "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"),
+        );
+        save(&root_s, &mut state).unwrap();
+        let store = MetadataStore::open(&root_s).unwrap();
+
+        let clean = store.compare_with_state(&state, 100).unwrap();
+        assert_eq!(clean.checked, 1);
+        assert_eq!(clean.mismatches, 0);
+        assert_eq!(clean.missing, 0);
+
+        store
+            .conn
+            .execute("DELETE FROM revisions WHERE depot = ?1", ["//depot/proj/shadow.txt"])
+            .unwrap();
+        let altered = store.compare_with_state(&state, 100).unwrap();
+        assert_eq!(altered.checked, 1);
+        assert_eq!(altered.mismatches, 1);
+        assert!(!altered.different.is_empty());
+
+        store
+            .conn
+            .execute("DELETE FROM files WHERE depot = ?1", ["//depot/proj/shadow.txt"])
+            .unwrap();
+        let missing = store.compare_with_state(&state, 100).unwrap();
+        assert_eq!(missing.checked, 1);
+        assert_eq!(missing.missing, 1);
     }
 
     #[test]
