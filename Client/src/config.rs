@@ -31,6 +31,19 @@ pub fn env_p4(name: &str) -> Option<String> {
     None
 }
 
+/// Resolve one setting with the documented precedence: the environment first,
+/// then the merged settings files (see [`load_settings`] for file order). The
+/// `FCC` spelling wins over the matching `P4` spelling, and empty values do not
+/// count as set.
+pub fn resolve(name: &str, settings: &BTreeMap<String, String>) -> Option<String> {
+    let suffix = name.strip_prefix("P4").unwrap_or(name);
+    let fcc = format!("FCC{suffix}");
+    env_p4(name)
+        .or_else(|| settings.get(&fcc).cloned())
+        .or_else(|| settings.get(name).cloned())
+        .filter(|value| !value.is_empty())
+}
+
 /// Read P4ENVIRO first, then the nearest P4CONFIG, so the nearer file wins.
 pub fn load_settings(cwd: &Path) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
@@ -126,41 +139,377 @@ fn read_settings(path: &Path, values: &mut BTreeMap<String, String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, MutexGuard};
 
-    #[test]
-    fn reads_assignment_lines_and_quotes() {        let dir = std::env::temp_dir().join(format!(
-            "fcc-config-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join(".p4config"),
-            "# comment\nP4PORT=ssl:example:1666\nP4USER = \"alice\"\nIGNORED=1\n",
-        )
-        .unwrap();
-        let mut values = BTreeMap::new();
-        read_settings(&dir.join(".p4config"), &mut values);
-        assert_eq!(values.get("P4PORT").unwrap(), "ssl:example:1666");
-        assert_eq!(values.get("P4USER").unwrap(), "alice");
-        assert!(!values.contains_key("IGNORED"));
-        let _ = fs::remove_dir_all(&dir);
+    /// Process environment is global, so every test that reads or writes it
+    /// takes this lock and restores the keys it touched.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const ENV_KEYS: &[&str] = &[
+        "HOME",
+        "P4CONFIG",
+        "FCCCONFIG",
+        "P4ENVIRO",
+        "FCCENVIRO",
+        "P4PORT",
+        "FCCPORT",
+        "P4USER",
+        "FCCUSER",
+    ];
+
+    /// Isolated environment and home directory for one test.
+    struct EnvScope {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(String, Option<OsString>)>,
+        home: TempDir,
+    }
+
+    impl EnvScope {
+        fn new() -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let saved = ENV_KEYS
+                .iter()
+                .map(|key| ((*key).to_string(), env::var_os(key)))
+                .collect();
+            for key in ENV_KEYS {
+                env::remove_var(key);
+            }
+            // An empty home directory keeps the machine-wide fallbacks out of
+            // tests that do not opt into them.
+            let home = TempDir::new("home");
+            env::set_var("HOME", home.path());
+            Self {
+                _lock: lock,
+                saved,
+                home,
+            }
+        }
+
+        fn set(&self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
+            assert!(ENV_KEYS.contains(&key), "unmanaged environment key {key}");
+            env::set_var(key, value);
+        }
+
+        fn unset(&self, key: &str) {
+            assert!(ENV_KEYS.contains(&key), "unmanaged environment key {key}");
+            env::remove_var(key);
+        }
+
+        fn home(&self) -> &Path {
+            self.home.path()
+        }
+    }
+
+    impl Drop for EnvScope {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => env::set_var(&key, value),
+                    None => env::remove_var(&key),
+                }
+            }
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "fcc-config-{tag}-{}-{nonce}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn write(&self, relative: &str, text: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn resolve_in(cwd: &Path, name: &str) -> Option<String> {
+        resolve(name, &load_settings(cwd))
     }
 
     #[test]
-    fn fcc_env_alias_wins_over_p4() {
-        let p4 = "P4FCCTESTVALUE";
-        let fcc = "FCCFCCTESTVALUE";
-        std::env::set_var(p4, "from-p4");
-        std::env::set_var(fcc, "from-fcc");
-        assert_eq!(env_p4(p4).as_deref(), Some("from-fcc"));
-        std::env::remove_var(fcc);
-        assert_eq!(env_p4(p4).as_deref(), Some("from-p4"));
-        std::env::remove_var(p4);
-        assert_eq!(env_p4(p4), None);
+    fn reads_assignment_lines_and_quotes() {
+        let _env = EnvScope::new();
+        let dir = TempDir::new("parse");
+        let path = dir.write(
+            ".p4config",
+            "# comment\n; comment\nP4PORT=ssl:example:1666\nP4USER = \"alice\"\nP4PASSWD='secret'\nIGNORED=1\n",
+        );
+        let mut values = BTreeMap::new();
+        read_settings(&path, &mut values);
+        assert_eq!(values.get("P4PORT").unwrap(), "ssl:example:1666");
+        assert_eq!(values.get("P4USER").unwrap(), "alice");
+        assert_eq!(values.get("P4PASSWD").unwrap(), "secret");
+        assert!(!values.contains_key("IGNORED"));
+    }
+
+    #[test]
+    fn fcc_environment_spelling_wins_over_p4() {
+        let env = EnvScope::new();
+        env.set("P4PORT", "p4.example:1666");
+        env.set("FCCPORT", "fcc.example:1666");
+        assert_eq!(env_p4("P4PORT").as_deref(), Some("fcc.example:1666"));
+
+        // An empty FCC value does not shadow the P4 fallback.
+        env.set("FCCPORT", "");
+        assert_eq!(env_p4("P4PORT").as_deref(), Some("p4.example:1666"));
+
+        env.unset("FCCPORT");
+        assert_eq!(env_p4("P4PORT").as_deref(), Some("p4.example:1666"));
+
+        env.unset("P4PORT");
+        assert_eq!(env_p4("P4PORT"), None);
+    }
+
+    #[test]
+    fn environment_wins_over_directory_config() {
+        let env = EnvScope::new();
+        let dir = TempDir::new("env-vs-config");
+        dir.write(
+            ".p4config",
+            "P4PORT=config.example:1666\nP4USER=config-user\nFCCPORT=fcc-config.example:1666\n",
+        );
+        env.set("P4PORT", "env.example:1666");
+        env.set("FCCUSER", "fcc-env-user");
+
+        let settings = load_settings(dir.path());
+        // The environment outranks both spellings in the file.
+        assert_eq!(
+            resolve("P4PORT", &settings).as_deref(),
+            Some("env.example:1666")
+        );
+        assert_eq!(resolve("P4USER", &settings).as_deref(), Some("fcc-env-user"));
+
+        // With the environment removed, the file's FCC spelling wins.
+        env.unset("P4PORT");
+        assert_eq!(
+            resolve("P4PORT", &settings).as_deref(),
+            Some("fcc-config.example:1666")
+        );
+    }
+
+    #[test]
+    fn fcc_spelling_wins_inside_settings_file() {
+        let _env = EnvScope::new();
+        let dir = TempDir::new("file-spelling");
+        dir.write(
+            ".p4config",
+            "P4USER=p4-user\nFCCUSER=fcc-user\nP4PORT=plain.example:1666\n",
+        );
+        let settings = load_settings(dir.path());
+        assert_eq!(resolve("P4USER", &settings).as_deref(), Some("fcc-user"));
+        assert_eq!(
+            resolve("P4PORT", &settings).as_deref(),
+            Some("plain.example:1666")
+        );
+    }
+
+    #[test]
+    fn discovery_walks_up_from_the_working_directory() {
+        let _env = EnvScope::new();
+        let root = TempDir::new("discover");
+        root.write(".p4config", "P4PORT=root.example:1666\nP4USER=root-user\n");
+        let nested = root.path().join("a/b");
+        fs::create_dir_all(&nested).unwrap();
+
+        let settings = load_settings(&nested);
+        assert_eq!(
+            resolve("P4PORT", &settings).as_deref(),
+            Some("root.example:1666")
+        );
+        assert_eq!(resolve("P4USER", &settings).as_deref(), Some("root-user"));
+
+        // The nearest file wins and stops the search; missing keys do not
+        // fall through to files further up the tree.
+        root.write("a/.fccconfig", "P4USER=near-user\n");
+        let settings = load_settings(&nested);
+        assert_eq!(resolve("P4USER", &settings).as_deref(), Some("near-user"));
+        assert_eq!(resolve("P4PORT", &settings), None);
+    }
+
+    #[test]
+    fn fccconfig_wins_over_p4config() {
+        let env = EnvScope::new();
+        let dir = TempDir::new("named-config");
+        dir.write("p4.conf", "P4PORT=p4.example:1666\n");
+        dir.write("fcc.conf", "P4PORT=fcc.example:1666\n");
+
+        env.set("P4CONFIG", "p4.conf");
+        assert_eq!(
+            resolve_in(dir.path(), "P4PORT").as_deref(),
+            Some("p4.example:1666")
+        );
+
+        env.set("FCCCONFIG", "fcc.conf");
+        assert_eq!(
+            resolve_in(dir.path(), "P4PORT").as_deref(),
+            Some("fcc.example:1666")
+        );
+    }
+
+    #[test]
+    fn absolute_config_path_names_exactly_one_file() {
+        let env = EnvScope::new();
+        let dir = TempDir::new("absolute-config");
+        let empty = TempDir::new("absolute-cwd");
+        let config = dir.write("settings.conf", "P4USER=absolute-user\n");
+
+        env.set("P4CONFIG", &config);
+        assert_eq!(
+            resolve_in(empty.path(), "P4USER").as_deref(),
+            Some("absolute-user")
+        );
+
+        // A missing absolute path is not searched for by basename.
+        env.set("P4CONFIG", dir.path().join("missing.conf"));
+        assert_eq!(resolve_in(empty.path(), "P4USER"), None);
+    }
+
+    #[test]
+    fn enviro_settings_load_below_directory_config() {
+        let env = EnvScope::new();
+        let dir = TempDir::new("enviro-precedence");
+        let enviro = dir.write(
+            "enviro.conf",
+            "P4PORT=enviro.example:1666\nP4USER=enviro-user\n",
+        );
+        env.set("P4ENVIRO", &enviro);
+
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join(".p4config"), "P4PORT=config.example:1666\n").unwrap();
+
+        let settings = load_settings(&work);
+        assert_eq!(
+            resolve("P4PORT", &settings).as_deref(),
+            Some("config.example:1666")
+        );
+        assert_eq!(resolve("P4USER", &settings).as_deref(), Some("enviro-user"));
+    }
+
+    #[test]
+    fn fccenviro_wins_over_p4enviro() {
+        let env = EnvScope::new();
+        let dir = TempDir::new("enviro-alias");
+        let p4 = dir.write("p4-enviro.conf", "P4USER=p4-user\n");
+        let fcc = dir.write("fcc-enviro.conf", "P4USER=fcc-user\n");
+
+        env.set("P4ENVIRO", &p4);
+        assert_eq!(resolve_in(dir.path(), "P4USER").as_deref(), Some("p4-user"));
+
+        env.set("FCCENVIRO", &fcc);
+        assert_eq!(resolve_in(dir.path(), "P4USER").as_deref(), Some("fcc-user"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn home_enviro_file_is_a_fallback() {
+        let env = EnvScope::new();
+        fs::write(env.home().join(".p4enviro"), "P4USER=p4-home-user\n").unwrap();
+        fs::write(env.home().join(".fccenviro"), "P4USER=fcc-home-user\n").unwrap();
+
+        let cwd = TempDir::new("home-enviro-cwd");
+        assert_eq!(
+            resolve_in(cwd.path(), "P4USER").as_deref(),
+            Some("fcc-home-user")
+        );
+
+        fs::remove_file(env.home().join(".fccenviro")).unwrap();
+        assert_eq!(
+            resolve_in(cwd.path(), "P4USER").as_deref(),
+            Some("p4-home-user")
+        );
+    }
+
+    #[test]
+    fn malformed_config_is_ignored_deterministically() {
+        let _env = EnvScope::new();
+        let dir = TempDir::new("malformed");
+
+        // Unparseable lines and unknown keys are skipped; known keys still load.
+        let path = dir.write(
+            ".p4config",
+            "not a setting\n=empty-key\nP4PORT = \"ssl:example:1666\"\nP4USER\nUNRELATED=1\n; comment\n# comment\nFCCUSER='quoted'\n",
+        );
+        let mut values = BTreeMap::new();
+        read_settings(&path, &mut values);
+        assert_eq!(
+            values.get("P4PORT").map(String::as_str),
+            Some("ssl:example:1666")
+        );
+        assert_eq!(values.get("FCCUSER").map(String::as_str), Some("quoted"));
+        assert!(!values.contains_key("UNRELATED"));
+        assert_eq!(values.len(), 2);
+
+        // A file that is not valid UTF-8 is ignored as a whole, not partially.
+        let bad = dir.path().join("bad.conf");
+        fs::write(&bad, b"P4PORT=before\xff\xfeafter\nP4USER=alice\n").unwrap();
+        let mut values = BTreeMap::new();
+        read_settings(&bad, &mut values);
+        assert!(values.is_empty());
+
+        // A missing file is ignored, never reported as an error.
+        let mut values = BTreeMap::new();
+        read_settings(&dir.path().join("missing.conf"), &mut values);
+        assert!(values.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_file_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = EnvScope::new();
+        let dir = TempDir::new("unreadable-config");
+        let path = dir.write(".p4config", "P4PORT=secret.example:1666\n");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_to_string(&path).is_ok();
+        let settings = load_settings(dir.path());
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+
+        // A privileged runner ignores the mode bits; nothing to verify then.
+        if readable {
+            return;
+        }
+        assert!(settings.is_empty());
+    }
+
+    #[test]
+    fn empty_values_are_not_settings() {
+        let env = EnvScope::new();
+        let dir = TempDir::new("empty-values");
+        dir.write(".p4config", "P4PORT=\nFCCPORT=\n");
+        assert_eq!(resolve_in(dir.path(), "P4PORT"), None);
+
+        env.set("P4PORT", "");
+        assert_eq!(resolve_in(dir.path(), "P4PORT"), None);
     }
 }
