@@ -68712,3 +68712,67 @@ mod file_column_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod column_state_tests {
+    use super::*;
+
+    fn columns() -> Vec<Column> {
+        vec![
+            Column::new("a", "A", 100.0),
+            Column::new("b", "B", 120.0),
+            Column::new("c", "C", 80.0),
+        ]
+    }
+
+    #[test]
+    fn format_then_parse_preserves_order_width_and_visibility() {
+        let state = vec![
+            ColumnState { id: "b".into(), width: 140.5, visible: true },
+            ColumnState { id: "a".into(), width: 90.0, visible: false },
+            ColumnState { id: "c".into(), width: 80.0, visible: true },
+        ];
+        let text = format_column_state(&state);
+        let parsed = parse_column_state(&text).expect("parsed");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "b");
+        assert_eq!(parsed[1].id, "a");
+        assert!(!parsed[1].visible);
+        assert!((parsed[0].width - 140.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn reconcile_drops_unknown_appends_missing_and_keeps_one_visible() {
+        let saved = vec![
+            ColumnState { id: "b".into(), width: 150.0, visible: false },
+            ColumnState { id: "gone".into(), width: 100.0, visible: true },
+        ];
+        let state = reconcile_column_state(&columns(), Some(saved));
+        let ids: Vec<&str> = state.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "a", "c"]);
+        assert!(state.iter().any(|entry| entry.visible), "one column stays visible");
+        let gone = state.iter().find(|entry| entry.id == "a").unwrap();
+        assert!((gone.width - 100.0).abs() < 0.01, "missing column gets its schema width");
+    }
+
+    #[test]
+    fn malformed_entries_are_skipped_and_widths_are_clamped() {
+        let parsed = parse_column_state("a:10:1;bad;b:999999:0;c:5:1").expect("parsed");
+        assert_eq!(parsed.len(), 3);
+        assert!((parsed[0].width - 50.0).abs() < 0.01);
+        assert!((parsed[1].width - 10000.0).abs() < 0.01);
+        assert_eq!(parsed[0].id, "a");
+        assert_eq!(parsed[2].id, "c");
+    }
+
+    #[test]
+    fn load_uses_saved_value_and_falls_back_to_defaults() {
+        let mut settings = std::collections::HashMap::new();
+        settings.insert("ui.view.files.columns".to_string(), "c:70:0;b:130:1".to_string());
+        let loaded = load_column_state(&settings, "ui.view.files", &columns());
+        assert_eq!(loaded[0].id, "c");
+        assert!(!loaded[0].visible);
+        let defaults = load_column_state(&std::collections::HashMap::new(), "ui.view.files", &columns());
+        assert_eq!(defaults.len(), columns().len());
+    }
+}
