@@ -47,6 +47,8 @@ Documentation:
   Linux/Windows service installers, production setup, first super user, users,
   protections, reverse proxy.
 - [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
+- [TLS, DNS and reverse-proxy cookbook](docs/tls-reverse-proxy.md) — local CA,
+  TLS termination or SNI passthrough, trust and troubleshooting.
 - [Cross-machine test](docs/CROSS_MACHINE_TEST.md) — install, connect two
   clients, populate a depot, and verify sync/submit end to end.
 - [PARITY.md](PARITY.md) — measured server/client parity against official reference server.
