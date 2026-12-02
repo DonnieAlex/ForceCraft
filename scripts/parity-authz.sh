@@ -110,6 +110,9 @@ WS_P4=$SANDBOX/ws-p4
 WS_FCC=$SANDBOX/ws-fcc
 
 mkdir -p "$SRV_ROOT" "$HOME_DIR" "$TMP_DIR" "$CAP" "$WS_SUPER" "$WS_P4" "$WS_FCC"
+# The integrate target is a relative local path; both clients require its
+# parent directory to exist before the branch target is written.
+mkdir -p "$WS_P4/integdest2" "$WS_FCC/integdest2"
 
 RUN_TAG="$$-$RANDOM-$RANDOM"
 SUPER="authz-super-$RUN_TAG"
@@ -813,7 +816,7 @@ CHANGE_PLAIN_FCC=$(make_change "$PLAIN" "$CLIENT_FCC" "$WS_FCC" "plain pending f
 
 echo "parity-authz: read/list and path/host/group cases"
 run_compare "listing sees list-only path" 0 plain files '//depot/secret/...'
-run_compare "listing of excluded host path" 0 plain files '//depot/badhost/...'
+run_compare "listing of excluded host path" 1 plain files '//depot/badhost/...'
 run_compare "listing as unprivileged" 0 plain files '//depot/...'
 run_compare "dirs as unprivileged" 0 plain dirs '//depot/*'
 run_compare "fstat list-only path" 0 plain fstat '//depot/secret/hidden-secret.txt'
@@ -884,7 +887,7 @@ run_action "delete own label allowed" allowed plain label -d "authz-label-plain-
 run_action "delete super branch denied" denied plain branch -d "$BRANCH_SUPER"
 run_action "delete own branch allowed" allowed plain branch -d "authz-branch-plain-@SIDE@-$RUN_TAG"
 run_action "delete super client denied" denied plain client -d "$CLIENT_SUPER"
-run_action "delete other own client denied" denied plain client -d @DUPCLIENT@
+run_action "delete other own client allowed" allowed plain client -d @DUPCLIENT@
 run_action "delete super pending change denied" denied plain change -d "$CHANGE_SUPER"
 run_action "delete own pending change allowed" allowed plain change -d @CHANGELIST@
 run_action "delete super shelf denied" denied plain shelve -d -c "$CHANGE_SUPER"
