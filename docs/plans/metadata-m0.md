@@ -11,12 +11,14 @@ write path changes.
 | `FORCECRAFT_METADATA_STORE` | off | Reserved for M2; logged only |
 | `FORCECRAFT_METADATA_SHADOW` | off | Compare the loaded maps against `metadata.db` at startup |
 | `FORCECRAFT_METADATA_SHADOW_SAMPLE` | 1000 | Maximum rows compared |
+| `FORCECRAFT_METADATA_SHADOW_STORE` | off | Compare the loaded maps against `MetadataStore` after load |
+| `FORCECRAFT_METADATA_SHADOW_STORE_SAMPLE` | 1000 | Maximum rows compared through the store |
 | `FORCECRAFT_METADATA_STATS_SECS` | 0 | Log a metrics snapshot every N seconds; 0 disables |
 
 The startup line reports all flags, so a run can prove which mode it used:
 
 ```
-forcecraft: metadata flags lazy_revisions=false store=false shadow=true shadow_sample=1000 stats_secs=30
+forcecraft: metadata flags lazy_revisions=false store=false shadow=true shadow_sample=1000 shadow_store=false shadow_store_sample=1000 stats_secs=30
 ```
 
 ## Metrics
@@ -50,6 +52,34 @@ read paths:
 FORCECRAFT_METADATA_SHADOW=1 FORCECRAFT_METADATA_SHADOW_SAMPLE=5000 \
   FORCECRAFT_ROOT=/var/lib/forcecraft forcecraft
 ```
+
+## Store shadow compare (M2)
+
+`FORCECRAFT_METADATA_SHADOW_STORE=1` adds a second, report-only comparison
+through the M2 read boundary. After the metadata load finishes hydration and
+normalization, the server opens `MetadataStore` and samples the in-memory map
+with `compare_with_state`, checking the depot path, head fields and ordered
+revision history. The flag is off by default, opens no store when unset, and
+never switches a handler read.
+
+One line reports the outcome and up to 20 divergent paths:
+
+```
+forcecraft: metadata store shadow checked=1000 mismatches=0 missing=0 examples=[]
+```
+
+A row that exists only in memory counts as `missing`. An open or query error is
+logged and startup continues; a mismatch is never fatal. Use the sample flag
+to trade startup time for coverage:
+
+```sh
+FORCECRAFT_METADATA_SHADOW_STORE=1 FORCECRAFT_METADATA_SHADOW_STORE_SAMPLE=5000 \
+  FORCECRAFT_ROOT=/var/lib/forcecraft forcecraft
+```
+
+`FORCECRAFT_METADATA_SHADOW_STORE_SAMPLE` defaults to 1000 and is clamped to at
+least one row. The `shadow_checked` and `shadow_mismatches` metrics include
+this comparison.
 
 ## Baseline (2026-11-29, before M0)
 
