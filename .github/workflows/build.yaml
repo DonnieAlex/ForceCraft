@@ -69,76 +69,27 @@ jobs:
       - name: GUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends             libwayland-dev libxkbcommon-dev libx11-dev libgl1-mesa-dev libegl1-mesa-dev
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libx11-dev libgl1-mesa-dev libegl1-mesa-dev
+      - name: Test desktop client
+        run: cargo test -p forcecraft-gui
       - name: Build desktop client
         run: cargo build --release -p forcecraft-gui
-      - name: Package desktop client
+      - name: Stage desktop binary
         run: |
-          mkdir -p dist
-          cp target/release/forcecraft-gui dist/
-          tar -czf forcecraft-gui-linux-x86_64.tar.gz -C dist forcecraft-gui
+          mkdir -p gui-dist
+          cp target/release/forcecraft-gui gui-dist/
+          tar -czf gui-bin.tar.gz -C gui-dist forcecraft-gui
       - uses: actions/upload-artifact@v4
         with:
-          name: forcecraft-gui-linux-x86_64
-          path: forcecraft-gui-linux-x86_64.tar.gz
+          name: gui-binary
+          path: gui-bin.tar.gz
 
-  # Rocky 9 -> Rocky 8 -> Ubuntu 26.04 -> Ubuntu 24.04.
-  linux:
-    needs: gate
-    if: github.event_name == 'workflow_dispatch' && inputs.packaging
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    container:
-      image: ${{ matrix.container }}
-      # A step that adds ~/.cargo/bin to PATH (rust-toolchain) gets the image's own
-      # PATH appended by the runner; set it so later steps still find /usr/bin etc.
-      env:
-        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: rocky9
-            container: rockylinux/rockylinux:9
-          - name: rocky8
-            container: rockylinux/rockylinux:8
-          - name: ubuntu26
-            container: ubuntu:26.04
-          - name: ubuntu24
-            container: ubuntu:24.04
-    steps:
-      - name: Install prerequisites
-        run: |
-          if command -v dnf >/dev/null 2>&1; then
-            # Rocky images already ship curl (curl or curl-minimal); --nobest tolerates
-            # transient AppStream/BaseOS version drift when installing gcc.
-            dnf install -y --setopt=install_weak_deps=False --nobest gcc git tar
-          else
-            # Ubuntu images ship without ca-certificates or curl, which rustup and
-            # cargo need (TLS for crates.io, and rustup's bootstrap fetch).
-            apt-get update && apt-get install -y --no-install-recommends build-essential git ca-certificates curl tar
-          fi
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Test
-        run: cargo test
-      - name: Build
-        run: cargo build --release
-      - name: Package server and client
-        run: |
-          mkdir -p dist
-          cp target/release/forcecraft target/release/forcecraft-proxy target/release/forcecraft-broker target/release/fcc dist/
-          cp scripts/install-server-linux.sh dist/
-          tar -czf forcecraft-${{ matrix.name }}.tar.gz -C dist forcecraft forcecraft-proxy forcecraft-broker fcc install-server-linux.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: forcecraft-${{ matrix.name }}
-          path: forcecraft-${{ matrix.name }}.tar.gz
-
-  # One file for every other Linux: built on Rocky 8 (the oldest C library here),
-  # so it runs on anything newer.
+  # One portable tarball: server, proxy, broker, fcc and the desktop client.
+  # The non-GUI binaries are built on Rocky 8 (oldest glibc here); the GUI is
+  # built on ubuntu-24.04 and combined in.
   portable:
-    needs: gate
+    needs: [gate, gui]
     if: github.event_name == 'workflow_dispatch' && inputs.packaging
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -153,12 +104,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --release
-      - name: Package tarball
+      - name: Download desktop client
+        uses: actions/download-artifact@v4
+        with:
+          name: gui-binary
+          path: dist
+      - name: Package the single tarball
         run: |
-          mkdir -p dist
+          tar -xzf dist/gui-bin.tar.gz -C dist
+          rm -f dist/gui-bin.tar.gz
           cp target/release/forcecraft target/release/forcecraft-proxy target/release/forcecraft-broker target/release/fcc dist/
           cp scripts/install-server-linux.sh dist/
-          tar -czf forcecraft-linux-x86_64.tar.gz -C dist forcecraft forcecraft-proxy forcecraft-broker fcc install-server-linux.sh
+          cp Server/INSTALLATION_INSTRUCTIONS.md dist/
+          chmod +x dist/forcecraft dist/forcecraft-proxy dist/forcecraft-broker dist/fcc dist/forcecraft-gui
+          tar -czf forcecraft-linux-x86_64.tar.gz -C dist \
+            forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui \
+            install-server-linux.sh INSTALLATION_INSTRUCTIONS.md
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-linux-x86_64
@@ -167,9 +128,10 @@ jobs:
   # Packaging/release is manual opt-in only: it is the expensive part of the
   # workflow and must not consume the free allowance on every round.
   release:
-    needs: [gate, gui, linux, portable]
+    needs: [gate, gui, portable]
     if: >-
       always() && needs.gate.result == 'success'
+      && needs.portable.result == 'success'
       && github.event_name == 'workflow_dispatch'
       && inputs.packaging && inputs.release
       && github.ref == 'refs/heads/master'
