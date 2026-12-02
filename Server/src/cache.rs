@@ -901,6 +901,14 @@ mod tests {
     }
 
     #[test]
+    fn per_object_limit_bypasses_the_cache() {
+        let root = temp_root("object-limit");
+        let cache = Cache::open(&root, 0, Some(4), None).unwrap();
+        assert!(cache.should_cache_size(4));
+        assert!(!cache.should_cache_size(5));
+    }
+
+    #[test]
     fn stores_and_reads_by_digest() {
         let root = temp_root("store");
         let cache = Cache::open(&root, 0, None, None).unwrap();
