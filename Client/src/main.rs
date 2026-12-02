@@ -97,14 +97,7 @@ fn real_main() -> Result<u8, String> {
 
     // Precedence: command line, environment, P4CONFIG/P4ENVIRO, defaults.
     // Both FCC* and P4* spellings are accepted; FCC wins when both are set.
-    let lookup = |name: &str| {
-        let suffix = name.strip_prefix("P4").unwrap_or(name);
-        let fcc = format!("FCC{suffix}");
-        config::env_p4(name)
-            .or_else(|| settings.get(&fcc).cloned())
-            .or_else(|| settings.get(name).cloned())
-            .filter(|v| !v.is_empty())
-    };
+    let lookup = |name: &str| config::resolve(name, &settings);
     let port = if opts.port_cli {
         opts.port.clone()
     } else {
