@@ -87,7 +87,25 @@ Pull-request checklist:
 - [ ] No vendor binary, screenshot or translation is added.
 - [ ] Compatibility fields/syntax were not changed.
 
-## 5. If a notice arrives
+## 5. Remediation history
+
+Early revisions of this repository copied the standard specification form
+headers from reference output to maximise byte-for-byte parity. A review pass
+identified those headers as expressive text rather than a functional
+compatibility requirement.
+
+PR #49 replaced every such header with original ForceCraft prose while keeping
+the field names, order, accepted values and syntax unchanged. The parity harness
+now compares form fields with comment/help blocks stripped, so the change is
+invisible to interoperability. The mainline was then collapsed to a single
+clean-room import so the replaced text is not part of the reachable history.
+
+`scripts/check-original-prose.sh` rejects the old headers in source. This
+document, `NOTICE`, `ASSETS.md` and the review PRs are the durable record. The
+pull requests deliberately show the review that found and removed the copied
+prose; the current tree is authoritative.
+
+## 6. If a notice arrives
 
 Do not ignore a DMCA or platform notice. Preserve the notice and the repository
 state, contact counsel, and use the platform's counter-notice process only with
