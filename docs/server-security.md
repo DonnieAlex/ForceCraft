@@ -227,6 +227,37 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   local file. Delivery is best effort: a full queue or process exit can drop
   lines. Tamper protection and retention belong to the collector.
 
+## TLS certificate rotation
+
+- The certificate chain and private key are read once in `run_server` through
+  `load_tls_config`/`load_tls_material`; there is no signal handler, file
+  watcher or SIGHUP reload for this material. Restarting the process is the
+  supported rotation action, and a restart is required before new connections
+  see a rotated certificate.
+- A connection captures the `rustls::ServerConfig` that existed at its
+  handshake. Existing connections keep the old certificate until they close;
+  rotation neither upgrades nor terminates them.
+- Clients that pin a certificate fingerprint (trust-on-first-use) must accept
+  the new fingerprint after rotation. Clients that validate against a CA need
+  the new chain to still validate for the configured name.
+- The client-certificate fingerprint map (`FORCECRAFT_TLS_CLIENT_CERT_MAP`) is
+  different: it is re-read on new connections when the file changes (rate
+  limited) and keeps the previous map if a reload fails. That does not reload
+  the server certificate or key.
+- Startup errors for a missing or malformed certificate/key name the file and
+  what failed, and do not echo PEM bodies or private-key bytes.
+
+Operator procedure:
+
+```sh
+# 1. Install the new chain/key (owner-only key), for the paths the server uses.
+install -m 644 new-chain.pem "$ROOT/ssl-cert.pem"
+install -m 600 new-key.pem   "$ROOT/ssl-key.pem"
+# 2. Restart the service so the new material is loaded.
+sudo systemctl restart forcecraft
+# 3. Re-trust clients whose pinned fingerprint changed, then reconnect.
+```
+
 ## Triggers and monitors
 
 Trigger commands are administrator-authored and run through `sh -c` with the
