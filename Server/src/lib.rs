@@ -15,6 +15,7 @@ pub mod protocol;
 pub mod proxy;
 pub mod relay;
 pub mod repl;
+pub mod tls_revocation;
 
 /// Write a diagnostic line without panicking when stderr is a closed pipe.
 /// Long-running daemons may be started with their original stderr pipe gone;

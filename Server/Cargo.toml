@@ -15,6 +15,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # TLS for `ssl:` client connections (pure-Rust crypto via ring).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# CRL parsing for TLS peer revocation checks. Already in the rustls graph; the
+# direct dependency makes the CRL types available without pulling a new family.
+webpki = { version = "0.103", package = "rustls-webpki", default-features = false, features = ["std"] }
 rustls-pemfile = "2"
 regex = "1.13.2"
 sha2 = "0.11.1"

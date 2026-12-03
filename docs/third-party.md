@@ -43,6 +43,7 @@ been downloaded yet, Cargo may fetch it. Run the audit again whenever
 | `serde` | 1.0.229 | MIT OR Apache-2.0 | |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 | |
 | `sha2` | 0.11.1 | MIT OR Apache-2.0 | |
+| `webpki` (`rustls-webpki`) | 0.103.17 | ISC | CRL parsing for TLS revocation checks; already in the rustls graph, declared directly to use its CRL types |
 | `windows-service` | 0.7.0 | MIT OR Apache-2.0 | Windows target only (`cfg(windows)`) |
 
 ### Client (`forcecraft-client`)

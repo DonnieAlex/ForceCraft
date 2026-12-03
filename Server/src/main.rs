@@ -3581,6 +3581,9 @@ fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfi
     let client_ca = std::env::var("FORCECRAFT_TLS_CLIENT_CA")
         .ok()
         .filter(|value| !value.is_empty());
+    let client_crl = forcecraft::tls_revocation::client_crl_from_env()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let client_crl_configured = client_crl.is_some();
     let builder = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12]);
     let config = if let Some(ca_path) = client_ca {
         let cas = rustls_pemfile::certs(&mut BufReader::new(open_tls_pem(
@@ -3596,10 +3599,24 @@ fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfi
         let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
             .build()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let verifier = match client_crl {
+            Some(crl) => forcecraft::tls_revocation::wrap_client_verifier(verifier, crl),
+            None => verifier,
+        };
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
     } else {
+        if client_crl_configured {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} is set but FORCECRAFT_TLS_CLIENT_CA is empty; a client-certificate CRL \
+                     has nothing to check",
+                    forcecraft::tls_revocation::CLIENT_CRL_ENV
+                ),
+            ));
+        }
         builder
             .with_no_client_auth()
             .with_single_cert(certs, key)

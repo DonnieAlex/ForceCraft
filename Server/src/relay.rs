@@ -9,6 +9,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::client::WebPkiServerVerifier;
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme};
+
+use crate::tls_revocation::{CrlServerVerifier, CrlStore};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
@@ -77,6 +79,8 @@ pub struct UpstreamTls {
     pub ca: Option<String>,
     /// Accept any server certificate. Intended for lab/test deployments only.
     pub insecure: bool,
+    /// Optional CRL enforced after the CA or pin check accepts the chain.
+    pub crl: Option<Arc<CrlStore>>,
 }
 
 static CRYPTO: Once = Once::new();
@@ -1112,18 +1116,28 @@ fn client_tls_config(tls: &UpstreamTls) -> Result<ClientConfig, String> {
         let inner = WebPkiServerVerifier::builder(Arc::new(roots))
             .build()
             .map_err(|e| format!("build upstream certificate verifier: {e}"))?;
+        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(TrustedOrPinned {
+            inner,
+            pinned: certs,
+        });
+        let verifier = match &tls.crl {
+            Some(crl) => Arc::new(CrlServerVerifier::new(verifier, Arc::clone(crl))),
+            None => verifier,
+        };
         return Ok(ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(TrustedOrPinned {
-                inner,
-                pinned: certs,
-            }))
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth());
     }
     if tls.insecure {
+        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(AcceptAnyCert);
+        let verifier = match &tls.crl {
+            Some(crl) => Arc::new(CrlServerVerifier::new(verifier, Arc::clone(crl))),
+            None => verifier,
+        };
         return Ok(ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth());
     }
     Err("ssl: upstream requires --ssl-ca <pem> (or --ssl-insecure for a test server)"
