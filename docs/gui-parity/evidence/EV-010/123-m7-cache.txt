@@ -88,3 +88,12 @@ Residual and 1M status:
   map once and keeps it for the process lifetime. That is the remaining
   whole-map memory, and it is the next piece of M7/M8 follow-up rather than a
   silent empty state.
+
+Measured 1M run (2026-12-03, after the M7 merge):
+- Command: `FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  scripts/acceptance-1m.sh --files 1000000 --timeout 900 --keep`
+- Result: all steps passed; startup 7.4 MiB RSS (7.5 MiB HWM), full listing
+  1000001 rows in 4108 ms (8.9 MiB HWM), restart 7.5 MiB in 384 ms,
+  20/20 targeted fstats, backup/restore checks passed.
+- The full summary is `124-m7-1m.txt`. These numbers are synthetic-row
+  acceptance values, not a production dataset claim.
