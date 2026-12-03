@@ -7836,6 +7836,11 @@ fn resolve_result_was_skipped(text: &str) -> bool {
     text.to_ascii_lowercase().contains("resolve skipped")
 }
 
+/// Serializes tests that redirect the process-wide settings file. Production
+/// code never takes this lock.
+#[cfg(test)]
+static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn settings_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("FORCECRAFT_GUI_SETTINGS") {
         return std::path::PathBuf::from(path);
@@ -7847,8 +7852,17 @@ fn settings_path() -> std::path::PathBuf {
 }
 
 fn load_settings() -> std::collections::HashMap<String, String> {
+    load_settings_from(&settings_path())
+}
+
+/// Parses the flat `key=value` store. The last occurrence of a duplicate key
+/// wins; a line without `=` is ignored. A missing or unreadable file is an
+/// empty store, which is the same result as a first launch.
+fn load_settings_from(
+    path: &std::path::Path,
+) -> std::collections::HashMap<String, String> {
     let mut values = std::collections::HashMap::new();
-    if let Ok(text) = std::fs::read_to_string(settings_path()) {
+    if let Ok(text) = std::fs::read_to_string(path) {
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -7863,7 +7877,13 @@ fn load_settings() -> std::collections::HashMap<String, String> {
 }
 
 fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(), String> {
-    let path = settings_path();
+    save_settings_to(&settings_path(), values)
+}
+
+fn save_settings_to(
+    path: &std::path::Path,
+    values: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
     let mut text = String::from("# ForceCraft GUI settings\n");
     let mut keys: Vec<&String> = values.keys().collect();
     keys.sort();
@@ -7873,11 +7893,11 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
             text.push_str(&format!("{key}={value}\n"));
         }
     }
-    std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
 }
@@ -13458,6 +13478,96 @@ fn decode_connection_profiles(raw: &str) -> Vec<ConnectionProfile> {
     profiles
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConnectionProfileList {
+    Recent,
+    Favorite,
+}
+
+/// Loads one additive connection list from the settings map. A missing key is
+/// an empty list, a malformed value is rejected as a whole by the decoder, and
+/// duplicate records are collapsed before the list is bounded. Unrelated
+/// settings keys are never consulted.
+fn load_connection_profiles(
+    settings: &std::collections::HashMap<String, String>,
+    key: &str,
+    limit: usize,
+    list: ConnectionProfileList,
+) -> Vec<ConnectionProfile> {
+    let Some(raw) = settings.get(key) else {
+        return Vec::new();
+    };
+    let mut profiles: Vec<ConnectionProfile> = Vec::new();
+    for profile in decode_connection_profiles(raw) {
+        if profiles.len() >= limit {
+            break;
+        }
+        let duplicate = match list {
+            ConnectionProfileList::Recent => profiles.iter().any(|other| {
+                other.server == profile.server
+                    && other.user == profile.user
+                    && other.client == profile.client
+            }),
+            ConnectionProfileList::Favorite => profiles
+                .iter()
+                .any(|other| other.name.eq_ignore_ascii_case(&profile.name)),
+        };
+        if !duplicate {
+            profiles.push(profile);
+        }
+    }
+    profiles
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConnectionState {
+    NotConfigured,
+    Disconnected,
+    Reconnecting,
+    Connected,
+    LinkLost,
+    ReconnectFailed,
+}
+
+impl ConnectionState {
+    fn label(self) -> &'static str {
+        match self {
+            ConnectionState::NotConfigured => "not configured",
+            ConnectionState::Disconnected => "not connected",
+            ConnectionState::Reconnecting => "reconnecting",
+            ConnectionState::Connected => "connected",
+            ConnectionState::LinkLost => "disconnected (link lost)",
+            ConnectionState::ReconnectFailed => "reconnect failed",
+        }
+    }
+}
+
+/// Single source of truth for the connection banner, the Environment dialog
+/// and the status bar. The precedence is deliberate: an unrecovered link loss
+/// is louder than a pending retry, and a completed connection is never shown
+/// as failed while a newer attempt is running.
+fn connection_state(
+    configured: bool,
+    connected: bool,
+    reconnect_pending: bool,
+    connection_lost: bool,
+    reconnect_failed: bool,
+) -> ConnectionState {
+    if connection_lost {
+        ConnectionState::LinkLost
+    } else if reconnect_pending {
+        ConnectionState::Reconnecting
+    } else if connected {
+        ConnectionState::Connected
+    } else if reconnect_failed {
+        ConnectionState::ReconnectFailed
+    } else if configured {
+        ConnectionState::Disconnected
+    } else {
+        ConnectionState::NotConfigured
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bookmarks and Go To (P1-9)
 //
@@ -14817,6 +14927,10 @@ struct App {
     pending_password_new: Option<String>,
     pending_connection_record: bool,
     reconnect_pending: bool,
+    /// The last reconnect attempt reached the server but failed. Kept separate
+    /// from `connection_lost` so the UI can distinguish a scheduled retry from
+    /// a finished attempt that needs the user's attention.
+    reconnect_failed: bool,
     /// One-shot initial-load chain: `user-info` runs after the workspace list
     /// so the tree can use the reported client root, then the active view
     /// refreshes.
@@ -16910,6 +17024,7 @@ impl App {
             pending_password_new: None,
             pending_connection_record: false,
             reconnect_pending: false,
+            reconnect_failed: false,
             refresh_after_info: false,
             connection_lost: false,
             next_reconnect: None,
@@ -17169,14 +17284,18 @@ impl App {
         }
         // Connection recents/favourites have their own additive schema and are
         // restored even if the general UI snapshot is from an older version.
-        if let Some(raw) = settings.get(RECENT_STORE_KEY) {
-            self.recents = decode_connection_profiles(raw);
-            self.recents.truncate(MAX_RECENT_CONNECTIONS);
-        }
-        if let Some(raw) = settings.get(FAVORITE_STORE_KEY) {
-            self.favorites = decode_connection_profiles(raw);
-            self.favorites.truncate(MAX_FAVORITE_CONNECTIONS);
-        }
+        self.recents = load_connection_profiles(
+            settings,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        );
+        self.favorites = load_connection_profiles(
+            settings,
+            FAVORITE_STORE_KEY,
+            MAX_FAVORITE_CONNECTIONS,
+            ConnectionProfileList::Favorite,
+        );
         // Bookmarks are additive like the connection lists: they survive a UI
         // schema mismatch so a user's saved places are not silently forgotten.
         if let Some(raw) = settings.get(BOOKMARK_STORE_KEY) {
@@ -19790,6 +19909,7 @@ impl App {
         self.live_data = true;
         self.connected = false;
         self.connection_lost = false;
+        self.reconnect_failed = false;
         self.next_reconnect = None;
         self.reconnect_attempts = 0;
         self.reconnect_pending = false;
@@ -20187,6 +20307,7 @@ impl App {
         self.connected = false;
         self.live_data = false;
         self.connection_lost = true;
+        self.reconnect_failed = false;
         self.pending_connection_record = false;
         self.reconnect_pending = false;
         let delay = self.reconnect_delay_secs();
@@ -20245,14 +20366,19 @@ impl App {
         self.reconnect();
     }
 
-    fn reconnect(&mut self) {
+    /// Validates and arms a reconnect to the endpoint the user selected. The
+    /// fields are written to settings before the probe, so a later attempt can
+    /// reuse the same endpoint; recents and favourites are not rewritten here.
+    fn begin_reconnect(&mut self) -> bool {
         if self.busy.is_some() || self.rx.is_some() {
             self.status = "Another operation is running; wait for it to finish.".to_string();
-            return;
+            return false;
         }
         if let Err(error) = self.validate_connection_fields() {
             self.connection_error = Some(error.clone());
             self.connection_lost = false;
+            self.reconnect_pending = false;
+            self.reconnect_failed = true;
             self.next_reconnect = None;
             self.push(format!("fcc: {error}"), true);
             self.add_notification(
@@ -20267,7 +20393,7 @@ impl App {
                 false,
                 false,
             );
-            return;
+            return false;
         }
         self.persist_settings();
         self.connection_error = None;
@@ -20276,6 +20402,7 @@ impl App {
         self.connection_lost = false;
         self.next_reconnect = None;
         self.reconnect_pending = true;
+        self.reconnect_failed = false;
         self.pending_connection_record = true;
         self.status = "Reconnecting…".to_string();
         self.add_notification(
@@ -20295,7 +20422,65 @@ impl App {
             false,
             false,
         );
-        self.start(Job::Info, "user-info", vec![]);
+        true
+    }
+
+    fn reconnect(&mut self) {
+        if self.begin_reconnect() {
+            self.start(Job::Info, "user-info", vec![]);
+        }
+    }
+
+    fn finish_reconnect_attempt(&mut self, error: bool) {
+        if !self.reconnect_pending {
+            return;
+        }
+        self.reconnect_pending = false;
+        if error {
+            self.reconnect_failed = true;
+            self.status = "Reconnect failed".to_string();
+            self.add_notification(
+                Notification::new(
+                    "reconnect-failure",
+                    NotificationSeverity::Warning,
+                    "Reconnect failed",
+                    format!(
+                        "The reconnect probe for {} as {} did not succeed. Use \
+                         Connection > Reconnect or open the Errors window.",
+                        self.server.trim(),
+                        self.user.trim()
+                    ),
+                    NotificationAction::Connection,
+                    NotificationDismiss::Session,
+                ),
+                false,
+                false,
+            );
+        } else {
+            self.reconnect_failed = false;
+            self.connected = true;
+            self.live_data = true;
+            self.status = "Reconnected".to_string();
+            self.mark_notification_read("connection-lost");
+            self.mark_notification_read("reconnect-failure");
+            self.add_notification(
+                Notification::new(
+                    "reconnect-success",
+                    NotificationSeverity::Info,
+                    "Reconnected",
+                    format!(
+                        "The session with {} as {} was re-established.",
+                        self.server.trim(),
+                        self.user.trim()
+                    ),
+                    NotificationAction::Connection,
+                    NotificationDismiss::Session,
+                ),
+                false,
+                false,
+            );
+            self.refresh_active();
+        }
     }
 
     fn close_connection(&mut self) {
@@ -20306,6 +20491,7 @@ impl App {
         self.connected = false;
         self.live_data = false;
         self.connection_lost = false;
+        self.reconnect_failed = false;
         self.next_reconnect = None;
         self.reconnect_pending = false;
         self.pending_connection_record = false;
@@ -20339,6 +20525,7 @@ impl App {
             return;
         }
         self.connection_lost = false;
+        self.reconnect_failed = false;
         self.next_reconnect = None;
         self.reconnect_pending = false;
         self.pending_connection_record = false;
@@ -22535,6 +22722,7 @@ impl App {
                     self.connected = false;
                     self.live_data = false;
                     self.connection_lost = false;
+                    self.reconnect_failed = false;
                     self.next_reconnect = None;
                     self.reconnect_attempts = 0;
                     self.status = "Logged off".to_string();
@@ -22555,6 +22743,7 @@ impl App {
                 } else if job != Job::Trust {
                     self.connected = true;
                     self.connection_lost = false;
+                    self.reconnect_failed = false;
                     self.next_reconnect = None;
                     self.reconnect_attempts = 0;
                 }
@@ -22588,50 +22777,8 @@ impl App {
                     self.record_recent_connection();
                 }
             }
-            if job == Job::Info && self.reconnect_pending {
-                self.reconnect_pending = false;
-                if !error {
-                    self.live_data = true;
-                    self.status = "Reconnected".to_string();
-                    self.mark_notification_read("connection-lost");
-                    self.mark_notification_read("reconnect-failure");
-                    self.add_notification(
-                        Notification::new(
-                            "reconnect-success",
-                            NotificationSeverity::Info,
-                            "Reconnected",
-                            format!(
-                                "The session with {} as {} was re-established.",
-                                self.server.trim(),
-                                self.user.trim()
-                            ),
-                            NotificationAction::Connection,
-                            NotificationDismiss::Session,
-                        ),
-                        false,
-                        false,
-                    );
-                    self.refresh_active();
-                } else {
-                    self.status = "Reconnect failed".to_string();
-                    self.add_notification(
-                        Notification::new(
-                            "reconnect-failure",
-                            NotificationSeverity::Warning,
-                            "Reconnect failed",
-                            format!(
-                                "The reconnect probe for {} as {} did not succeed. Use \
-                                 Connection > Reconnect or open the Errors window.",
-                                self.server.trim(),
-                                self.user.trim()
-                            ),
-                            NotificationAction::Connection,
-                            NotificationDismiss::Session,
-                        ),
-                        false,
-                        false,
-                    );
-                }
+            if job == Job::Info {
+                self.finish_reconnect_attempt(error);
             }
             if job == Job::Info && self.refresh_after_info {
                 self.refresh_after_info = false;
@@ -34204,16 +34351,19 @@ impl App {
 
                 // Connection state is always visible: a lost link is the one
                 // condition that makes every other view stale.
-                let (connection_text, connection_color) = if self.connection_lost {
-                    ("Connection lost", RED)
-                } else if self.reconnect_pending {
-                    ("Reconnecting", TEXT_DIM)
-                } else if self.connected {
-                    ("Connected", TEXT_SOFT)
-                } else if self.configured {
-                    ("Not connected", TEXT_MUTED)
-                } else {
-                    ("No connection", TEXT_MUTED)
+                let (connection_text, connection_color) = match connection_state(
+                    self.configured,
+                    self.connected,
+                    self.reconnect_pending,
+                    self.connection_lost,
+                    self.reconnect_failed,
+                ) {
+                    ConnectionState::LinkLost => ("Connection lost", RED),
+                    ConnectionState::Reconnecting => ("Reconnecting", TEXT_DIM),
+                    ConnectionState::Connected => ("Connected", TEXT_SOFT),
+                    ConnectionState::ReconnectFailed => ("Reconnect failed", RED),
+                    ConnectionState::Disconnected => ("Not connected", TEXT_MUTED),
+                    ConnectionState::NotConfigured => ("No connection", TEXT_MUTED),
                 };
                 painter.text(
                     Pos2::new(rect.right() - 320.0, rect.center().y),
@@ -53860,6 +54010,7 @@ impl App {
                     self.connection_error = None;
                     self.connection_open = false;
                     self.connection_lost = false;
+                    self.reconnect_failed = false;
                     self.next_reconnect = None;
                     self.pending_connection_record = true;
                     self.start(Job::Login, "user-login", vec![]);
@@ -61252,15 +61403,14 @@ impl App {
     }
 
     fn connection_state_label(&self) -> &'static str {
-        if self.connection_lost {
-            "disconnected (link lost)"
-        } else if self.connected {
-            "connected"
-        } else if self.configured {
-            "not connected"
-        } else {
-            "not configured"
-        }
+        connection_state(
+            self.configured,
+            self.connected,
+            self.reconnect_pending,
+            self.connection_lost,
+            self.reconnect_failed,
+        )
+        .label()
     }
 
     fn tls_trust_label(&self) -> String {
@@ -69842,6 +69992,9 @@ mod activity_cancel_tests {
 
     #[test]
     fn cancel_clears_queue_and_refresh_keeps_errors_reviewable() {
+        let _guard = SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let mut app = test_app();
         app.record_error("fcc: earlier failure", "fcc sync", false);
         app.record_error("fcc: earlier warning", "fcc sync", true);
@@ -69914,5 +70067,378 @@ mod activity_cancel_tests {
             .entries
             .iter()
             .any(|error| error.message.contains("Operation cancelled")));
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_settings_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "forcecraft-gui-connection-{}-{}-{}.conf",
+            std::process::id(),
+            tag,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn profile(
+        name: &str,
+        server: &str,
+        user: &str,
+        client: &str,
+    ) -> ConnectionProfile {
+        ConnectionProfile {
+            name: name.to_string(),
+            server: server.to_string(),
+            user: user.to_string(),
+            client: client.to_string(),
+            cwd: "/work/tree".to_string(),
+            charset: CLIENT_CORE_CHARSET.to_string(),
+            insecure: false,
+        }
+    }
+
+    fn app_with_settings(tag: &str, run: impl FnOnce(&mut App, &Path)) {
+        let _guard = SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let path = temp_settings_path(tag);
+        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
+        let mut app = App::new(egui::Context::default(), None);
+        run(&mut app, &path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn profiles_round_trip_every_field_and_separator() {
+        let profiles = vec![
+            ConnectionProfile {
+                name: "Build; east|primary @ %".to_string(),
+                server: "ssl:build.example.com:1666".to_string(),
+                user: "alice smith".to_string(),
+                client: "ws;main|1".to_string(),
+                cwd: "/tmp/work tree/%raw".to_string(),
+                charset: CLIENT_CORE_CHARSET.to_string(),
+                insecure: true,
+            },
+            profile("Plain", "localhost:1666", "bob", ""),
+        ];
+
+        let encoded = encode_connection_profiles(&profiles);
+        assert_eq!(decode_connection_profiles(&encoded), profiles);
+        assert!(decode_connection_profiles("").is_empty());
+        assert!(decode_connection_profiles("   ").is_empty());
+    }
+
+    #[test]
+    fn malformed_profile_values_are_rejected_as_a_whole() {
+        let valid = "name|localhost:1666|alice|ws|/work|UTF-8|0";
+        assert_eq!(decode_connection_profiles(valid).len(), 1);
+
+        for malformed in [
+            "name|localhost:1666|alice|ws|/work|UTF-8",
+            "name|localhost:1666|alice|ws|/work|UTF-8|2",
+            "name|localhost:1666|alice|ws|/work|UTF-8|0|extra",
+            "|localhost:1666|alice|ws|/work|UTF-8|0",
+            "name||alice|ws|/work|UTF-8|0",
+            "name|localhost:1666||ws|/work|UTF-8|0",
+            "name|not a server|alice|ws|/work|UTF-8|0",
+            "name|localhost:1666|alice|ws|/work|%ZZ|0",
+            "name|localhost:1666|alice|ws|/work|UTF-8|0;broken",
+            "%FF|localhost:1666|alice|ws|/work|UTF-8|0",
+        ] {
+            assert!(
+                decode_connection_profiles(malformed).is_empty(),
+                "malformed value must be rejected: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_lists_ignore_missing_and_malformed_keys() {
+        let mut settings = std::collections::HashMap::new();
+        assert!(load_connection_profiles(
+            &settings,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        )
+        .is_empty());
+
+        settings.insert(RECENT_STORE_KEY.to_string(), "broken".to_string());
+        settings.insert(FAVORITE_STORE_KEY.to_string(), "a|b".to_string());
+        assert!(load_connection_profiles(
+            &settings,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        )
+        .is_empty());
+        assert!(load_connection_profiles(
+            &settings,
+            FAVORITE_STORE_KEY,
+            MAX_FAVORITE_CONNECTIONS,
+            ConnectionProfileList::Favorite,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn duplicate_profiles_are_collapsed_and_lists_are_bounded() {
+        let mut favorites = vec![
+            profile("Work", "localhost:1666", "alice", "ws"),
+            profile("work", "other:1666", "bob", "other"),
+            profile("Home", "home:1666", "carol", "home"),
+        ];
+        favorites.extend((0..MAX_FAVORITE_CONNECTIONS).map(|index| {
+            profile(
+                &format!("Extra {index}"),
+                &format!("host{index}:1666"),
+                "u",
+                "c",
+            )
+        }));
+        let mut settings = std::collections::HashMap::new();
+        settings.insert(
+            FAVORITE_STORE_KEY.to_string(),
+            encode_connection_profiles(&favorites),
+        );
+        let loaded = load_connection_profiles(
+            &settings,
+            FAVORITE_STORE_KEY,
+            MAX_FAVORITE_CONNECTIONS,
+            ConnectionProfileList::Favorite,
+        );
+        assert_eq!(loaded.len(), MAX_FAVORITE_CONNECTIONS);
+        assert_eq!(loaded[0].name, "Work");
+        assert_eq!(loaded[1].name, "Home");
+        assert!(!loaded.iter().any(|profile| {
+            profile.name.eq_ignore_ascii_case("work") && profile.server == "other:1666"
+        }));
+
+        let mut recents = Vec::new();
+        for index in 0..(MAX_RECENT_CONNECTIONS + 3) {
+            recents.push(profile(
+                &format!("Recent {index}"),
+                &format!("host{index}:1666"),
+                "alice",
+                "ws",
+            ));
+        }
+        // A duplicate endpoint inside the stored list keeps the first record.
+        recents.insert(
+            2,
+            profile("Duplicate", "host0:1666", "alice", "ws"),
+        );
+        let mut settings = std::collections::HashMap::new();
+        settings.insert(
+            RECENT_STORE_KEY.to_string(),
+            encode_connection_profiles(&recents),
+        );
+        let loaded = load_connection_profiles(
+            &settings,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        );
+        assert_eq!(loaded.len(), MAX_RECENT_CONNECTIONS);
+        assert_eq!(loaded[0].name, "Recent 0");
+        assert!(!loaded.iter().any(|profile| {
+            profile.server == "host0:1666" && profile.name != "Recent 0"
+        }));
+    }
+
+    #[test]
+    fn duplicate_settings_keys_keep_the_last_value_and_save_round_trips() {
+        let path = temp_settings_path("keys");
+        let first = encode_connection_profiles(&[profile(
+            "First",
+            "first:1666",
+            "alice",
+            "ws",
+        )]);
+        let second = encode_connection_profiles(&[profile(
+            "Second",
+            "second:1666",
+            "bob",
+            "other",
+        )]);
+        std::fs::write(
+            &path,
+            format!(
+                "conn.recent.v1={first}\nnot a setting\nconn.recent.v1={second}\n"
+            ),
+        )
+        .unwrap();
+
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.get(RECENT_STORE_KEY), Some(&second));
+        assert!(!loaded.contains_key("not a setting"));
+        let profiles = load_connection_profiles(
+            &loaded,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        );
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Second");
+
+        let mut values = std::collections::HashMap::new();
+        values.insert("server".to_string(), "saved:1666".to_string());
+        values.insert(RECENT_STORE_KEY.to_string(), second.clone());
+        let saved_path = temp_settings_path("save");
+        save_settings_to(&saved_path, &values).unwrap();
+        assert_eq!(load_settings_from(&saved_path), values);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&saved_path);
+    }
+
+    #[test]
+    fn connection_state_mapping_is_explicit() {
+        assert_eq!(
+            connection_state(false, false, false, false, false),
+            ConnectionState::NotConfigured
+        );
+        assert_eq!(
+            connection_state(true, false, false, false, false),
+            ConnectionState::Disconnected
+        );
+        assert_eq!(
+            connection_state(true, false, true, false, false),
+            ConnectionState::Reconnecting
+        );
+        assert_eq!(
+            connection_state(true, true, false, false, true),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            connection_state(true, true, false, true, false),
+            ConnectionState::LinkLost
+        );
+        assert_eq!(
+            connection_state(true, false, false, false, true),
+            ConnectionState::ReconnectFailed
+        );
+    }
+
+    #[test]
+    fn reconnect_transitions_keep_the_selected_profile_and_saved_endpoint() {
+        app_with_settings("lifecycle", |app, path| {
+            let selected = profile(
+                "Selected",
+                "ssl:saved.example.com:1666",
+                "alice",
+                "ws-selected",
+            );
+            let other = profile("Other", "localhost:1666", "bob", "ws-other");
+            app.server = selected.server.clone();
+            app.user = selected.user.clone();
+            app.client = selected.client.clone();
+            app.cwd = selected.cwd.clone();
+            app.insecure = selected.insecure;
+            app.recents = vec![selected.clone()];
+            app.favorites = vec![other.clone()];
+            app.configured = true;
+            app.connected = true;
+            app.reconnect_failed = false;
+            app.reconnect_pending = false;
+            app.connection_lost = false;
+            app.persist_ui_state();
+
+            assert_eq!(app.connection_state_label(), "connected");
+
+            app.note_connection_lost();
+            assert_eq!(
+                app.connection_state_label(),
+                "disconnected (link lost)"
+            );
+            assert_eq!(app.server, selected.server);
+            assert_eq!(app.user, selected.user);
+            assert_eq!(app.client, selected.client);
+            assert_eq!(app.recents, vec![selected.clone()]);
+            assert_eq!(app.favorites, vec![other.clone()]);
+
+            assert!(app.begin_reconnect());
+            assert_eq!(app.connection_state_label(), "reconnecting");
+            let saved = load_settings_from(path);
+            assert_eq!(saved.get("server"), Some(&selected.server));
+            assert_eq!(saved.get("user"), Some(&selected.user));
+            assert_eq!(saved.get("client"), Some(&selected.client));
+            let saved_recents = load_connection_profiles(
+                &saved,
+                RECENT_STORE_KEY,
+                MAX_RECENT_CONNECTIONS,
+                ConnectionProfileList::Recent,
+            );
+            assert_eq!(saved_recents, vec![selected.clone()]);
+
+            // A finished probe that failed reports its own state instead of
+            // looking like a clean disconnect, and it keeps the same target.
+            app.busy = Some(Job::Info);
+            app.finish_reconnect_attempt(true);
+            app.busy = None;
+            assert_eq!(app.connection_state_label(), "reconnect failed");
+            assert_eq!(app.server, selected.server);
+            assert_eq!(app.recents, vec![selected.clone()]);
+            assert_eq!(app.favorites, vec![other.clone()]);
+
+            assert!(app.begin_reconnect());
+            assert_eq!(app.connection_state_label(), "reconnecting");
+            app.busy = Some(Job::Info);
+            app.finish_reconnect_attempt(false);
+            app.busy = None;
+            assert_eq!(app.connection_state_label(), "connected");
+            assert_eq!(app.server, selected.server);
+            assert_eq!(app.recents, vec![selected.clone()]);
+            assert_eq!(app.favorites, vec![other.clone()]);
+
+            app.close_connection();
+            assert_eq!(app.connection_state_label(), "not connected");
+            assert_eq!(app.server, selected.server);
+            assert_eq!(app.recents, vec![selected]);
+            assert_eq!(app.favorites, vec![other]);
+            let saved = load_settings_from(path);
+            let saved_favorites = load_connection_profiles(
+                &saved,
+                FAVORITE_STORE_KEY,
+                MAX_FAVORITE_CONNECTIONS,
+                ConnectionProfileList::Favorite,
+            );
+            assert_eq!(saved_favorites.len(), 1);
+            assert_eq!(saved_favorites[0].name, "Other");
+        });
+    }
+
+    #[test]
+    fn reconnect_does_not_fall_back_when_the_selected_endpoint_is_invalid() {
+        app_with_settings("invalid-target", |app, path| {
+            let selected = profile("Selected", "saved.example.com:1666", "alice", "ws");
+            app.server = selected.server.clone();
+            app.user = selected.user.clone();
+            app.client = selected.client.clone();
+            app.configured = true;
+            app.connected = true;
+            app.persist_ui_state();
+            app.persist_settings();
+            app.connected = false;
+            app.connection_lost = true;
+            app.next_reconnect = Some(Instant::now());
+
+            app.server = "not a server address".to_string();
+            assert!(!app.begin_reconnect());
+            assert_eq!(app.connection_state_label(), "reconnect failed");
+            assert_eq!(app.server, "not a server address");
+            // The invalid edit is not silently replaced by a saved default.
+            let saved = load_settings_from(path);
+            assert_eq!(saved.get("server"), Some(&selected.server));
+            assert!(!app.reconnect_pending);
+        });
     }
 }
