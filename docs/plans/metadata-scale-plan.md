@@ -123,6 +123,34 @@ Critical path: M0 → M2 → M3/M4/M6 → M7 → M8. M1 and M5 can run beside M2
 their interfaces are stable. M3–M6 are the main parallel fan-out, but all share
 the store interface; the hotspot queue (section 6) keeps that file single-writer.
 
+### Status at 2026-12-03
+
+| ID | Status | Evidence |
+|---|---|---|
+| M0 | Done | instrumentation, flags, shadow harness |
+| M1 | Done (interim) | #4, PR #149; clean single-revision lazy histories |
+| M2 | Done | store, indexes, migration, shadow compare |
+| M3 | Done | #6, PR #150; store-backed files/fstat/filelog/print |
+| M4 | Done | #7, PR #152; store-backed remaining reads |
+| M5 | Done | #9, PR #153; streaming listings and early `-m` |
+| M6 | Done | #10, PR #154; write paths with lazy histories |
+| M7 | Done (measured) | #11, PR #155; bounded cache, store-mode load |
+| M8 | Partial | 1M store+lazy run passed; 10M/load profile not rerun |
+
+The 1M store+lazy acceptance run started in 7.4 MiB RSS, listed 1,000,001 rows
+in 4.1 s, restarted in 384 ms and passed backup/restore. See
+[`../gui-parity/evidence/EV-010/124-m7-1m.txt`](../gui-parity/evidence/EV-010/124-m7-1m.txt).
+The plan's 10M and mixed-load targets remain manual M8 work.
+
+Known follow-ups after M7:
+
+- wildcard, bare-basename, `//...`, unbounded `print`/`grep`/`sizes` and the
+  first mutating command still materialize the whole map once;
+- string interning was left out of M1;
+- the 10M run, mixed 200/300-session profile and the 64-client profile were not
+  rerun after the store/lazy changes;
+- unsupported-query fallback is the next memory target.
+
 ## 6. Concurrency and hotspot policy for this plan
 
 - **Hotspot files**: `Server/src/metadata.rs` (store/schema), `Server/src/main.rs`
