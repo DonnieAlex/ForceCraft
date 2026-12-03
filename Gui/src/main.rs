@@ -41351,6 +41351,12 @@ impl App {
 
     fn table_rows(&self, tab: MainTab) -> Vec<TableRow> {
         let rows = self.table_rows_unfiltered(tab);
+        // An unsupported view is one spanning notice row, not a data set. A
+        // saved filter must not turn an explicit "not supported" reason into
+        // a blank grid with no explanation.
+        if unsupported_view_note(tab).is_some() {
+            return rows;
+        }
         self.apply_filters(tab, rows)
     }
 
@@ -71572,6 +71578,396 @@ mod export_table_tests {
             .expect_err("placeholder must not be exported"),
             EXPORT_NO_ROWS
         );
+    }
+}
+
+#[cfg(test)]
+mod secondary_view_tests {
+    use super::*;
+
+    /// Keep commands in the queue: a test must never start a worker thread or
+    /// touch a real server while it checks the action-to-command mapping.
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let mut app = App::new(egui::Context::default(), None);
+        app.busy = Some(Job::Sync);
+        (app, settings)
+    }
+
+    fn last_command(app: &App) -> &QueuedCommand {
+        app.queued.back().expect("the action should queue a command")
+    }
+
+    fn expect_command(app: &App, job: Job, func: &str, args: &[&str]) {
+        let command = last_command(app);
+        assert_eq!(command.job, job);
+        assert_eq!(command.func, func);
+        assert_eq!(
+            command.args,
+            args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn group_list_parser_keeps_names_and_rejects_blank_or_multi_field_rows() {
+        assert_eq!(
+            parse_group_name("developers").as_deref(),
+            Some("developers")
+        );
+        // A prefixed line is also accepted; the prefix is not part of the name.
+        assert_eq!(
+            parse_group_name("  Group maintainers  ").as_deref(),
+            Some("maintainers")
+        );
+
+        assert!(parse_group_name("").is_none(), "an empty row is not a group");
+        assert!(parse_group_name("   ").is_none(), "whitespace is not a group");
+        assert!(
+            parse_group_name("Group two words").is_none(),
+            "a name with whitespace is malformed"
+        );
+        assert!(
+            parse_group_name("two words").is_none(),
+            "a bare row with extra fields is malformed"
+        );
+        assert!(
+            parse_group_name("Group:\tdevelopers").is_none(),
+            "a spec line is not a bare group name"
+        );
+    }
+
+    #[test]
+    fn group_spec_parser_reads_description_members_and_subgroups() {
+        let raw = concat!(
+            "Group:\tdevelopers\n",
+            "Description:\tBuild and release owners\n",
+            "Owners:\n",
+            "\talice\n",
+            "\tbob\n",
+            "Users:\n",
+            "\tcarol\n",
+            "Subgroups:\n",
+            "\tsub-team\n",
+        );
+        let entry = parse_group_spec_entry(raw).expect("group spec");
+        assert_eq!(entry.name, "developers");
+        assert_eq!(entry.description, "Build and release owners");
+        assert_eq!(entry.owners, ["alice", "bob"]);
+        assert_eq!(entry.users, ["carol"]);
+        assert_eq!(entry.subgroups, ["sub-team"]);
+
+        assert!(parse_group_spec_entry("").is_none());
+        assert!(parse_group_spec_entry("# only a comment\n").is_none());
+        assert!(
+            parse_group_spec_entry("Group:\n").is_none(),
+            "a blank required name is rejected"
+        );
+        assert!(
+            parse_group_spec_entry("Group developers\nDescription:\ttext\n").is_none(),
+            "a line without the Group: key is malformed"
+        );
+    }
+
+    #[test]
+    fn repo_list_parser_reads_owner_and_created_and_rejects_non_repo_rows() {
+        let entry = parse_repo_list_entry(
+            "//depot/repos/tools alice 2023/05/06 07:08:09 Tooling repository",
+        )
+        .expect("repo list row");
+        assert_eq!(entry.name, "//depot/repos/tools");
+        assert_eq!(entry.owner, "alice");
+        assert_eq!(entry.created, "2023/05/06 07:08:09");
+
+        let date_only =
+            parse_repo_list_entry("//depot/repos/docs bob 2023/05/06").expect("date only");
+        assert_eq!(date_only.name, "//depot/repos/docs");
+        assert_eq!(date_only.owner, "bob");
+        assert_eq!(date_only.created, "2023/05/06");
+
+        let no_created = parse_repo_list_entry("//depot/repos/empty carol")
+            .expect("owner without a date");
+        assert_eq!(no_created.created, "");
+        assert_eq!(
+            parse_repo_list_entry("//depot/repos/tools alice not-a-date")
+                .expect("malformed date token")
+                .created,
+            ""
+        );
+
+        assert!(parse_repo_list_entry("").is_none());
+        assert!(
+            parse_repo_list_entry("depot/repos/tools alice").is_none(),
+            "a repo must start with //"
+        );
+        assert!(
+            parse_repo_list_entry("Repo //depot/repos/tools alice").is_none(),
+            "a header-like row is not a repo"
+        );
+    }
+
+    #[test]
+    fn repo_spec_parser_reads_options_and_default_branch() {
+        let raw = concat!(
+            "Repo:\t//depot/repos/tools\n",
+            "Owner:\talice\n",
+            "Created:\t2023/05/06 07:08:09\n",
+            "Description:\tTooling repository\n",
+            "Options:\tlfs\n",
+            "DefaultBranch:\tmain\n",
+        );
+        let entry = parse_repo_spec_entry(raw).expect("repo spec");
+        assert_eq!(entry.name, "//depot/repos/tools");
+        assert_eq!(entry.owner, "alice");
+        assert_eq!(entry.created, "2023/05/06 07:08:09");
+        assert_eq!(entry.options, "lfs");
+        assert_eq!(entry.default_branch, "main");
+
+        assert!(parse_repo_spec_entry("").is_none());
+        assert!(parse_repo_spec_entry("Repo:\n").is_none());
+        assert!(
+            parse_repo_spec_entry("Repo //depot/repos/tools\n").is_none(),
+            "a line without the Repo: key is malformed"
+        );
+    }
+
+    #[test]
+    fn group_and_repo_rows_show_parsed_fields_and_stay_empty_when_absent() {
+        let (mut app, _settings) = test_app("secondary-rows");
+        app.groups = vec![GroupEntry {
+            name: "developers".to_string(),
+            description: "Build and release owners".to_string(),
+            owners: vec!["alice".to_string(), "bob".to_string()],
+            users: vec!["carol".to_string()],
+            subgroups: vec!["sub-team".to_string()],
+        }];
+        app.repos = vec![RepoEntry {
+            name: "//depot/repos/tools".to_string(),
+            owner: "alice".to_string(),
+            created: "2023/05/06 07:08:09".to_string(),
+            options: "lfs".to_string(),
+            default_branch: "main".to_string(),
+        }];
+
+        let group_rows = app.table_rows_unfiltered(MainTab::Groups);
+        assert_eq!(group_rows.len(), 1);
+        assert!(!group_rows[0].span_all);
+        assert!(group_rows[0].exportable());
+        let groups: Vec<&str> = group_rows[0].cells.iter().map(Cell::raw_text).collect();
+        assert_eq!(
+            groups,
+            ["developers", "alice, bob", "carol", "sub-team", "Build and release owners"]
+        );
+
+        let repo_rows = app.table_rows_unfiltered(MainTab::Repos);
+        assert_eq!(repo_rows.len(), 1);
+        assert!(!repo_rows[0].span_all);
+        assert!(repo_rows[0].exportable());
+        let repos: Vec<&str> = repo_rows[0].cells.iter().map(Cell::raw_text).collect();
+        assert_eq!(
+            repos,
+            ["//depot/repos/tools", "alice", "2023/05/06 07:08:09", "lfs", "main"]
+        );
+
+        app.groups.clear();
+        app.repos.clear();
+        assert!(app.table_rows_unfiltered(MainTab::Groups).is_empty());
+        assert!(app.table_rows_unfiltered(MainTab::Repos).is_empty());
+    }
+
+    #[test]
+    fn unsupported_views_show_a_reason_even_with_an_active_filter() {
+        let (mut app, _settings) = test_app("secondary-unsupported");
+        for tab in [MainTab::RemoteMappings, MainTab::GitReferences] {
+            let note = unsupported_view_note(tab).expect("unsupported view note");
+            assert!(!note.contains("No Items Available"));
+
+            let rows = app.table_rows_unfiltered(tab);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].span_all, "the reason spans the whole table");
+            assert!(!rows[0].exportable(), "a notice is not a data row");
+            assert_eq!(rows[0].cells[0].text, note);
+
+            // A filter saved from another session must not hide the only row
+            // and leave the view looking like an unexplained empty table.
+            app.filters[tab.index()].rows = vec![FilterRow {
+                field: 0,
+                op: 0,
+                value: "zzz-no-such-value".to_string(),
+            }];
+            let filtered = app.table_rows(tab);
+            assert_eq!(filtered.len(), 1);
+            assert!(filtered[0].span_all);
+            assert_eq!(filtered[0].cells[0].text, note);
+            app.filters[tab.index()].rows.clear();
+        }
+    }
+
+    #[test]
+    fn opening_an_unsupported_row_reports_its_reason_without_a_command() {
+        let (mut app, _settings) = test_app("secondary-unsupported-open");
+        for tab in [MainTab::RemoteMappings, MainTab::GitReferences] {
+            let note = unsupported_view_note(tab).expect("unsupported view note");
+            app.active_tab = tab;
+            let rows = app.table_rows(tab);
+            app.open_table_row(0, &rows);
+            assert_eq!(app.status, note);
+            assert!(app.spec_editor.is_none());
+        }
+    }
+
+    #[test]
+    fn new_group_and_repo_actions_request_the_matching_spec_template() {
+        let (mut app, _settings) = test_app("secondary-new");
+
+        app.handle_action(Action::NewSpec(SpecType::Group));
+        let editor = app.spec_editor.as_ref().expect("group editor");
+        assert_eq!(editor.spec_type, SpecType::Group);
+        assert!(editor.is_new);
+        expect_command(
+            &app,
+            Job::GetSpec(SpecType::Group),
+            "user-group",
+            &["-o", "newgroup"],
+        );
+
+        app.handle_action(Action::NewSpec(SpecType::Repo));
+        let editor = app.spec_editor.as_ref().expect("repo editor");
+        assert_eq!(editor.spec_type, SpecType::Repo);
+        assert!(editor.is_new);
+        expect_command(
+            &app,
+            Job::GetSpec(SpecType::Repo),
+            "user-repo",
+            &["-o", "//depot/repo/newrepo"],
+        );
+    }
+
+    #[test]
+    fn edit_group_and_repo_actions_request_the_selected_spec() {
+        let (mut app, _settings) = test_app("secondary-edit");
+        app.groups = vec![GroupEntry {
+            name: "developers".to_string(),
+            ..Default::default()
+        }];
+        app.repos = vec![RepoEntry {
+            name: "//depot/repos/tools".to_string(),
+            ..Default::default()
+        }];
+
+        app.active_tab = MainTab::Groups;
+        app.selected_row[MainTab::Groups.index()] = Some(0);
+        app.handle_action(Action::EditSpec(SpecType::Group));
+        let editor = app.spec_editor.as_ref().expect("group editor");
+        assert_eq!(editor.spec_type, SpecType::Group);
+        assert!(!editor.is_new);
+        assert_eq!(editor.editing_name, "developers");
+        expect_command(
+            &app,
+            Job::GetSpec(SpecType::Group),
+            "user-group",
+            &["-o", "developers"],
+        );
+
+        app.active_tab = MainTab::Repos;
+        app.selected_row[MainTab::Repos.index()] = Some(0);
+        app.handle_action(Action::EditSpec(SpecType::Repo));
+        let editor = app.spec_editor.as_ref().expect("repo editor");
+        assert_eq!(editor.spec_type, SpecType::Repo);
+        assert!(!editor.is_new);
+        assert_eq!(editor.editing_name, "//depot/repos/tools");
+        expect_command(
+            &app,
+            Job::GetSpec(SpecType::Repo),
+            "user-repo",
+            &["-o", "//depot/repos/tools"],
+        );
+    }
+
+    #[test]
+    fn delete_group_and_repo_actions_send_the_delete_command() {
+        let (mut app, _settings) = test_app("secondary-delete");
+        app.groups = vec![GroupEntry {
+            name: "developers".to_string(),
+            ..Default::default()
+        }];
+        app.repos = vec![RepoEntry {
+            name: "//depot/repos/tools".to_string(),
+            ..Default::default()
+        }];
+
+        app.active_tab = MainTab::Groups;
+        app.selected_row[MainTab::Groups.index()] = Some(0);
+        app.handle_action(Action::DeleteSpec(SpecType::Group));
+        let editor = app.spec_editor.as_mut().expect("group editor");
+        assert!(editor.confirm_delete);
+        editor.loading = false;
+        app.delete_spec_editor();
+        expect_command(
+            &app,
+            Job::DeleteSpec(SpecType::Group),
+            "user-group",
+            &["-d", "developers"],
+        );
+
+        app.active_tab = MainTab::Repos;
+        app.selected_row[MainTab::Repos.index()] = Some(0);
+        app.handle_action(Action::DeleteSpec(SpecType::Repo));
+        let editor = app.spec_editor.as_mut().expect("repo editor");
+        assert!(editor.confirm_delete);
+        editor.loading = false;
+        app.delete_spec_editor();
+        expect_command(
+            &app,
+            Job::DeleteSpec(SpecType::Repo),
+            "user-repo",
+            &["-d", "//depot/repos/tools"],
+        );
+    }
+
+    #[test]
+    fn save_group_and_repo_actions_send_the_expected_spec() {
+        let (mut app, _settings) = test_app("secondary-save");
+
+        app.handle_action(Action::NewSpec(SpecType::Group));
+        {
+            let editor = app.spec_editor.as_mut().expect("group editor");
+            editor.loading = false;
+            editor.form.values.insert("Group".to_string(), "developers".to_string());
+            editor
+                .form
+                .values
+                .insert("Description".to_string(), "Build owners".to_string());
+        }
+        app.save_spec_editor();
+        let queued = last_command(&app);
+        assert_eq!(queued.job, Job::SaveSpec(SpecType::Group));
+        assert_eq!(queued.func, "user-group");
+        assert_eq!(queued.args, ["-i"]);
+        let spec = queued.input_spec.as_deref().expect("group spec input");
+        assert!(spec.contains("Group:\tdevelopers"));
+        assert!(spec.contains("Description:\n\tBuild owners"));
+
+        app.handle_action(Action::NewSpec(SpecType::Repo));
+        {
+            let editor = app.spec_editor.as_mut().expect("repo editor");
+            editor.loading = false;
+            editor
+                .form
+                .values
+                .insert("Repo".to_string(), "//depot/repos/tools".to_string());
+            editor
+                .form
+                .values
+                .insert("Options".to_string(), "lfs".to_string());
+        }
+        app.save_spec_editor();
+        let queued = last_command(&app);
+        assert_eq!(queued.job, Job::SaveSpec(SpecType::Repo));
+        assert_eq!(queued.func, "user-repo");
+        assert_eq!(queued.args, ["-i"]);
+        let spec = queued.input_spec.as_deref().expect("repo spec input");
+        assert!(spec.contains("Repo:\t//depot/repos/tools"));
+        assert!(spec.contains("Options:\tlfs"));
     }
 }
 
