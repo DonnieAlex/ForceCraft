@@ -171,6 +171,9 @@ state "none" with a justification.
       for a run. Never renumber existing IDs.
 - [ ] State the claim so it can be falsified; avoid "works" without an observed
       value.
+- [ ] Name the file in `evidence/EV-010/README.md` and run
+      `scripts/check-evidence-index.sh`; numbers are unique, contiguous and not
+      reused.
 - [ ] Include commit/hash, environment, exact command or UI path.
 - [ ] Link the task ID(s) that rely on it.
 - [ ] Mark confidence and limits.

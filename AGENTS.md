@@ -157,6 +157,7 @@ Round/scheduled gate (orchestrator only):
 cargo test --workspace
 cargo build --release -p forcecraft --bins
 cargo build --release -p forcecraft-gui
+./scripts/check-evidence-index.sh
 ./scripts/parity-client.sh
 P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d \
   ./scripts/parity-server.sh
@@ -173,7 +174,8 @@ python3 scripts/issueboard.py build run --ref round/<date> --wait 3600
 
 Performance or transfer work adds a before/after measurement and a live check.
 Every behavioral claim gets numbered evidence under
-`docs/gui-parity/evidence/EV-010/`.
+`docs/gui-parity/evidence/EV-010/`, named in that directory's `README.md`, and
+checked by `scripts/check-evidence-index.sh`.
 
 ## 7. Status language
 

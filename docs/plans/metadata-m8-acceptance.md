@@ -120,7 +120,7 @@ that is actually being tested.
 A 1,000-row smoke run is expected to be small: single-digit MiB RSS, a few
 milliseconds for a listing, and tens of milliseconds for 20 `fstat` calls. The
 checked-in smoke evidence is
-[`../gui-parity/evidence/EV-010/117-m8-acceptance.txt`](../gui-parity/evidence/EV-010/117-m8-acceptance.txt).
+[`../gui-parity/evidence/EV-010/128-m8-acceptance.txt`](../gui-parity/evidence/EV-010/128-m8-acceptance.txt).
 
 ## 4a. Measured M7 store+lazy run (2026-12-03)
 
@@ -239,7 +239,7 @@ Each external command runs under `timeout`, so a stuck server or client fails
 the drill. The sandbox is removed unless `--keep` is given; no system service,
 package installation or outbound network is involved. The checked-in smoke
 record is
-[`../gui-parity/evidence/EV-010/101-restore-drill.txt`](../gui-parity/evidence/EV-010/101-restore-drill.txt).
+[`../gui-parity/evidence/EV-010/127-restore-drill.txt`](../gui-parity/evidence/EV-010/127-restore-drill.txt).
 
 A passing drill is also the restore evidence required before production bundles
 may be pruned; see section 9.
