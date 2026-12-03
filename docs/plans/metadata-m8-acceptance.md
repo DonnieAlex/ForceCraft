@@ -122,6 +122,30 @@ milliseconds for a listing, and tens of milliseconds for 20 `fstat` calls. The
 checked-in smoke evidence is
 [`../gui-parity/evidence/EV-010/117-m8-acceptance.txt`](../gui-parity/evidence/EV-010/117-m8-acceptance.txt).
 
+## 4a. Measured M7 store+lazy run (2026-12-03)
+
+The merged M7 work was measured on 1,000,000 synthetic rows with the store and
+lazy-history flags enabled:
+
+```sh
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  scripts/acceptance-1m.sh --files 1000000 --timeout 900 --keep
+```
+
+| Measurement | Result |
+|---|---:|
+| Startup RSS / HWM | 7.4 MiB / 7.5 MiB |
+| Full listing | 1,000,001 rows, 4,108 ms, HWM 8.9 MiB |
+| Restart | 384 ms, 7.5 MiB RSS |
+| Targeted fstat | 20/20, 2 ms average |
+| Backup/restore | passed |
+
+This is a synthetic-row run, not a production dataset or a 10M test. The
+checked-in summary is
+[`../gui-parity/evidence/EV-010/124-m7-1m.txt`](../gui-parity/evidence/EV-010/124-m7-1m.txt).
+The M7 details are in
+[`../gui-parity/evidence/EV-010/123-m7-cache.txt`](../gui-parity/evidence/EV-010/123-m7-cache.txt).
+
 ## 5. Why 10M is opt-in
 
 The default stays at 1M because 10M multiplies the cost of every phase:

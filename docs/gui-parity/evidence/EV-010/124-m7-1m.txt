@@ -1,0 +1,123 @@
+# ForceCraft M8 large-metadata acceptance summary
+# date: 2026-12-03T21:37:45Z
+# server: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft
+# client: /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc
+# files: 1000000
+# timeout_s: 900
+
+# TSV
+metric	value	unit
+seed_startup_ms	2	ms
+seed_metadata_ms	8212	ms
+startup_ms	389	ms
+startup_rss_mib	7.4	MiB
+startup_hwm_mib	7.5	MiB
+full_listing_ms	4108	ms
+full_listing_lines	1000001	lines
+full_listing_hwm_mib	8.9	MiB
+files_m_1000_ms	7	ms
+files_m_1000_lines	1000	lines
+fstat_samples	20	count
+fstat_ok	20	count
+fstat_total_ms	40	ms
+fstat_avg_ms	2.0	ms
+restart_ms	384	ms
+restart_rss_mib	7.5	MiB
+restart_hwm_mib	7.5	MiB
+backup_copy_ms	168	ms
+backup_ok	1	bool
+restore_files_m1_ok	1	bool
+restore_files_m1_ms	3	ms
+failures	0	count
+
+# JSON
+{
+  "backup_copy_ms": {
+    "unit": "ms",
+    "value": 168
+  },
+  "backup_ok": {
+    "unit": "bool",
+    "value": 1
+  },
+  "failures": {
+    "unit": "count",
+    "value": 0
+  },
+  "files_m_1000_lines": {
+    "unit": "lines",
+    "value": 1000
+  },
+  "files_m_1000_ms": {
+    "unit": "ms",
+    "value": 7
+  },
+  "fstat_avg_ms": {
+    "unit": "ms",
+    "value": 2
+  },
+  "fstat_ok": {
+    "unit": "count",
+    "value": 20
+  },
+  "fstat_samples": {
+    "unit": "count",
+    "value": 20
+  },
+  "fstat_total_ms": {
+    "unit": "ms",
+    "value": 40
+  },
+  "full_listing_hwm_mib": {
+    "unit": "MiB",
+    "value": 8.9
+  },
+  "full_listing_lines": {
+    "unit": "lines",
+    "value": 1000001
+  },
+  "full_listing_ms": {
+    "unit": "ms",
+    "value": 4108
+  },
+  "restart_hwm_mib": {
+    "unit": "MiB",
+    "value": 7.5
+  },
+  "restart_ms": {
+    "unit": "ms",
+    "value": 384
+  },
+  "restart_rss_mib": {
+    "unit": "MiB",
+    "value": 7.5
+  },
+  "restore_files_m1_ms": {
+    "unit": "ms",
+    "value": 3
+  },
+  "restore_files_m1_ok": {
+    "unit": "bool",
+    "value": 1
+  },
+  "seed_metadata_ms": {
+    "unit": "ms",
+    "value": 8212
+  },
+  "seed_startup_ms": {
+    "unit": "ms",
+    "value": 2
+  },
+  "startup_hwm_mib": {
+    "unit": "MiB",
+    "value": 7.5
+  },
+  "startup_ms": {
+    "unit": "ms",
+    "value": 389
+  },
+  "startup_rss_mib": {
+    "unit": "MiB",
+    "value": 7.4
+  }
+}
