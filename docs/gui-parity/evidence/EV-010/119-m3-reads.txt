@@ -1,0 +1,55 @@
+Metadata reads — files/fstat/filelog/print from the store (2026-12-03)
+
+Issue #6 (M3) moves the first read family to `MetadataStore` behind the
+existing `FORCECRAFT_METADATA_STORE` flag. The flag stays off by default and
+the flag-off code paths are unchanged.
+
+Store-backed requests:
+- An exact depot path uses `MetadataStore::file` (indexed by `files.depot`).
+- A trailing `...` path uses `MetadataStore::files_in`, which strips the suffix
+  and reads a half-open depot-path range.
+- `@label` patterns resolve through the label maps to their recorded depot
+  paths, then use the same per-path lookup. A row the store does not return is
+  filled from the snapshot one path at a time, so a label never depends on a
+  whole-map clone.
+
+Snapshot fallback:
+- Bare basenames such as `a.txt` and wildcard paths such as `//depot/*.c` have
+  no matching store index and keep the in-memory matcher.
+- `//...` keeps the fallback: its prefix is `//`, whose SQLite successor bound
+  is `//0`, and every `//depot/...` path sorts above that bound. An unbounded
+  listing already has to walk the snapshot.
+- A plain `files`, `fstat` or `print` with no filespec is unbounded and keeps
+  the snapshot path until listing streaming (M5).
+- A missing database or any store query error falls back to the snapshot.
+
+Behavior retained on both paths:
+- Results are sorted by depot path before `-m` truncation and `-e` filtering.
+- `files`/`fstat`/`filelog` apply `has_list_access`; `print` keeps its
+  `has_read_access` denial messages and label/target selection.
+- `print` bodies continue to stream from the blob store; only metadata comes
+  from the new lookup.
+- `filelog` and history-requiring `print` do not hydrate lazy in-memory
+  histories when the store answers, because the store row already carries the
+  full ordered revision list.
+
+Focused tests added in `Server/src/main.rs` (`metadata_read_tests`):
+- store prefix and exact lookups match the snapshot result;
+- ordering and access filtering match the snapshot result;
+- flag-off and missing-store requests keep the snapshot path;
+- a lazy-history state is served for `filelog`, head `print` and an `@label`
+  print from the store.
+
+Checks:
+  cargo test -p forcecraft --bin forcecraft   162 passed
+  cargo test -p forcecraft metadata           28 passed (plus 1 in the lib)
+  cargo check -p forcecraft                   ok
+  ./scripts/check-original-prose.sh           ok
+
+Residual:
+- No 1M/parity/GUI run in this issue by instruction.
+- Listing streaming and early `-m` remain M5 work.
+- An exact depot path is answered by depot-path equality on the store path,
+  while the snapshot fallback also keeps its historical basename match. Bare
+  basenames and wildcards still take the fallback and therefore keep the
+  historical matcher unchanged.
