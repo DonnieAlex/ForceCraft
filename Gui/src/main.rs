@@ -8536,7 +8536,7 @@ fn trust_server(
         .ok_or_else(|| "server did not present a certificate".to_string())?;
     let fingerprint = net::fingerprint(&cert);
     let mut store = net::TrustStore::load_from(&cfg.trust);
-    store.set(&cfg.addr.key(), &fingerprint);
+    store.set(&cfg.addr.key(), &fingerprint)?;
     Ok(format!("Pinned {} for {}", fingerprint, cfg.addr.key()))
 }
 

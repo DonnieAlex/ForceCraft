@@ -591,7 +591,7 @@ fn cmd_trust(
     write_line(out, &fp);
     if args.iter().any(|a| a == "-y" || a == "--yes") {
         let mut store = store;
-        store.set(&addr.key(), &fp);
+        store.set(&addr.key(), &fp)?;
         write_line(out, &format!("Trusted {}.", addr.key()));
     } else {
         write_line(out, "");
@@ -1057,12 +1057,16 @@ mod tests {
         let dir = unique_dir("trust-output");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("trust");
-        std::fs::write(&path, "example:1666 ABCDEF\n").unwrap();
+        let pin = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        std::fs::write(&path, format!("example:1666 {pin}\n")).unwrap();
 
         let mut out = Vec::new();
         let code = cmd_trust("ssl:example:1666", &path, &strings(&["-l"]), &mut out).unwrap();
         assert_eq!(code, 0);
-        assert_eq!(String::from_utf8_lossy(&out), "example:1666 abcdef\n");
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            format!("example:1666 {}\n", pin.to_ascii_lowercase())
+        );
 
         let mut out = Vec::new();
         cmd_trust("ssl:example:1666", &path, &strings(&["-d"]), &mut out).unwrap();
