@@ -13,24 +13,29 @@ use std::sync::OnceLock;
 
 static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024 * 1024;
+
+/// Parse a configured diff ceiling. An absent or malformed value keeps the
+/// default; `0` is the documented opt-out and becomes the largest possible
+/// ceiling so the rest of the code has one comparison to make.
+fn parse_diff_limit(value: Option<&str>) -> usize {
+    match value.and_then(|value| value.parse::<usize>().ok()) {
+        Some(0) => usize::MAX,
+        Some(value) => value,
+        None => DEFAULT_MAX_DIFF_BYTES,
+    }
+}
+
 /// In-memory diff ceiling. `FORCECRAFT_MAX_DIFF_BYTES` overrides the 256 MiB
 /// default; `0` removes the limit (the caller then owns the memory risk).
 fn max_diff_buffer() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        match std::env::var("FORCECRAFT_MAX_DIFF_BYTES")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-        {
-            Some(0) => usize::MAX,
-            Some(value) => value,
-            None => 256 * 1024 * 1024,
-        }
+        parse_diff_limit(std::env::var("FORCECRAFT_MAX_DIFF_BYTES").ok().as_deref())
     })
 }
 
-fn diff_buffer_limit_text() -> String {
-    let limit = max_diff_buffer();
+fn diff_limit_text(limit: usize) -> String {
     if limit == usize::MAX {
         "unlimited".to_string()
     } else if limit >= 1024 * 1024 {
@@ -38,6 +43,19 @@ fn diff_buffer_limit_text() -> String {
     } else {
         format!("{limit} bytes")
     }
+}
+
+/// Append one diff frame under `limit`. The body is left untouched when the
+/// frame would cross the ceiling, so a rejected diff never grows past it.
+fn append_diff_body(body: &mut Vec<u8>, data: &[u8], limit: usize) -> Result<(), String> {
+    if limit != usize::MAX && body.len().saturating_add(data.len()) > limit {
+        return Err(format!(
+            "fcc: diff output exceeds the {} limit",
+            diff_limit_text(limit)
+        ));
+    }
+    body.extend_from_slice(data);
+    Ok(())
 }
 
 /// Upload frames stay well below the protocol's 256 MiB frame limit.
@@ -855,18 +873,10 @@ impl<'a> Session<'a> {
             } else {
                 // Diff bodies stay in memory; bound them rather than letting a
                 // hostile server exhaust the client.
-                let limit = max_diff_buffer();
-                if limit != usize::MAX
-                    && dl.data.len().saturating_add(data.len()) > limit
-                {
+                if let Err(message) = append_diff_body(&mut dl.data, data, max_diff_buffer()) {
                     dl.rejected = true;
                     self.error = true;
-                    self.ui.line(
-                        &format!("fcc: diff output exceeds the {} limit", diff_buffer_limit_text()),
-                        true,
-                    );
-                } else {
-                    dl.data.extend_from_slice(data);
+                    self.ui.line(&message, true);
                 }
             }
         }
@@ -1264,19 +1274,13 @@ impl<'a> Session<'a> {
     fn write_diff(&mut self, msg: &Message) {
         let handle = msg.get_str("handle").unwrap_or("diff");
         if let (Some(dl), Some(data)) = (self.downloads.get_mut(handle), msg.get(b"data")) {
-            let limit = max_diff_buffer();
             if dl.rejected {
                 return;
             }
-            if limit != usize::MAX && dl.data.len().saturating_add(data.len()) > limit {
+            if let Err(message) = append_diff_body(&mut dl.data, data, max_diff_buffer()) {
                 dl.rejected = true;
                 self.error = true;
-                self.ui.line(
-                    &format!("fcc: diff output exceeds the {} limit", diff_buffer_limit_text()),
-                    true,
-                );
-            } else {
-                dl.data.extend_from_slice(data);
+                self.ui.line(&message, true);
             }
         }
     }
@@ -1921,6 +1925,78 @@ mod tests {
         assert!(insert.contains("1a2"), "{insert}");
         let delete = diff_text("a\nb\nc\n", "a\nc\n", false);
         assert!(delete.contains("2d1"), "{delete}");
+    }
+
+    #[test]
+    fn diff_limit_parses_default_override_and_unlimited() {
+        assert_eq!(parse_diff_limit(None), DEFAULT_MAX_DIFF_BYTES);
+        assert_eq!(parse_diff_limit(Some("65536")), 65_536);
+        assert_eq!(parse_diff_limit(Some("0")), usize::MAX);
+        // An unusable value must not accidentally remove the ceiling.
+        assert_eq!(parse_diff_limit(Some("not-a-number")), DEFAULT_MAX_DIFF_BYTES);
+        assert_eq!(diff_limit_text(usize::MAX), "unlimited");
+        assert_eq!(diff_limit_text(65_536), "65536 bytes");
+        assert_eq!(diff_limit_text(DEFAULT_MAX_DIFF_BYTES), "256 MiB");
+    }
+
+    #[test]
+    fn diff_body_stops_exactly_at_the_ceiling() {
+        let limit = 8;
+        let mut body = Vec::new();
+        append_diff_body(&mut body, b"abcd", limit).unwrap();
+        // Reaching the ceiling is accepted; only the next byte crosses it.
+        append_diff_body(&mut body, b"efgh", limit).unwrap();
+        assert_eq!(body, b"abcdefgh");
+
+        let error = append_diff_body(&mut body, b"i", limit).unwrap_err();
+        assert!(
+            error.contains("diff output exceeds the 8 bytes limit"),
+            "{error}"
+        );
+        assert_eq!(body, b"abcdefgh", "a rejected frame must not be stored");
+
+        // A single frame larger than the whole ceiling is rejected before it
+        // is copied into the body.
+        let mut empty = Vec::new();
+        assert!(append_diff_body(&mut empty, &[b'x'; 9], limit).is_err());
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn synthetic_large_diff_is_rejected_without_growing_the_body() {
+        let limit = 64 * 1024;
+        let mut body = Vec::new();
+        append_diff_body(&mut body, &vec![b'a'; limit], limit).unwrap();
+        let before = body.len();
+
+        let payload = vec![b'b'; 4 * 1024 * 1024];
+        let error = append_diff_body(&mut body, &payload, limit).unwrap_err();
+        assert!(
+            error.contains("diff output exceeds the 65536 bytes limit"),
+            "{error}"
+        );
+        assert_eq!(body.len(), before, "the oversized payload is not retained");
+        assert!(body.iter().all(|byte| *byte == b'a'));
+    }
+
+    #[test]
+    fn unlimited_diff_body_accepts_a_synthetic_large_payload() {
+        let payload = vec![b'x'; 3 * 1024 * 1024];
+        let mut body = Vec::new();
+        append_diff_body(&mut body, &payload, usize::MAX).unwrap();
+        assert_eq!(body.len(), payload.len());
+        assert_eq!(body, payload);
+    }
+
+    #[test]
+    fn small_and_empty_diff_frames_pass_under_a_tiny_ceiling() {
+        let mut body = Vec::new();
+        // A metadata-only diff carries no body; an empty frame is a no-op.
+        append_diff_body(&mut body, b"", 4).unwrap();
+        assert!(body.is_empty());
+        // A small file still flows through a ceiling far above its size.
+        append_diff_body(&mut body, b"abc", 4).unwrap();
+        assert_eq!(body, b"abc");
     }
 
     #[test]
