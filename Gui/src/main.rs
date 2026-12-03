@@ -11329,18 +11329,32 @@ fn typemap_import_rows(text: &str) -> Result<Vec<TypemapLine>, String> {
     Ok(rows)
 }
 
+/// How the workspace side of an accepted rename was completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceCopy {
+    /// The source and destination are the same path; there was nothing to do.
+    Unchanged,
+    /// The bytes were copied to the destination.
+    Copied,
+    /// The source is already gone but the destination holds the file, for
+    /// example after retrying a rename whose first copy had completed.
+    AlreadyPresent,
+}
+
 /// Copy the workspace file for a move. The old file is intentionally kept:
 /// the core reads the move/delete source during submit, and the finish path
-/// removes it only after a successful submit.
-fn copy_workspace_file(from: &str, to: &str, overwrite: bool) -> Result<(), String> {
+/// removes it only after a successful submit. Copying (rather than renaming)
+/// also completes the workspace side when the destination is on another
+/// filesystem, where a rename would fail with EXDEV.
+fn copy_workspace_file(from: &str, to: &str, overwrite: bool) -> Result<WorkspaceCopy, String> {
     if from == to {
-        return Ok(());
+        return Ok(WorkspaceCopy::Unchanged);
     }
     let from_path = std::path::Path::new(from);
     let to_path = std::path::Path::new(to);
     if !from_path.is_file() {
         if to_path.is_file() {
-            return Ok(());
+            return Ok(WorkspaceCopy::AlreadyPresent);
         }
         return Err(format!("source file not found: {from}"));
     }
@@ -11356,7 +11370,7 @@ fn copy_workspace_file(from: &str, to: &str, overwrite: bool) -> Result<(), Stri
             .map_err(|error| format!("create directory {}: {error}", parent.display()))?;
     }
     std::fs::copy(from_path, to_path)
-        .map(|_| ())
+        .map(|_| WorkspaceCopy::Copied)
         .map_err(|error| format!("copy {from} to {to}: {error}"))
 }
 
@@ -28069,16 +28083,20 @@ impl App {
         let from = dialog.from_local.clone();
         let to = dialog.to_local.clone();
         match copy_workspace_file(&from, &to, dialog.confirm_overwrite) {
-            Ok(()) => {
+            Ok(outcome) => {
                 if from != to {
                     self.move_source_locals
                         .insert(dialog.from_depot.clone(), from.clone());
-                    self.status = format!(
-                        "Moved {from} to {to}. The old workspace file stays until this change is submitted."
-                    );
-                } else {
-                    self.status = format!("Moved {}", dialog.from_depot);
                 }
+                self.status = match outcome {
+                    WorkspaceCopy::Copied => format!(
+                        "Moved {from} to {to}. The old workspace file stays until this change is submitted."
+                    ),
+                    WorkspaceCopy::AlreadyPresent => format!(
+                        "The workspace file for {to} is already in place; the depot move is pending. The old path {from} stays in the submit record until it is consumed."
+                    ),
+                    WorkspaceCopy::Unchanged => format!("Moved {}", dialog.from_depot),
+                };
                 if let Some((parent, _)) = dialog.to_depot.rsplit_once('/') {
                     self.address = parent.to_string();
                 }
@@ -28534,6 +28552,17 @@ impl App {
             self.filetype_dialog = Some(dialog);
         } else {
             let new_type = render_filetype(&dialog.base, &dialog.modifiers);
+            // The core accepted the reopen, so the open row can show the new
+            // type immediately. Mark the Files list/tree for refresh as well;
+            // the pending refresh below only covers the Pending view.
+            if let Some(file) = self
+                .pending
+                .iter_mut()
+                .find(|file| file.depot == dialog.depot)
+            {
+                file.kind = new_type.clone();
+            }
+            self.refresh_workspace_after_file_op = true;
             self.status = format!("Changed filetype of {} to {new_type}", dialog.label);
         }
         self.refresh_pending(None);
@@ -28736,13 +28765,13 @@ impl App {
                 .unwrap_or("not opened")
                 .to_string(),
         );
-        let metadata = std::fs::metadata(&target.local).ok();
+        let metadata = local_file_metadata(Some(&target.local));
         add(
             "Size",
             metadata
                 .as_ref()
                 .map(|metadata| format!("{} bytes", metadata.len()))
-                .unwrap_or_else(|| "not available (workspace file missing)".to_string()),
+                .unwrap_or_else(|| "not available (no regular workspace file)".to_string()),
         );
         add(
             "Local modified",
@@ -28859,7 +28888,7 @@ impl App {
             "Head modified",
             self.display_unix_timestamp(&get("headModTime")),
         );
-        let metadata = std::fs::metadata(&local).ok();
+        let metadata = local_file_metadata(Some(&local));
         add(
             "Size (depot)",
             if get("fileSize").is_empty() {
@@ -28873,7 +28902,7 @@ impl App {
             metadata
                 .as_ref()
                 .map(|metadata| format!("{} bytes", metadata.len()))
-                .unwrap_or_else(|| "not available (workspace file missing)".to_string()),
+                .unwrap_or_else(|| "not available (no regular workspace file)".to_string()),
         );
         add(
             "Local modified",
@@ -72987,5 +73016,889 @@ mod workspace_mapping_tests {
         assert_eq!(editor.original_raw, raw, "stored server spec was replaced");
         assert_eq!(editor.form.raw, raw, "editor spec was replaced");
         assert!(app.busy.is_none(), "invalid mapping must not start a save");
+    }
+}
+
+#[cfg(test)]
+mod file_ops_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+
+    /// A temporary directory removed when the test scope ends.
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn try_new_in(base: &Path, tag: &str) -> Option<Self> {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default();
+            let path = base.join(format!(
+                "fc-fileops-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).ok()?;
+            Some(Self { path })
+        }
+
+        fn new(tag: &str) -> Self {
+            Self::try_new_in(&std::env::temp_dir(), tag).expect("create test directory")
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    fn entry(depot: &str, kind: &str) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            kind: kind.to_string(),
+            rev: 1,
+            ..FileEntry::default()
+        }
+    }
+
+    fn row_value(rows: &[(String, String)], label: &str) -> String {
+        rows.iter()
+            .find(|(name, _)| name == label)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| panic!("missing property row '{label}' in {rows:?}"))
+    }
+
+    /// Two writable directories on different filesystems, when the host has
+    /// one. The test is skipped rather than failed on a single-filesystem
+    /// sandbox.
+    #[cfg(unix)]
+    fn cross_device_dirs(tag: &str) -> Option<(TestDir, TestDir)> {
+        use std::os::unix::fs::MetadataExt;
+        let source = TestDir::try_new_in(&std::env::temp_dir(), tag)?;
+        let shared_memory = Path::new("/dev/shm");
+        if !shared_memory.is_dir() {
+            return None;
+        }
+        let target = TestDir::try_new_in(shared_memory, tag)?;
+        let source_device = std::fs::metadata(source.path()).ok()?.dev();
+        let target_device = std::fs::metadata(target.path()).ok()?.dev();
+        if source_device == target_device {
+            return None;
+        }
+        Some((source, target))
+    }
+
+    #[test]
+    fn invalid_path_components_are_rejected() {
+        for character in ['<', '>', ':', '"', '|', '?', '*', '\\'] {
+            let name = format!("a{character}b");
+            assert!(invalid_path_component(&name), "{name:?} must be rejected");
+        }
+        assert!(invalid_path_component("trailing "));
+        assert!(invalid_path_component("trailing."));
+        assert!(invalid_path_component("line\nbreak"));
+        assert!(invalid_path_component("tab\tname"));
+
+        for name in ["file.txt", "a-b_c.1", "two words.txt", "Makefile"] {
+            assert!(
+                !invalid_path_component(name),
+                "{name:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_validation_requires_a_normalized_mapped_destination() {
+        let dir = TestDir::new("rename-validation");
+        let source = dir.join("old.txt");
+        std::fs::write(&source, b"old").unwrap();
+        let (mut app, _settings) = test_app("rename-validation");
+        app.cwd = dir.path().display().to_string();
+        app.files.push(entry("//depot/old.txt", "text"));
+        app.have_local.insert(
+            "//depot/old.txt".to_string(),
+            source.display().to_string(),
+        );
+
+        let mut dialog = RenameDialog {
+            from_depot: "//depot/old.txt".to_string(),
+            from_local: source.display().to_string(),
+            new_name: "new.txt".to_string(),
+            new_location: "//depot".to_string(),
+            ..RenameDialog::default()
+        };
+
+        let preview = app.rename_validation(&dialog);
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+        assert_eq!(preview.to_depot, "//depot/new.txt");
+        assert_eq!(
+            preview.to_local,
+            dir.join("new.txt").display().to_string()
+        );
+        assert!(!preview.destination_exists);
+
+        dialog.new_name = "sub/new.txt".to_string();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview.error.as_deref().unwrap_or("").contains("file name"),
+            "{:?}",
+            preview.error
+        );
+
+        dialog.new_name = "bad*name".to_string();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("illegal character"),
+            "{:?}",
+            preview.error
+        );
+
+        dialog.new_name = "new.txt".to_string();
+        dialog.new_location = "//depot/dir/../sub".to_string();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("normalized depot path"),
+            "{:?}",
+            preview.error
+        );
+
+        dialog.new_location = "depot".to_string();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("normalized depot path"),
+            "{:?}",
+            preview.error
+        );
+
+        dialog.new_location = "//depot/a:b".to_string();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("illegal character"),
+            "{:?}",
+            preview.error
+        );
+
+        dialog.new_location = "//other".to_string();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("outside this workspace mapping"),
+            "{:?}",
+            preview.error
+        );
+
+        dialog.new_location = "//depot".to_string();
+        dialog.new_name = "old.txt".to_string();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("same as the current path"),
+            "{:?}",
+            preview.error
+        );
+
+        dialog.new_name = String::new();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Enter a new file name"),
+            "{:?}",
+            preview.error
+        );
+
+        dialog.new_name = "new.txt".to_string();
+        dialog.from_depot = String::new();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("No source file is selected"),
+            "{:?}",
+            preview.error
+        );
+    }
+
+    #[test]
+    fn rename_validation_reports_missing_source_and_existing_destination() {
+        let dir = TestDir::new("rename-target");
+        let source = dir.join("old.txt");
+        std::fs::write(&source, b"old").unwrap();
+        let (mut app, _settings) = test_app("rename-target");
+        app.cwd = dir.path().display().to_string();
+        app.files.push(entry("//depot/old.txt", "text"));
+        app.files.push(entry("//depot/new.txt", "text"));
+
+        let mut dialog = RenameDialog {
+            from_depot: "//depot/old.txt".to_string(),
+            from_local: source.display().to_string(),
+            new_name: "new.txt".to_string(),
+            new_location: "//depot".to_string(),
+            ..RenameDialog::default()
+        };
+
+        let preview = app.rename_validation(&dialog);
+        assert!(preview.destination_exists);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("destination already exists"),
+            "{:?}",
+            preview.error
+        );
+
+        dialog.confirm_overwrite = true;
+        let preview = app.rename_validation(&dialog);
+        assert!(preview.error.is_none(), "{:?}", preview.error);
+
+        // A destination that only exists on disk is just as authoritative as
+        // one in the file list.
+        dialog.new_name = "on-disk.txt".to_string();
+        dialog.confirm_overwrite = false;
+        std::fs::write(dir.join("on-disk.txt"), b"already here").unwrap();
+        let preview = app.rename_validation(&dialog);
+        assert!(preview.destination_exists);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("destination already exists"),
+            "{:?}",
+            preview.error
+        );
+
+        // Remove the source; the destination no longer matters.
+        std::fs::remove_file(&source).unwrap();
+        dialog.new_name = "fresh.txt".to_string();
+        let preview = app.rename_validation(&dialog);
+        assert!(
+            preview
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("source workspace file is missing"),
+            "{:?}",
+            preview.error
+        );
+    }
+
+    #[test]
+    fn rename_reason_blocks_busy_untracked_and_non_editable_opens() {
+        let (mut app, _settings) = test_app("rename-reason");
+        let mut target = FileTarget {
+            depot: "//depot/f.txt".to_string(),
+            local: "/workspace/f.txt".to_string(),
+            tracked: true,
+            open: false,
+            ..FileTarget::default()
+        };
+
+        app.busy = Some(Job::Move);
+        assert!(app
+            .rename_reason_for(&target)
+            .unwrap_or_default()
+            .contains("Another operation"));
+        app.busy = None;
+
+        target.depot = String::new();
+        assert!(app
+            .rename_reason_for(&target)
+            .unwrap_or_default()
+            .contains("Select a depot file"));
+        target.depot = "//depot/f.txt".to_string();
+
+        target.tracked = false;
+        assert!(app
+            .rename_reason_for(&target)
+            .unwrap_or_default()
+            .contains("Only files tracked"));
+        target.tracked = true;
+
+        // Tracked by the pending list but absent from the depot listing.
+        assert!(app
+            .rename_reason_for(&target)
+            .unwrap_or_default()
+            .contains("must already exist in the depot"));
+        app.files.push(entry("//depot/f.txt", "text"));
+        assert!(app.rename_reason_for(&target).is_none());
+
+        target.local = String::new();
+        assert!(app
+            .rename_reason_for(&target)
+            .unwrap_or_default()
+            .contains("workspace path"));
+        target.local = "/workspace/f.txt".to_string();
+
+        target.open = true;
+        target.open_change = 3;
+        assert!(app
+            .rename_reason_for(&target)
+            .unwrap_or_default()
+            .contains("changelist 3"));
+        target.open_change = 0;
+        target.open_action = "add".to_string();
+        assert!(app
+            .rename_reason_for(&target)
+            .unwrap_or_default()
+            .contains("reopen it for edit"));
+        target.open_action = "edit".to_string();
+        assert!(app.rename_reason_for(&target).is_none());
+    }
+
+    #[test]
+    fn workspace_copy_reports_copy_and_already_present_outcomes() {
+        let dir = TestDir::new("workspace-copy");
+        let source = dir.join("source.txt");
+        let destination = dir.join("nested/destination.txt");
+        std::fs::write(&source, b"payload").unwrap();
+
+        assert_eq!(
+            copy_workspace_file(
+                &source.display().to_string(),
+                &destination.display().to_string(),
+                false
+            ),
+            Ok(WorkspaceCopy::Copied)
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"payload");
+        assert!(source.is_file(), "the source must survive for submit");
+
+        assert!(copy_workspace_file(
+            &source.display().to_string(),
+            &destination.display().to_string(),
+            false
+        )
+        .unwrap_err()
+        .contains("destination already exists"));
+
+        std::fs::write(&destination, b"stale").unwrap();
+        assert_eq!(
+            copy_workspace_file(
+                &source.display().to_string(),
+                &destination.display().to_string(),
+                true
+            ),
+            Ok(WorkspaceCopy::Copied)
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"payload");
+
+        assert_eq!(
+            copy_workspace_file(
+                &source.display().to_string(),
+                &source.display().to_string(),
+                false
+            ),
+            Ok(WorkspaceCopy::Unchanged)
+        );
+
+        std::fs::remove_file(&source).unwrap();
+        assert_eq!(
+            copy_workspace_file(
+                &source.display().to_string(),
+                &destination.display().to_string(),
+                false
+            ),
+            Ok(WorkspaceCopy::AlreadyPresent)
+        );
+        std::fs::remove_file(&destination).unwrap();
+        assert!(copy_workspace_file(
+            &source.display().to_string(),
+            &destination.display().to_string(),
+            false
+        )
+        .unwrap_err()
+        .contains("source file not found"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_copy_completes_across_filesystems_and_keeps_source() {
+        let Some((source_dir, target_dir)) = cross_device_dirs("workspace-exdev") else {
+            return;
+        };
+        let source = source_dir.join("source.txt");
+        let destination = target_dir.join("destination.txt");
+        std::fs::write(&source, b"cross-device payload").unwrap();
+
+        assert_eq!(
+            copy_workspace_file(
+                &source.display().to_string(),
+                &destination.display().to_string(),
+                false
+            ),
+            Ok(WorkspaceCopy::Copied)
+        );
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"cross-device payload"
+        );
+        assert!(
+            source.is_file(),
+            "the source stays until the move is submitted"
+        );
+    }
+
+    #[test]
+    fn move_reports_copy_failure_and_already_present_fallback() {
+        let dir = TestDir::new("move-report");
+        let source = dir.join("old.txt");
+        let destination = dir.join("new.txt");
+        let blocker = dir.join("blocker");
+        std::fs::write(&source, b"body").unwrap();
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let (mut app, _settings) = test_app("move-report");
+        // Hold the worker slot so finish_move does not try to start a refresh.
+        app.busy = Some(Job::Move);
+
+        let dialog = || RenameDialog {
+            from_depot: "//depot/old.txt".to_string(),
+            from_local: source.display().to_string(),
+            to_depot: "//depot/new.txt".to_string(),
+            to_local: destination.display().to_string(),
+            ..RenameDialog::default()
+        };
+
+        app.rename_dialog = Some(dialog());
+        app.finish_move(false);
+        assert!(app.rename_dialog.is_none());
+        assert!(source.is_file());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"body");
+        assert!(app.refresh_workspace_after_file_op);
+        assert_eq!(app.active_tab, MainTab::Pending);
+        assert!(app.status.contains("Moved"));
+
+        // A retry after the copy already completed is a successful fallback,
+        // not an error, even though the source path is gone.
+        std::fs::remove_file(&source).unwrap();
+        app.refresh_workspace_after_file_op = false;
+        app.rename_dialog = Some(dialog());
+        app.finish_move(false);
+        assert!(app.rename_dialog.is_none());
+        assert!(app.refresh_workspace_after_file_op);
+        assert!(
+            app.status.contains("already in place"),
+            "{}",
+            app.status
+        );
+
+        // A failed copy leaves the source untouched and reports the reason in
+        // the dialog so the user can finish the workspace side by hand.
+        std::fs::write(&source, b"body").unwrap();
+        app.refresh_workspace_after_file_op = false;
+        let mut failed = dialog();
+        failed.to_local = blocker.join("nested.txt").display().to_string();
+        app.rename_dialog = Some(failed);
+        app.finish_move(false);
+        let error = app
+            .rename_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.error.clone())
+            .unwrap_or_default();
+        assert!(
+            error.contains("workspace copy could not be written"),
+            "{error}"
+        );
+        assert!(source.is_file());
+        assert!(app.refresh_workspace_after_file_op);
+    }
+
+    #[test]
+    fn filetype_picker_round_trips_known_and_unknown_modifiers() {
+        let (base, modifiers) = split_filetype("text+x+l");
+        assert_eq!(base, "text");
+        assert_eq!(
+            modifiers,
+            BTreeSet::from(["x".to_string(), "l".to_string()])
+        );
+        assert_eq!(render_filetype(&base, &modifiers), "text+x+l");
+
+        // Known modifiers use the canonical order; unknown modifiers survive.
+        let (base, modifiers) = split_filetype("text+l+x+q");
+        assert_eq!(render_filetype(&base, &modifiers), "text+x+l+q");
+
+        let (base, modifiers) = split_filetype(" binary + l ");
+        assert_eq!(base, "binary");
+        assert_eq!(render_filetype(&base, &modifiers), "binary+l");
+
+        let (base, modifiers) = split_filetype("");
+        assert_eq!(base, "");
+        assert!(modifiers.is_empty());
+        assert_eq!(render_filetype(&base, &modifiers), "");
+
+        let (base, modifiers) = split_filetype("text+");
+        assert_eq!(base, "text");
+        assert!(modifiers.is_empty());
+    }
+
+    #[test]
+    fn filetype_validation_requires_an_open_file_and_a_real_change() {
+        let (mut app, _settings) = test_app("filetype-validation");
+        app.pending.push(entry("//depot/f.txt", "text"));
+
+        let mut dialog = FiletypeDialog {
+            depot: "//depot/f.txt".to_string(),
+            current_type: "text".to_string(),
+            base: "text".to_string(),
+            modifiers: BTreeSet::from(["x".to_string()]),
+            ..FiletypeDialog::default()
+        };
+
+        let (new_type, error) = app.filetype_validation(&dialog);
+        assert_eq!(new_type, "text+x");
+        assert!(error.is_none(), "{error:?}");
+
+        dialog.modifiers.clear();
+        let (same_type, error) = app.filetype_validation(&dialog);
+        assert_eq!(same_type, "text");
+        assert!(
+            error.as_deref().unwrap_or("").contains("same as the current"),
+            "an unchanged type must be rejected"
+        );
+
+        dialog.base = String::new();
+        let (_, error) = app.filetype_validation(&dialog);
+        assert!(
+            error.as_deref().unwrap_or("").contains("Choose a base filetype"),
+            "{error:?}"
+        );
+
+        dialog.base = "text+x".to_string();
+        let (_, error) = app.filetype_validation(&dialog);
+        assert!(
+            error.as_deref().unwrap_or("").contains("must not contain"),
+            "{error:?}"
+        );
+
+        dialog.base = "text ".to_string();
+        let (_, error) = app.filetype_validation(&dialog);
+        assert!(
+            error.as_deref().unwrap_or("").contains("must not contain"),
+            "{error:?}"
+        );
+
+        // An unknown modifier already on the file is kept when another
+        // modifier is added.
+        dialog.base = "text".to_string();
+        dialog.current_type = "text+q".to_string();
+        dialog.modifiers = BTreeSet::from(["q".to_string(), "x".to_string()]);
+        let (new_type, error) = app.filetype_validation(&dialog);
+        assert_eq!(new_type, "text+x+q");
+        assert!(error.is_none(), "{error:?}");
+
+        app.pending.clear();
+        dialog.modifiers.clear();
+        dialog.base = "binary".to_string();
+        let (_, error) = app.filetype_validation(&dialog);
+        assert!(
+            error.as_deref().unwrap_or("").contains("no longer open"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn filetype_change_updates_the_open_row_and_keeps_local_content() {
+        let dir = TestDir::new("filetype-finish");
+        let local = dir.join("f.txt");
+        std::fs::write(&local, b"content that must survive").unwrap();
+        let (mut app, _settings) = test_app("filetype-finish");
+        app.pending.push(entry("//depot/f.txt", "text"));
+        // Hold the worker slot so the test asserts state instead of starting
+        // an asynchronous refresh.
+        app.busy = Some(Job::ReopenType);
+        app.filetype_dialog = Some(FiletypeDialog {
+            depot: "//depot/f.txt".to_string(),
+            local: local.display().to_string(),
+            label: "f.txt".to_string(),
+            current_type: "text".to_string(),
+            base: "text".to_string(),
+            modifiers: BTreeSet::from(["x".to_string()]),
+            ..FiletypeDialog::default()
+        });
+
+        app.finish_reopen_type(false);
+        assert!(app.filetype_dialog.is_none());
+        assert_eq!(app.pending[0].kind, "text+x");
+        assert!(app.refresh_workspace_after_file_op);
+        assert!(app.status.contains("text+x"));
+        assert_eq!(
+            std::fs::read(&local).unwrap(),
+            b"content that must survive"
+        );
+
+        // A failed change keeps the dialog open with the server text and does
+        // not claim the row was updated.
+        app.refresh_workspace_after_file_op = false;
+        app.file_op_errors.push("server refused the type".to_string());
+        app.filetype_dialog = Some(FiletypeDialog {
+            depot: "//depot/f.txt".to_string(),
+            local: local.display().to_string(),
+            label: "f.txt".to_string(),
+            current_type: "text+x".to_string(),
+            base: "binary".to_string(),
+            ..FiletypeDialog::default()
+        });
+        app.finish_reopen_type(true);
+        let error = app
+            .filetype_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.error.clone())
+            .unwrap_or_default();
+        assert!(error.contains("server refused the type"), "{error}");
+        assert_eq!(app.pending[0].kind, "text+x");
+        assert!(!app.refresh_workspace_after_file_op);
+    }
+
+    #[test]
+    fn local_file_metadata_ignores_directories_and_dangling_links() {
+        let dir = TestDir::new("local-metadata");
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(local_file_metadata(Some(&folder.display().to_string())).is_none());
+
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        assert_eq!(
+            local_file_metadata(Some(&file.display().to_string()))
+                .unwrap()
+                .len(),
+            5
+        );
+
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("dangling");
+            std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+            assert!(
+                local_file_metadata(Some(&dangling.display().to_string())).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn local_property_rows_do_not_invent_size_for_directories_or_missing_files() {
+        let dir = TestDir::new("local-properties");
+        let file = dir.join("f.txt");
+        let folder = dir.join("folder");
+        let missing = dir.join("missing.txt");
+        std::fs::write(&file, b"123456").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, _settings) = test_app("local-properties");
+
+        let mut target = FileTarget {
+            depot: "//depot/f.txt".to_string(),
+            local: file.display().to_string(),
+            tracked: true,
+            ..FileTarget::default()
+        };
+        let rows = app.local_property_rows(&target);
+        assert_eq!(row_value(&rows, "Size"), "6 bytes");
+        assert_ne!(row_value(&rows, "Local modified"), "not available");
+
+        app.pending.push(FileEntry {
+            depot: "//depot/f.txt".to_string(),
+            action: "edit".to_string(),
+            change: 0,
+            kind: "text+x".to_string(),
+            locked: true,
+            ..FileEntry::default()
+        });
+        target.open = true;
+        let rows = app.local_property_rows(&target);
+        assert_eq!(row_value(&rows, "Opened"), "yes");
+        assert_eq!(row_value(&rows, "Opened action"), "edit");
+        assert_eq!(row_value(&rows, "Changelist"), "default");
+        assert_eq!(row_value(&rows, "Filetype (pending)"), "text+x");
+        assert_eq!(row_value(&rows, "Locked"), "yes");
+
+        let folder_target = FileTarget {
+            depot: "//depot/folder".to_string(),
+            local: folder.display().to_string(),
+            tracked: true,
+            ..FileTarget::default()
+        };
+        let rows = app.local_property_rows(&folder_target);
+        assert_eq!(
+            row_value(&rows, "Size"),
+            "not available (no regular workspace file)"
+        );
+        assert_eq!(row_value(&rows, "Local modified"), "not available");
+
+        let missing_target = FileTarget {
+            depot: "//depot/missing.txt".to_string(),
+            local: missing.display().to_string(),
+            tracked: true,
+            ..FileTarget::default()
+        };
+        let rows = app.local_property_rows(&missing_target);
+        assert_eq!(
+            row_value(&rows, "Size"),
+            "not available (no regular workspace file)"
+        );
+        assert_eq!(row_value(&rows, "Local modified"), "not available");
+
+        #[cfg(unix)]
+        {
+            // A dangling link is the portable stand-in for an unreadable
+            // workspace path: metadata fails and no value is invented.
+            let dangling = dir.join("dangling");
+            std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+            let dangling_target = FileTarget {
+                depot: "//depot/dangling.txt".to_string(),
+                local: dangling.display().to_string(),
+                tracked: true,
+                ..FileTarget::default()
+            };
+            let rows = app.local_property_rows(&dangling_target);
+            assert_eq!(
+                row_value(&rows, "Size"),
+                "not available (no regular workspace file)"
+            );
+            assert_eq!(row_value(&rows, "Local modified"), "not available");
+        }
+
+        let untracked = FileTarget {
+            depot: String::new(),
+            local: String::new(),
+            ..FileTarget::default()
+        };
+        let rows = app.local_property_rows(&untracked);
+        assert_eq!(
+            row_value(&rows, "Depot path"),
+            "not tracked in the depot"
+        );
+        assert_eq!(row_value(&rows, "Local path"), "not available");
+        assert_eq!(row_value(&rows, "Opened"), "no");
+        assert_eq!(row_value(&rows, "Opened action"), "not opened");
+        assert_eq!(row_value(&rows, "Changelist"), "not opened");
+        assert_eq!(row_value(&rows, "Filetype (pending)"), "not available");
+        assert_eq!(row_value(&rows, "Locked"), "not opened");
+        assert_eq!(
+            row_value(&rows, "Size"),
+            "not available (no regular workspace file)"
+        );
+    }
+
+    #[test]
+    fn fstat_property_rows_only_size_regular_workspace_files() {
+        let dir = TestDir::new("fstat-properties");
+        let file = dir.join("f.txt");
+        let folder = dir.join("folder");
+        std::fs::write(&file, b"abcdefgh").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, _settings) = test_app("fstat-properties");
+        app.cwd = dir.path().display().to_string();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("depotFile".to_string(), "//depot/f.txt".to_string());
+        fields.insert("clientFile".to_string(), file.display().to_string());
+        fields.insert("headRev".to_string(), "3".to_string());
+        fields.insert("haveRev".to_string(), "2".to_string());
+        fields.insert("headType".to_string(), "text".to_string());
+        fields.insert("type".to_string(), "text+x".to_string());
+        fields.insert("action".to_string(), "edit".to_string());
+        fields.insert("change".to_string(), "7".to_string());
+        fields.insert("fileSize".to_string(), "123".to_string());
+        fields.insert("digest".to_string(), "ABC123".to_string());
+        fields.insert("ourLock".to_string(), "1".to_string());
+        fields.insert("headTime".to_string(), "1700000000".to_string());
+        fields.insert("attr-review".to_string(), "passed".to_string());
+
+        let rows = app.property_rows(&fields);
+        assert_eq!(row_value(&rows, "Head revision"), "#3");
+        assert_eq!(row_value(&rows, "Have revision"), "#2");
+        assert_eq!(row_value(&rows, "Filetype"), "text+x");
+        assert_eq!(row_value(&rows, "Opened action"), "edit");
+        assert_eq!(row_value(&rows, "Changelist"), "7");
+        assert_eq!(row_value(&rows, "Size (depot)"), "123 bytes");
+        assert_eq!(row_value(&rows, "Size (workspace)"), "8 bytes");
+        assert_eq!(row_value(&rows, "Digest"), "ABC123");
+        assert_eq!(row_value(&rows, "Locked"), "yes (our lock)");
+        assert_eq!(row_value(&rows, "Attribute review"), "passed");
+        assert_ne!(row_value(&rows, "Local modified"), "not available");
+        assert_ne!(row_value(&rows, "Head time"), "not available");
+
+        // A directory at the client path is not a workspace file: no size or
+        // modified stamp is invented from its metadata.
+        fields.insert("clientFile".to_string(), folder.display().to_string());
+        let rows = app.property_rows(&fields);
+        assert_eq!(
+            row_value(&rows, "Size (workspace)"),
+            "not available (no regular workspace file)"
+        );
+        assert_eq!(row_value(&rows, "Local modified"), "not available");
+
+        // A missing client path falls back to the mapping-derived path, which
+        // is also absent.
+        fields.remove("clientFile");
+        fields.insert("depotFile".to_string(), "//depot/missing.txt".to_string());
+        let rows = app.property_rows(&fields);
+        assert_eq!(
+            row_value(&rows, "Size (workspace)"),
+            "not available (no regular workspace file)"
+        );
+        assert_eq!(row_value(&rows, "Local modified"), "not available");
+
+        // Absent fstat fields stay explicit instead of becoming zeros.
+        let mut sparse = BTreeMap::new();
+        sparse.insert("depotFile".to_string(), "//depot/f.txt".to_string());
+        let rows = app.property_rows(&sparse);
+        assert_eq!(row_value(&rows, "Head revision"), "not available");
+        assert_eq!(
+            row_value(&rows, "Have revision"),
+            "not in workspace (no have revision)"
+        );
+        assert_eq!(row_value(&rows, "Filetype"), "not available");
+        assert_eq!(row_value(&rows, "Opened action"), "not opened");
+        assert_eq!(row_value(&rows, "Changelist"), "not opened");
+        assert_eq!(row_value(&rows, "Size (depot)"), "not reported by fstat");
+        assert_eq!(row_value(&rows, "Size (workspace)"), "8 bytes");
+        assert_eq!(row_value(&rows, "Digest"), "not reported by fstat");
     }
 }
