@@ -108,6 +108,11 @@ full server-side workspace behaviour.
   `FORCECRAFT_MAX_CONNECTIONS_PER_IP` (default 256, 0 disables) caps one source
   address in the server, proxy and broker. The accept loop rejects excess
   sockets and logs the limit.
+- The server logs an admission summary every 60 seconds: accepted,
+  `rejected_global`, `rejected_per_ip`, `tls_failures`, `auth_failures`,
+  `idle_timeouts`, `disconnects` and `active`. Set
+  `FORCECRAFT_ADMISSION_STATS_SECS` to another interval, or `0` to disable the
+  line. Rejections keep their immediate per-connection log message.
 - A single wire frame is capped at 16 MiB. Text output is emitted in 64 KiB
   UTF-8-safe `client-OutputText` frames; binary transfers are already chunked.
 - After the handshake the read timeout is 1800 seconds, so an idle client cannot
