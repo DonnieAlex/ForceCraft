@@ -1,0 +1,118 @@
+# Public-release clean-room checklist
+
+Status: release gate. Use this before publishing a tarball, package or public
+repository snapshot. It extends `docs/clean-room.md` with the checks that only
+matter at release time: shipped prose, assets, notices, binary contents and the
+review record.
+
+If any item fails, stop the release. Fix the tree or document why the item is a
+compatibility-only exception in the release issue. Do not ship first and audit
+later.
+
+## 1. Freeze and scope
+
+- [ ] The release commit is named and the working tree is clean.
+- [ ] The release includes only the intended binaries, scripts, docs and
+      assets; no experiment, local target tree or abandoned branch is bundled.
+- [ ] Every behaviour change since the last release has a merged PR and an
+      issue reference.
+- [ ] No secret, token, private key, customer path or local credential is in
+      the commit, evidence or release notes.
+
+## 2. Prose and compatibility
+
+- [ ] `scripts/check-original-prose.sh` passes.
+- [ ] New help text, manuals, dialogs, tooltips and long literals were written
+      for ForceCraft, not copied from the reference.
+- [ ] Parity runs compare fields and syntax with comment/help blocks stripped;
+      no copied prose was restored to make a diff pass.
+- [ ] Every compatibility-only string is short and functional: a command, field
+      name, accepted value, syntax token or parsed status line.
+- [ ] `docs/agents/original-prose.md` and the remediation notes still describe
+      the current tree.
+
+## 3. Assets and notices
+
+- [ ] `NOTICE` is present, current and included in the release.
+- [ ] `ASSETS.md` lists every image, icon, logo, screenshot, font and stylesheet
+      that ships, with an origin or licence.
+- [ ] No vendor icon, logo, screenshot, theme, cursor, translation or other
+      visual asset is present.
+- [ ] Generated images have their editable source next to them where practical.
+- [ ] Third-party dependency licences are compatible with the project licence.
+
+## 4. Build and package contents
+
+- [ ] Release binaries are built from the frozen commit:
+
+      cargo build --release -p forcecraft --bins
+      cargo build --release -p forcecraft-gui
+
+- [ ] The packaged tarball contains the expected binaries, installer/runbook
+      material, `NOTICE`, `ASSETS.md`, the licence and the release notes.
+- [ ] The tarball contains no `target/`, cache, editor backup, local settings,
+      test certificate, private key or vendor binary.
+- [ ] The installer still stages everything the package promises; a clean
+      install and a first start were checked.
+- [ ] A checksum accompanies the published artifact and matches the uploaded
+      bytes.
+
+## 5. Binary string scan
+
+Run the scanner on every binary that ships:
+
+    scripts/scan-release-strings.sh \
+      target/release/forcecraft \
+      target/release/forcecraft-proxy \
+      target/release/forcecraft-broker \
+      target/release/forcecraft-gui
+
+With no paths it scans the default release binaries that exist under
+`target/release`. A clean run prints `clean`. A nonzero run prints each marker;
+review every hit. Rebuild the release binaries from the frozen commit before
+scanning: a stale binary from an earlier tree can still contain prose that the
+current source no longer has. A hit is acceptable only when it is a short
+functional compatibility token or a nominative trademark reference required by
+`NOTICE`.
+Expressive vendor prose, marketing text and copied notices are not acceptable.
+
+The detection names are nominative and exist only to find accidental copies.
+They do not grant any licence or endorsement.
+
+## 6. Review evidence
+
+- [ ] The release PR links the prose, asset and binary-scan results.
+- [ ] Review comments identify any intentional compatibility string and why it
+      is functional.
+- [ ] Numbered evidence under `docs/gui-parity/evidence/EV-010/` covers the
+      behaviour claimed in the release notes.
+- [ ] The release notes are original ForceCraft prose and describe only what
+      the build actually does.
+- [ ] A second reviewer signed the checklist; security-sensitive changes also
+      carry the threat note required by the orchestration rules.
+
+## 7. Sign-off
+
+Record the release version, commit, reviewer, date and any accepted exception:
+
+| Field | Value |
+|---|---|
+| Version | |
+| Commit | |
+| Reviewer | |
+| Date | |
+| Accepted exceptions | |
+| Prose check | |
+| Asset review | |
+| Binary scan | |
+| Tarball inspection | |
+| Checksum | |
+
+## 8. Where the policy lives
+
+- `docs/clean-room.md` — the standing clean-room and compatibility policy.
+- `docs/agents/original-prose.md` — the prose rules and review notes.
+- `NOTICE` — trademark and clean-room notice.
+- `ASSETS.md` — asset provenance.
+- `scripts/check-original-prose.sh` — source prose gate.
+- `scripts/scan-release-strings.sh` — shipped-binary marker scan.

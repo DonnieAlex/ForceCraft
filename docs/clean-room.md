@@ -76,7 +76,9 @@ Keep a record that supports the clean-room claim:
 - black-box notes under `docs/re/reference-client/`,
 - the CI prose check,
 - review comments that identify any compatibility-only string and why it is
-  functional.
+  functional,
+- [`docs/release-clean-room.md`](release-clean-room.md) for the full
+  release-readiness checklist, including the shipped-binary marker scan.
 
 Pull-request checklist:
 
