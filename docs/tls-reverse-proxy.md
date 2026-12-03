@@ -130,7 +130,42 @@ trust store or use `p4 trust` with the fingerprint. For `fcc` and the GUI, use
 the same trust file or connect with `--insecure` only for a disposable test.
 The GUI exposes the TLS/trust state in the connection dialog and System Info.
 
-## 5. Verify
+## 5. Rotate the certificate and key
+
+ForceCraft reads the certificate and key once at startup. There is no live
+reload: stopping and starting the server is the supported rotation action.
+
+1. Write the new certificate chain and key to the configured paths. To move to
+   new paths, update the service environment
+   (`FORCECRAFT_SSL_CERT`/`FORCECRAFT_SSL_KEY`; the installer exposes these as
+   `--ssl-cert`/`--ssl-key`).
+2. Keep the key private (`chmod 600`, owner-only). The server warns at startup
+   when group or other bits are set.
+3. Restart the server process. A restart is required; sending a signal other
+   than a normal stop/start does not reload the files.
+4. Accept new connections. Connections that were already open keep the
+   certificate and key they negotiated at their handshake; they are not
+   upgraded or closed by the rotation.
+5. Re-trust on every client if the certificate fingerprint changed. A client
+   that pinned the old fingerprint will reject the new certificate until an
+   operator accepts it again.
+
+On a layout-A proxy, rotate the proxy's certificate and reload the proxy
+instead; the loopback server stays plain TCP. On a layout-B proxy the
+certificates live on the servers, so restart each server and leave the
+passthrough proxy running.
+
+A restart is also the only supported way to recover from a bad certificate
+path: the server refuses to start when the certificate or key is missing or
+cannot be parsed, and the startup error names the file without printing its
+contents.
+
+A bounded, opt-in live check is available as `scripts/check-tls-rotation.sh`.
+It needs a built server binary and `openssl`, starts the server twice with a
+rotated in-place certificate, and compares the served fingerprints. It is not
+part of the default test suite.
+
+## 6. Verify
 
 On the proxy host:
 
@@ -153,7 +188,7 @@ Confirm:
 - only the proxy port is reachable from the client network;
 - the selected view/workspace works after the TLS change.
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 | Symptom | Check |
 |---|---|
@@ -165,7 +200,7 @@ Confirm:
 | multiple servers route to one | passthrough + `ssl_preread`, not TLS termination |
 | certificate rotated, old tickets fail | restart/reload the proxy and re-trust if the key changed |
 
-## 7. Hardening notes
+## 8. Hardening notes
 
 - Keep the server on `127.0.0.1` when the proxy is on the same host.
 - Use `--bind 0.0.0.0` only when the server itself must be reachable, and then

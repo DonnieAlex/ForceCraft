@@ -2932,6 +2932,72 @@ impl ClientCertMap {
     }
 }
 
+/// Open a PEM file and keep the path in the error. `File::open` reports only
+/// the OS error, which is not enough to tell an operator which file failed.
+fn open_tls_pem(path: &std::path::Path) -> std::io::Result<File> {
+    File::open(path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("cannot open {}: {error}", path.display()),
+        )
+    })
+}
+
+/// Read one certificate chain and its private key from PEM files.
+///
+/// The files are opened fresh on every call, so callers decide when a rotation
+/// is picked up. Parse failures name the file and the material that failed but
+/// never echo PEM bodies or key bytes, keeping startup and connection logs free
+/// of private material.
+fn load_tls_material(
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> std::io::Result<(
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+)> {
+    let certs = rustls_pemfile::certs(&mut BufReader::new(open_tls_pem(cert_path)?))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid certificate PEM in {}", cert_path.display()),
+            )
+        })?;
+    if certs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("no certificates found in {}", cert_path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(key_path) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                eprintln!(
+                    "forcecraft: warning: TLS private key {} is accessible by group/others",
+                    key_path.display()
+                );
+            }
+        }
+    }
+    let key = rustls_pemfile::private_key(&mut BufReader::new(open_tls_pem(key_path)?))
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid private key PEM in {}", key_path.display()),
+            )
+        })?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("no private key found in {}", key_path.display()),
+            )
+        })?;
+    Ok((certs, key))
+}
+
 fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfig>>> {
     let cert_env = std::env::var("FORCECRAFT_SSL_CERT").ok().filter(|v| !v.is_empty());
     let key_env = std::env::var("FORCECRAFT_SSL_KEY").ok().filter(|v| !v.is_empty());
@@ -2950,37 +3016,19 @@ fn load_tls_config(root: &str) -> std::io::Result<Option<Arc<rustls::ServerConfi
         .install_default()
         .ok();
 
-    let certs = rustls_pemfile::certs(&mut BufReader::new(File::open(&cert_path)?))
-        .collect::<Result<Vec<_>, _>>()?;
-    if certs.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("no certificates found in {cert_path}"),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&key_path) {
-            if meta.permissions().mode() & 0o077 != 0 {
-                eprintln!("forcecraft: warning: TLS private key {key_path} is accessible by group/others");
-            }
-        }
-    }
-    let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(&key_path)?))?
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("no private key found in {key_path}"),
-            )
-        })?;
+    let (certs, key) = load_tls_material(
+        std::path::Path::new(&cert_path),
+        std::path::Path::new(&key_path),
+    )?;
     let client_ca = std::env::var("FORCECRAFT_TLS_CLIENT_CA")
         .ok()
         .filter(|value| !value.is_empty());
     let builder = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12]);
     let config = if let Some(ca_path) = client_ca {
-        let cas = rustls_pemfile::certs(&mut BufReader::new(File::open(&ca_path)?))
-            .collect::<Result<Vec<_>, _>>()?;
+        let cas = rustls_pemfile::certs(&mut BufReader::new(open_tls_pem(
+            std::path::Path::new(&ca_path),
+        )?))
+        .collect::<Result<Vec<_>, _>>()?;
         let mut roots = rustls::RootCertStore::empty();
         for cert in cas {
             roots.add(cert).map_err(|error| {
@@ -23091,6 +23139,160 @@ mod persistence_commit_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod tls_material_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-tls-{tag}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn openssl_available() -> bool {
+        Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Write a fresh self-signed certificate/key pair over the given paths.
+    fn write_pair(cert: &Path, key: &Path, tag: &str) {
+        let subject = format!("/CN=forcecraft-tls-test-{tag}");
+        let output = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                &subject,
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run openssl");
+        assert!(
+            output.status.success(),
+            "openssl failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn reload_reads_rotated_material_from_the_same_paths() {
+        let dir = temp_dir("rotate");
+        if !openssl_available() {
+            eprintln!(
+                "skipping TLS rotation test: openssl is not available on PATH"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let cert = dir.join("server.pem");
+        let key = dir.join("server.key");
+
+        write_pair(&cert, &key, "A");
+        let (first_certs, _first_key) =
+            load_tls_material(&cert, &key).expect("load certificate/key pair A");
+        assert!(!first_certs.is_empty(), "pair A must contain a certificate");
+
+        // Rotation replaces the files in place; the next load must observe the
+        // new material instead of a cached copy.
+        write_pair(&cert, &key, "B");
+        let (second_certs, _second_key) =
+            load_tls_material(&cert, &key).expect("load certificate/key pair B");
+        assert!(!second_certs.is_empty(), "pair B must contain a certificate");
+
+        assert_ne!(
+            first_certs[0].as_ref(),
+            second_certs[0].as_ref(),
+            "the served leaf certificate must change after rotation"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failures_name_the_file_without_echoing_pem_or_key_material() {
+        let dir = temp_dir("errors");
+        let marker = "FORCECRAFT_TEST_SECRET_MATERIAL_MARKER";
+        let missing_cert = dir.join("absent-cert.pem");
+        let missing_key = dir.join("absent-key.pem");
+
+        let error = load_tls_material(&missing_cert, &missing_key)
+            .expect_err("missing certificate must fail")
+            .to_string();
+        assert!(error.contains("absent-cert.pem"), "{error}");
+
+        let invalid_cert = dir.join("invalid-cert.pem");
+        std::fs::write(
+            &invalid_cert,
+            format!("-----BEGIN CERTIFICATE-----\n{marker}\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        let error = load_tls_material(&invalid_cert, &missing_key)
+            .expect_err("invalid certificate must fail")
+            .to_string();
+        assert!(error.contains("invalid-cert.pem"), "{error}");
+        assert!(error.contains("certificate"), "{error}");
+        assert!(!error.contains(marker), "error leaked PEM contents: {error}");
+        assert!(
+            !error.contains("BEGIN CERTIFICATE"),
+            "error leaked PEM header: {error}"
+        );
+
+        if !openssl_available() {
+            eprintln!(
+                "skipping key-file failure cases: openssl is not available on PATH"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let cert = dir.join("server.pem");
+        let key = dir.join("server.key");
+        write_pair(&cert, &key, "errors");
+
+        let error = load_tls_material(&cert, &missing_key)
+            .expect_err("missing key must fail")
+            .to_string();
+        assert!(error.contains("absent-key.pem"), "{error}");
+        assert!(error.contains("key"), "{error}");
+
+        let invalid_key = dir.join("invalid.key");
+        std::fs::write(
+            &invalid_key,
+            format!("-----BEGIN PRIVATE KEY-----\n{marker}\n-----END PRIVATE KEY-----\n"),
+        )
+        .unwrap();
+        let error = load_tls_material(&cert, &invalid_key)
+            .expect_err("invalid key must fail")
+            .to_string();
+        assert!(error.contains("invalid.key"), "{error}");
+        assert!(error.contains("private key"), "{error}");
+        assert!(!error.contains(marker), "error leaked key contents: {error}");
+        assert!(
+            !error.contains("BEGIN PRIVATE KEY"),
+            "error leaked key PEM header: {error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
