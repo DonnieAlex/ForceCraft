@@ -828,9 +828,14 @@ fn parse_ticket_file(text: &str) -> Vec<TicketEntry> {
         } else {
             (value_user, key.to_string())
         };
+        // A ticket without an identified user can never be selected for a
+        // service user; treat it as unrelated rather than carrying it around.
+        let Some(user) = user else {
+            continue;
+        };
 
         entries.push(TicketEntry {
-            user,
+            user: Some(user),
             address,
             hash,
         });
@@ -1087,7 +1092,6 @@ impl BrokerState {
         ));
     }
 
-    #[allow(dead_code)]
     fn service_ticket_for(&self, endpoint: &Endpoint, raw: &str) -> Option<ServiceTicket> {
         select_service_ticket(
             &self.config_ticket_entries(),
@@ -2096,10 +2100,17 @@ fn run_checkauth(
     let server_socket = upstream.connection().socket_clone();
     let closer = relay::SocketCloser::new(server_socket.into_iter());
 
-    // Client-originated probes never use the service ticket: a client must
-    // present its own ticket for the identity it claims.
-    let service_ticket = None::<ServiceTicket>;
-    let service_auth = false;
+    // This probe is broker-originated, so it may answer a challenge addressed
+    // to the configured service user with that user's ticket. The ticket is
+    // only selected when the probe runs as the service user; a challenge for
+    // any other identity is still relayed to the client.
+    let service_auth = state.config.service_user.is_some();
+    let service_ticket = state
+        .config
+        .service_user
+        .as_deref()
+        .filter(|user| user.eq_ignore_ascii_case(&info.user))
+        .and_then(|_| state.service_ticket_for(&state.target, &state.target_raw));
     let mut service_pending = false;
     let mut failed = false;
     let mut completed = false;
@@ -3432,6 +3443,527 @@ redirection = selective;
             ),
             "204A2A7386977453092F7D2B49AA830C"
         );
+    }
+
+    #[test]
+    fn ticket_file_parser_skips_malformed_and_unrelated_entries() {
+        let text = "\n\
+                    # ticket comments are ignored\n\
+                    localhost:1666=alice:00112233445566778899AABBCCDDEEFF\n\
+                    bob:localhost:1667=FFEEDDCCBBAA99887766554433221100\n\
+                    not-an-assignment\n\
+                    =missing-key\n\
+                    empty-value=\n\
+                    bad-hash=carol:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\n\
+                    short-hash=carol:0011223344556677\n\
+                    hash-without-user=00112233445566778899AABBCCDDEEFF\n";
+        let entries = parse_ticket_file(text);
+        assert_eq!(entries.len(), 2, "unexpected entries: {entries:?}");
+        assert_eq!(entries[0].user.as_deref(), Some("alice"));
+        assert_eq!(entries[0].address, "localhost:1666");
+        assert_eq!(entries[0].hash, "00112233445566778899AABBCCDDEEFF");
+        assert_eq!(entries[1].user.as_deref(), Some("bob"));
+        assert_eq!(entries[1].address, "localhost:1667");
+        assert_eq!(entries[1].hash, "FFEEDDCCBBAA99887766554433221100");
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry.hash.contains("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ")),
+            "a malformed hash must not become a ticket"
+        );
+    }
+
+    #[test]
+    fn selects_best_service_ticket_for_user() {
+        let entries = parse_ticket_file(
+            "127.0.0.1:1666=svc:11111111111111111111111111111111\n\
+             127.0.0.1:1666=other:22222222222222222222222222222222\n\
+             other.example:1666=svc:33333333333333333333333333333333\n\
+             fallback.example:9999=svc:44444444444444444444444444444444\n",
+        );
+        let target = Endpoint {
+            host: "127.0.0.1".to_string(),
+            port: 1666,
+            tls: false,
+        };
+        let ticket =
+            select_service_ticket(&entries, "SVC", "127.0.0.1:1666", &target).unwrap();
+        assert_eq!(ticket.user, "svc");
+        assert_eq!(ticket.hash, "11111111111111111111111111111111");
+
+        // Without an exact address, any ticket for the requested user is a
+        // usable fallback.
+        let fallback = parse_ticket_file(
+            "fallback.example:9999=svc:44444444444444444444444444444444\n",
+        );
+        let ticket =
+            select_service_ticket(&fallback, "svc", "127.0.0.1:1666", &target).unwrap();
+        assert_eq!(ticket.hash, "44444444444444444444444444444444");
+
+        // A ticket for another user is never selected for the service user.
+        assert!(select_service_ticket(&entries, "nobody", "127.0.0.1:1666", &target).is_none());
+    }
+
+    const SERVICE_HASH: &str = "1C671D922B7B3EF709B7EA40CB71E783";
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "forcecraft-broker-auth-{tag}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create broker auth temp dir");
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn broker_state_with_config(config: BrokerConfig, target: Endpoint) -> Arc<BrokerState> {
+        let directory = config.directory.clone();
+        Arc::new(BrokerState {
+            config,
+            target_raw: target.authority(),
+            target,
+            altservers: HashMap::new(),
+            altserver_raw: HashMap::new(),
+            upstream_tls: UpstreamTls::default(),
+            active: AtomicU64::new(0),
+            connections: AtomicU64::new(0),
+            started: Instant::now(),
+            log: Mutex::new(None),
+            debug_level: 0,
+            quiet: true,
+            listen_port: 0,
+            directory,
+        })
+    }
+
+    fn service_ticket_state(
+        dir: &TempDir,
+        authority: &str,
+        hash: &str,
+        target: Endpoint,
+    ) -> Arc<BrokerState> {
+        std::fs::write(
+            dir.join("tickets"),
+            format!("{authority}=svc:{hash}\n"),
+        )
+        .expect("write ticket file");
+        let mut config = BrokerConfig::default();
+        config.directory = dir.path.clone();
+        config.service_user = Some("svc".to_string());
+        config.ticket_file = Some("tickets".to_string());
+        broker_state_with_config(config, target)
+    }
+
+    fn command_info_for(user: &str) -> CommandInfo {
+        CommandInfo {
+            name: "changes".to_string(),
+            user: user.to_string(),
+            workspace: "ws".to_string(),
+            prog: "p4".to_string(),
+            version: "2026.1".to_string(),
+            host: "host".to_string(),
+            cwd: "/tmp".to_string(),
+            ..CommandInfo::default()
+        }
+    }
+
+    fn crypto_frame(user: &str, token: &str) -> Message {
+        let mut frame = Message::new();
+        frame
+            .put("user", user)
+            .put("token", token)
+            .put("func", "client-Crypto");
+        frame
+    }
+
+    fn flush1_frame() -> Message {
+        let mut frame = Message::new();
+        frame.put("himark", "0").put("func", "flush1");
+        frame
+    }
+
+    fn client_crypto(token: &str) -> Message {
+        let mut frame = Message::new();
+        frame.put("token", token).put("func", "crypto");
+        frame
+    }
+
+    #[test]
+    fn checkauth_relays_client_challenge_and_reports_permission() {
+        let (upstream, target) = bind_upstream();
+        let state = broker_state_with_config(BrokerConfig::default(), target);
+        let (client_stream, broker_stream) = connected_client_pair();
+        broker_stream
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+
+        let upstream_thread = std::thread::spawn(move || {
+            let mut probe = FrameStream::new(Connection::Plain(
+                upstream.accept().expect("accept probe").0,
+            ));
+            probe
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut probe, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            let command = read_command_frame(&mut probe, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-protects"));
+            assert_eq!(command.get_str("user"), Some("alice"));
+
+            probe
+                .write(&crypto_frame("alice", "challenge-token"))
+                .unwrap();
+            let response = read_frame_within(&mut probe, Duration::from_secs(2));
+            assert_eq!(response.func(), Some("crypto"));
+            assert_eq!(
+                response.get_str("token"),
+                Some("client-ticket"),
+                "the client's own ticket response must reach the target"
+            );
+            let mut perm = Message::new();
+            perm.put("perm", "write").put("func", "client-Message");
+            probe.write(&upstream_output("probe output is hidden")).unwrap();
+            probe.write(&perm).unwrap();
+            probe.write(&upstream_release()).unwrap();
+        });
+
+        let broker_thread = std::thread::spawn(move || {
+            let mut broker = FrameStream::new(Connection::Plain(broker_stream));
+            run_checkauth(
+                &state,
+                &protocol_hello(),
+                &command_info_for("alice"),
+                &ClientContext::default(),
+                &mut broker,
+                false,
+            )
+        });
+
+        let challenge = read_frame_within(&mut client, Duration::from_secs(2));
+        assert_eq!(challenge.func(), Some("client-Crypto"));
+        assert_eq!(challenge.get_str("user"), Some("alice"));
+        client.write(&client_crypto("client-ticket")).unwrap();
+
+        let outcome = broker_thread
+            .join()
+            .expect("checkauth thread panicked")
+            .expect("checkauth should succeed");
+        upstream_thread.join().expect("upstream thread panicked");
+        assert_eq!(outcome.max_perm.as_deref(), Some("write"));
+        assert!(!outcome.protocol_sent);
+        match next_wire_event(&mut client, Duration::from_millis(30)) {
+            WireEvent::Timeout | WireEvent::Closed => {}
+            other => panic!("probe output must not be forwarded to the client: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn checkauth_uses_service_ticket_only_for_service_user_probe() {
+        let (upstream, target) = bind_upstream();
+        let directory = TempDir::new("service-probe");
+        let authority = target.authority();
+        let state = service_ticket_state(&directory, &authority, SERVICE_HASH, target);
+        let (client_stream, broker_stream) = connected_client_pair();
+        broker_stream
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        let expected = ticket_response(SERVICE_HASH, "challenge-token", &authority);
+
+        let upstream_thread = std::thread::spawn(move || {
+            let mut probe = FrameStream::new(Connection::Plain(
+                upstream.accept().expect("accept probe").0,
+            ));
+            probe
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            read_frame_within(&mut probe, Duration::from_secs(2));
+            let command = read_command_frame(&mut probe, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-protects"));
+            assert_eq!(command.get_str("user"), Some("svc"));
+
+            probe.write(&crypto_frame("svc", "challenge-token")).unwrap();
+            let response = read_frame_within(&mut probe, Duration::from_secs(2));
+            assert_eq!(response.func(), Some("crypto"));
+            assert_eq!(
+                response.get_str("token"),
+                Some(expected.as_str()),
+                "the broker probe must answer with the service ticket"
+            );
+            probe.write(&flush1_frame()).unwrap();
+            assert_eq!(
+                read_frame_within(&mut probe, Duration::from_secs(2)).func(),
+                Some("flush2")
+            );
+            probe.write(&upstream_release()).unwrap();
+        });
+
+        let mut broker = FrameStream::new(Connection::Plain(broker_stream));
+        let outcome = run_checkauth(
+            &state,
+            &protocol_hello(),
+            &command_info_for("svc"),
+            &ClientContext::default(),
+            &mut broker,
+            false,
+        )
+        .expect("service-user probe should authenticate");
+        upstream_thread.join().expect("upstream thread panicked");
+        assert_eq!(outcome.max_perm, None);
+        assert!(
+            matches!(
+                next_wire_event(&mut client, Duration::from_millis(30)),
+                WireEvent::Timeout | WireEvent::Closed
+            ),
+            "an answered service-user challenge must not be relayed to the client"
+        );
+    }
+
+    #[test]
+    fn checkauth_service_user_without_valid_ticket_fails_closed_without_leaking_hash() {
+        let (upstream, target) = bind_upstream();
+        let directory = TempDir::new("bad-service-ticket");
+        let authority = target.authority();
+        let invalid_hash = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+        let state = service_ticket_state(&directory, &authority, invalid_hash, target);
+        let (client_stream, broker_stream) = connected_client_pair();
+        broker_stream
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+
+        let upstream_thread = std::thread::spawn(move || {
+            let mut probe = FrameStream::new(Connection::Plain(
+                upstream.accept().expect("accept probe").0,
+            ));
+            probe
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            read_frame_within(&mut probe, Duration::from_secs(2));
+            let command = read_command_frame(&mut probe, Duration::from_secs(2));
+            assert_eq!(command.get_str("user"), Some("svc"));
+            probe.write(&crypto_frame("svc", "challenge-token")).unwrap();
+            let response = read_frame_within(&mut probe, Duration::from_secs(2));
+            assert_eq!(response.func(), Some("crypto"));
+            assert_eq!(response.get_str("token"), Some(""));
+            probe.write(&upstream_release()).unwrap();
+        });
+
+        let mut broker = FrameStream::new(Connection::Plain(broker_stream));
+        let error = run_checkauth(
+            &state,
+            &protocol_hello(),
+            &command_info_for("svc"),
+            &ClientContext::default(),
+            &mut broker,
+            false,
+        )
+        .expect_err("a missing service ticket must fail the probe");
+        upstream_thread.join().expect("upstream thread panicked");
+        assert_eq!(error, "no service-user ticket");
+        assert!(
+            !error.contains(invalid_hash),
+            "the failure must not print a ticket hash: {error}"
+        );
+        assert!(
+            matches!(
+                next_wire_event(&mut client, Duration::from_millis(30)),
+                WireEvent::Timeout | WireEvent::Closed
+            ),
+            "a failed service-user probe must fail closed, not relay the challenge"
+        );
+    }
+
+    #[test]
+    fn client_challenge_is_relayed_even_when_service_user_ticket_exists() {
+        const REPLY: &str = "client challenge relayed";
+        let (upstream, target) = bind_upstream();
+        let directory = TempDir::new("client-challenge");
+        let authority = target.authority();
+        let state = service_ticket_state(&directory, &authority, SERVICE_HASH, target);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let upstream_thread = std::thread::spawn(move || {
+            let mut frames = FrameStream::new(Connection::Plain(
+                upstream.accept().expect("accept primed connection").0,
+            ));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let hello = read_frame_within(&mut frames, Duration::from_secs(2));
+            assert_eq!(hello.func(), Some("protocol"));
+            frames.write(&synthetic_protocol_reply()).unwrap();
+
+            let hello = read_frame_within(&mut frames, Duration::from_secs(2));
+            assert_eq!(hello.func(), Some("protocol"));
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-changes"));
+            assert_eq!(command.get_str("user"), Some("alice"));
+
+            frames
+                .write(&crypto_frame("alice", "challenge-token"))
+                .unwrap();
+            let response = read_frame_within(&mut frames, Duration::from_secs(2));
+            assert_eq!(response.func(), Some("crypto"));
+            assert_eq!(
+                response.get_str("token"),
+                Some("client-ticket"),
+                "a client's challenge must be answered by that client, not the service ticket"
+            );
+            frames.write(&upstream_output(REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        assert_eq!(
+            read_frame_within(&mut client, Duration::from_secs(2)).func(),
+            Some("protocol")
+        );
+        client.write(&command_frame("changes")).unwrap();
+
+        let challenge = read_frame_within(&mut client, Duration::from_secs(2));
+        assert_eq!(challenge.func(), Some("client-Crypto"));
+        assert_eq!(challenge.get_str("user"), Some("alice"));
+        client.write(&client_crypto("client-ticket")).unwrap();
+
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(REPLY)),
+            "the command did not complete: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        upstream_thread.join().expect("upstream thread panicked");
+    }
+
+    #[test]
+    fn failed_checkauth_becomes_documented_rejection_and_connection_stays_usable() {
+        const SECOND_OK: &str = "second command answered";
+        let (upstream, target) = bind_upstream();
+        let config = BrokerConfig::parse_str(
+            &config_with_rules(
+                "command: changes\n{\n    action = pass;\n    checkauth = true;\n}\n",
+            ),
+            "test",
+        )
+        .expect("parse checkauth config");
+        let state = broker_state_with_config(config, target);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let upstream_thread = std::thread::spawn(move || {
+            // Primed connection: greeting, then the next command after the
+            // failed probe.
+            let mut primed = FrameStream::new(Connection::Plain(
+                upstream.accept().expect("accept primed connection").0,
+            ));
+            primed
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut primed, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            primed.write(&synthetic_protocol_reply()).unwrap();
+
+            // Broker-originated checkauth probe.
+            let mut probe = FrameStream::new(Connection::Plain(
+                upstream.accept().expect("accept checkauth probe").0,
+            ));
+            probe
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            read_frame_within(&mut probe, Duration::from_secs(2));
+            let command = read_command_frame(&mut probe, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-protects"));
+            probe
+                .write(&crypto_frame("alice", "challenge-token"))
+                .unwrap();
+            let response = read_frame_within(&mut probe, Duration::from_secs(2));
+            assert_eq!(response.func(), Some("crypto"));
+            assert_eq!(response.get_str("token"), Some(""));
+            probe.write(&upstream_release()).unwrap();
+            drop(probe);
+
+            // The client connection must remain usable for a later command.
+            assert_eq!(
+                read_frame_within(&mut primed, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            let command = read_command_frame(&mut primed, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-info"));
+            primed.write(&upstream_output(SECOND_OK)).unwrap();
+            primed.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        assert_eq!(
+            read_frame_within(&mut client, Duration::from_secs(2)).func(),
+            Some("protocol")
+        );
+        client.write(&command_frame("changes")).unwrap();
+
+        let challenge = read_frame_within(&mut client, Duration::from_secs(2));
+        assert_eq!(challenge.func(), Some("client-Crypto"));
+        // An empty ticket response makes the probe fail explicitly.
+        client.write(&client_crypto("")).unwrap();
+
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            failing_frame(&frames, "Authentication at broker failed!").is_some(),
+            "a failed checkauth must reject with the documented message: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        client.write(&command_frame("info")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(SECOND_OK)),
+            "the connection was not usable after a checkauth rejection: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        upstream_thread.join().expect("upstream thread panicked");
     }
 
     #[test]
