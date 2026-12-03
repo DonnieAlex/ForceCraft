@@ -1410,10 +1410,7 @@ fn handle_connection(
                     // The client switches its own stream to compression. We
                     // terminate that layer and re-encode toward the server.
                     client.enable_decompression().map_err(|e| e.to_string())?;
-                    if relay.config.compress_server
-                        && !relay.config.no_compression
-                        && !upstream_compression_enabled
-                    {
+                    if should_compress_upstream(&relay.config, upstream_compression_enabled) {
                         upstream.enable_compression().map_err(|e| e.to_string())?;
                         upstream_compression_enabled = true;
                     }
@@ -1436,9 +1433,7 @@ fn handle_connection(
                     .map_err(|e| format!("client -> upstream: {e}"))?;
 
                 if func == "protocol"
-                    && relay.config.compress_server
-                    && !relay.config.no_compression
-                    && !upstream_compression_enabled
+                    && should_compress_upstream(&relay.config, upstream_compression_enabled)
                 {
                     // Reference proxy behavior: send `compress1` right after
                     // the protocol request and compress the server link.
@@ -1515,6 +1510,14 @@ fn frame_size(frame: &Message) -> u64 {
 
 fn is_compress_marker(func: &str) -> bool {
     func == "compress1" || func == "compress2"
+}
+
+/// The proxy compresses its link to the server only when the operator asked
+/// for it, the global disable is off, and the link is not already compressed.
+/// Keeping the decision in one helper prevents the client-marker and protocol
+/// paths from drifting apart.
+fn should_compress_upstream(config: &ProxyConfig, already_enabled: bool) -> bool {
+    !already_enabled && config.compress_server && !config.no_compression
 }
 
 fn fault_budget(max_mb: u64) -> Option<u64> {
@@ -2250,6 +2253,37 @@ mod tests {
         assert!(ProxyConfig::parse(&["-vlbr.proxy.case=4".to_string()]).is_err());
         assert!(ProxyConfig::parse(&["-vproxy.monitor.level=9".to_string()]).is_err());
         assert!(ProxyConfig::parse(&["-m4".to_string()]).is_err());
+    }
+
+    #[test]
+    fn compression_policy_is_disabled_by_minus_c_and_requires_opt_in() {
+        let plain = ProxyConfig::parse(&[]).unwrap();
+        assert!(!should_compress_upstream(&plain, false));
+
+        let enabled = ProxyConfig::parse(&["-vproxy.compress=1".to_string()]).unwrap();
+        assert!(enabled.compress_server);
+        assert!(should_compress_upstream(&enabled, false));
+        assert!(
+            !should_compress_upstream(&enabled, true),
+            "an already compressed link is not compressed twice"
+        );
+
+        let disabled = ProxyConfig::parse(&[
+            "-vproxy.compress=1".to_string(),
+            "-c".to_string(),
+        ])
+        .unwrap();
+        assert!(disabled.no_compression);
+        assert!(!should_compress_upstream(&disabled, false));
+    }
+
+    #[test]
+    fn only_compress1_and_compress2_are_markers() {
+        assert!(is_compress_marker("compress1"));
+        assert!(is_compress_marker("compress2"));
+        assert!(!is_compress_marker("compress"));
+        assert!(!is_compress_marker("compress3"));
+        assert!(!is_compress_marker("user-discover"));
     }
 
     #[test]
