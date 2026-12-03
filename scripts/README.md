@@ -332,6 +332,19 @@ on their own PRs. The orchestrator groups open PRs into a build round, merges
 them into a round branch and uses `build run` to dispatch the scheduled
 workflow on that branch.
 
+# Licence audit
+
+`audit-third-party.sh` reads the locked dependency graph with `cargo metadata`
+and prints the direct dependencies of each workspace member, followed by
+transitive crates whose licence needs review. It exits nonzero on a licence that
+cannot be satisfied by an Apache-2.0 distribution. See
+[`docs/third-party.md`](../docs/third-party.md).
+
+```sh
+scripts/audit-third-party.sh
+CARGO_NET_OFFLINE=true scripts/audit-third-party.sh
+```
+
 `scripts/board-bootstrap.py` creates or repairs the coordination issue, the
 metadata scale epic and its M0–M8 workstreams, the current listing hotfix and
 the external epics. It is idempotent by title. See
