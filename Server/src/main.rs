@@ -6163,7 +6163,14 @@ fn handle_client<S: ClientIo + Send>(
                     }
                 }
                 let json = {
-                    let st = state.read_ok();
+                    let mut st = state.write_ok();
+                    // A state dump is a full snapshot: hydrate lazy histories
+                    // first or the receiver would silently lose them.
+                    if let Err(error) = metadata::hydrate_all_histories(&mut st, root) {
+                        eprintln!("forcecraft: cannot dump full state: {error}");
+                        send_release(&mut stream)?;
+                        continue;
+                    }
                     serde_json::to_string(&*st).unwrap_or_default()
                 };
                 // Sign the exact snapshot bytes so a captured response (or a

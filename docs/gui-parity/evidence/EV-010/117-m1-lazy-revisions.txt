@@ -27,9 +27,10 @@ Hydration sites
 - Write paths that append or rewrite a head hydrate first: submit, resubmit,
   unsubmit, archive, restore and undo. This prevents a later save from writing
   an empty history over the durable revision rows.
-- Named checkpoints/journals and replication hydrate every lazy history before
-  serializing the full state. If that hydration cannot complete, the snapshot
-  or replication attempt fails instead of silently shipping an empty history.
+- Named checkpoints/journals, the `fc-dumpstate` snapshot and replication
+  hydrate every lazy history before serializing the full state. If that
+  hydration cannot complete, the snapshot or replication attempt fails instead
+  of silently shipping an empty history.
 - A bare head print reconstructs the head revision from the already verified
   head fields; it does not read the store.
 
