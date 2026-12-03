@@ -303,6 +303,10 @@ configuration upgrade uses
 [`docs/upgrade-rollback.md`](../docs/upgrade-rollback.md). Counter and log
 controls are listed in [`docs/observability.md`](../docs/observability.md).
 
+`fcc admin sysinfo` prints the build version, server root, transport, replica
+mode, uptime, state counts and the admission counters. It is super-only and
+never includes passwords, tickets or key material.
+
 ## Why "ForceCraft"
 
 A nod to the version-control lineage ("force") and the ArtCraft application
