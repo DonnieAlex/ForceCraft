@@ -241,6 +241,215 @@ fn files_metadata(state: &State) -> HashMap<String, FileRecord> {
         .collect()
 }
 
+/// The current `FORCECRAFT_METADATA_STORE` switch. Read at command time so a
+/// test or an operator can flip it without rebuilding; the default is off.
+fn metadata_store_reads() -> bool {
+    metadata::Flags::from_env().store
+}
+
+/// A filespec the metadata store can answer from its depot-path index.
+enum StoreLookup<'a> {
+    Exact(&'a str),
+    Prefix(&'a str),
+}
+
+/// Translate a filespec into an index-friendly store lookup, or `None` when
+/// the legacy in-memory matcher is still required.
+///
+/// The store indexes depot paths, so it answers an exact path and a trailing
+/// `...` prefix directly. Wildcards (`*`) and bare basenames have no index and
+/// keep the fallback. `//...` also keeps the fallback: removing its suffix
+/// leaves `//`, whose SQLite successor bound is `//0`, and every `//depot/...`
+/// row sorts above that bound. An unbounded listing already has to walk the
+/// whole map, so the fallback is the correct answer there.
+fn store_lookup(pattern: &str) -> Option<StoreLookup<'_>> {
+    if pattern.contains('*') || !pattern.starts_with("//") {
+        return None;
+    }
+    if let Some(prefix) = pattern.strip_suffix("...") {
+        (prefix != "//").then_some(StoreLookup::Prefix(prefix))
+    } else {
+        Some(StoreLookup::Exact(pattern))
+    }
+}
+
+/// Fetch the records matching every filespec from the store, or `None` when
+/// the store cannot answer the request. A missing store and any query error
+/// also return `None` so callers keep the legacy snapshot path.
+///
+/// The result is sorted by depot path and bounded to matching rows; it never
+/// clones the whole `State.files` map. Histories come from the store, so lazy
+/// in-memory records do not need hydration on this path.
+fn store_files(root: &str, patterns: &[String]) -> Option<Vec<(String, FileRecord)>> {
+    if patterns.is_empty() || !metadata::exists(root) {
+        return None;
+    }
+    let mut lookups = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        lookups.push(store_lookup(pattern)?);
+    }
+    let store = metadata::MetadataStore::open(root).ok()?;
+    let mut records: HashMap<String, FileRecord> = HashMap::new();
+    for lookup in lookups {
+        match lookup {
+            StoreLookup::Exact(depot) => {
+                if let Some(record) = store.file(depot).ok()? {
+                    records.insert(depot.to_string(), record);
+                }
+            }
+            StoreLookup::Prefix(prefix) => {
+                for (depot, record) in store.files_in(prefix).ok()? {
+                    records.insert(depot, record);
+                }
+            }
+        }
+    }
+    let mut records: Vec<(String, FileRecord)> = records.into_iter().collect();
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(records)
+}
+
+/// Store records for `patterns`, filtered by `user`'s list or read access.
+/// Returns `None` when the store cannot answer; callers fall back to the
+/// in-memory snapshot.
+fn store_access_filtered(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    patterns: &[String],
+    read_access: bool,
+) -> Option<Vec<(String, FileRecord)>> {
+    let records = store_files(root, patterns)?;
+    let st = state.read_ok();
+    let mut selected: Vec<(String, FileRecord)> = records
+        .into_iter()
+        .filter(|(depot, _)| {
+            if read_access {
+                has_read_access(&st, user, depot)
+            } else {
+                has_list_access(&st, user, depot)
+            }
+        })
+        .map(|(depot, record)| (depot, record.without_content()))
+        .collect();
+    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(selected)
+}
+
+/// Resolve a command family's filespecs either from the store (`use_store`)
+/// or from the loaded snapshot. Test-only: production handlers pick the path
+/// around their own state snapshot, but tests use this to compare both paths.
+#[cfg(test)]
+fn read_selected(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    patterns: &[String],
+    use_store: bool,
+) -> Vec<(String, FileRecord)> {
+    if use_store {
+        if let Some(records) = store_access_filtered(state, root, user, patterns, false) {
+            return records;
+        }
+    }
+    let st = state.read_ok();
+    let mut selected: Vec<(String, FileRecord)> = st
+        .files
+        .iter()
+        .filter(|(depot, _)| {
+            patterns.is_empty()
+                || patterns
+                    .iter()
+                    .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+        })
+        .filter(|(depot, _)| has_list_access(&st, user, depot))
+        .map(|(depot, record)| (depot.clone(), record.without_content()))
+        .collect();
+    selected.sort_by(|a, b| a.0.cmp(&b.0));
+    selected
+}
+
+/// Depot paths recorded for the `@label` patterns, deduplicated and sorted.
+fn label_depots(state: &Arc<RwLock<State>>, patterns: &[String]) -> Vec<String> {
+    let st = state.read_ok();
+    let mut depots = Vec::new();
+    for pat in patterns {
+        let name = &pat[1..];
+        if let Some(revs) = st.label_revs.get(name) {
+            depots.extend(revs.keys().cloned());
+        } else if let Some(list) = st.labels.get(name) {
+            depots.extend(list.iter().cloned());
+        }
+    }
+    depots.sort();
+    depots.dedup();
+    depots
+}
+
+/// Label members from the store. A label is a bounded list of depot paths, so
+/// this avoids cloning the whole file map. Rows the store does not return are
+/// filled from the snapshot one path at a time, which also keeps labels that
+/// reference recently removed files from changing their historical output.
+fn label_store_files(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    patterns: &[String],
+) -> Option<HashMap<String, FileRecord>> {
+    let depots = label_depots(state, patterns);
+    if depots.is_empty() {
+        return Some(HashMap::new());
+    }
+    let records = store_files(root, &depots)?;
+    let mut files: HashMap<String, FileRecord> = records
+        .into_iter()
+        .map(|(depot, record)| (depot, record.without_content()))
+        .collect();
+    let st = state.read_ok();
+    for depot in depots {
+        if !files.contains_key(&depot) {
+            if let Some(record) = st.files.get(&depot) {
+                files.insert(depot, record.without_content());
+            }
+        }
+    }
+    Some(files)
+}
+
+/// Files for `print`, from the store when the request is index-friendly.
+///
+/// Labels resolve to their recorded depot paths and then use the same per-path
+/// lookup; a plain `print` with no filespec is unbounded and stays on the
+/// snapshot. Access filtering is deliberately left to the print handler so it
+/// can report denied paths exactly as before.
+fn print_store_files(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    patterns: &[String],
+    labels_only: bool,
+    use_store: bool,
+) -> Option<HashMap<String, FileRecord>> {
+    if !use_store {
+        return None;
+    }
+    if labels_only {
+        return label_store_files(state, root, patterns);
+    }
+    if patterns.is_empty() {
+        return None;
+    }
+    let wanted: Vec<String> = patterns
+        .iter()
+        .map(|pattern| split_rev(pattern).0.to_string())
+        .collect();
+    let records = store_files(root, &wanted)?;
+    Some(
+        records
+            .into_iter()
+            .map(|(depot, record)| (depot, record.without_content()))
+            .collect(),
+    )
+}
+
 /// Attach lazy single-revision histories before a handler inspects
 /// `record.revisions`. Safe to call unconditionally: it takes the write lock
 /// briefly and the store is only opened when at least one record is lazy.
@@ -6485,7 +6694,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     index += 1;
                 }
-                send_fstat(&mut stream, state, &client, &cwd, &user, &pattern, &msg, allow_local_io)?;
+                send_fstat(&mut stream, state, root, &client, &cwd, &user, &pattern, &msg, allow_local_io)?;
             }
 
             "user-cstat" => {
@@ -17018,13 +17227,22 @@ fn send_files(
             depots
         };
         hydrate_histories(state, root, &label_depots);
+        let store_labels = if metadata_store_reads() {
+            label_store_files(state, root, &patterns)
+        } else {
+            None
+        };
         let (label_revs, labels, files): (
             HashMap<String, HashMap<String, u32>>,
             HashMap<String, Vec<String>>,
             HashMap<String, FileRecord>,
         ) = {
             let st = state.read_ok();
-            (st.label_revs.clone_inner(), st.labels.clone_inner(), files_metadata(&st))
+            let files = match store_labels {
+                Some(files) => files,
+                None => files_metadata(&st),
+            };
+            (st.label_revs.clone_inner(), st.labels.clone_inner(), files)
         };
         for pat in &patterns {
             let name = &pat[1..];
@@ -17086,25 +17304,42 @@ fn send_files(
         head_type: String,
     }
     let listing_started = std::time::Instant::now();
-    let mut selected: Vec<FileListRow> = {
-        let st = state.read_ok();
-        st.files
-            .iter()
-            .filter(|(depot, _)| {
-                patterns.is_empty()
-                    || patterns
-                        .iter()
-                        .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
-            })
-            .filter(|(depot, _)| has_list_access(&st, user, depot))
+    let store_selected = if metadata_store_reads() {
+        store_access_filtered(state, root, user, &patterns, false)
+    } else {
+        None
+    };
+    let mut selected: Vec<FileListRow> = match store_selected {
+        Some(records) => records
+            .into_iter()
             .map(|(depot, record)| FileListRow {
-                depot: depot.clone(),
+                depot,
                 head_rev: record.head_rev,
-                head_action: record.head_action.clone(),
+                head_action: record.head_action,
                 head_change: record.head_change,
-                head_type: record.head_type.clone(),
+                head_type: record.head_type,
             })
-            .collect()
+            .collect(),
+        None => {
+            let st = state.read_ok();
+            st.files
+                .iter()
+                .filter(|(depot, _)| {
+                    patterns.is_empty()
+                        || patterns
+                            .iter()
+                            .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+                })
+                .filter(|(depot, _)| has_list_access(&st, user, depot))
+                .map(|(depot, record)| FileListRow {
+                    depot: depot.clone(),
+                    head_rev: record.head_rev,
+                    head_action: record.head_action.clone(),
+                    head_change: record.head_change,
+                    head_type: record.head_type.clone(),
+                })
+                .collect()
+        }
     };
     selected.sort_by(|a, b| a.depot.cmp(&b.depot));
     let had_match = !selected.is_empty();
@@ -17285,6 +17520,7 @@ fn opened_report(
 fn send_fstat(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    root: &str,
     client: &str,
     cwd: &str,
     user: &str,
@@ -17312,17 +17548,25 @@ fn send_fstat(
         .args()
         .iter()
         .any(|a| a.starts_with(b"-O") && a.contains(&b'a'));
+    let store_selected = if metadata_store_reads() {
+        store_access_filtered(state, root, user, std::slice::from_ref(&pattern), false)
+    } else {
+        None
+    };
     let (files, opened, attributes, have, have_rev, clients) = {
         let st = state.read_ok();
-        let files: HashMap<String, FileRecord> = st
-            .files
-            .iter()
-            .filter(|(depot, _)| {
-                depot_matches(&pattern, depot) || basename(&pattern) == basename(depot)
-            })
-            .filter(|(depot, _)| has_list_access(&st, user, depot))
-            .map(|(depot, record)| (depot.clone(), record.without_content()))
-            .collect();
+        let files: HashMap<String, FileRecord> = match store_selected {
+            Some(records) => records.into_iter().collect(),
+            None => st
+                .files
+                .iter()
+                .filter(|(depot, _)| {
+                    depot_matches(&pattern, depot) || basename(&pattern) == basename(depot)
+                })
+                .filter(|(depot, _)| has_list_access(&st, user, depot))
+                .map(|(depot, record)| (depot.clone(), record.without_content()))
+                .collect(),
+        };
         (
             files,
             st.opened.clone(),
@@ -18425,7 +18669,10 @@ fn send_print(
         || patterns
             .iter()
             .any(|p| !p.starts_with('@') && split_rev(p).1.is_some());
-    if needs_history {
+    // The store already carries full histories, so a store-backed request does
+    // not need to hydrate lazy in-memory records first.
+    let store_map = print_store_files(state, root, &patterns, labels_only, metadata_store_reads());
+    if needs_history && store_map.is_none() {
         let mut targets: Vec<String> = Vec::new();
         {
             let st = state.read_ok();
@@ -18460,21 +18707,24 @@ fn send_print(
     }
     let (files, archives, attributes) = {
         let st = state.read_ok();
-        let files: HashMap<String, FileRecord> = st
-            .files
-            .iter()
-            .filter(|(depot, _)| {
-                labels_only
-                    || patterns.is_empty()
-                    || patterns.iter().any(|p| {
-                        let (path, _) = split_rev(p);
-                        depot_matches(path, depot)
-                            || basename(path) == basename(depot)
-                            || path == depot.as_str()
-                    })
-            })
-            .map(|(depot, record)| (depot.clone(), record.without_content()))
-            .collect();
+        let files: HashMap<String, FileRecord> = match store_map {
+            Some(files) => files,
+            None => st
+                .files
+                .iter()
+                .filter(|(depot, _)| {
+                    labels_only
+                        || patterns.is_empty()
+                        || patterns.iter().any(|p| {
+                            let (path, _) = split_rev(p);
+                            depot_matches(path, depot)
+                                || basename(path) == basename(depot)
+                                || path == depot.as_str()
+                        })
+                })
+                .map(|(depot, record)| (depot.clone(), record.without_content()))
+                .collect(),
+        };
         (files, st.archives.clone(), st.attributes.clone())
     };
     let trait_name = flag_value(&msg.args(), "-T").unwrap_or_default();
@@ -18680,30 +18930,38 @@ fn send_filelog(
     let limit = flag_value(&msg.args(), "-m")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
-    let depots: Vec<String> = {
-        let st = state.read_ok();
-        st.files
-            .keys()
-            .filter(|depot| {
-                depot_matches(pattern, depot) || basename(pattern) == basename(depot)
-            })
-            .filter(|depot| has_list_access(&st, user, depot))
-            .cloned()
-            .collect()
+    let selected = if metadata_store_reads() {
+        store_access_filtered(state, root, user, std::slice::from_ref(&pattern.to_string()), false)
+    } else {
+        None
     };
-    hydrate_histories(state, root, &depots);
-    let (mut selected, changes) = {
-        let st = state.read_ok();
-        let selected: Vec<(String, FileRecord)> = st
-            .files
-            .iter()
-            .filter(|(depot, _)| {
-                depot_matches(pattern, depot) || basename(pattern) == basename(depot)
-            })
-            .filter(|(depot, _)| has_list_access(&st, user, depot))
-            .map(|(depot, record)| (depot.clone(), record.without_content()))
-            .collect();
-        (selected, st.changes.clone())
+    let (mut selected, changes) = match selected {
+        Some(records) => (records, state.read_ok().changes.clone()),
+        None => {
+            let depots: Vec<String> = {
+                let st = state.read_ok();
+                st.files
+                    .keys()
+                    .filter(|depot| {
+                        depot_matches(pattern, depot) || basename(pattern) == basename(depot)
+                    })
+                    .filter(|depot| has_list_access(&st, user, depot))
+                    .cloned()
+                    .collect()
+            };
+            hydrate_histories(state, root, &depots);
+            let st = state.read_ok();
+            let selected: Vec<(String, FileRecord)> = st
+                .files
+                .iter()
+                .filter(|(depot, _)| {
+                    depot_matches(pattern, depot) || basename(pattern) == basename(depot)
+                })
+                .filter(|(depot, _)| has_list_access(&st, user, depot))
+                .map(|(depot, record)| (depot.clone(), record.without_content()))
+                .collect();
+            (selected, st.changes.clone())
+        }
     };
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     if selected.is_empty() {
@@ -23051,6 +23309,259 @@ mod parity_tests {
         let report = opened_report(&opened, &clients, "ws2", "bob", "//depot/a.txt");
         assert!(!report.our_lock);
         assert_eq!(report.other_open, 0);
+    }
+}
+
+#[cfg(test)]
+mod metadata_read_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("forcecraft-reads-{name}-{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn record(rev: u32, change: u32, action: &str, time: i64) -> FileRecord {
+        // No blob reference: these tests exercise metadata selection, and an
+        // empty body prints without touching the content store.
+        let content_id = String::new();
+        let content_digest = format!("{rev:032X}");
+        FileRecord {
+            head_rev: rev,
+            head_action: action.to_string(),
+            head_type: "text".to_string(),
+            head_time: time,
+            head_change: change,
+            head_mod_time: time,
+            content_id: content_id.clone(),
+            content_size: 7,
+            content_digest: content_digest.clone(),
+            revisions: vec![Revision {
+                rev,
+                action: action.to_string(),
+                change,
+                time,
+                content_id,
+                content_size: 7,
+                content_digest,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn populated_state() -> State {
+        let mut state = default_state();
+        state
+            .files
+            .insert("//depot/a.txt".to_string(), record(1, 1, "add", 1_700_000_001));
+        state.files.insert(
+            "//depot/dir/b.txt".to_string(),
+            record(2, 2, "edit", 1_700_000_002),
+        );
+        state.files.insert(
+            "//depot/dir/c.bin".to_string(),
+            record(1, 3, "add", 1_700_000_003),
+        );
+        state.files.insert(
+            "//depot/other/d.txt".to_string(),
+            record(1, 4, "add", 1_700_000_004),
+        );
+        state.labels.insert(
+            "rel".to_string(),
+            vec!["//depot/a.txt".to_string(), "//depot/dir/b.txt".to_string()],
+        );
+        state
+    }
+
+    fn persisted(name: &str, state: &mut State) -> (std::path::PathBuf, String) {
+        let root = scratch(name);
+        let root_s = root.to_string_lossy().into_owned();
+        metadata::save(&root_s, state).unwrap();
+        (root, root_s)
+    }
+
+    fn listing(records: &[(String, FileRecord)]) -> Vec<(String, u32, String, u32, String)> {
+        records
+            .iter()
+            .map(|(depot, record)| {
+                (
+                    depot.clone(),
+                    record.head_rev,
+                    record.head_action.clone(),
+                    record.head_change,
+                    record.head_type.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn paths(records: &[(String, FileRecord)]) -> Vec<String> {
+        records.iter().map(|(depot, _)| depot.clone()).collect()
+    }
+
+    #[test]
+    fn store_prefix_and_exact_lookups_match_the_state() {
+        let mut state = populated_state();
+        let (root, root_s) = persisted("matching", &mut state);
+        let state = Arc::new(RwLock::new(state));
+
+        for patterns in [
+            vec!["//depot/dir/...".to_string()],
+            vec!["//depot/a.txt".to_string()],
+            vec![
+                "//depot/a.txt".to_string(),
+                "//depot/other/...".to_string(),
+            ],
+        ] {
+            let store = read_selected(&state, &root_s, "alice", &patterns, true);
+            let legacy = read_selected(&state, &root_s, "alice", &patterns, false);
+            assert_eq!(listing(&store), listing(&legacy), "patterns {patterns:?}");
+            assert!(!store.is_empty());
+        }
+        assert!(paths(&read_selected(
+            &state,
+            &root_s,
+            "alice",
+            &["//depot/dir/...".to_string()],
+            true,
+        ))
+        .iter()
+        .all(|path| path.starts_with("//depot/dir/")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_results_are_ordered_and_filtered_by_access() {
+        let mut state = populated_state();
+        state.protects = "write alice * * //...\nread alice * * -//depot/dir/c.bin\n".to_string();
+        let (root, root_s) = persisted("access", &mut state);
+        let state = Arc::new(RwLock::new(state));
+        let patterns = vec!["//depot/...".to_string()];
+
+        let store = read_selected(&state, &root_s, "alice", &patterns, true);
+        let legacy = read_selected(&state, &root_s, "alice", &patterns, false);
+        assert_eq!(listing(&store), listing(&legacy));
+        assert_eq!(
+            paths(&store),
+            vec![
+                "//depot/a.txt".to_string(),
+                "//depot/dir/b.txt".to_string(),
+                "//depot/other/d.txt".to_string(),
+            ]
+        );
+        assert!(!paths(&store).contains(&"//depot/dir/c.bin".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flag_off_and_missing_store_keep_the_snapshot_path() {
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        std::env::remove_var("FORCECRAFT_METADATA_STORE");
+        assert!(!metadata_store_reads());
+        if let Some(value) = previous {
+            std::env::set_var("FORCECRAFT_METADATA_STORE", value);
+        }
+
+        let state = populated_state();
+        let patterns = vec!["//depot/dir/...".to_string()];
+        // No database on disk: the store cannot answer and the snapshot wins.
+        let root = scratch("missing");
+        let root_s = root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(state));
+        let missing = read_selected(&state, &root_s, "alice", &patterns, true);
+        assert_eq!(
+            paths(&missing),
+            vec![
+                "//depot/dir/b.txt".to_string(),
+                "//depot/dir/c.bin".to_string(),
+            ]
+        );
+
+        // Flag off after a save still returns exactly the snapshot result.
+        let mut state = populated_state();
+        let (root, root_s) = persisted("flag-off", &mut state);
+        let state = Arc::new(RwLock::new(state));
+        assert_eq!(
+            listing(&read_selected(&state, &root_s, "alice", &patterns, false)),
+            listing(&read_selected(&state, &root_s, "alice", &patterns, true))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filelog_and_print_metadata_can_come_from_the_store() {
+        struct FlagGuard(Option<String>);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+                    None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+                }
+            }
+        }
+
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let _guard = FlagGuard(previous);
+
+        let mut state = populated_state();
+        let (root, root_s) = persisted("lazy-history", &mut state);
+        let flags = metadata::Flags {
+            lazy_revisions: true,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let mut loaded = metadata::load(&root_s).expect("persisted state");
+        assert_eq!(metadata::apply_lazy_revisions(&mut loaded, &flags), 4);
+        assert!(loaded
+            .files
+            .get("//depot/a.txt")
+            .unwrap()
+            .revisions
+            .is_empty());
+        let state = Arc::new(RwLock::new(loaded));
+
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+        // The snapshot history is lazy, so these outputs prove the handlers
+        // read the store instead of the in-memory records.
+        let mut log = Vec::new();
+        let mut log_msg = Message::new();
+        log_msg.put("", "//depot/a.txt");
+        send_filelog(&mut log, &state, &root_s, "//depot/a.txt", &log_msg, "alice").unwrap();
+        let log_text = String::from_utf8_lossy(&log);
+        assert!(log_text.contains("//depot/a.txt"));
+        assert!(log_text.contains("change 1"));
+
+        let mut printed = Vec::new();
+        let mut print_msg = Message::new();
+        print_msg.put("", "//depot/a.txt");
+        send_print(&mut printed, &state, &root_s, "alice", &print_msg).unwrap();
+        let print_text = String::from_utf8_lossy(&printed);
+        assert!(print_text.contains("//depot/a.txt"));
+        assert!(print_text.contains("#1"));
+
+        // Print labels resolve through the store too.
+        let print_files = print_store_files(
+            &state,
+            &root_s,
+            &["@rel".to_string()],
+            true,
+            true,
+        )
+        .expect("store-backed label");
+        assert_eq!(print_files.len(), 2);
+        assert!(print_files.contains_key("//depot/dir/b.txt"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
