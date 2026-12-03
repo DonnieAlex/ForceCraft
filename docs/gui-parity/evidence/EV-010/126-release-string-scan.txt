@@ -1,0 +1,32 @@
+Release string scan smoke — 2026-12-03
+
+Host: Linux
+Script: scripts/scan-release-strings.sh
+
+1. Current source-built server binary:
+
+   scripts/scan-release-strings.sh \
+     /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/debug/forcecraft
+
+   Result: exit 0
+   Output: scan-release-strings: clean: 1 binary(ies) scanned
+
+2. Stale release server binary from 2026-12-02 (pre-clean-room tree):
+
+   scripts/scan-release-strings.sh \
+     /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft
+
+   Result: exit 1
+   Output: 11 markers found. The markers are the old specification form
+   headers and owner-line prose that the current source has already
+   replaced. The exact vendor lines are deliberately not reproduced in this
+   evidence file.
+
+3. Usage errors:
+
+   scripts/scan-release-strings.sh            -> exit 2, no binaries
+   scripts/scan-release-strings.sh --bogus    -> exit 2, unknown option
+
+Conclusion: the scan detects pre-clean-room prose in shipped bytes and passes a
+binary built from the current source. Release builds must be rebuilt from the
+frozen commit before this check.

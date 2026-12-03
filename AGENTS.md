@@ -200,6 +200,9 @@ normalize the comment/help block instead.
 - Black-box observation only; no decompilation.
 - Keep `NOTICE`, `ASSETS.md` and `docs/clean-room.md` current.
 - Every new asset needs a provenance row in `ASSETS.md`.
+- Before publishing, run the public-release checklist in
+  [`docs/release-clean-room.md`](docs/release-clean-room.md), including
+  `scripts/scan-release-strings.sh` on every shipped binary.
 - Run `scripts/check-original-prose.sh` before opening a PR.
 
 Call the other implementation **reference software/client/server**, not by a
