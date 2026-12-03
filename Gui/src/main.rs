@@ -13003,10 +13003,17 @@ fn load_saved_filters(
     for tab in MainTab::ALL_TABS {
         let prefix = format!("ui.filters.{}.", tab.persist_key());
         let index = tab.index();
-        for (key, raw) in settings {
-            let Some(suffix) = key.strip_prefix(&prefix) else {
-                continue;
-            };
+        // A file can contain two keys that decode to the same name (for
+        // example `A` and the equivalent `%41`). Sort first so the surviving
+        // record does not depend on hash-map iteration order.
+        let mut entries: Vec<(&str, &String)> = settings
+            .iter()
+            .filter_map(|(key, raw)| {
+                key.strip_prefix(&prefix).map(|suffix| (suffix, raw))
+            })
+            .collect();
+        entries.sort_by(|left, right| left.0.cmp(right.0));
+        for (suffix, raw) in entries {
             if suffix == "last" {
                 continue;
             }
@@ -71086,5 +71093,559 @@ mod connection_tests {
             assert_eq!(saved.get("server"), Some(&selected.server));
             assert!(!app.reconnect_pending);
         });
+    }
+}
+
+#[cfg(test)]
+mod saved_filter_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn row(field: usize, op: usize, value: &str) -> FilterRow {
+        FilterRow {
+            field,
+            op,
+            value: value.to_string(),
+        }
+    }
+
+    fn state_for(tab: MainTab, rows: Vec<FilterRow>) -> FilterState {
+        let mut state = FilterState::new(tab);
+        state.rows = rows;
+        state
+    }
+
+    fn names(entries: &[SavedFilter]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.name.as_str()).collect()
+    }
+
+    fn assert_state_eq(actual: &FilterState, expected: &FilterState) {
+        assert_eq!(actual.expanded, expected.expanded, "expanded");
+        assert_eq!(actual.show_shelved, expected.show_shelved, "shelved");
+        assert_eq!(
+            actual.show_stream_check, expected.show_stream_check,
+            "stream check"
+        );
+        assert_eq!(actual.stream_contains, expected.stream_contains, "contains");
+        assert_eq!(actual.workspace_only, expected.workspace_only, "workspace");
+        assert_eq!(actual.match_case, expected.match_case, "match case");
+        assert_eq!(actual.show_deleted, expected.show_deleted, "deleted");
+        assert_eq!(actual.whitespace, expected.whitespace, "whitespace");
+        assert_eq!(actual.context_lines, expected.context_lines, "context");
+        assert_eq!(actual.rows.len(), expected.rows.len(), "row count");
+        for (index, (actual, expected)) in
+            actual.rows.iter().zip(expected.rows.iter()).enumerate()
+        {
+            assert_eq!(actual.field, expected.field, "row {index} field");
+            assert_eq!(actual.op, expected.op, "row {index} op");
+            assert_eq!(actual.value, expected.value, "row {index} value");
+        }
+    }
+
+    #[test]
+    fn filter_values_escape_separators_newlines_and_backslashes() {
+        let values = [
+            "",
+            "plain",
+            "left|right",
+            "line one\nline two",
+            "carriage\rreturn",
+            "back\\slash",
+            "trailing\\",
+            "\\n stays literal",
+            "a|b\nc\\d",
+            "field:with:colons",
+            "semi;colon",
+            "percent%20",
+            "unicode \u{2713}",
+        ];
+        for value in values {
+            let encoded = escape_filter_value(value);
+            assert_eq!(
+                unescape_filter_value(&encoded),
+                value,
+                "value {value:?} did not round-trip"
+            );
+            assert!(
+                !encoded.contains(['\n', '\r']),
+                "escaped value leaks a line break: {encoded:?}"
+            );
+            assert_eq!(
+                split_filter_rows(&encoded).len(),
+                1,
+                "escaped value leaks a row separator: {encoded:?}"
+            );
+        }
+        // A dangling escape is preserved; an unknown escape drops only the
+        // backslash. Neither case is allowed to panic.
+        assert_eq!(unescape_filter_value("tail\\"), "tail\\");
+        assert_eq!(unescape_filter_value("drop\\q"), "dropq");
+        assert_eq!(
+            split_filter_rows("a\\|b|c"),
+            vec!["a\\|b".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn filter_names_escape_bytes_and_reject_malformed_keys() {
+        let names = [
+            "My Filter",
+            "a|b",
+            "back\\slash",
+            "100%",
+            "R\u{00E9}sum\u{00E9}",
+            "a=b",
+            "last",
+        ];
+        for name in names {
+            let encoded = encode_filter_name(name);
+            assert_eq!(
+                decode_filter_name(&encoded).as_deref(),
+                Some(name),
+                "name {name:?} did not round-trip"
+            );
+            assert!(
+                !encoded.contains(['|', '\n', '=', '\\']),
+                "encoded name leaks a separator: {encoded:?}"
+            );
+        }
+        // `last` is reserved for the marker key, so its name is escaped too.
+        assert_eq!(encode_filter_name("last"), "%6Cast");
+        assert_eq!(decode_filter_name("%6Cast").as_deref(), Some("last"));
+
+        // A control character is encoded as bytes but the name itself stays
+        // invalid, so a hand-written key cannot smuggle one back in.
+        let newline_name = encode_filter_name("line\nbreak");
+        assert!(!newline_name.contains('\n'));
+        assert!(decode_filter_name(&newline_name).is_none());
+
+        for malformed in [
+            "",
+            "%",
+            "%2",
+            "%ZZ",
+            "%FF",
+            "%00",
+            "bad/name",
+            " bad",
+            "bad ",
+            "tab\tname",
+        ] {
+            assert!(
+                decode_filter_name(malformed).is_none(),
+                "malformed key must be rejected: {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_state_encoding_round_trips_and_malformed_values_fall_back() {
+        let mut state = FilterState::new(MainTab::Pending);
+        state.expanded = false;
+        state.show_shelved = true;
+        state.show_stream_check = true;
+        state.stream_contains = false;
+        state.workspace_only = true;
+        state.match_case = true;
+        state.show_deleted = true;
+        state.whitespace = 2;
+        state.context_lines = 5;
+        state.rows = vec![
+            row(0, 2, "alpha|beta"),
+            row(1, 1, "line\nwith\\slash"),
+            row(2, 0, ":embedded:colons"),
+            row(0, 0, "semi;colon"),
+        ];
+
+        let encoded = encode_filter_state(&state);
+        let decoded = decode_filter_state(&encoded).expect("state round-trip");
+        assert_state_eq(&decoded, &state);
+
+        for malformed in [
+            "",
+            "1",
+            "1;0",
+            "1;0;1",
+            "1;0;1;1",
+            "1;0;1;1;oops",
+            "1;0;1;1;0:1",
+            "x;0;1;1;",
+            "1;x;1;1;",
+            "1;0;x;1;",
+            "1;0;1;x;",
+            "1;0;1;1;0:0:ok|broken",
+        ] {
+            assert!(
+                decode_filter_state(malformed).is_none(),
+                "malformed state must be rejected: {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_filters_load_per_view_with_last_markers() {
+        let pending = MainTab::Pending;
+        let workspaces = MainTab::Workspaces;
+        let branches = MainTab::Branches;
+        let pending_state = state_for(pending, vec![row(0, 0, "alice")]);
+        let workspace_state = state_for(workspaces, vec![row(1, 3, "tools")]);
+        let branch_state = state_for(branches, vec![row(0, 2, "rel")]);
+
+        let mut settings = HashMap::new();
+        settings.insert(
+            "ui.filters.version".to_string(),
+            FILTER_STORE_VERSION.to_string(),
+        );
+        settings.insert(
+            format!("ui.filters.{}.Build", pending.persist_key()),
+            encode_filter_state(&pending_state),
+        );
+        settings.insert(
+            format!("ui.filters.{}.Build", workspaces.persist_key()),
+            encode_filter_state(&workspace_state),
+        );
+        settings.insert(
+            format!("ui.filters.{}.Deploy", branches.persist_key()),
+            encode_filter_state(&branch_state),
+        );
+        settings.insert(
+            format!("ui.filters.{}.last", pending.persist_key()),
+            "Build".to_string(),
+        );
+        settings.insert(
+            format!("ui.filters.{}.last", workspaces.persist_key()),
+            "missing".to_string(),
+        );
+
+        let (saved, last) = load_saved_filters(&settings);
+        assert_eq!(names(&saved[pending.index()]), vec!["Build"]);
+        assert_eq!(names(&saved[workspaces.index()]), vec!["Build"]);
+        assert_eq!(names(&saved[branches.index()]), vec!["Deploy"]);
+        assert_state_eq(&saved[pending.index()][0].state, &pending_state);
+        assert_state_eq(&saved[workspaces.index()][0].state, &workspace_state);
+        assert_state_eq(&saved[branches.index()][0].state, &branch_state);
+        assert_eq!(last[pending.index()].as_deref(), Some("Build"));
+        // A marker naming a filter that was removed from its view is dropped.
+        assert_eq!(last[workspaces.index()], None);
+        assert_eq!(last[branches.index()], None);
+        assert!(saved[branches.index()]
+            .iter()
+            .all(|entry| entry.name != "Build"));
+    }
+
+    #[test]
+    fn saved_filter_duplicates_and_missing_keys_load_deterministically() {
+        let tab = MainTab::Pending;
+        let prefix = format!("ui.filters.{}.", tab.persist_key());
+        let first = state_for(tab, vec![row(0, 0, "first")]);
+        let second = state_for(tab, vec![row(0, 0, "second")]);
+
+        // Two different keys decode to the same name. The winner must not
+        // depend on hash-map iteration order: %41 sorts before A.
+        let mut settings = HashMap::new();
+        settings.insert(
+            format!("{prefix}%41"),
+            encode_filter_state(&first),
+        );
+        settings.insert(format!("{prefix}A"), encode_filter_state(&second));
+        settings.insert(format!("{prefix}%FF"), "not a filter".to_string());
+        settings.insert(format!("{prefix}Broken"), "not a filter".to_string());
+        // No ui.filters.version: a pre-version store is the current schema.
+        let (saved, last) = load_saved_filters(&settings);
+        assert_eq!(names(&saved[tab.index()]), vec!["A"]);
+        assert_eq!(saved[tab.index()][0].state.rows[0].value, "first");
+        assert_eq!(last[tab.index()], None);
+
+        let mut reversed = HashMap::new();
+        reversed.insert(format!("{prefix}A"), encode_filter_state(&second));
+        reversed.insert(
+            format!("{prefix}%41"),
+            encode_filter_state(&first),
+        );
+        let (saved, _) = load_saved_filters(&reversed);
+        assert_eq!(names(&saved[tab.index()]), vec!["A"]);
+        assert_eq!(saved[tab.index()][0].state.rows[0].value, "first");
+
+        settings.insert(format!("{prefix}last"), "ghost".to_string());
+        let (_, last) = load_saved_filters(&settings);
+        assert_eq!(last[tab.index()], None);
+    }
+
+    #[test]
+    fn saved_filter_indices_are_clamped_to_the_current_vocabulary() {
+        let tab = MainTab::Pending;
+        let prefix = format!("ui.filters.{}.", tab.persist_key());
+        let out_of_range = state_for(tab, vec![row(99, 99, "value")]);
+        let mut settings = HashMap::new();
+        settings.insert(
+            format!("{prefix}Clamped"),
+            encode_filter_state(&out_of_range),
+        );
+
+        let (saved, _) = load_saved_filters(&settings);
+        let entry = &saved[tab.index()][0];
+        assert_eq!(entry.name, "Clamped");
+        assert!(entry.state.rows[0].field < fields_for(tab).len());
+        assert!(entry.state.rows[0].op < operators_for(tab).len());
+        assert_eq!(entry.state.rows[0].value, "value");
+    }
+
+    #[test]
+    fn duplicate_settings_lines_keep_the_last_value() {
+        let guard = SettingsTestGuard::new("filters-dupe-lines");
+        std::fs::write(
+            guard.path(),
+            "ui.filters.pending.last=First\nui.filters.pending.last=Second\n",
+        )
+        .expect("write duplicate settings");
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("ui.filters.pending.last").map(String::as_str),
+            Some("Second")
+        );
+    }
+
+    #[test]
+    fn saved_filter_crud_round_trips_per_view() {
+        let settings = SettingsTestGuard::new("filters-crud");
+        let mut app = App::new(egui::Context::default(), None);
+        let pending = MainTab::Pending;
+        let workspaces = MainTab::Workspaces;
+
+        let mut pending_state = FilterState::new(pending);
+        pending_state.expanded = false;
+        pending_state.show_shelved = true;
+        pending_state.match_case = true;
+        pending_state.whitespace = 3;
+        pending_state.context_lines = 4;
+        pending_state.rows = vec![
+            row(0, 2, "ali|ce"),
+            row(1, 0, "line\nwith\\slash"),
+        ];
+        app.filters[pending.index()] = pending_state.clone();
+        app.save_current_filter(pending, "Mine").expect("save pending");
+
+        let mut workspace_state = FilterState::new(workspaces);
+        workspace_state.workspace_only = true;
+        workspace_state.rows = vec![row(1, 1, "")];
+        app.filters[workspaces.index()] = workspace_state.clone();
+        app.save_current_filter(workspaces, "Mine")
+            .expect("save workspaces");
+
+        assert_eq!(names(&app.saved_filters[pending.index()]), vec!["Mine"]);
+        assert_eq!(
+            names(&app.saved_filters[workspaces.index()]),
+            vec!["Mine"]
+        );
+        assert_state_eq(
+            &app.saved_filters[pending.index()][0].state,
+            &pending_state,
+        );
+        assert_state_eq(
+            &app.saved_filters[workspaces.index()][0].state,
+            &workspace_state,
+        );
+        assert_eq!(app.last_filter[pending.index()].as_deref(), Some("Mine"));
+        assert_eq!(
+            app.last_filter[workspaces.index()].as_deref(),
+            Some("Mine")
+        );
+
+        // Saving the same name replaces the record instead of duplicating it.
+        app.filters[pending.index()].whitespace = 9;
+        pending_state.whitespace = 9;
+        app.save_current_filter(pending, "Mine").expect("update pending");
+        assert_eq!(app.saved_filters[pending.index()].len(), 1);
+        assert_eq!(app.saved_filters[pending.index()][0].state.whitespace, 9);
+
+        // Rename updates the record and the last-used marker, and leaves the
+        // same-named filter in the other view alone.
+        app.rename_saved_filter(pending, "Mine", "Renamed | filter")
+            .expect("rename pending");
+        assert_eq!(
+            names(&app.saved_filters[pending.index()]),
+            vec!["Renamed | filter"]
+        );
+        assert_eq!(
+            app.last_filter[pending.index()].as_deref(),
+            Some("Renamed | filter")
+        );
+        assert_eq!(
+            names(&app.saved_filters[workspaces.index()]),
+            vec!["Mine"]
+        );
+
+        // Duplicate copies the state and picks a deterministic unique name.
+        let copy = app
+            .duplicate_saved_filter(pending, "Renamed | filter")
+            .expect("duplicate pending");
+        assert_eq!(copy, "Renamed | filter copy");
+        assert_eq!(
+            names(&app.saved_filters[pending.index()]),
+            vec!["Renamed | filter", "Renamed | filter copy"]
+        );
+        assert_state_eq(
+            &app.saved_filters[pending.index()][1].state,
+            &pending_state,
+        );
+        let copy_again = app
+            .duplicate_saved_filter(pending, "Renamed | filter")
+            .expect("duplicate pending again");
+        assert_eq!(copy_again, "Renamed | filter copy 2");
+
+        // Apply restores the saved state and marks it last.
+        app.filters[pending.index()] = FilterState::new(pending);
+        app.apply_saved_filter(pending, "Renamed | filter");
+        assert_state_eq(&app.filters[pending.index()], &pending_state);
+        assert_eq!(
+            app.last_filter[pending.index()].as_deref(),
+            Some("Renamed | filter")
+        );
+
+        // Deleting the last-used filter clears only that view's marker.
+        app.delete_saved_filter(pending, "Renamed | filter");
+        assert_eq!(app.last_filter[pending.index()], None);
+        assert_eq!(
+            names(&app.saved_filters[pending.index()]),
+            vec!["Renamed | filter copy", "Renamed | filter copy 2"]
+        );
+        assert_eq!(
+            app.last_filter[workspaces.index()].as_deref(),
+            Some("Mine")
+        );
+
+        // Persist and reload: both views keep their own records, the escaped
+        // name survives, and the last marker round-trips.
+        app.save_current_filter(workspaces, "Mine")
+            .expect("re-save workspaces");
+        app.persist_ui_state();
+        let stored = load_settings_from(settings.path());
+        let (saved, last) = load_saved_filters(&stored);
+        assert_eq!(
+            names(&saved[pending.index()]),
+            vec!["Renamed | filter copy", "Renamed | filter copy 2"]
+        );
+        assert_eq!(
+            names(&saved[workspaces.index()]),
+            vec!["Mine"]
+        );
+        assert_state_eq(
+            &saved[workspaces.index()][0].state,
+            &workspace_state,
+        );
+        assert_eq!(last[pending.index()], None);
+        assert_eq!(
+            last[workspaces.index()].as_deref(),
+            Some("Mine")
+        );
+        assert_eq!(
+            stored.get("ui.filters.version").map(String::as_str),
+            Some(FILTER_STORE_VERSION)
+        );
+    }
+
+    #[test]
+    fn saved_filter_schema_mismatch_is_reported_and_preserved() {
+        let guard = SettingsTestGuard::new("filters-schema");
+        let pending = MainTab::Pending;
+        let workspaces = MainTab::Workspaces;
+        let pending_state = state_for(pending, vec![row(0, 0, "alice")]);
+        let workspace_state = state_for(workspaces, vec![row(1, 2, "build")]);
+        let pending_prefix = format!("ui.filters.{}.", pending.persist_key());
+        let workspace_prefix = format!("ui.filters.{}.", workspaces.persist_key());
+
+        let mut values = HashMap::new();
+        values.insert(
+            "server".to_string(),
+            "saved.example.com:1666".to_string(),
+        );
+        values.insert("ui.filters.version".to_string(), "2".to_string());
+        values.insert(
+            format!("{pending_prefix}Older"),
+            encode_filter_state(&pending_state),
+        );
+        values.insert(
+            format!("{workspace_prefix}Other"),
+            encode_filter_state(&workspace_state),
+        );
+        values.insert(format!("{pending_prefix}last"), "Older".to_string());
+        save_settings(&values).expect("write schema fixture");
+
+        let mut app = App::new(egui::Context::default(), None);
+        assert!(!app.filter_store_compatible);
+        assert!(app.saved_filters.iter().all(|entries| entries.is_empty()));
+        assert!(app.last_filter.iter().all(Option::is_none));
+        let report = app
+            .log
+            .iter()
+            .find(|line| line.text.contains("saved filters use schema"))
+            .map(|line| line.text.clone())
+            .expect("schema mismatch is reported");
+        assert!(report.contains("schema 2"), "report: {report}");
+        assert!(report.contains(FILTER_STORE_VERSION), "report: {report}");
+        assert!(report.contains("ignored"), "report: {report}");
+
+        // The incompatible store is read-only for this build.
+        assert!(app.save_current_filter(pending, "Mine").is_err());
+        app.persist_ui_state();
+
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("ui.filters.version").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            stored.get(&format!("{pending_prefix}Older")),
+            Some(&encode_filter_state(&pending_state))
+        );
+        assert_eq!(
+            stored.get(&format!("{workspace_prefix}Other")),
+            Some(&encode_filter_state(&workspace_state))
+        );
+        assert_eq!(
+            stored
+                .get(&format!("{pending_prefix}last"))
+                .map(String::as_str),
+            Some("Older")
+        );
+        assert_eq!(
+            stored.get("server").map(String::as_str),
+            Some("saved.example.com:1666")
+        );
+    }
+
+    #[test]
+    fn missing_filter_schema_loads_as_current_and_is_stamped_on_write() {
+        let guard = SettingsTestGuard::new("filters-migrate");
+        let pending = MainTab::Pending;
+        let state = state_for(pending, vec![row(0, 0, "alice")]);
+        let prefix = format!("ui.filters.{}.", pending.persist_key());
+        let mut values = HashMap::new();
+        values.insert(
+            format!("{prefix}Keep"),
+            encode_filter_state(&state),
+        );
+        values.insert(format!("{prefix}last"), "Keep".to_string());
+        save_settings(&values).expect("write migration fixture");
+
+        let mut app = App::new(egui::Context::default(), None);
+        assert!(app.filter_store_compatible);
+        assert_eq!(names(&app.saved_filters[pending.index()]), vec!["Keep"]);
+        assert_eq!(app.last_filter[pending.index()].as_deref(), Some("Keep"));
+
+        app.persist_ui_state();
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("ui.filters.version").map(String::as_str),
+            Some(FILTER_STORE_VERSION)
+        );
+        assert_eq!(
+            stored.get(&format!("{prefix}Keep")),
+            Some(&encode_filter_state(&state))
+        );
+        assert_eq!(
+            stored.get(&format!("{prefix}last")).map(String::as_str),
+            Some("Keep")
+        );
     }
 }
