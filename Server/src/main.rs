@@ -1214,6 +1214,34 @@ fn rotate_audit_log(path: &str, backups: usize) {
     } else {
         let _ = std::fs::remove_file(path);
     }
+    // A previous run may have used a larger cap, leaving higher-numbered files
+    // behind. Drop them so the configured count is a hard upper bound.
+    let current = std::path::Path::new(path);
+    let Some(name) = current.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let parent = current
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let prefix = format!("{name}.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(entry_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(suffix) = entry_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(index) = suffix.parse::<usize>() else {
+            continue;
+        };
+        if index > backups {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn mark_persist_dirty() {
@@ -23761,6 +23789,30 @@ mod audit_tests {
         reset_audit_log_for_tests();
     }
 
+    fn start_audit_limited(log: &std::path::Path, max_bytes: u64, backups: usize) {
+        start_audit(log);
+        std::env::set_var("FORCECRAFT_AUDIT_MAX_BYTES", max_bytes.to_string());
+        std::env::set_var("FORCECRAFT_AUDIT_MAX_BACKUPS", backups.to_string());
+    }
+
+    fn audit_backup(log: &std::path::Path, index: usize) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("{}.{index}", log.to_string_lossy()))
+    }
+
+    /// Ordered `seq` markers written by the rotation tests below.
+    fn audit_seqs(path: &std::path::Path) -> Vec<u64> {
+        audit_lines(path)
+            .iter()
+            .map(|line| {
+                line["seq"]
+                    .as_str()
+                    .expect("seq marker")
+                    .parse()
+                    .expect("numeric seq marker")
+            })
+            .collect()
+    }
+
     fn stop_replication_env() {
         std::env::remove_var("FORCECRAFT_ALLOW_PLAIN_REPLICATION");
         std::env::remove_var("FORCECRAFT_REPL_SECRET");
@@ -23883,6 +23935,211 @@ mod audit_tests {
         let raw = std::fs::read_to_string(&log).unwrap();
         assert!(!raw.contains(secret), "audit log leaked the secret: {raw}");
         assert_eq!(state.read_ok().counters.get("change").unwrap(), "7");
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rotation_keeps_newest_records_current_and_rolls_numbered_backups() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate");
+        let log = root.join("audit.log");
+        // Each marker line is 15 bytes (`{"seq":"0000"}\n`). At 60 bytes four
+        // lines fill the file, so the next write rotates. Writing twelve
+        // markers rotates twice and fills the current file plus two backups.
+        start_audit_limited(&log, 60, 2);
+        let log_text = log.to_string_lossy();
+        for seq in 0..12 {
+            write_audit_line(&log_text, &format!("{{\"seq\":\"{seq:04}\"}}"));
+        }
+
+        assert_eq!(audit_seqs(&log), vec![8, 9, 10, 11]);
+        assert_eq!(audit_seqs(&audit_backup(&log, 1)), vec![4, 5, 6, 7]);
+        assert_eq!(audit_seqs(&audit_backup(&log, 2)), vec![0, 1, 2, 3]);
+        assert!(
+            !audit_backup(&log, 3).exists(),
+            "the backup cap must stop at the configured count"
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rotation_drops_numbered_backups_left_by_a_larger_previous_cap() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-cap");
+        let log = root.join("audit.log");
+        start_audit_limited(&log, 60, 2);
+        std::fs::write(audit_backup(&log, 2), "{\"seq\":\"9998\"}\n").unwrap();
+        std::fs::write(audit_backup(&log, 3), "{\"seq\":\"9999\"}\n").unwrap();
+
+        let log_text = log.to_string_lossy();
+        for seq in 0..9 {
+            write_audit_line(&log_text, &format!("{{\"seq\":\"{seq:04}\"}}"));
+        }
+
+        assert_eq!(audit_seqs(&log), vec![8]);
+        assert_eq!(audit_seqs(&audit_backup(&log, 1)), vec![4, 5, 6, 7]);
+        assert_eq!(audit_seqs(&audit_backup(&log, 2)), vec![0, 1, 2, 3]);
+        assert!(
+            !audit_backup(&log, 3).exists(),
+            "a stale backup beyond the cap must be removed"
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rotation_with_zero_backups_truncates_instead_of_keeping_history() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("rotate-zero");
+        let log = root.join("audit.log");
+        start_audit_limited(&log, 20, 0);
+        let log_text = log.to_string_lossy();
+        for seq in 0..4 {
+            write_audit_line(&log_text, &format!("{{\"seq\":\"{seq:04}\"}}"));
+        }
+
+        // An empty backup count keeps only the current file.
+        assert_eq!(audit_seqs(&log), vec![2, 3]);
+        assert!(!audit_backup(&log, 1).exists());
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_log_is_a_regular_private_file_even_when_preexisting_permissive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("private");
+        let log = root.join("audit.log");
+        std::fs::write(&log, "").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        start_audit(&log);
+
+        write_audit_line(&log.to_string_lossy(), "{\"seq\":0000}");
+
+        let metadata = std::fs::metadata(&log).unwrap();
+        assert!(metadata.is_file(), "the audit log must stay a regular file");
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o600,
+            "the audit log must be forced to private mode"
+        );
+
+        // A symlink is not followed: the path stays inert and the target is
+        // never created through it.
+        reset_audit_log_for_tests();
+        let link = root.join("audit-link.log");
+        let target = root.join("target.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_audit_line(&link.to_string_lossy(), "{\"seq\":0001}");
+        assert!(!target.exists(), "a symlinked audit path must not be followed");
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn records_omit_fields_and_keep_only_positional_arguments() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("redact");
+        let log = root.join("audit.log");
+        start_audit(&log);
+
+        let mut message = request("user-typemap", "alice", "wsa");
+        message.put("", "-i");
+        message.put("password", "password-value-must-not-log");
+        message.put("ticket", "ticket-material-must-not-log");
+        audit_command(
+            "alice",
+            "wsa",
+            "user-typemap",
+            &message,
+            None,
+            AUDIT_STATE_CHANGED,
+        );
+
+        let lines = audit_lines(&log);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(lines[0]["args"], "-i");
+        assert_eq!(
+            lines[0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            ["args", "client", "func", "ip", "result", "time", "user"]
+                .iter()
+                .map(|key| key.to_string())
+                .collect::<BTreeSet<_>>()
+        );
+        let raw = std::fs::read_to_string(&log).unwrap();
+        assert!(!raw.contains("password-value-must-not-log"), "{raw}");
+        assert!(!raw.contains("ticket-material-must-not-log"), "{raw}");
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_appends_to_the_current_file_and_keeps_the_sequence() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("restart");
+        let log = root.join("audit.log");
+        start_audit(&log);
+        let log_text = log.to_string_lossy();
+        for seq in 0..3 {
+            write_audit_line(&log_text, &format!("{{\"seq\":\"{seq:04}\"}}"));
+        }
+
+        // Simulate a process restart: drop the cached handle, then keep using
+        // the same configured path.
+        reset_audit_log_for_tests();
+        for seq in 3..6 {
+            write_audit_line(&log_text, &format!("{{\"seq\":\"{seq:04}\"}}"));
+        }
+
+        assert_eq!(audit_seqs(&log), vec![0, 1, 2, 3, 4, 5]);
+        assert!(!audit_backup(&log, 1).exists());
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_or_invalid_audit_directory_fails_without_panicking() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("failure");
+
+        // Missing parent directory.
+        let missing = root.join("missing").join("audit.log");
+        start_audit(&missing);
+        write_audit_line(&missing.to_string_lossy(), "{\"seq\":0000}");
+        audit_record("alice", "wsa", "user-typemap", "-i", None, AUDIT_STATE_CHANGED);
+        assert!(!missing.exists());
+
+        // Parent path is a regular file, so the log path is not a directory.
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let nested = blocker.join("audit.log");
+        reset_audit_log_for_tests();
+        write_audit_line(&nested.to_string_lossy(), "{\"seq\":0001}");
+        assert!(!nested.exists());
+
+        // The log path itself is a directory, which is not a regular file.
+        let directory = root.join("logs");
+        std::fs::create_dir(&directory).unwrap();
+        reset_audit_log_for_tests();
+        write_audit_line(&directory.to_string_lossy(), "{\"seq\":0002}");
+        assert!(directory.is_dir());
 
         stop_audit();
         let _ = std::fs::remove_dir_all(&root);
