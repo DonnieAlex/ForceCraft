@@ -68,6 +68,127 @@ fn md5_reader(reader: &mut impl Read) -> std::io::Result<(u64, String)> {
     Ok((size, format!("{:X}", context.compute())))
 }
 
+/// Resumable downloads keep their part under this age before it is treated as
+/// abandoned and restarted from zero.
+const RESUME_PART_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+/// Stable part name for a resumable download. The target path, advertised size
+/// and digest are part of the key so a part from another revision or another
+/// workspace file is never reused.
+fn download_part_path(target: &Path, size: u64, digest: &str) -> PathBuf {
+    let mut context = md5::Context::new();
+    context.consume(target.to_string_lossy().as_bytes());
+    context.consume([0u8]);
+    context.consume(size.to_le_bytes());
+    context.consume([0u8]);
+    context.consume(digest.as_bytes());
+    let tag = format!("{:X}", context.compute());
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".forcecraft-dl-{tag}.part"))
+}
+
+/// Open a stable resume part, discard it when it is stale or longer than the
+/// advertised size, and seed MD5 from the retained prefix so close-time
+/// verification still covers the whole file.
+fn open_resume_part(
+    path: &Path,
+    expected_size: u64,
+) -> std::io::Result<(fs::File, u64, md5::Context)> {
+    match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(mut file) => {
+            let len = file.metadata()?.len();
+            let stale = fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .map(|age| age > RESUME_PART_MAX_AGE)
+                .unwrap_or(false);
+            if stale || len > expected_size {
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                return Ok((file, 0, md5::Context::new()));
+            }
+            let context = digest_prefix(&mut file, len)?;
+            Ok((file, len, context))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options.open(path)?;
+            Ok((file, 0, md5::Context::new()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Create a fresh, non-resumable download part. Retries around stale names
+/// left by a killed process with a recycled PID.
+fn create_download_temp(parent: &Path) -> std::io::Result<(fs::File, PathBuf)> {
+    for _ in 0..16 {
+        let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(
+            ".forcecraft-dl-{}-{seq}.part",
+            std::process::id()
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(opened) => return Ok((opened, temp_path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Remove a temp left by a killed process whose PID was
+                // recycled; recent files may belong to a live transfer.
+                let stale = fs::metadata(&temp_path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .map(|age| age > std::time::Duration::from_secs(86_400))
+                    .unwrap_or(false);
+                if stale {
+                    let _ = fs::remove_file(&temp_path);
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free download temp name",
+    ))
+}
+
+/// Hash `len` bytes from the start of a part and leave the cursor at the end.
+fn digest_prefix(file: &mut fs::File, len: u64) -> std::io::Result<md5::Context> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut context = md5::Context::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut left = len;
+    while left > 0 {
+        let want = left.min(buffer.len() as u64) as usize;
+        let read = file.read(&mut buffer[..want])?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "download part ended before its recorded length",
+            ));
+        }
+        context.consume(&buffer[..read]);
+        left -= read as u64;
+    }
+    file.seek(SeekFrom::Start(len))?;
+    Ok(context)
+}
+
 /// Reconcile status for a tracked workspace file: `same`, `modified`, or
 /// `missing`. Only a path that is genuinely absent is `missing`; an existing
 /// file that cannot be read is `modified`, because reporting it as missing
@@ -124,12 +245,18 @@ struct Download {
     md5: Option<md5::Context>,
     /// Server asked for an explicit resolve acknowledgement.
     ack_resolve: bool,
+    /// The download negotiated an offset and may keep its part file for a
+    /// later retry instead of deleting it when the connection drops.
+    resumable: bool,
+    keep_part: bool,
 }
 
 impl Drop for Download {
     fn drop(&mut self) {
         if let Some(temp) = self.temp.take() {
-            let _ = fs::remove_file(temp);
+            if !self.keep_part {
+                let _ = fs::remove_file(temp);
+            }
         }
     }
 }
@@ -153,6 +280,8 @@ pub struct Session<'a> {
     received: u64,
     tracked: Vec<String>,
     cancel: Option<CancelToken>,
+    /// The server advertised the ForceCraft download-resume extension.
+    download_resume: bool,
 }
 
 
@@ -185,7 +314,8 @@ impl<'a> Session<'a> {
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(net::cancelled_message());
         }
-        greeted?;
+        let greeted = greeted?;
+        let download_resume = greeted.get_str("downloadResume") == Some("1");
 
         let tickets = TicketStore::load_from(&cfg.tickets);
         let ticket = tickets.get(&cfg.addr.key(), &cfg.user);
@@ -201,6 +331,7 @@ impl<'a> Session<'a> {
             received: 0,
             tracked: Vec::new(),
             cancel,
+            download_resume,
         })
     }
 
@@ -304,9 +435,10 @@ impl<'a> Session<'a> {
                 "client-SetPassword" => self.take_ticket(&msg),
                 "client-Crypto" => self.answer_crypto(&msg)?,
                 "client-InputData" => self.send_input_data(&msg)?,
-                "client-OpenFile" => self.open_download(&msg),
+                "client-OpenFile" => self.open_download(&msg)?,
                 "client-WriteFile" => self.write_download(&msg),
                 "client-CloseFile" => self.close_download(&msg)?,
+                "dm-OpenFile" => self.accept_download_resume(&msg)?,
                 "client-DeleteFile" => self.delete_local(&msg),
                 "client-ChmodFile" => self.chmod_local(&msg),
                 "client-CheckFile" => self.answer_check_file(&msg)?,
@@ -523,12 +655,12 @@ impl<'a> Session<'a> {
         safe_local_in(Path::new(&self.cfg.cwd), path)
     }
 
-    fn open_download(&mut self, msg: &Message) {
+    fn open_download(&mut self, msg: &Message) -> Result<(), String> {
         if self.downloads.len() >= 64 {
             self.error = true;
             self.ui
                 .line("fcc: too many concurrent download handles", true);
-            return;
+            return Ok(());
         }
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         let path = msg.get_str("path").unwrap_or("").to_string();
@@ -539,8 +671,18 @@ impl<'a> Session<'a> {
             .or_else(|| msg.get_str("serverSize"))
             .and_then(|value| value.parse::<u64>().ok());
         let expected_digest = msg.get_str("digest").unwrap_or("").to_string();
+        // A resume part is only reusable when the server also provides the
+        // exact size and digest it will verify at close. Resolve downloads
+        // keep their separate acknowledgement flow.
+        let negotiate_resume = self.download_resume
+            && msg.get_str("resumeSupported") == Some("1")
+            && msg.get_str("resolveAck") != Some("1");
+        let want_resume = negotiate_resume && expected_size.is_some() && !expected_digest.is_empty();
         let mut file = None;
         let mut temp = None;
+        let mut bytes = 0u64;
+        let mut md5 = None;
+        let mut resumable = false;
         let mut rejected = target.is_none();
         if let Some(target_path) = target.as_ref() {
             if target_path.is_dir() {
@@ -548,66 +690,42 @@ impl<'a> Session<'a> {
             } else if let Some(parent) = target_path.parent() {
                 if fs::create_dir_all(parent).is_err() {
                     rejected = true;
-                } else {
-                    let mut created = false;
-                    // Retry around stale temp names left by a killed process with
-                    // a recycled PID.
-                    for _ in 0..16 {
-                        let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
-                        let temp_path = parent.join(format!(
-                            ".forcecraft-dl-{}-{seq}.part",
-                            std::process::id()
-                        ));
-                        let mut options = fs::OpenOptions::new();
-                        options.write(true).create_new(true);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::OpenOptionsExt;
-                            options.mode(0o600);
+                } else if want_resume {
+                    let expected = expected_size.unwrap_or(0);
+                    let part = download_part_path(target_path, expected, &expected_digest);
+                    match open_resume_part(&part, expected) {
+                        Ok((opened, offset, context)) => {
+                            file = Some(opened);
+                            temp = Some(part);
+                            bytes = offset;
+                            md5 = Some(context);
+                            resumable = true;
                         }
-                        match options.open(&temp_path) {
-                            Ok(opened) => {
-                                file = Some(opened);
-                                temp = Some(temp_path);
-                                created = true;
-                                break;
-                            }
-                            Err(error)
-                                if error.kind() == std::io::ErrorKind::AlreadyExists =>
-                            {
-                                // Remove a temp left by a killed process whose
-                                // PID was recycled; recent files may belong to
-                                // a live transfer and are left alone.
-                                let stale = fs::metadata(&temp_path)
-                                    .and_then(|meta| meta.modified())
-                                    .ok()
-                                    .and_then(|modified| modified.elapsed().ok())
-                                    .map(|age| age > std::time::Duration::from_secs(86_400))
-                                    .unwrap_or(false);
-                                if stale {
-                                    let _ = fs::remove_file(&temp_path);
-                                }
-                                continue;
-                            }
-                            Err(_) => {
-                                rejected = true;
-                                break;
-                            }
+                        Err(error) => {
+                            let _ = fs::remove_file(&part);
+                            rejected = true;
+                            self.ui.line(
+                                &format!("fcc: cannot prepare download for {path}: {error}"),
+                                true,
+                            );
                         }
                     }
-                    if !created && !rejected {
-                        rejected = true;
+                } else {
+                    match create_download_temp(parent) {
+                        Ok((opened, part)) => {
+                            file = Some(opened);
+                            temp = Some(part);
+                        }
+                        Err(_) => rejected = true,
                     }
                 }
             } else {
                 rejected = true;
             }
         }
-        let md5 = if file.is_some() {
-            Some(md5::Context::new())
-        } else {
-            None
-        };
+        if md5.is_none() && file.is_some() {
+            md5 = Some(md5::Context::new());
+        }
         if rejected {
             self.error = true;
             self.ui.line(
@@ -616,7 +734,7 @@ impl<'a> Session<'a> {
             );
         }
         self.downloads.insert(
-            handle,
+            handle.clone(),
             Download {
                 path,
                 perms,
@@ -625,14 +743,77 @@ impl<'a> Session<'a> {
                 file,
                 temp,
                 target,
-                bytes: 0,
+                bytes,
                 rejected,
                 expected_size,
-                expected_digest,
+                expected_digest: expected_digest.clone(),
                 md5,
                 ack_resolve: msg.get_str("resolveAck") == Some("1"),
+                resumable,
+                keep_part: resumable,
             },
         );
+        if negotiate_resume {
+            // Always answer a negotiated open, even when the local path was
+            // rejected, so the server never waits for a reply that will not
+            // come. A non-resumable open offers offset zero.
+            let offset = if resumable { bytes } else { 0 };
+            let mut request = Message::new();
+            request
+                .put("handle", handle.as_str())
+                .put("offset", offset.to_string())
+                .put("fileSize", expected_size.unwrap_or(0).to_string())
+                .put("digest", expected_digest.as_str())
+                .put("func", "client-ResumeFile");
+            self.send(&request)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the server's accepted offset. The server may reject a stale part
+    /// and restart from zero; the local part is truncated to match before any
+    /// new bytes are written.
+    fn accept_download_resume(&mut self, msg: &Message) -> Result<(), String> {
+        let handle = msg.get_str("handle").unwrap_or("dl");
+        let Some(dl) = self.downloads.get_mut(handle) else {
+            return Ok(());
+        };
+        if !dl.resumable {
+            return Ok(());
+        }
+        let offset = msg
+            .get_str("offset")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let expected = dl.expected_size.unwrap_or(u64::MAX);
+        if offset > dl.bytes || offset > expected {
+            // The server resumed past the prefix we actually hold. Continuing
+            // would silently assemble the wrong body, so stop the transfer.
+            dl.rejected = true;
+            dl.keep_part = false;
+            self.error = true;
+            self.ui.line(
+                &format!(
+                    "fcc: download resume rejected for {} (server offset {offset}, local {})",
+                    dl.path, dl.bytes
+                ),
+                true,
+            );
+            return Ok(());
+        }
+        if offset == dl.bytes {
+            return Ok(());
+        }
+        let Some(file) = dl.file.as_mut() else {
+            return Ok(());
+        };
+        file.set_len(offset)
+            .map_err(|error| format!("truncate {}: {error}", dl.path))?;
+        let context = digest_prefix(file, offset)
+            .map_err(|error| format!("read {}: {error}", dl.path))?;
+        dl.md5 = Some(context);
+        dl.bytes = offset;
+        Ok(())
     }
 
     fn write_download(&mut self, msg: &Message) {
@@ -1074,6 +1255,8 @@ impl<'a> Session<'a> {
                 expected_digest: String::new(),
                 md5: None,
                 ack_resolve: false,
+                resumable: false,
+                keep_part: false,
             },
         );
     }
@@ -2134,5 +2317,389 @@ mod tests {
             ]
         );
         server.join().unwrap();
+    }
+
+    fn sync_config(port: u16, dir: &Path) -> Config {
+        let mut cfg = test_config(port);
+        cfg.cwd = dir.to_string_lossy().into_owned();
+        cfg.tickets = dir.join("tickets");
+        cfg.trust = dir.join("trust");
+        cfg
+    }
+
+    fn send_message(stream: &mut std::net::TcpStream, message: &Message) {
+        use std::io::Write;
+        stream.write_all(&encode(message)).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn open_file_message(path: &Path, size: u64, digest: &str, resume: bool) -> Message {
+        let mut m = Message::new();
+        m.put("path", path.to_string_lossy().into_owned())
+            .put("perms", "ro")
+            .put("type", "000")
+            .put("serverSize", size.to_string())
+            .put("fileSize", size.to_string())
+            .put("digest", digest)
+            .put("handle", "sync");
+        if resume {
+            m.put("resumeSupported", "1");
+        }
+        m.put("func", "client-OpenFile");
+        m
+    }
+
+    fn write_file_message(data: &[u8]) -> Message {
+        let mut m = Message::new();
+        m.put("data", data.to_vec())
+            .put("handle", "sync")
+            .put("func", "client-WriteFile");
+        m
+    }
+
+    fn close_file_message() -> Message {
+        let mut m = Message::new();
+        m.put("data", Vec::<u8>::new())
+            .put("commit", "")
+            .put("handle", "sync")
+            .put("func", "client-CloseFile");
+        m
+    }
+
+    fn release_message() -> Message {
+        let mut m = Message::new();
+        m.put("func", "release");
+        m
+    }
+
+    fn greeting(stream: &mut std::net::TcpStream, advertise: bool) -> Message {
+        let hello = decode(stream).unwrap().unwrap();
+        assert_eq!(hello.func(), Some("protocol"));
+        assert_eq!(
+            hello.get_str("downloadResume"),
+            Some("1"),
+            "fcc advertises the download-resume capability"
+        );
+        let mut reply = Message::new();
+        reply.put("func", "protocol");
+        if advertise {
+            reply.put("downloadResume", "1");
+        }
+        send_message(stream, &reply);
+        let command = decode(stream).unwrap().unwrap();
+        assert_eq!(command.func(), Some("user-sync"));
+        command
+    }
+
+    fn read_resume_request(stream: &mut std::net::TcpStream) -> Message {
+        let msg = decode(stream).unwrap().unwrap();
+        assert_eq!(msg.func(), Some("client-ResumeFile"));
+        msg
+    }
+
+    fn accept_resume(
+        stream: &mut std::net::TcpStream,
+        offset: u64,
+        size: u64,
+        digest: &str,
+    ) {
+        let mut m = Message::new();
+        m.put("handle", "sync")
+            .put("offset", offset.to_string())
+            .put("fileSize", size.to_string())
+            .put("digest", digest)
+            .put("status", if offset > 0 { "resume" } else { "restart" })
+            .put("func", "dm-OpenFile");
+        send_message(stream, &m);
+    }
+
+    #[test]
+    fn download_resume_keeps_a_part_then_finishes_at_the_offset() {
+        let dir = temp_dir("download-resume").canonicalize().unwrap();
+        let target = dir.join("asset.bin");
+        let data = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+        let part = download_part_path(&target, size, &digest);
+
+        // First attempt: accept offset zero, send ten bytes, then drop the
+        // link without close. The client must retain the part.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_first = target.clone();
+        let digest_first = digest.clone();
+        let prefix = data[..10].to_vec();
+        let first = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, true);
+            send_message(
+                &mut stream,
+                &open_file_message(&target_first, size, &digest_first, true),
+            );
+            let request = read_resume_request(&mut stream);
+            assert_eq!(request.get_str("offset"), Some("0"));
+            assert_eq!(request.get_str("fileSize"), Some(size.to_string().as_str()));
+            accept_resume(&mut stream, 0, size, &digest_first);
+            send_message(&mut stream, &write_file_message(&prefix));
+            // Returning drops the stream: no client-CloseFile and no release.
+        });
+
+        let cfg = sync_config(port, &dir);
+        {
+            let mut ui = SilentUi;
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            let result = session.run("user-sync", &[String::from("//depot/asset.bin")]);
+            assert!(result.is_err(), "the interrupted transfer reports an error");
+        }
+        first.join().unwrap();
+        assert_eq!(fs::read(&part).unwrap(), data[..10].to_vec());
+        assert!(!target.exists(), "an incomplete download is never published");
+
+        // Second attempt: the retained length is offered and the server
+        // accepts it, so only the tail is sent.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_second = target.clone();
+        let digest_second = digest.clone();
+        let tail = data[10..].to_vec();
+        let second = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, true);
+            send_message(
+                &mut stream,
+                &open_file_message(&target_second, size, &digest_second, true),
+            );
+            let request = read_resume_request(&mut stream);
+            assert_eq!(request.get_str("offset"), Some("10"));
+            accept_resume(&mut stream, 10, size, &digest_second);
+            send_message(&mut stream, &write_file_message(&tail));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        {
+            let mut ui = SilentUi;
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            let outcome = session
+                .run("user-sync", &[String::from("//depot/asset.bin")])
+                .unwrap();
+            assert!(!outcome.error);
+        }
+        second.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert!(!part.exists(), "a completed download removes its part");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rejected_offset_truncates_the_local_part_and_restarts() {
+        let dir = temp_dir("download-restart").canonicalize().unwrap();
+        let target = dir.join("asset.bin");
+        let data = b"the whole file must be rewritten from zero".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+        let part = download_part_path(&target, size, &digest);
+        fs::write(&part, &data[..12]).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_server = target.clone();
+        let digest_server = digest.clone();
+        let body = data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, true);
+            send_message(
+                &mut stream,
+                &open_file_message(&target_server, size, &digest_server, true),
+            );
+            let request = read_resume_request(&mut stream);
+            assert_eq!(request.get_str("offset"), Some("12"));
+            // The server rejects the stale part and restarts from zero.
+            accept_resume(&mut stream, 0, size, &digest_server);
+            send_message(&mut stream, &write_file_message(&body));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        {
+            let mut ui = SilentUi;
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            let outcome = session
+                .run("user-sync", &[String::from("//depot/asset.bin")])
+                .unwrap();
+            assert!(!outcome.error);
+        }
+        server.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert!(!part.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_mismatch_removes_the_part_and_the_published_file() {
+        let dir = temp_dir("download-digest").canonicalize().unwrap();
+        let target = dir.join("asset.bin");
+        let expected = b"the digest the server promised".to_vec();
+        let digest = md5_hex(&expected);
+        let size = expected.len() as u64;
+        let part = download_part_path(&target, size, &digest);
+        // Same length, different bytes: only a whole-file digest catches it.
+        let wrong = vec![b'x'; expected.len()];
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_server = target.clone();
+        let digest_server = digest.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, true);
+            send_message(
+                &mut stream,
+                &open_file_message(&target_server, size, &digest_server, true),
+            );
+            read_resume_request(&mut stream);
+            accept_resume(&mut stream, 0, size, &digest_server);
+            send_message(&mut stream, &write_file_message(&wrong));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        let mut ui = RecordingUi {
+            lines: Vec::new(),
+            texts: Vec::new(),
+            debug: Vec::new(),
+        };
+        let outcome = {
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            session
+                .run("user-sync", &[String::from("//depot/asset.bin")])
+                .unwrap()
+        };
+        server.join().unwrap();
+        assert!(outcome.error, "digest mismatch sets the error status");
+        assert!(!target.exists(), "a mismatched body is never published");
+        assert!(!part.exists(), "the failed part is removed for a clean retry");
+        assert!(ui
+            .lines
+            .iter()
+            .any(|(line, error)| *error && line.contains("verification failed")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_without_the_capability_streams_without_a_resume_request() {
+        use std::io::Read as _;
+
+        let dir = temp_dir("download-nonresume").canonicalize().unwrap();
+        let target = dir.join("asset.bin");
+        let data = b"ordinary whole-file download".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_server = target.clone();
+        let digest_server = digest.clone();
+        let body = data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // The new client advertises, but this server does not echo it.
+            greeting(&mut stream, false);
+            send_message(
+                &mut stream,
+                &open_file_message(&target_server, size, &digest_server, false),
+            );
+            // Prove the client does not send a resume request unprompted.
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                .unwrap();
+            let mut probe = [0u8; 1];
+            let read = stream.read(&mut probe);
+            assert!(
+                read.is_err(),
+                "no resume request is expected before the body"
+            );
+            stream.set_read_timeout(None).unwrap();
+            send_message(&mut stream, &write_file_message(&body));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        {
+            let mut ui = SilentUi;
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            let outcome = session
+                .run("user-sync", &[String::from("//depot/asset.bin")])
+                .unwrap();
+            assert!(!outcome.error);
+        }
+        server.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rejected_open_still_answers_the_resume_negotiation() {
+        let dir = temp_dir("download-reject").canonicalize().unwrap();
+        let data = b"server-pushed body".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let digest_server = digest.clone();
+        let body_data = data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, true);
+            // A path outside the workspace is rejected locally, but the
+            // client must still answer the negotiation so the server proceeds.
+            send_message(
+                &mut stream,
+                &open_file_message(Path::new("/etc/passwd"), size, &digest_server, true),
+            );
+            let request = read_resume_request(&mut stream);
+            assert_eq!(request.get_str("offset"), Some("0"));
+            accept_resume(&mut stream, 0, size, &digest_server);
+            send_message(&mut stream, &write_file_message(&body_data));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = sync_config(port, &dir);
+        let outcome = {
+            let mut ui = SilentUi;
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            session
+                .run("user-sync", &[String::from("//depot/asset.bin")])
+                .unwrap()
+        };
+        server.join().unwrap();
+        assert!(outcome.error, "the rejected path sets the error status");
+        assert!(!dir.join("passwd").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_resume_part_is_discarded_before_writing() {
+        let dir = temp_dir("download-oversized").canonicalize().unwrap();
+        let target = dir.join("asset.bin");
+        let digest = md5_hex(b"small");
+        let part = download_part_path(&target, 5, &digest);
+        fs::write(&part, vec![0u8; 64]).unwrap();
+        let (file, offset, _context) = open_resume_part(&part, 5).unwrap();
+        assert_eq!(offset, 0);
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
