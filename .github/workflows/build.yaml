@@ -152,13 +152,32 @@ jobs:
           tar -czf forcecraft-linux-x86_64.tar.gz -C dist \
             forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui \
             install-server-linux.sh INSTALLATION_INSTRUCTIONS.md
+      # Integrity data published beside the tarball. The checksum line uses the
+      # archive name exactly as uploaded, so `sha256sum -c` works from the
+      # directory holding both downloaded files. The optional release signature
+      # (see the release job) covers this checksum file, not the archive.
+      - name: Generate SHA-256 checksum
+        run: sha256sum forcecraft-linux-x86_64.tar.gz > forcecraft-linux-x86_64.tar.gz.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: forcecraft-linux-x86_64
-          path: forcecraft-linux-x86_64.tar.gz
+          path: |
+            forcecraft-linux-x86_64.tar.gz
+            forcecraft-linux-x86_64.tar.gz.sha256
 
   # Scheduled and manual runs both publish. A rerun on the same version updates
   # the release and overwrites its assets instead of failing on an existing tag.
+  #
+  # Integrity: the packaging job publishes the tarball together with
+  # `forcecraft-linux-x86_64.tar.gz.sha256`. Consumers verify the download with
+  #   sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+  #
+  # Signing is OPT-IN. Set the repository secret FORCECRAFT_SIGNING_KEY to an
+  # ASCII-armored private release key (a dedicated, unprotected CI key is
+  # simplest) and this job also publishes
+  # `forcecraft-linux-x86_64.tar.gz.sha256.asc`, a detached signature over the
+  # checksum file. Never commit a private key. With the secret unset the job
+  # skips signing and only the checksum is published.
   release:
     needs: [gate, gui, portable]
     if: >-
@@ -175,10 +194,32 @@ jobs:
       contents: write
     steps:
       - name: Install Rocky 9 prerequisites
-        run: dnf install -y --setopt=install_weak_deps=False --nobest ca-certificates
+        run: |
+          dnf install -y --setopt=install_weak_deps=False --nobest \
+            ca-certificates gnupg2
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
+      # Optional detached signature over the checksum file. The key exists only
+      # in this step's environment and this runner's GNUPGHOME; both are
+      # discarded with the runner. Enable by setting FORCECRAFT_SIGNING_KEY; see
+      # docs/release-clean-room.md. With the secret unset the step exits before
+      # signing, so the default release stays checksum-only.
+      - name: Sign checksum (optional)
+        env:
+          FORCECRAFT_SIGNING_KEY: ${{ secrets.FORCECRAFT_SIGNING_KEY }}
+        run: |
+          if [ -z "$FORCECRAFT_SIGNING_KEY" ]; then
+            echo "FORCECRAFT_SIGNING_KEY is not set; publishing checksum only"
+            exit 0
+          fi
+          printf '%s' "$FORCECRAFT_SIGNING_KEY" | gpg --batch --import
+          gpg --batch --yes --armor --detach-sign \
+            --output forcecraft-linux-x86_64.tar.gz.sha256.asc \
+            forcecraft-linux-x86_64.tar.gz.sha256
+          gpg --batch --verify \
+            forcecraft-linux-x86_64.tar.gz.sha256.asc \
+            forcecraft-linux-x86_64.tar.gz.sha256
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -190,7 +231,14 @@ jobs:
 
             Built and tested in Rocky Linux 9. The tarball contains the server,
             proxy, broker, fcc and the desktop client.
-          files: forcecraft-*.tar.gz
+
+            Verify the download with
+            `sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256`. When a signing
+            key is configured, `forcecraft-linux-x86_64.tar.gz.sha256.asc` is a
+            detached signature over that checksum file.
+          # forcecraft-* matches the tarball, its .sha256 and, when signing is
+          # enabled, the optional .asc. gui-bin.tar.gz is deliberately excluded.
+          files: forcecraft-*
           target_commitish: ${{ github.sha }}
           fail_on_unmatched_files: true
           overwrite_files: true

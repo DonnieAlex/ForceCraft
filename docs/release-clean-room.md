@@ -55,9 +55,85 @@ later.
 - [ ] The installer still stages everything the package promises; a clean
       install and a first start were checked.
 - [ ] A checksum accompanies the published artifact and matches the uploaded
-      bytes.
+      bytes. The release publishes `forcecraft-linux-x86_64.tar.gz.sha256`
+      beside the tarball; verify it as described in section 5.
 
-## 5. Binary string scan
+## 5. Checksums and optional signing
+
+Every published tarball ships beside a SHA-256 checksum file. The packaging job
+writes both in the same directory and the release publishes both, so the file
+name in the checksum line matches the name the download saves.
+
+### 5a. Naming
+
+| Artifact | File name |
+|---|---|
+| Portable tarball | `forcecraft-linux-x86_64.tar.gz` |
+| SHA-256 checksum | `forcecraft-linux-x86_64.tar.gz.sha256` |
+| Optional detached signature | `forcecraft-linux-x86_64.tar.gz.sha256.asc` |
+
+The checksum file is a standard `sha256sum` line: digest, two spaces and the
+archive name. `sha256sum -c` accepts it with no extra options. The optional
+signature is detached and covers the checksum file, so one signature protects
+both the digest and the archive name.
+
+### 5b. Verification
+
+Download the archive and the checksum into the same directory, then run:
+
+    sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+
+The command prints `forcecraft-linux-x86_64.tar.gz: OK`. Any other result means
+the download is incomplete or altered; delete it and fetch it again before
+unpacking. When a signature is published, check it too:
+
+    gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc \
+      forcecraft-linux-x86_64.tar.gz.sha256
+
+A good signature only proves that the key which made it signed the checksum.
+Compare the signing key fingerprint with the value published in the release
+notes or project documentation, obtained through a separate channel. Import the
+release public key first if it is not in the local keyring.
+
+A release without a `.asc` file is a normal checksum-only release; the absent
+signature is not a verification failure by itself, only a missing optional
+assurance.
+
+### 5c. Optional signing and key handling
+
+Signing is opt-in. The default build publishes the checksum and no signature.
+Enabling it is a deliberate repository setting, not a per-release step:
+
+1. Create a dedicated release key or signing subkey. Do not use a personal key.
+   An unprotected key is simplest for CI because no passphrase prompt can be
+   answered on the runner; protect it with an offline backup instead.
+2. Export the public key and record its fingerprint for publication.
+3. Store the ASCII-armored private key as the repository secret
+   `FORCECRAFT_SIGNING_KEY`. Do not paste it into an issue, commit, workflow
+   file or release note.
+4. The release job imports the key into the ephemeral runner keyring, signs
+   `forcecraft-linux-x86_64.tar.gz.sha256`, verifies the signature locally and
+   publishes the `.asc` beside the other assets. The keyring and the secret are
+   discarded with the runner.
+
+Key handling rules:
+
+- Never commit a private key, exported keyring, passphrase or key backup.
+- Keep the only online copy in the repository secret and the only other copy in
+  an offline backup owned by the release manager.
+- Publish the public key and fingerprint separately from the artifacts, for
+  example in the release notes, so consumers can check the signer.
+- Rotate by publishing the new public key and fingerprint, releasing once with
+  the new secret, then removing the old secret. Retire a key immediately if it
+  may have leaked; do not keep signing with it.
+- If the secret is unset, the workflow skips signing and publishes only the
+  checksum. Do not add a placeholder key or a fake signature to make the step
+  always produce an `.asc`.
+
+The release checklist below records whether the checksum was verified and
+whether a signature was published.
+
+## 6. Binary string scan
 
 Run the scanner on every binary that ships:
 
@@ -79,7 +155,7 @@ Expressive vendor prose, marketing text and copied notices are not acceptable.
 The detection names are nominative and exist only to find accidental copies.
 They do not grant any licence or endorsement.
 
-## 6. Review evidence
+## 7. Review evidence
 
 - [ ] The release PR links the prose, asset and binary-scan results.
 - [ ] Review comments identify any intentional compatibility string and why it
@@ -91,7 +167,7 @@ They do not grant any licence or endorsement.
 - [ ] A second reviewer signed the checklist; security-sensitive changes also
       carry the threat note required by the orchestration rules.
 
-## 7. Sign-off
+## 8. Sign-off
 
 Record the release version, commit, reviewer, date and any accepted exception:
 
@@ -107,8 +183,10 @@ Record the release version, commit, reviewer, date and any accepted exception:
 | Binary scan | |
 | Tarball inspection | |
 | Checksum | |
+| Signature (optional) | none / `.asc` from fingerprint |
+| Signing key fingerprint | |
 
-## 8. Where the policy lives
+## 9. Where the policy lives
 
 - `docs/clean-room.md` — the standing clean-room and compatibility policy.
 - `docs/agents/original-prose.md` — the prose rules and review notes.
@@ -116,3 +194,5 @@ Record the release version, commit, reviewer, date and any accepted exception:
 - `ASSETS.md` — asset provenance.
 - `scripts/check-original-prose.sh` — source prose gate.
 - `scripts/scan-release-strings.sh` — shipped-binary marker scan.
+- `.github/workflows/build.yaml` — checksum generation and optional signing
+  step; the release comment block names the opt-in secret.

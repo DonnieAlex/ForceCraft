@@ -16,6 +16,28 @@ Both support a dry-run mode that changes nothing. They expect the release
 binary: build it with `cargo build --release -p forcecraft` (the Linux release
 tarball also includes it; Windows releases are not published).
 
+### Verify the release download
+
+Every published Linux tarball has a SHA-256 checksum file beside it. Download
+both into the same directory and check the archive before unpacking:
+
+```sh
+sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+```
+
+An `OK` line means the bytes match the published digest. If the release also
+publishes `forcecraft-linux-x86_64.tar.gz.sha256.asc`, verify it and compare the
+key fingerprint with the value in the release notes:
+
+```sh
+gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc \
+  forcecraft-linux-x86_64.tar.gz.sha256
+```
+
+Do not unpack or install a tarball whose checksum fails. The release checklist
+in [`docs/release-clean-room.md`](../docs/release-clean-room.md) explains the
+optional signing and key handling.
+
 Linux (from a checkout; a release tarball puts the script at the archive root):
 
 ```sh
