@@ -6,6 +6,8 @@
 - [`parallel-work-methodology.md`](parallel-work-methodology.md) — `[FIXED]`
   multi-agent orchestration: one issue/branch/worktree/owner, hotspot queue,
   GitHub Issues as the handoff bus, gates and takeover.
+- [`streams-from-start.md`](streams-from-start.md) — `[PENDING]` fresh-server
+  stream depot/mainline/child creation, workspace defaults, populate and GUI.
 
 Issue and PR templates: `.github/ISSUE_TEMPLATE/agent-task.yml`,
 `.github/pull_request_template.md`.
