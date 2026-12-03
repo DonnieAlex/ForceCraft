@@ -3547,6 +3547,90 @@ fn submit_job_name_is_valid(job: &str) -> bool {
     job.split_whitespace().count() == 1
 }
 
+/// Why a job cannot be attached in the Pending changelist editor, or `None`
+/// when the attach may run. The default changelist cannot hold fixes, a job
+/// name is one argument, and a duplicate would issue a redundant command.
+fn pending_job_attach_error(editor: &PendingEditor, job: &str) -> Option<&'static str> {
+    if editor.target == 0 {
+        return Some("The default changelist cannot have jobs attached.");
+    }
+    let job = job.trim();
+    if job.is_empty() {
+        return Some("Enter a job name first.");
+    }
+    if !submit_job_name_is_valid(job) {
+        return Some("A job name cannot contain whitespace.");
+    }
+    if editor.jobs.iter().any(|existing| existing == job) {
+        return Some("That job is already attached.");
+    }
+    None
+}
+
+/// Why the selected job cannot be detached, or `None` when the detach may run.
+fn pending_job_detach_error(editor: &PendingEditor) -> Option<&'static str> {
+    if editor.target == 0 {
+        return Some("The default changelist cannot have jobs detached.");
+    }
+    if editor.selected_job.is_none() {
+        return Some("Select an attached job first.");
+    }
+    None
+}
+
+/// Why a target chosen in the move dialog is not usable, or `None` when the
+/// move may run. Moving into the default changelist is always allowed; a
+/// numbered changelist cannot be its own target, and creating one needs a
+/// description.
+fn pending_move_target_error(
+    target: &str,
+    source: u32,
+    description: &str,
+) -> Option<&'static str> {
+    if target == "new" {
+        if description.trim().is_empty() {
+            return Some("A description is required to create a numbered changelist.");
+        }
+        return None;
+    }
+    match target.parse::<u32>() {
+        Ok(number) if number == source => Some("Choose a changelist different from the source."),
+        Ok(_) => None,
+        Err(_) => Some("Choose a changelist number."),
+    }
+}
+
+/// One `reopen -c <target>` argument set per moved path. `0` removes a file to
+/// the default changelist.
+fn pending_move_args(paths: &[String], target: u32) -> Vec<Vec<String>> {
+    paths
+        .iter()
+        .map(|path| vec!["-c".to_string(), target.to_string(), path.clone()])
+        .collect()
+}
+
+/// Body for `change -i` that creates a numbered changelist from the Pending
+/// dialog. Every description line is indented one tab as the form expects.
+fn pending_new_change_spec(client: &str, user: &str, description: &str) -> String {
+    let description = description.trim().replace('\n', "\n\t");
+    format!(
+        "Change:\tnew\n\nClient:\t{client}\n\nUser:\t{user}\n\nStatus:\tnew\n\nDescription:\n\t{description}\n"
+    )
+}
+
+/// Body for `change -i` that updates an existing changelist before a move.
+fn pending_existing_change_spec(
+    change: u32,
+    client: &str,
+    user: &str,
+    description: &str,
+) -> String {
+    let description = description.trim().replace('\n', "\n\t");
+    format!(
+        "Change:\t{change}\n\nClient:\t{client}\n\nUser:\t{user}\n\nStatus:\tpending\n\nDescription:\n\t{description}\n"
+    )
+}
+
 #[derive(Clone, Default)]
 struct WorkspaceEntry {
     name: String,
@@ -23166,14 +23250,7 @@ impl App {
                 // Leave an unresolved reselect for the shelf fetch: a
                 // shelf-only change appears in `changes -s shelved`, not in
                 // the pending list.
-                if let Some(change) = self.pending_reselect {
-                    if self.pending_changes.iter().any(|entry| entry.number == change)
-                        || self.pending.iter().any(|file| file.change == change)
-                    {
-                        self.selected_change = Some(change);
-                        self.pending_reselect = None;
-                    }
-                }
+                self.restore_pending_reselection(false);
                 if let Some(number) = self.editor_reload_jobs.take() {
                     if self.pending_editor.as_ref().map(|editor| editor.target) == Some(number) {
                         self.start(Job::Fixes, "user-fixes", vec!["-c".into(), number.to_string()]);
@@ -23187,12 +23264,7 @@ impl App {
                 if !error {
                     let seen = std::mem::take(&mut self.shelf_scan);
                     self.shelves.retain(|number, _| seen.contains(number));
-                    if let Some(change) = self.pending_reselect {
-                        if self.shelves.contains_key(&change) {
-                            self.selected_change = Some(change);
-                            self.pending_reselect = None;
-                        }
-                    }
+                    self.restore_pending_reselection(true);
                 }
                 if self.refresh_workspace_after_shelf && self.busy.is_none() {
                     self.refresh_workspace_after_shelf = false;
@@ -23293,13 +23365,7 @@ impl App {
                 if let (Some(number), Some(mv)) =
                     (created, self.pending_move_after_create.take())
                 {
-                    let arg_sets: Vec<Vec<String>> = mv
-                        .paths
-                        .iter()
-                        .map(|path| {
-                            vec!["-c".to_string(), number.to_string(), path.clone()]
-                        })
-                        .collect();
+                    let arg_sets = pending_move_args(&mv.paths, number);
                     self.enqueue_command(QueuedCommand {
                         job: Job::Reopen,
                         func: "user-reopen".to_string(),
@@ -23320,13 +23386,7 @@ impl App {
                 }
                 if let Some(mv) = self.pending_move_after_update.take() {
                     if let Ok(target) = mv.target.parse::<u32>() {
-                        let arg_sets: Vec<Vec<String>> = mv
-                            .paths
-                            .iter()
-                            .map(|path| {
-                                vec!["-c".to_string(), target.to_string(), path.clone()]
-                            })
-                            .collect();
+                        let arg_sets = pending_move_args(&mv.paths, target);
                         self.enqueue_command(QueuedCommand {
                             job: Job::Reopen,
                             func: "user-reopen".to_string(),
@@ -24949,6 +25009,24 @@ impl App {
         }
     }
 
+    /// Reapply the selection queued by `refresh_pending` once refreshed data
+    /// has loaded. Returns true when the changelist is now present. The shelf
+    /// pass can resolve a shelf-only changelist that `user-opened` never
+    /// reports, so the pending pass leaves such a request queued.
+    fn restore_pending_reselection(&mut self, include_shelves: bool) -> bool {
+        let Some(change) = self.pending_reselect else {
+            return false;
+        };
+        let present = self.pending_changes.iter().any(|entry| entry.number == change)
+            || self.pending.iter().any(|file| file.change == change)
+            || (include_shelves && self.shelves.contains_key(&change));
+        if present {
+            self.selected_change = Some(change);
+            self.pending_reselect = None;
+        }
+        present
+    }
+
     fn open_pending_editor(&mut self, target: Option<u32>) {
         match target {
             Some(number) => {
@@ -25223,12 +25301,8 @@ impl App {
             self.status = "Select at least one open file".to_string();
             return;
         }
-        let arg_sets: Vec<Vec<String>> = paths
-            .into_iter()
-            .map(|path| vec!["-c".to_string(), target.to_string(), path])
-            .collect();
         // The server parses `-c` as a number; default is changelist 0.
-        self.start_batch(Job::Reopen, "user-reopen", arg_sets);
+        self.start_batch(Job::Reopen, "user-reopen", pending_move_args(&paths, target));
     }
 
     /// Update an existing changelist's description first, then queue the move
@@ -25236,10 +25310,7 @@ impl App {
     fn begin_move_to_existing_change(&mut self, mv: PendingMove, target: u32) {
         let client = self.client.clone();
         let user = self.user.clone();
-        let description = mv.description.trim().replace('\n', "\n\t");
-        let text = format!(
-            "Change:\t{target}\n\nClient:\t{client}\n\nUser:\t{user}\n\nStatus:\tpending\n\nDescription:\n\t{description}\n"
-        );
+        let text = pending_existing_change_spec(target, &client, &user, &mv.description);
         self.pending_move_after_update = Some(mv);
         self.start_with(
             Job::SaveChange,
@@ -25254,10 +25325,7 @@ impl App {
     fn begin_move_to_new_change(&mut self, mv: PendingMove) {
         let client = self.client.clone();
         let user = self.user.clone();
-        let description = mv.description.trim().replace('\n', "\n\t");
-        let text = format!(
-            "Change:\tnew\n\nClient:\t{client}\n\nUser:\t{user}\n\nStatus:\tnew\n\nDescription:\n\t{description}\n"
-        );
+        let text = pending_new_change_spec(&client, &user, &mv.description);
         self.pending_move_after_create = Some(mv);
         self.start_with(
             Job::SaveChange,
@@ -56897,34 +56965,40 @@ impl App {
                             }
                         });
                 }
+                let mut job_hint = None;
                 ui.horizontal(|ui| {
                     ui.label("Job:");
                     ui.add_sized(
                         [180.0, 22.0],
                         egui::TextEdit::singleline(&mut editor.job_input),
                     );
+                    let attach_error = pending_job_attach_error(&editor, &editor.job_input);
                     if ui
                         .add_enabled(
-                            idle
-                                && editable
-                                && editor.target > 0
-                                && !editor.job_input.trim().is_empty(),
+                            idle && editable && attach_error.is_none(),
                             egui::Button::new("Add"),
                         )
                         .clicked()
                     {
                         add_job = true;
                     }
+                    let detach_error = pending_job_detach_error(&editor);
                     if ui
                         .add_enabled(
-                            idle && editable && editor.target > 0 && editor.selected_job.is_some(),
+                            idle && editable && detach_error.is_none(),
                             egui::Button::new("Remove"),
                         )
                         .clicked()
                     {
                         remove_job = true;
                     }
+                    job_hint = attach_error;
                 });
+                if let Some(error) = job_hint {
+                    if !editor.job_input.trim().is_empty() {
+                        ui.label(RichText::new(error).color(TEXT_DIM));
+                    }
+                }
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -57011,10 +57085,9 @@ impl App {
         }
         if add_job {
             let request = self.pending_editor.as_ref().and_then(|editor| {
-                let target = editor.target;
                 let job = editor.job_input.trim().to_string();
-                if target > 0 && !job.is_empty() {
-                    Some((target, job))
+                if pending_job_attach_error(editor, &job).is_none() {
+                    Some((editor.target, job))
                 } else {
                     None
                 }
@@ -57034,13 +57107,10 @@ impl App {
         }
         if remove_job {
             let request = self.pending_editor.as_ref().and_then(|editor| {
-                let target = editor.target;
-                let job = editor.selected_job.clone();
-                if target > 0 {
-                    job.map(|job| (target, job))
-                } else {
-                    None
+                if pending_job_detach_error(editor).is_some() {
+                    return None;
                 }
+                editor.selected_job.clone().map(|job| (editor.target, job))
             });
             if let Some((target, job)) = request {
                 if self.busy.is_none() {
@@ -57154,37 +57224,23 @@ impl App {
                             .desired_width(f32::INFINITY),
                     );
                 });
-                if mv.target == "new" && mv.description.trim().is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "A description is required to create a numbered changelist.",
-                        )
-                        .color(TEXT_DIM),
-                    );
+                if let Some(error) =
+                    pending_move_target_error(&mv.target, mv.source, &mv.description)
+                {
+                    ui.label(RichText::new(error).color(TEXT_DIM));
                 } else if mv.target == "0" {
                     ui.label(
-                        RichText::new(
-                            "The default changelist has no description.",
-                        )
-                        .color(TEXT_DIM),
+                        RichText::new("The default changelist has no description.")
+                            .color(TEXT_DIM),
                     );
                 }
                 ui.add_space(8.0);
-                let valid_target = mv.target == "new"
-                    || mv
-                        .target
-                        .parse::<u32>()
-                        .ok()
-                        .is_some_and(|number| number != mv.source);
+                let valid_target =
+                    pending_move_target_error(&mv.target, mv.source, &mv.description).is_none();
                 ui.horizontal(|ui| {
-                    let has_description =
-                        mv.target != "new" || !mv.description.trim().is_empty();
                     if ui
                         .add_enabled(
-                            !mv.paths.is_empty()
-                                && self.busy.is_none()
-                                && valid_target
-                                && has_description,
+                            !mv.paths.is_empty() && self.busy.is_none() && valid_target,
                             egui::Button::new("Move"),
                         )
                         .clicked()
@@ -69356,6 +69412,275 @@ mod submit_gate_tests {
         assert_eq!(kept.description, "edited but not saved");
         assert!(kept.files[0].included);
         assert!(!kept.files[1].included, "the chosen file set survives a reopen");
+    }
+}
+
+#[cfg(test)]
+mod pending_changelist_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    fn file_entry(depot: &str, change: u32) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev: 1,
+            change,
+            action: "edit".to_string(),
+            kind: "text".to_string(),
+            locked: false,
+        }
+    }
+
+    fn change_entry(number: u32, user: &str, description: &str) -> ChangeEntry {
+        ChangeEntry {
+            number,
+            date: String::new(),
+            user: user.to_string(),
+            client: "ws".to_string(),
+            description: description.to_string(),
+        }
+    }
+
+    fn editor_with(target: u32, jobs: &[&str]) -> PendingEditor {
+        PendingEditor {
+            target,
+            jobs: jobs.iter().map(|job| job.to_string()).collect(),
+            ..PendingEditor::default()
+        }
+    }
+
+    #[test]
+    fn new_numbered_change_starts_as_a_creation_form() {
+        let (mut app, _settings) = test_app("pending-create");
+        app.client = "ws".to_string();
+        app.user = "alice".to_string();
+
+        app.open_pending_editor(None);
+
+        let editor = app.pending_editor.as_ref().expect("creation form is open");
+        assert_eq!(editor.target, 0);
+        assert!(editor.create, "an unnumbered form creates a numbered change");
+        assert!(!editor.loading);
+        let spec = editor.spec.as_ref().expect("blank creation spec");
+        assert_eq!(spec.status, "new");
+        assert_eq!(spec.client, "ws");
+        assert_eq!(spec.user, "alice");
+    }
+
+    #[test]
+    fn new_change_spec_marks_new_and_indents_the_description() {
+        let spec = pending_new_change_spec("ws", "alice", " first line\nsecond line \n");
+        assert!(spec.starts_with("Change:\tnew\n"));
+        assert!(spec.contains("\nClient:\tws\n"));
+        assert!(spec.contains("\nUser:\talice\n"));
+        assert!(spec.contains("\nStatus:\tnew\n"));
+        assert!(spec.ends_with("Description:\n\tfirst line\n\tsecond line\n"));
+    }
+
+    #[test]
+    fn move_target_rejects_source_and_requires_a_new_description() {
+        assert_eq!(pending_move_target_error("0", 7, ""), None);
+        assert_eq!(pending_move_target_error("9", 7, "later"), None);
+        assert_eq!(
+            pending_move_target_error("7", 7, "later"),
+            Some("Choose a changelist different from the source.")
+        );
+        assert_eq!(
+            pending_move_target_error("new", 7, "  \n"),
+            Some("A description is required to create a numbered changelist.")
+        );
+        assert_eq!(pending_move_target_error("new", 7, "new work"), None);
+        assert!(pending_move_target_error("not-a-number", 7, "").is_some());
+    }
+
+    #[test]
+    fn move_and_remove_build_reopen_commands_for_each_file() {
+        let paths = vec![
+            "//depot/a.txt".to_string(),
+            "//depot/b.txt".to_string(),
+        ];
+        assert_eq!(
+            pending_move_args(&paths, 9),
+            vec![
+                vec![
+                    "-c".to_string(),
+                    "9".to_string(),
+                    "//depot/a.txt".to_string()
+                ],
+                vec![
+                    "-c".to_string(),
+                    "9".to_string(),
+                    "//depot/b.txt".to_string()
+                ],
+            ]
+        );
+        assert_eq!(
+            pending_move_args(&paths[..1], 0),
+            vec![vec![
+                "-c".to_string(),
+                "0".to_string(),
+                "//depot/a.txt".to_string()
+            ]],
+            "removing a file moves it back to the default changelist"
+        );
+    }
+
+    #[test]
+    fn move_dialog_defaults_to_another_loaded_change_and_removal_to_default() {
+        let (mut app, _settings) = test_app("pending-move-dialog");
+        app.pending_changes = vec![
+            change_entry(5, "alice", "first"),
+            change_entry(7, "alice", "second"),
+        ];
+
+        app.open_move_dialog(vec!["//depot/a.txt".to_string()], 5, None);
+        assert_eq!(app.pending_move.as_ref().unwrap().target, "7");
+
+        app.open_move_dialog(vec!["//depot/a.txt".to_string()], 5, Some(0));
+        assert_eq!(app.pending_move.as_ref().unwrap().target, "0");
+
+        app.pending_move = None;
+        app.open_move_dialog(Vec::new(), 5, None);
+        assert_eq!(app.status, "Select at least one open file");
+        assert!(app.pending_move.is_none());
+    }
+
+    #[test]
+    fn job_attach_validates_changelist_name_and_duplicates() {
+        assert!(pending_job_attach_error(&editor_with(0, &[]), "job1").is_some());
+
+        let editor = editor_with(7, &["fixed"]);
+        assert!(pending_job_attach_error(&editor, "").is_some());
+        assert!(pending_job_attach_error(&editor, "   ").is_some());
+        assert!(pending_job_attach_error(&editor, "two words").is_some());
+        assert_eq!(
+            pending_job_attach_error(&editor, "fixed"),
+            Some("That job is already attached.")
+        );
+        assert_eq!(pending_job_attach_error(&editor, "new-job"), None);
+        assert_eq!(pending_job_attach_error(&editor, "  trimmed  "), None);
+    }
+
+    #[test]
+    fn job_detach_requires_a_selected_job_on_a_numbered_change() {
+        let mut editor = editor_with(7, &["fixed"]);
+        assert!(pending_job_detach_error(&editor).is_some());
+        editor.selected_job = Some("fixed".to_string());
+        assert_eq!(pending_job_detach_error(&editor), None);
+        assert!(pending_job_detach_error(&editor_with(0, &["fixed"])).is_some());
+    }
+
+    #[test]
+    fn default_changelist_rules_stay_intact() {
+        let (mut app, _settings) = test_app("pending-default");
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.pending_changes = vec![change_entry(7, "alice", "work")];
+        app.pending = vec![file_entry("//depot/a.txt", 7)];
+
+        assert!(!app.can_delete_pending_change(0));
+        assert!(!app.can_delete_pending_change(7), "change 7 still has a file");
+        app.pending.clear();
+        assert!(app.can_delete_pending_change(7));
+
+        app.open_delete_change_dialog(0);
+        assert_eq!(app.status, "The default changelist cannot be deleted");
+        app.open_delete_change_dialog(7);
+        assert_eq!(app.confirm_delete_change, Some(7));
+
+        assert!(App::default_changelist_submit_block(0).is_some());
+        assert!(pending_job_attach_error(&editor_with(0, &[]), "job").is_some());
+        assert!(pending_job_detach_error(&editor_with(0, &[])).is_some());
+    }
+
+    #[test]
+    fn pending_reselection_waits_for_the_loaded_model() {
+        let (mut app, _settings) = test_app("pending-reselect");
+        app.pending_reselect = Some(7);
+        app.selected_change = Some(5);
+
+        assert!(!app.restore_pending_reselection(false));
+        assert_eq!(app.selected_change, Some(5));
+        assert_eq!(app.pending_reselect, Some(7));
+
+        app.pending_changes = vec![change_entry(7, "alice", "work")];
+        assert!(app.restore_pending_reselection(false));
+        assert_eq!(app.selected_change, Some(7));
+        assert_eq!(app.pending_reselect, None);
+
+        // A shelf-only changelist stays queued until the shelf pass sees it.
+        app.pending_reselect = Some(9);
+        app.selected_change = None;
+        app.shelves.insert(9, ShelfInfo::default());
+        assert!(!app.restore_pending_reselection(false));
+        assert_eq!(app.pending_reselect, Some(9));
+        assert!(app.restore_pending_reselection(true));
+        assert_eq!(app.selected_change, Some(9));
+        assert_eq!(app.pending_reselect, None);
+    }
+
+    #[test]
+    fn pending_rows_and_selection_follow_a_move_and_a_removal() {
+        let (mut app, _settings) = test_app("pending-rows");
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.pending_changes = vec![
+            change_entry(5, "alice", "first"),
+            change_entry(7, "alice", "second"),
+        ];
+        app.pending = vec![
+            file_entry("//depot/a.txt", 5),
+            file_entry("//depot/b.txt", 5),
+        ];
+        app.expanded_changes = [5, 7].into_iter().collect();
+
+        let rows = app.pending_rows();
+        let a_row = rows
+            .iter()
+            .position(|row| row.path.as_deref() == Some("//depot/a.txt"))
+            .expect("file row is visible");
+        assert_eq!(rows[a_row].change, Some(5));
+        app.select_single(MainTab::Pending, a_row);
+
+        // Moving a file to change 7 regroups the rows and keeps the selection
+        // index inside the refreshed model.
+        app.pending[0].change = 7;
+        let rows = app.pending_rows();
+        app.prune_selection(MainTab::Pending, rows.len());
+        let a_row = rows
+            .iter()
+            .position(|row| row.path.as_deref() == Some("//depot/a.txt"))
+            .expect("moved file row is visible");
+        assert_eq!(rows[a_row].change, Some(7));
+        let selected = MainTab::Pending.index();
+        assert!(app.selected_row[selected].is_some_and(|row| row < rows.len()));
+        assert!(app.selected_rows[selected].iter().all(|row| *row < rows.len()));
+
+        // Removing the remaining file to the default changelist keeps the
+        // default row and re-homes the file row.
+        app.pending[1].change = 0;
+        app.expanded_changes.insert(0);
+        let rows = app.pending_rows();
+        app.prune_selection(MainTab::Pending, rows.len());
+        let b_row = rows
+            .iter()
+            .position(|row| row.path.as_deref() == Some("//depot/b.txt"))
+            .expect("removed file row is visible");
+        assert_eq!(rows[b_row].change, Some(0));
+        assert!(rows.iter().any(|row| row.change == Some(0) && row.path.is_none()));
+
+        // Deleting the now-empty numbered changelist drops its row.
+        app.pending_changes.retain(|entry| entry.number != 5);
+        let rows = app.pending_rows();
+        assert!(!rows.iter().any(|row| row.change == Some(5)));
+        app.prune_selection(MainTab::Pending, rows.len());
+        assert!(app.selected_rows[selected].iter().all(|row| *row < rows.len()));
     }
 }
 
