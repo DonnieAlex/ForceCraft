@@ -49,6 +49,8 @@ Documentation:
 - [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
 - [Server restore runbook](docs/restore-runbook.md) — verify a bundle, restore,
   roll back and check the result.
+- [Observability reference](docs/observability.md) — metadata, admission,
+  proxy/cache and audit counters with their environment controls.
 - [Server upgrade and rollback runbook](docs/upgrade-rollback.md) — back up,
   verify, replace binaries, upgrade replicas and roll back safely.
 - [TLS, DNS and reverse-proxy cookbook](docs/tls-reverse-proxy.md) — local CA,
