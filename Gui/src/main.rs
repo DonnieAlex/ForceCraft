@@ -4441,13 +4441,132 @@ fn detect_print_backend() -> Option<PrintBackend> {
     None
 }
 
+const EXPORT_NO_ROWS: &str = "This view has no rows to export.";
+const EXPORT_NO_TABLE: &str = "This view has no table rows or columns to export.";
+
 /// One cell table shared by CSV/HTML export and the print renderer. The header
 /// names are already in the saved column order; empty columns have been dropped
 /// when the caller asked to hide empty fields.
+#[derive(Debug)]
 struct ExportTable {
     title: String,
     headers: Vec<String>,
     rows: Vec<Vec<String>>,
+}
+
+/// Build the export/print model from the same schema, saved column state and
+/// row source the table draws. Keeping this free function pure makes the
+/// column rules directly testable without an `App`; callers remain responsible
+/// for passing rows in the view's current sort and filter order.
+fn build_export_table_from_rows(
+    title: &str,
+    schema: &[Column],
+    state: &[ColumnState],
+    rows: &[TableRow],
+    include_hidden: bool,
+    hide_empty: bool,
+    selected: Option<&BTreeSet<String>>,
+) -> Result<ExportTable, String> {
+    if schema.is_empty() {
+        return Err(EXPORT_NO_TABLE.to_string());
+    }
+    let mut chosen: Vec<(usize, &'static str)> = Vec::new();
+    for entry in state {
+        if !include_hidden && !entry.visible {
+            continue;
+        }
+        if let Some(selected) = selected {
+            if !selected.contains(entry.id.as_str()) {
+                continue;
+            }
+        }
+        if let Some(position) = schema.iter().position(|column| entry.id == column.id) {
+            chosen.push((position, schema[position].title));
+        }
+    }
+    if chosen.is_empty() {
+        return Err("Select at least one column to include.".to_string());
+    }
+    let data_rows: Vec<&TableRow> = rows.iter().filter(|row| row.exportable()).collect();
+    if data_rows.is_empty() {
+        return Err(EXPORT_NO_ROWS.to_string());
+    }
+    let mut headers: Vec<String> = chosen
+        .iter()
+        .map(|(_, title)| (*title).to_string())
+        .collect();
+    let mut data: Vec<Vec<String>> = data_rows
+        .iter()
+        .map(|row| {
+            chosen
+                .iter()
+                .map(|(position, _)| {
+                    row.cells
+                        .get(*position)
+                        .map(|cell| cell.text.clone())
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .collect();
+    if hide_empty {
+        let keep: Vec<usize> = (0..headers.len())
+            .filter(|index| data.iter().any(|row| !row[*index].trim().is_empty()))
+            .collect();
+        if keep.is_empty() {
+            return Err(
+                "Every selected field is empty; turn off 'Hide empty fields' or select another column."
+                    .to_string(),
+            );
+        }
+        headers = keep.iter().map(|index| headers[*index].clone()).collect();
+        data = data
+            .into_iter()
+            .map(|row| keep.iter().map(|index| row[*index].clone()).collect())
+            .collect();
+    }
+    Ok(ExportTable {
+        title: title.to_string(),
+        headers,
+        rows: data,
+    })
+}
+
+/// Refusal text for File/Table-header export and print actions. A view with no
+/// schema or an explicitly unsupported model is never reported as merely empty,
+/// because that would invite the caller to look for rows that do not exist.
+fn export_reason_for_view(
+    schema: &[Column],
+    rows: &[TableRow],
+    unsupported: Option<&str>,
+) -> Option<String> {
+    if let Some(note) = unsupported {
+        return Some(note.to_string());
+    }
+    if schema.is_empty() {
+        return Some(EXPORT_NO_TABLE.to_string());
+    }
+    if rows.iter().any(|row| row.exportable()) {
+        None
+    } else {
+        Some(EXPORT_NO_ROWS.to_string())
+    }
+}
+
+/// Views whose surface is not a table at all, or whose model the client core
+/// cannot populate. The reasons name the missing surface instead of implying
+/// that a table exists but happens to be empty.
+fn unsupported_export_note(tab: MainTab) -> Option<&'static str> {
+    match tab {
+        MainTab::StreamGraph => Some(
+            "The Stream Graph is a diagram, not a table; there are no rows or columns to export.",
+        ),
+        MainTab::Html => Some(
+            "HTML tabs show a document, not a table; there are no rows or columns to export.",
+        ),
+        MainTab::RemoteMappings | MainTab::GitReferences => unsupported_view_note(tab),
+        _ => None,
+    }
 }
 
 impl ExportTable {
@@ -11864,6 +11983,9 @@ struct TableRow {
     expandable: bool,
     expanded: bool,
     span_all: bool,
+    /// A friendly empty-state row (for example "No Items Available"). It is
+    /// drawn like data in some legacy paths but is not a record to export.
+    placeholder: bool,
     toggle: RowToggle,
     change: Option<u32>,
     status: Option<FileStatus>,
@@ -11882,6 +12004,7 @@ impl TableRow {
             expandable: false,
             expanded: false,
             span_all: false,
+            placeholder: false,
             toggle: RowToggle::None,
             change: None,
             status: None,
@@ -11917,6 +12040,17 @@ impl TableRow {
         self
     }
 
+    fn placeholder(mut self) -> Self {
+        self.placeholder = true;
+        self
+    }
+
+    /// Rows that represent a record in the view. Empty-state, notice and
+    /// grouping rows are excluded so export/print never synthesize data.
+    fn exportable(&self) -> bool {
+        !self.span_all && !self.placeholder
+    }
+
     fn with_change(mut self, change: u32) -> Self {
         self.change = Some(change);
         self
@@ -11944,7 +12078,7 @@ fn empty_items_row(columns: usize) -> Vec<TableRow> {
     for _ in 1..columns.max(1) {
         cells.push(cell(""));
     }
-    vec![TableRow::new(cells, None)]
+    vec![TableRow::new(cells, None).placeholder()]
 }
 
 /// Explicit empty state for a view the client core cannot populate. It is a
@@ -32377,9 +32511,7 @@ impl App {
             Some("Select open files in the Pending view first.".to_string())
         };
         let active_history_file = self.active_history_file();
-        let has_export_rows = self.view_has_export_rows(self.active_tab, active_history_file);
-        let export_reason =
-            (!has_export_rows).then(|| "This view has no rows to export.".to_string());
+        let export_reason = self.export_reason_for(self.active_tab, active_history_file);
         let print_preview_reason = export_reason.clone();
         let print_reason = if let Some(reason) = export_reason.clone() {
             Some(reason)
@@ -43540,28 +43672,17 @@ impl App {
     }
 
     fn rows_for_view(&self, tab: MainTab, history_file: bool) -> Vec<TableRow> {
-        if tab == MainTab::History {
-            let _ = history_file;
-            self.history_rows()
-        } else if tab == MainTab::Pending {
-            self.pending_rows()
-        } else {
-            self.sorted_rows(tab)
-        }
-    }
-
-    fn view_has_export_rows(&self, tab: MainTab, history_file: bool) -> bool {
-        self.rows_for_view(tab, history_file)
-            .iter()
-            .any(|row| !row.span_all)
+        // Use the exact row source the table draws, so export and print keep
+        // the view's sort order and active filters without a second pipeline
+        // that can drift from the screen.
+        let _ = history_file;
+        self.visible_rows(tab)
     }
 
     fn export_reason_for(&self, tab: MainTab, history_file: bool) -> Option<String> {
-        if self.view_has_export_rows(tab, history_file) {
-            None
-        } else {
-            Some("This view has no rows to export.".to_string())
-        }
+        let schema = self.column_schema(tab, history_file);
+        let rows = self.rows_for_view(tab, history_file);
+        export_reason_for_view(&schema, &rows, unsupported_export_note(tab))
     }
 
     fn print_preview_reason_for(&self, tab: MainTab, history_file: bool) -> Option<String> {
@@ -43649,67 +43770,16 @@ impl App {
     ) -> Result<ExportTable, String> {
         let schema = self.column_schema(tab, history_file);
         let state = self.column_state_for(tab, history_file);
-        let mut chosen: Vec<(usize, &'static str)> = Vec::new();
-        for entry in state {
-            if !include_hidden && !entry.visible {
-                continue;
-            }
-            if let Some(selected) = selected {
-                if !selected.contains(entry.id.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(position) = schema.iter().position(|column| entry.id == column.id) {
-                chosen.push((position, schema[position].title));
-            }
-        }
-        if chosen.is_empty() {
-            return Err("Select at least one column to include.".to_string());
-        }
         let rows = self.rows_for_view(tab, history_file);
-        let rows: Vec<&TableRow> = rows.iter().filter(|row| !row.span_all).collect();
-        if rows.is_empty() {
-            return Err("This view has no rows to export.".to_string());
-        }
-        let mut headers: Vec<String> = chosen
-            .iter()
-            .map(|(_, title)| (*title).to_string())
-            .collect();
-        let mut data: Vec<Vec<String>> = rows
-            .iter()
-            .map(|row| {
-                chosen
-                    .iter()
-                    .map(|(position, _)| {
-                        row.cells
-                            .get(*position)
-                            .map(|cell| cell.text.clone())
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            })
-            .collect();
-        if hide_empty {
-            let keep: Vec<usize> = (0..headers.len())
-                .filter(|index| data.iter().any(|row| !row[*index].trim().is_empty()))
-                .collect();
-            if keep.is_empty() {
-                return Err(
-                    "Every selected field is empty; turn off 'Hide empty fields' or select another column."
-                        .to_string(),
-                );
-            }
-            headers = keep.iter().map(|index| headers[*index].clone()).collect();
-            data = data
-                .into_iter()
-                .map(|row| keep.iter().map(|index| row[*index].clone()).collect())
-                .collect();
-        }
-        Ok(ExportTable {
-            title: tab.label().to_string(),
-            headers,
-            rows: data,
-        })
+        build_export_table_from_rows(
+            tab.label(),
+            &schema,
+            state,
+            &rows,
+            include_hidden,
+            hide_empty,
+            selected,
+        )
     }
 
     fn export_view_to_file(&mut self, force: bool) {
@@ -69259,5 +69329,385 @@ mod column_state_tests {
         assert!(!loaded[0].visible);
         let defaults = load_column_state(&std::collections::HashMap::new(), "ui.view.files", &columns());
         assert_eq!(defaults.len(), columns().len());
+    }
+}
+
+#[cfg(test)]
+mod export_table_tests {
+    use super::*;
+
+    fn schema(columns: &[(&'static str, &'static str)]) -> Vec<Column> {
+        columns
+            .iter()
+            .map(|(id, title)| Column::new(id, title, 100.0))
+            .collect()
+    }
+
+    fn state(entries: &[(&str, bool)]) -> Vec<ColumnState> {
+        entries
+            .iter()
+            .map(|(id, visible)| ColumnState {
+                id: (*id).to_string(),
+                width: 100.0,
+                visible: *visible,
+            })
+            .collect()
+    }
+
+    fn data_row(columns: &[Column], values: &[(&str, &str)]) -> TableRow {
+        let cells: Vec<(&str, Cell)> = values
+            .iter()
+            .map(|(id, text)| (*id, cell(*text)))
+            .collect();
+        TableRow::new(cells_for(columns, &cells), None)
+    }
+
+    #[test]
+    fn files_view_uses_visible_schema_order_and_supplied_row_order() {
+        let columns = MainTab::Files.columns();
+        let state = default_column_state(&columns);
+        let rows = vec![
+            data_row(
+                &columns,
+                &[
+                    ("file", "zeta.txt"),
+                    ("revision", "#2/2"),
+                    ("size", "2 bytes"),
+                    ("ext", "TXT"),
+                    ("depot_location", "//depot/zeta.txt"),
+                ],
+            ),
+            data_row(
+                &columns,
+                &[
+                    ("file", "alpha.txt"),
+                    ("revision", "#9/9"),
+                    ("size", "9 bytes"),
+                    ("ext", "TXT"),
+                    ("depot_location", "//depot/alpha.txt"),
+                ],
+            ),
+        ];
+
+        let table = build_export_table_from_rows(
+            "Files in Folder",
+            &columns,
+            &state,
+            &rows,
+            false,
+            false,
+            None,
+        )
+        .expect("files table");
+
+        let expected: Vec<String> = columns.iter().map(|column| column.title.to_string()).collect();
+        assert_eq!(table.headers, expected);
+        let file = columns.iter().position(|column| column.id == "file").unwrap();
+        let size = columns.iter().position(|column| column.id == "size").unwrap();
+        // The view already sorted these rows; export must not reorder them.
+        assert_eq!(table.rows[0][file], "zeta.txt");
+        assert_eq!(table.rows[1][file], "alpha.txt");
+        assert_eq!(table.rows[0][size], "2 bytes");
+    }
+
+    #[test]
+    fn pending_view_hides_empty_fields_and_keeps_changelist_rows() {
+        let columns = MainTab::Pending.columns();
+        let state = default_column_state(&columns);
+        let rows = vec![
+            data_row(
+                &columns,
+                &[
+                    ("change", "default"),
+                    ("user", ""),
+                    ("description", ""),
+                    ("files", "0"),
+                ],
+            ),
+            data_row(
+                &columns,
+                &[
+                    ("change", "233"),
+                    ("user", ""),
+                    ("description", " "),
+                    ("files", "2"),
+                ],
+            ),
+        ];
+
+        let table = build_export_table_from_rows(
+            "Pending Changelists",
+            &columns,
+            &state,
+            &rows,
+            false,
+            true,
+            None,
+        )
+        .expect("pending table");
+
+        assert_eq!(table.headers, vec!["Change", "Files"]);
+        assert_eq!(table.rows, vec![
+            vec!["default".to_string(), "0".to_string()],
+            vec!["233".to_string(), "2".to_string()],
+        ]);
+    }
+
+    #[test]
+    fn submitted_view_hides_empty_fields_and_keeps_changelists() {
+        let columns = MainTab::Submitted.columns();
+        let state = default_column_state(&columns);
+        let rows = vec![
+            data_row(
+                &columns,
+                &[
+                    ("change", "233"),
+                    ("date_submitted", ""),
+                    ("submitted_by", "alice"),
+                    ("description", ""),
+                    ("client", ""),
+                ],
+            ),
+            data_row(
+                &columns,
+                &[
+                    ("change", "234"),
+                    ("date_submitted", ""),
+                    ("submitted_by", "bob"),
+                    ("description", "fix parser"),
+                    ("client", ""),
+                ],
+            ),
+        ];
+
+        let table = build_export_table_from_rows(
+            "Submitted Changelists",
+            &columns,
+            &state,
+            &rows,
+            false,
+            true,
+            None,
+        )
+        .expect("submitted table");
+
+        assert_eq!(
+            table.headers,
+            vec!["Change", "Submitted By", "Description"]
+        );
+        assert_eq!(
+            table.rows[0],
+            vec!["233".to_string(), "alice".to_string(), String::new()]
+        );
+        assert_eq!(
+            table.rows[1],
+            vec![
+                "234".to_string(),
+                "bob".to_string(),
+                "fix parser".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn hidden_columns_are_excluded_unless_requested() {
+        let columns = schema(&[("a", "A"), ("b", "B"), ("c", "C")]);
+        let state = state(&[("a", true), ("b", false), ("c", true)]);
+        let rows = vec![data_row(
+            &columns,
+            &[("a", "one"), ("b", "hidden"), ("c", "three")],
+        )];
+
+        let visible = build_export_table_from_rows(
+            "View", &columns, &state, &rows, false, false, None,
+        )
+        .expect("visible table");
+        assert_eq!(visible.headers, vec!["A", "C"]);
+        assert_eq!(visible.rows[0], vec!["one", "three"]);
+
+        let all = build_export_table_from_rows(
+            "View", &columns, &state, &rows, true, false, None,
+        )
+        .expect("all columns");
+        assert_eq!(all.headers, vec!["A", "B", "C"]);
+        assert_eq!(all.rows[0], vec!["one", "hidden", "three"]);
+    }
+
+    #[test]
+    fn saved_column_order_is_preserved() {
+        let columns = schema(&[("a", "A"), ("b", "B"), ("c", "C")]);
+        let state = state(&[("c", true), ("b", true), ("a", true)]);
+        let rows = vec![data_row(
+            &columns,
+            &[("a", "one"), ("b", "two"), ("c", "three")],
+        )];
+
+        let table = build_export_table_from_rows(
+            "View", &columns, &state, &rows, false, false, None,
+        )
+        .expect("reordered table");
+        assert_eq!(table.headers, vec!["C", "B", "A"]);
+        assert_eq!(table.rows[0], vec!["three", "two", "one"]);
+    }
+
+    #[test]
+    fn print_subset_keeps_saved_order_and_only_selected_columns() {
+        let columns = schema(&[("a", "Alpha"), ("b", "Hidden"), ("c", "Charlie")]);
+        let state = state(&[("c", true), ("b", true), ("a", true)]);
+        let rows = vec![data_row(
+            &columns,
+            &[("a", "one"), ("b", "two"), ("c", "three")],
+        )];
+        let selected: BTreeSet<String> =
+            ["a", "c"].into_iter().map(str::to_string).collect();
+
+        let table = build_export_table_from_rows(
+            "View",
+            &columns,
+            &state,
+            &rows,
+            true,
+            false,
+            Some(&selected),
+        )
+        .expect("print subset");
+        assert_eq!(table.headers, vec!["Charlie", "Alpha"]);
+        assert_eq!(table.rows[0], vec!["three", "one"]);
+
+        let text = render_print_table_text(
+            &table,
+            "Preview",
+            "Footer",
+            PrintPageSize::A4,
+            PrintOrientation::Portrait,
+        );
+        assert!(text.contains("Charlie"));
+        assert!(text.contains("Alpha"));
+        assert!(!text.contains("Hidden"));
+    }
+
+    #[test]
+    fn hide_empty_drops_only_fields_with_no_values() {
+        let columns = schema(&[("a", "A"), ("b", "B"), ("c", "C")]);
+        let state = state(&[("a", true), ("b", true), ("c", true)]);
+        let rows = vec![
+            data_row(&columns, &[("a", "x"), ("b", ""), ("c", "y")]),
+            data_row(&columns, &[("a", "  "), ("b", ""), ("c", "z")]),
+        ];
+
+        let hidden = build_export_table_from_rows(
+            "View", &columns, &state, &rows, false, true, None,
+        )
+        .expect("hide empty");
+        assert_eq!(hidden.headers, vec!["A", "C"]);
+        assert_eq!(hidden.rows[0], vec!["x", "y"]);
+        assert_eq!(hidden.rows[1], vec!["  ", "z"]);
+
+        let full = build_export_table_from_rows(
+            "View", &columns, &state, &rows, false, false, None,
+        )
+        .expect("full table");
+        assert_eq!(full.headers, vec!["A", "B", "C"]);
+    }
+
+    #[test]
+    fn all_empty_selected_fields_are_rejected() {
+        let columns = schema(&[("a", "A"), ("b", "B")]);
+        let state = state(&[("a", true), ("b", true)]);
+        let rows = vec![data_row(&columns, &[("a", " "), ("b", "")])];
+
+        let error = build_export_table_from_rows(
+            "View", &columns, &state, &rows, false, true, None,
+        )
+        .expect_err("all-empty table must be refused");
+        assert!(error.contains("Every selected field is empty"));
+
+        let allowed = build_export_table_from_rows(
+            "View", &columns, &state, &rows, false, false, None,
+        )
+        .expect("empty cells are allowed when hiding is off");
+        assert_eq!(allowed.headers, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn csv_and_html_escape_headers_and_values() {
+        let table = ExportTable {
+            title: "A & <B> \"C\"".to_string(),
+            headers: vec!["H,1".to_string(), "Q\"t".to_string(), "It's".to_string()],
+            rows: vec![
+                vec![
+                    "a,b".to_string(),
+                    "line\nbreak".to_string(),
+                    "say \"hi\"".to_string(),
+                ],
+                vec!["plain".to_string(), "x".to_string(), "y".to_string()],
+            ],
+        };
+
+        let csv = table.to_csv();
+        assert!(csv.contains("\"H,1\",\"Q\"\"t\",It's\r\n"));
+        assert!(csv.contains("\"a,b\",\"line\nbreak\",\"say \"\"hi\"\"\"\r\n"));
+        assert!(csv.contains("plain,x,y\r\n"));
+
+        let html = table.to_html("now");
+        assert!(html.contains("<title>A &amp; &lt;B&gt; &quot;C&quot;</title>"));
+        assert!(html.contains("<th>H,1</th>"));
+        assert!(html.contains("<th>Q&quot;t</th>"));
+        assert!(html.contains("<th>It&#39;s</th>"));
+        assert!(html.contains("<td>a,b</td>"));
+        assert!(html.contains("<td>line\nbreak</td>"));
+        assert!(html.contains("<td>say &quot;hi&quot;</td>"));
+        assert!(!html.contains("<title>A & <B>"));
+    }
+
+    #[test]
+    fn unsupported_views_refuse_with_a_specific_reason() {
+        let html = export_reason_for_view(&[], &[], unsupported_export_note(MainTab::Html))
+            .expect("html reason");
+        assert_eq!(
+            html,
+            "HTML tabs show a document, not a table; there are no rows or columns to export."
+        );
+        assert!(!html.contains(EXPORT_NO_ROWS));
+
+        let stream = export_reason_for_view(
+            &[],
+            &[],
+            unsupported_export_note(MainTab::StreamGraph),
+        )
+        .expect("stream graph reason");
+        assert!(stream.contains("diagram"));
+        assert!(!stream.contains(EXPORT_NO_ROWS));
+
+        let note = unsupported_view_note(MainTab::RemoteMappings).unwrap();
+        let remote = export_reason_for_view(
+            &MainTab::RemoteMappings.columns(),
+            &unsupported_view_row(MainTab::RemoteMappings.columns().len(), note),
+            unsupported_export_note(MainTab::RemoteMappings),
+        )
+        .expect("remote mapping reason");
+        assert_eq!(remote, note);
+
+        let generic = export_reason_for_view(&[], &[], None).expect("no-table reason");
+        assert_eq!(generic, EXPORT_NO_TABLE);
+    }
+
+    #[test]
+    fn empty_state_placeholders_are_not_exported() {
+        let columns = MainTab::Labels.columns();
+        let state = default_column_state(&columns);
+        let rows = empty_items_row(columns.len());
+        assert!(rows.iter().all(|row| !row.exportable()));
+        assert_eq!(
+            export_reason_for_view(&columns, &rows, None).expect("reason"),
+            EXPORT_NO_ROWS
+        );
+        assert_eq!(
+            build_export_table_from_rows(
+                "Labels", &columns, &state, &rows, false, false, None,
+            )
+            .expect_err("placeholder must not be exported"),
+            EXPORT_NO_ROWS
+        );
     }
 }
