@@ -8,6 +8,9 @@
 # set, blob presence/size/digest, manifest agreement and private file modes, and
 # exits nonzero with a list of every missing or corrupt entry.
 #
+# Retention and the full proof required before deleting a bundle are in
+# docs/backup-retention.md. This script is read-only and never prunes.
+#
 # Usage:
 #   scripts/verify-backup.sh [--quiet] BUNDLE
 #

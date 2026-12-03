@@ -25,6 +25,9 @@
 # immutable, so concurrent uploads not referenced by the chosen snapshot are
 # simply not copied. When sqlite3 is available the database is copied with
 # `.backup`, which produces a consistent copy including WAL contents.
+#
+# Retention, off-host copies and the proof required before deletion are in
+# docs/backup-retention.md. This script only creates a bundle; it never prunes.
 
 set -euo pipefail
 

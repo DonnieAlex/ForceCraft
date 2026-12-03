@@ -83,6 +83,12 @@ FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
 - Create a checkpoint first (`fcc admin checkpoint`) so the bundle is a stable
   point in time. Checkpoints are SQLite snapshots (`checkpoint.N.db`) plus a
   `checkpoint.N.blobs` manifest.
+- Keep 7 daily, 4 weekly and 6 monthly bundles, with at least three verified
+  bundles and one copy off-host. Retention, the proof required before deletion
+  and the safe pruning order are in
+  [`docs/backup-retention.md`](../docs/backup-retention.md). Never prune the
+  only verified bundle, and verify a bundle with `verify-backup.sh` at deletion
+  time rather than trusting an older report.
 - `verify-backup.sh` re-checks a bundle before a restore. It is read-only: it
   opens `metadata.db` through `sqlite3` (or the Python fallback), checks every
   database-referenced blob against its recorded size and digest, confirms the

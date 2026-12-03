@@ -11,6 +11,9 @@ A downgrade is not a normal operation. A newer server may upgrade
 `metadata.db` on first start; an older binary must not open that database. To
 roll back a schema change, restore the old data and the old binary together.
 
+Retention, verification and pruning rules for checkpoints, rollback copies and
+bundles are in [`backup-retention.md`](backup-retention.md).
+
 ## 1. Before the upgrade window
 
 - [ ] Read the release notes and the linked issues; identify schema, protocol,
@@ -195,7 +198,9 @@ place of systemd.
 ## 9. Post-upgrade cleanup
 
 - Keep the pre-upgrade bundle and rollback root until the next successful
-  upgrade and verification.
+  upgrade and verification, and for at least 14 days afterwards. Follow the
+  pruning proof in [`backup-retention.md`](backup-retention.md) before removing
+  either one.
 - Remove the staged binary and temporary logs.
 - Record the version, commit, checksum and verification result in the change
   record.

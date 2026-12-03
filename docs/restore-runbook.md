@@ -4,6 +4,11 @@ Use this when a server host is lost or a checkpoint must be rolled back. It
 assumes a backup bundle created by the repository's backup path
 (`metadata.db`, `blobs/`, `blobs.manifest`) and the matching configuration.
 
+How long to keep checkpoints, rollback copies and bundles, and what must be
+proven before pruning, is defined in
+[`backup-retention.md`](backup-retention.md). Read it before deleting any
+recovery copy.
+
 ## 1. Before touching the host
 
 - Stop writes; put the service in maintenance or stop it.
@@ -101,7 +106,16 @@ If verification fails:
 If the bundle itself fails `verify-backup.sh`, restore from an older verified
 bundle; do not try to repair individual blobs by hand.
 
-## 7. Notes
+## 7. Retention
+
+Keep the rollback root and the verified bundle until the restored service has
+passed section 5 and for at least 14 days afterwards. The full schedule, the
+minimum number of verified copies, the off-host requirement and the pruning
+proof are in [`backup-retention.md`](backup-retention.md). Do not prune the only
+verified bundle, and do not remove a live checkpoint until the bundle it
+produced is verified and stored off-host.
+
+## 8. Notes
 
 - CRL/OCSP is not implemented (#14); TLS revocation is not checked.
 - A restore is not a backup test: run the M8 restore drill periodically
