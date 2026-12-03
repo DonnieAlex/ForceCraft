@@ -40,7 +40,13 @@ jobs:
         with:
           fetch-depth: 0
       - id: check
-        run: echo "version=0.1.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          count=$(git rev-list --count HEAD) || {
+            echo "cannot count commits at HEAD" >&2
+            exit 1
+          }
+          echo "version=0.1.${count}" >> "$GITHUB_OUTPUT"
 
   # End-to-end parity smoke test. CI images do not ship the official p4 client,
   # so this runs every case through the server and fcc with --fcc-only. The
