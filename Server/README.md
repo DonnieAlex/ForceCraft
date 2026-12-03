@@ -298,7 +298,9 @@ owner-only. It prints a short summary on success; on failure it lists each
 missing, corrupt or exposed entry and exits nonzero. Use `--quiet` when only the
 exit status matters. After restoring a verified bundle and starting the server,
 run `fcc admin verifyblobs`. The full stop/verify/restore/rollback procedure is
-[`docs/restore-runbook.md`](../docs/restore-runbook.md). Counter and log
+[`docs/restore-runbook.md`](../docs/restore-runbook.md); a planned binary or
+configuration upgrade uses
+[`docs/upgrade-rollback.md`](../docs/upgrade-rollback.md). Counter and log
 controls are listed in [`docs/observability.md`](../docs/observability.md).
 
 ## Why "ForceCraft"
