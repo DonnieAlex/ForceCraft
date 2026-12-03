@@ -3290,6 +3290,9 @@ fn run_server() -> std::io::Result<()> {
         .unwrap_or(4096);
     let active_connections = Arc::new(AtomicUsize::new(0));
     let admission = Arc::new(AdmissionStats::default());
+    let _ = SERVER_START.set(Instant::now());
+    let _ = SERVER_ADMISSION.set(Arc::clone(&admission));
+    let _ = SERVER_ACTIVE.set(Arc::clone(&active_connections));
     let admission_secs = admission_stats_secs();
     if admission_secs > 0 {
         let stats = Arc::clone(&admission);
@@ -5475,6 +5478,36 @@ impl AdmissionStats {
             self.disconnects.load(Ordering::Relaxed),
         )
     }
+}
+
+/// Process-wide start time and counters used by `admin sysinfo`. They are set
+/// once by the server loop; tests can leave them unset and format defaults.
+static SERVER_START: OnceLock<Instant> = OnceLock::new();
+static SERVER_ADMISSION: OnceLock<Arc<AdmissionStats>> = OnceLock::new();
+static SERVER_ACTIVE: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+
+/// Build the short, parseable `admin sysinfo` report. No secrets, tickets,
+/// keys or client file content belong in this output.
+fn sysinfo_lines(
+    root: &str,
+    tls: bool,
+    replica: bool,
+    uptime_secs: u64,
+    files: usize,
+    changes: usize,
+    clients: usize,
+    users: usize,
+    admission: &str,
+) -> Vec<String> {
+    vec![
+        format!("Server version: {SERVER_VERSION} ({SERVER_VERSION_DATE})"),
+        format!("Server root: {root}"),
+        format!("Transport: {}", if tls { "TLS" } else { "plain" }),
+        format!("Replica: {}", if replica { "yes" } else { "no" }),
+        format!("Uptime: {}", format_uptime(uptime_secs)),
+        format!("State: files={files} changes={changes} clients={clients} users={users}"),
+        format!("Admission: {admission}"),
+    ]
 }
 
 /// Periodic admission summary interval. `0` disables the line; the default
@@ -12446,6 +12479,58 @@ fn handle_client<S: ClientIo + Send>(
                                 ("corrupt", &corrupt.to_string()),
                             ],
                         )?;
+                        send_release(&mut stream)?;
+                    }
+                    Some("sysinfo") => {
+                        if args.len() > 1 {
+                            send_message_line(
+                                &mut stream,
+                                "805379272",
+                                "Usage: %'admin sysinfo'%",
+                                &[],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
+                        let (files, changes, clients, users) = {
+                            let st = state.read_ok();
+                            (
+                                st.files.len(),
+                                st.changes.len(),
+                                st.clients.len(),
+                                st.users.len() + st.user_specs.len(),
+                            )
+                        };
+                        let uptime_secs = SERVER_START
+                            .get()
+                            .map(|started| started.elapsed().as_secs())
+                            .unwrap_or(0);
+                        let active = SERVER_ACTIVE
+                            .get()
+                            .map(|active| active.load(Ordering::Relaxed))
+                            .unwrap_or(0);
+                        let admission = SERVER_ADMISSION
+                            .get()
+                            .map(|stats| stats.snapshot(active))
+                            .unwrap_or_else(|| format!("active={active}"));
+                        for line in sysinfo_lines(
+                            root,
+                            stream.is_tls(),
+                            replica,
+                            uptime_secs,
+                            files,
+                            changes,
+                            clients,
+                            users,
+                            &admission,
+                        ) {
+                            send_message_line(
+                                &mut stream,
+                                "301997200",
+                                "%line%",
+                                &[("line", &line)],
+                            )?;
+                        }
                         send_release(&mut stream)?;
                     }
                     Some("stop") => {
@@ -23325,5 +23410,46 @@ mod admission_stats_tests {
         assert_eq!(parse_admission_stats_secs(Some("")), 60);
         assert_eq!(parse_admission_stats_secs(Some("0")), 0);
         assert_eq!(parse_admission_stats_secs(Some("15")), 15);
+    }
+}
+
+#[cfg(test)]
+mod sysinfo_tests {
+    use super::*;
+
+    #[test]
+    fn sysinfo_reports_version_transport_state_and_admission() {
+        let lines = sysinfo_lines(
+            "/var/lib/forcecraft",
+            true,
+            false,
+            3723,
+            12,
+            3,
+            2,
+            4,
+            "accepted=9 rejected_global=1 rejected_per_ip=2 tls_failures=0 \
+             auth_failures=0 idle_timeouts=0 disconnects=7 active=2",
+        );
+        assert!(lines[0].contains(SERVER_VERSION));
+        assert!(lines.iter().any(|line| line == "Server root: /var/lib/forcecraft"));
+        assert!(lines.iter().any(|line| line == "Transport: TLS"));
+        assert!(lines.iter().any(|line| line == "Replica: no"));
+        assert!(lines.iter().any(|line| line == "Uptime: 01:02:03"));
+        assert!(lines.iter().any(|line| line == "State: files=12 changes=3 clients=2 users=4"));
+        assert!(lines.iter().any(|line| line.contains("accepted=9")));
+    }
+
+    #[test]
+    fn sysinfo_does_not_leak_secret_fields() {
+        let text = sysinfo_lines("/srv/fc", false, true, 1, 0, 0, 0, 0, "active=0").join("\n");
+        for forbidden in ["password", "ticket", "secret", "private key", "token"] {
+            assert!(
+                !text.to_ascii_lowercase().contains(forbidden),
+                "sysinfo leaked {forbidden}: {text}"
+            );
+        }
+        assert!(text.contains("Replica: yes"));
+        assert!(text.contains("Transport: plain"));
     }
 }

@@ -109,6 +109,13 @@ impl Drop for Download {
     }
 }
 
+/// Server records with a warning (5...) or error (8...) code belong on stderr;
+/// everything else is ordinary command output. Error codes also set the exit
+/// status.
+fn is_warning_or_error(code: &str) -> bool {
+    code.starts_with('5') || code.starts_with('8')
+}
+
 pub struct Session<'a> {
     cfg: &'a Config,
     ui: &'a mut dyn Ui,
@@ -345,7 +352,7 @@ impl<'a> Session<'a> {
         // p4 classifies server records by their message id: warnings (5...) and
         // errors (8...) go to stderr, informational records (2..., 3..., 4...)
         // go to stdout. The exit status still follows the error flag only.
-        let warning_or_error = code.starts_with('5') || code.starts_with('8');
+        let warning_or_error = is_warning_or_error(code);
         if code.starts_with('8') {
             self.error = true;
         }
@@ -1859,5 +1866,100 @@ mod tests {
             .err()
             .expect("open must fail");
         assert_eq!(error, net::CANCELLED);
+    }
+
+    #[test]
+    fn warning_and_error_codes_choose_the_error_stream() {
+        assert!(is_warning_or_error("805306368"));
+        assert!(is_warning_or_error("554768749"));
+        assert!(!is_warning_or_error("285219960"));
+        assert!(!is_warning_or_error("402725097"));
+    }
+
+    struct RecordingUi {
+        lines: Vec<(String, bool)>,
+        texts: Vec<Vec<u8>>,
+        debug: Vec<String>,
+    }
+
+    impl Ui for RecordingUi {
+        fn line(&mut self, text: &str, error: bool) {
+            self.lines.push((text.to_string(), error));
+        }
+
+        fn text(&mut self, data: &[u8]) {
+            self.texts.push(data.to_vec());
+        }
+
+        fn debug(&mut self, text: &str) {
+            self.debug.push(text.to_string());
+        }
+
+        fn password(&mut self, _prompt: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn server_messages_route_by_code_and_set_the_exit_error() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(hello.func(), Some("protocol"));
+            let mut reply = Message::new();
+            reply.put("func", "protocol");
+            stream.write_all(&encode(&reply)).unwrap();
+            stream.flush().unwrap();
+
+            let command = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(command.func(), Some("user-info"));
+
+            let mut info = Message::new();
+            info.put("code0", "285219960")
+                .put("fmt0", "ticket expires in 12 hours")
+                .put("func", "client-Message");
+            stream.write_all(&encode(&info)).unwrap();
+
+            let mut error = Message::new();
+            error
+                .put("code0", "805306368")
+                .put("fmt0", "Access denied.")
+                .put("func", "client-Message");
+            stream.write_all(&encode(&error)).unwrap();
+
+            let mut release = Message::new();
+            release.put("func", "release");
+            stream.write_all(&encode(&release)).unwrap();
+            stream.flush().unwrap();
+            // Drain release2 so the client's write does not race test teardown.
+            let _ = decode(&mut stream);
+        });
+
+        let cfg = test_config(port);
+        let mut ui = RecordingUi {
+            lines: Vec::new(),
+            texts: Vec::new(),
+            debug: Vec::new(),
+        };
+        let outcome = {
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            session.run("user-info", &[]).unwrap()
+        };
+
+        assert!(outcome.error);
+        assert!(outcome.spec.is_none());
+        assert_eq!(
+            ui.lines,
+            vec![
+                ("ticket expires in 12 hours".to_string(), false),
+                ("Access denied.".to_string(), true),
+            ]
+        );
+        server.join().unwrap();
     }
 }
