@@ -497,6 +497,7 @@ fn parse_listen(value: &str) -> Result<Endpoint, String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct MonitorFile {
     pid: u32,
     level: u8,
@@ -561,7 +562,12 @@ struct TransferRecord {
     updated: u64,
     handle: String,
     conn_id: u64,
+    /// Bytes reported at the last `lbr.stat.interval` boundary.
     bytes: u64,
+    // Live byte total accumulated from every body frame; copied into `bytes`
+    // at `lbr.stat.interval` boundaries.
+    #[serde(skip)]
+    live_bytes: u64,
 }
 
 struct Monitor {
@@ -634,19 +640,8 @@ impl Monitor {
             return;
         }
         if let Ok(mut state) = self.state.lock() {
-            let now = now_epoch();
             if let Some(record) = state.connections.iter_mut().find(|record| record.id == id) {
-                record.live_recvd_from_client += bytes;
-                if to_server {
-                    record.live_sent_to_server += bytes;
-                }
-                // lbr.stat.interval controls how often the reference proxy
-                // refreshes per-connection traffic counters.
-                if now.saturating_sub(record.last_update) >= self.stat_interval {
-                    record.recvd_from_client = record.live_recvd_from_client;
-                    record.sent_to_server = record.live_sent_to_server;
-                    record.last_update = now;
-                }
+                sample_client_counters(record, bytes, to_server, now_epoch(), self.stat_interval);
             }
         }
     }
@@ -656,15 +651,8 @@ impl Monitor {
             return;
         }
         if let Ok(mut state) = self.state.lock() {
-            let now = now_epoch();
             if let Some(record) = state.connections.iter_mut().find(|record| record.id == id) {
-                record.live_recvd_from_server += bytes;
-                record.live_sent_to_client += bytes;
-                if now.saturating_sub(record.last_update) >= self.stat_interval {
-                    record.recvd_from_server = record.live_recvd_from_server;
-                    record.sent_to_client = record.live_sent_to_client;
-                    record.last_update = now;
-                }
+                sample_server_counters(record, bytes, now_epoch(), self.stat_interval);
             }
         }
     }
@@ -699,16 +687,12 @@ impl Monitor {
             return;
         }
         if let Ok(mut state) = self.state.lock() {
-            let now = now_epoch();
             if let Some(record) = state
                 .transfers
                 .iter_mut()
                 .find(|record| record.handle == handle)
             {
-                if now.saturating_sub(record.updated) >= self.stat_interval {
-                    record.bytes = record.bytes.saturating_add(bytes);
-                    record.updated = now;
-                }
+                sample_transfer_progress(record, bytes, now_epoch(), self.stat_interval);
             }
         }
     }
@@ -725,7 +709,10 @@ impl Monitor {
             {
                 let record = state.transfers.remove(position);
                 state.transfers_total += 1;
-                state.bytes_total += record.server_size.max(record.bytes);
+                state.bytes_total += record
+                    .server_size
+                    .max(record.bytes)
+                    .max(record.live_bytes);
                 if let Some(conn) = state
                     .connections
                     .iter_mut()
@@ -798,6 +785,72 @@ fn read_monitor(root: &Path) -> MonitorFile {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
+/// True when `lbr.stat.interval` has elapsed since the last sample.
+fn stat_window_elapsed(now: u64, last: u64, interval: u64) -> bool {
+    now.saturating_sub(last) >= interval.max(1)
+}
+
+/// Accumulate a client frame into the live totals and publish them once per
+/// stat window. Calling this for every frame would make the reported counters
+/// advance at wire speed instead of at `lbr.stat.interval`.
+fn sample_client_counters(
+    record: &mut ConnectionRecord,
+    bytes: u64,
+    to_server: bool,
+    now: u64,
+    interval: u64,
+) {
+    record.live_recvd_from_client = record.live_recvd_from_client.saturating_add(bytes);
+    if to_server {
+        record.live_sent_to_server = record.live_sent_to_server.saturating_add(bytes);
+    }
+    if stat_window_elapsed(now, record.last_update, interval) {
+        record.recvd_from_client = record.live_recvd_from_client;
+        record.sent_to_server = record.live_sent_to_server;
+        record.last_update = now;
+    }
+}
+
+fn sample_server_counters(record: &mut ConnectionRecord, bytes: u64, now: u64, interval: u64) {
+    record.live_recvd_from_server = record.live_recvd_from_server.saturating_add(bytes);
+    record.live_sent_to_client = record.live_sent_to_client.saturating_add(bytes);
+    if stat_window_elapsed(now, record.last_update, interval) {
+        record.recvd_from_server = record.live_recvd_from_server;
+        record.sent_to_client = record.live_sent_to_client;
+        record.last_update = now;
+    }
+}
+
+fn sample_transfer_progress(record: &mut TransferRecord, bytes: u64, now: u64, interval: u64) {
+    record.live_bytes = record.live_bytes.saturating_add(bytes);
+    if stat_window_elapsed(now, record.updated, interval) {
+        record.bytes = record.live_bytes;
+        record.updated = now;
+    }
+}
+
+/// Active and total transfer counts/bytes for a `-l -s` summary. A live
+/// transfer contributes to the active side; a completed one only to the
+/// persisted totals.
+fn transfer_totals(state: &MonitorFile) -> (u64, u64, u64, u64) {
+    let active_count = state.transfers.len() as u64;
+    let active_bytes: u64 = state
+        .transfers
+        .iter()
+        .map(|record| record.server_size)
+        .sum();
+    if state.transfers_total >= active_count {
+        (
+            active_count,
+            state.transfers_total,
+            active_bytes,
+            state.bytes_total,
+        )
+    } else {
+        (active_count, active_count, active_bytes, active_bytes)
+    }
+}
+
 fn command_name(func: &str) -> &str {
     func.strip_prefix("user-").unwrap_or(func)
 }
@@ -812,18 +865,9 @@ fn sanitize_field(value: &str) -> String {
 
 fn print_monitor_transfers(state: &MonitorFile, summary: bool) {
     if summary {
-        let active: u64 = state.transfers.iter().map(|record| record.server_size).sum();
-        let active_count = state.transfers.len() as u64;
-        let (total_count, total_bytes) = if state.transfers_total >= active_count {
-            (
-                state.transfers_total,
-                state.bytes_total,
-            )
-        } else {
-            (active_count, active)
-        };
+        let (active_count, total_count, active_bytes, total_bytes) = transfer_totals(state);
         println!(
-            "File transfers: {active_count} active/{total_count} total, bytes: {active} active/{total_bytes} total."
+            "File transfers: {active_count} active/{total_count} total, bytes: {active_bytes} active/{total_bytes} total."
         );
         println!(
             "Cache: {} hits/{} misses, {} bytes served, {} bytes stored, {} bytes on disk in {} files.",
@@ -1828,6 +1872,7 @@ fn handle_server_frame<'a>(
                 handle: handle.clone(),
                 conn_id: relay.conn_id,
                 bytes: 0,
+                live_bytes: 0,
             });
         }
 
@@ -2457,5 +2502,216 @@ mod tests {
     fn max_fault_budget_uses_megabytes() {
         assert_eq!(fault_budget(1), Some(1024 * 1024));
         assert_eq!(fault_budget(0), None);
+    }
+
+    fn monitor_fixture(name: &str, level: u8, stat_interval: u64) -> (PathBuf, Monitor) {
+        let root = std::env::temp_dir().join(format!(
+            "forcecraft-proxy-monitor-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let monitor = Monitor::new(&root, level, 10, stat_interval);
+        (root, monitor)
+    }
+
+    fn transfer(handle: &str, size: u64) -> TransferRecord {
+        TransferRecord {
+            file: format!("//depot/{handle}"),
+            handle: handle.to_string(),
+            server_size: size,
+            conn_id: 1,
+            state: "active".to_string(),
+            updated: now_epoch(),
+            ..TransferRecord::default()
+        }
+    }
+
+    #[test]
+    fn connection_counters_refresh_at_the_stat_interval() {
+        let (root, monitor) = monitor_fixture("connection-throttle", 3, 10);
+        monitor.register(1, "127.0.0.1");
+
+        // The first frame only moves the live total; the reported counters
+        // wait for the stat window to elapse.
+        monitor.count_client_frame(1, 100, true);
+        {
+            let state = monitor.state.lock().unwrap();
+            let record = &state.connections[0];
+            assert_eq!(record.recvd_from_client, 0);
+            assert_eq!(record.sent_to_server, 0);
+            assert_eq!(record.live_recvd_from_client, 100);
+        }
+
+        {
+            let mut state = monitor.state.lock().unwrap();
+            state.connections[0].last_update = now_epoch().saturating_sub(20);
+        }
+        monitor.count_client_frame(1, 50, true);
+        {
+            let state = monitor.state.lock().unwrap();
+            let record = &state.connections[0];
+            assert_eq!(record.recvd_from_client, 150);
+            assert_eq!(record.sent_to_server, 150);
+        }
+
+        {
+            let mut state = monitor.state.lock().unwrap();
+            state.connections[0].last_update = now_epoch().saturating_sub(20);
+        }
+        monitor.count_server_frame(1, 25);
+        let state = monitor.state.lock().unwrap();
+        let record = &state.connections[0];
+        assert_eq!(record.recvd_from_server, 25);
+        assert_eq!(record.sent_to_client, 25);
+        drop(state);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn transfer_progress_publishes_only_at_the_stat_interval() {
+        let (root, monitor) = monitor_fixture("transfer-throttle", 1, 10);
+        monitor.transfer_start(transfer("body", 300));
+
+        monitor.transfer_progress("body", 100);
+        {
+            let state = monitor.state.lock().unwrap();
+            let record = &state.transfers[0];
+            assert_eq!(record.bytes, 0);
+            assert_eq!(record.live_bytes, 100);
+        }
+
+        {
+            let mut state = monitor.state.lock().unwrap();
+            state.transfers[0].updated = now_epoch().saturating_sub(20);
+        }
+        monitor.transfer_progress("body", 200);
+        let state = monitor.state.lock().unwrap();
+        let record = &state.transfers[0];
+        // The sample reports every byte seen so far, not just the frame that
+        // happened to cross the boundary.
+        assert_eq!(record.bytes, 300);
+        assert_eq!(record.live_bytes, 300);
+        drop(state);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn monitor_snapshot_carries_transfer_and_cache_fields() {
+        let (root, monitor) = monitor_fixture("snapshot-fields", 2, 10);
+        monitor.register(7, "192.0.2.10");
+        monitor.transfer_start(transfer("snap", 4096));
+
+        let stats = CacheStats::default();
+        stats.hits.store(3, Ordering::Relaxed);
+        stats.misses.store(4, Ordering::Relaxed);
+        stats.bytes_served.store(500, Ordering::Relaxed);
+        stats.bytes_stored.store(600, Ordering::Relaxed);
+        stats.bytes_on_disk.store(700, Ordering::Relaxed);
+        stats.files_on_disk.store(2, Ordering::Relaxed);
+        monitor.write_snapshot(&stats);
+
+        let bytes = fs::read(root.join("monitor.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for field in [
+            "pid",
+            "level",
+            "updated",
+            "transfers_total",
+            "bytes_total",
+            "connections",
+            "transfers",
+            "cache_hits",
+            "cache_misses",
+            "cache_bytes_served",
+            "cache_bytes_stored",
+            "cache_bytes_on_disk",
+            "cache_files_on_disk",
+        ] {
+            assert!(value.get(field).is_some(), "snapshot is missing {field}");
+        }
+        assert_eq!(value["cache_hits"].as_u64(), Some(3));
+        assert_eq!(value["cache_misses"].as_u64(), Some(4));
+        assert_eq!(value["cache_bytes_served"].as_u64(), Some(500));
+        assert_eq!(value["cache_bytes_stored"].as_u64(), Some(600));
+        assert_eq!(value["cache_bytes_on_disk"].as_u64(), Some(700));
+        assert_eq!(value["cache_files_on_disk"].as_u64(), Some(2));
+        assert_eq!(value["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(value["connections"][0]["addr"], "192.0.2.10");
+        assert_eq!(value["transfers"].as_array().unwrap().len(), 1);
+        assert_eq!(value["transfers"][0]["file"], "//depot/snap");
+        assert_eq!(value["transfers"][0]["state"], "active");
+        assert!(
+            value["transfers"][0].get("live_bytes").is_none(),
+            "live-only counters stay out of the snapshot"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn older_monitor_snapshots_load_with_defaults() {
+        let (root, _monitor) = monitor_fixture("old-monitor", 0, 10);
+        fs::write(
+            root.join("monitor.json"),
+            br#"{"pid":4242,"level":2,"updated":123,"transfers_total":9,"bytes_total":4096}"#,
+        )
+        .unwrap();
+
+        let state = read_monitor(&root);
+        assert_eq!(state.pid, 4242);
+        assert_eq!(state.level, 2);
+        assert_eq!(state.updated, 123);
+        assert_eq!(state.transfers_total, 9);
+        assert_eq!(state.bytes_total, 4096);
+        assert!(state.connections.is_empty());
+        assert!(state.transfers.is_empty());
+        assert_eq!(state.cache_hits, 0);
+        assert_eq!(state.cache_misses, 0);
+        assert_eq!(state.cache_bytes_served, 0);
+        assert_eq!(state.cache_bytes_stored, 0);
+        assert_eq!(state.cache_bytes_on_disk, 0);
+        assert_eq!(state.cache_files_on_disk, 0);
+
+        // Unreadable snapshots still fall back to a clean default.
+        fs::write(root.join("monitor.json"), b"not json").unwrap();
+        let state = read_monitor(&root);
+        assert_eq!(state.pid, 0);
+        assert_eq!(state.transfers_total, 0);
+        assert!(state.transfers.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn completed_transfers_leave_the_active_set() {
+        let (root, monitor) = monitor_fixture("active-cleanup", 1, 10);
+        monitor.transfer_start(transfer("done", 100));
+        {
+            let state = monitor.state.lock().unwrap();
+            assert_eq!(transfer_totals(&state), (1, 1, 100, 100));
+        }
+
+        monitor.transfer_done("done");
+        {
+            let state = monitor.state.lock().unwrap();
+            assert!(state.transfers.is_empty());
+            assert_eq!(state.transfers_total, 1);
+            assert_eq!(state.bytes_total, 100);
+            assert_eq!(transfer_totals(&state), (0, 1, 0, 100));
+        }
+
+        monitor.transfer_start(transfer("live", 50));
+        {
+            let state = monitor.state.lock().unwrap();
+            assert_eq!(transfer_totals(&state), (1, 1, 50, 100));
+        }
+
+        // Dropping the connection also clears transfers that never closed.
+        monitor.unregister(1);
+        let state = monitor.state.lock().unwrap();
+        assert!(state.transfers.is_empty());
+        assert_eq!(transfer_totals(&state), (0, 1, 0, 100));
+        drop(state);
+        let _ = fs::remove_dir_all(root);
     }
 }
