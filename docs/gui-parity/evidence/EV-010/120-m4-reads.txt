@@ -1,0 +1,67 @@
+Metadata reads — describe/annotate/diff/grep/sizes/dirs/where from the store (2026-12-03)
+
+Issue #7 (M4) moves the remaining read family to `MetadataStore` behind the
+existing `FORCECRAFT_METADATA_STORE` flag. The flag stays off by default and
+the flag-off code paths are unchanged.
+
+Store-backed requests:
+- `describe` resolves the changelist's affected depot paths with one exact
+  `MetadataStore::file` lookup per path. Both the affected-file block and the
+  optional diff read the same record, and the revision is selected by the
+  changelist number exactly as before.
+- `annotate` resolves its exact path through the store, so the full ordered
+  history comes from the `revisions` table and no lazy snapshot history needs
+  hydrating.
+- `user-diff`/`server-DiffFile` fetch only the selected depot paths from the
+  store instead of cloning the whole `State.files` map; `diff2` fetches both
+  operands and keeps the explicit `#rev` selection and head fallback.
+- `grep` uses the store for exact paths and `...` prefixes, with
+  `has_read_access` applied before reading bodies.
+- `sizes` uses the store for exact paths and `...` prefixes, with
+  `has_list_access` and the existing summary/per-file output.
+- `dirs` uses a bounded prefix range for an index-friendly prefix and keeps the
+  same immediate-child aggregation and list-access filter.
+- `where` resolves the depot pattern through the store for exact paths and
+  `...` prefixes and keeps the existing sorted output.
+
+Snapshot fallback:
+- Bare basenames, wildcard paths and `//...` keep the in-memory matcher because
+  they are not expressible against the depot-path index.
+- A plain `sizes` with no filespec is unbounded and keeps the snapshot path.
+- A missing database or any store query error falls back to the snapshot.
+- When an exact path is answered by the store, the snapshot's historical
+  basename match is not added; this matches the M3 read-family convention and
+  only differs when two depot paths share a basename.
+
+Behavior retained on both paths:
+- `describe` sorts affected paths, applies list access to the affected block
+  and read access to the differences block, and keeps its revision/previous
+  selection.
+- `annotate` sorts history by revision and keeps the LCS line attribution.
+- `diff2` keeps the requested revision and the head fallback; a missing file
+  contributes an empty side and revision zero.
+- `grep` keeps its matching, `-l`/`-L`/`-n` formatting and body limits;
+  `sizes`, `dirs` and `where` keep ordering and aggregation.
+- Bodies still stream from the blob store or materialize through
+  `load_text_content`; opening the store never hydrates inline content.
+
+Focused tests added in `Server/src/main.rs` (`metadata_read_tests`):
+- describe, annotate and diff operands match between the store and snapshot,
+  including revision selection and the missing-revision head fallback;
+- grep store results match the snapshot and apply read access;
+- sizes, dirs and where match for exact paths and `...` prefixes;
+- flag-off and missing-store requests keep the snapshot path, and the flag
+  defaults to off.
+
+Checks:
+  cargo test -p forcecraft --bin forcecraft   166 passed
+  cargo test -p forcecraft metadata           32 passed (plus 1 in the lib)
+  cargo check -p forcecraft                   ok
+  ./scripts/check-original-prose.sh           ok
+
+Residual:
+- No 1M/parity/GUI run in this issue by instruction.
+- Listing streaming and early `-m` remain M5 work.
+- Exact-path store answers do not add the snapshot's historical basename
+  matches; bare basenames and wildcards still take the fallback and keep the
+  historical matcher unchanged.
