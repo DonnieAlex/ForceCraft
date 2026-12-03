@@ -65,6 +65,7 @@ Every completed item runs, at minimum:
 cargo test --workspace
 cargo build --release -p forcecraft --bins
 cargo build --release -p forcecraft-gui
+./scripts/check-evidence-index.sh
 ./scripts/parity-client.sh
 P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d \
   ./scripts/parity-server.sh
@@ -82,7 +83,8 @@ Before reporting or committing:
 - no ForceCraft, `p4d` or GUI processes left running,
 - `git status` clean of stray artifacts (remove test leftovers; keep Python
   caches out of the tree),
-- evidence added under `docs/gui-parity/evidence/EV-010/` with the next number,
+- evidence added under `docs/gui-parity/evidence/EV-010/` with the next number
+  and named in its `README.md`; `scripts/check-evidence-index.sh` passes,
 - parity counts in `Server/PARITY.md`, `docs/gui-parity/README.md` and
   `docs/agent-status.md` updated when they change.
 

@@ -40,7 +40,7 @@ inert in normal use.
 
 ## Observed results
 
-| Screenshot | Task | Observation |
+| Artifact | Task | Observation |
 |---|---|---|
 | `01-files-workspace.png` | P0-14, P1-16 | Files lists four depot files with head revision, have revision, type, status, pending action and changelist. The workspace tree is the live client root `/tmp/opencode/fc-gui/ws`, with `#2 <text> · edit` overlays. |
 | `02-pending.png` | P0-3, P0-9 | Pending view shows the default and numbered pending changelists, the edited file, filters and details tabs. |
@@ -92,6 +92,11 @@ inert in normal use.
 | `48-context-menu-hidden.png` | P2-13 | Same menu with “Folder History” hidden via the persisted preference. |
 | `49-torn-off-pending.png` | P1-8 | Pending torn off: it is absent from the main tab strip and the Window menu lists “Main Window” and “Pending Changelists — torn off”. `xprop` showed two separate ForceCraft windows. |
 | `50-docked-pending.png` | P1-8 | After Dock: one window, “No torn-off windows” in the Window menu, Pending Changelists restored to the tab strip, and `ui.torn` cleared. Restart restored the torn window before docking. |
+| `51-core-fstat-move.txt` | — | Core-gap log: `fstat` size/digest/lock fields, exclusive-lock flow and local move. |
+| `52-resolve-gui.png` | P0-6 | Resolve workflow captured from the live GUI. |
+| `53-resolve-core.txt` | P0-6 | Server-owned resolve acceptance log: preview, accept source and submit blocking. |
+| `54-typemap-editor.png` | — | Server typemap editor: ordered rows, comments, effective examples and test path. |
+| `55-typemap-saved.png` | — | GUI typemap save round-trip, accepted and reloaded. |
 
 ## Not covered by this run
 
@@ -111,5 +116,88 @@ supervised acceptance run:
 Statuses therefore remain `Implemented (live verification pending)` until each
 task’s own acceptance check is exercised and recorded.
 
-| `54-typemap-editor.png` | Server typemap editor: ordered rows, comments, effective examples, test path. |
-| `55-typemap-saved.png` | GUI save round-trip, accepted and reloaded. |
+## Numbered evidence index
+
+Every numbered file in this directory is named below so the set stays
+discoverable from the index. Screens `01`-`55` are described in the observed
+results above; the records from `56` onward are dated acceptance logs for the
+core, storage, security, metadata-scale and release work. Numbers are
+contiguous: add the next free number and never reuse or renumber a cited record
+without updating its references.
+
+| File | Claim |
+|---|---|
+| `56-cas-blobs.txt` | Content-addressed revision bodies; a 1 MiB binary round-tripped after restart. |
+| `57-blob-gc.txt` | Blob garbage collection, grace period and checkpoint manifest. |
+| `58-large-assets.txt` | 300 MiB binary submit, sync and print. |
+| `59-concurrent-reads.txt` | Concurrent read acceptance. |
+| `60-backup-bundle.txt` | Backup and restore bundle verification. |
+| `61-chunked-transfers.txt` | Chunked 64 KiB transfer frames. |
+| `62-bounded-memory.txt` | Bounded-memory large assets; 300 MiB at low server RSS. |
+| `63-concurrent-large.txt` | Concurrent large transfers. |
+| `64-4.5gib-asset.txt` | 4.5 GiB submit, restart, sync and print. |
+| `65-archive-hardlink.txt` | Archive mirror hardlinks immutable blobs. |
+| `66-prespool-commit.txt` | Spool commit before the state write lock. |
+| `67-sqlite-migration.txt` | SQLite schema and offline migration phase. |
+| `68-sqlite-cutover.txt` | SQLite metadata cutover. |
+| `69-sqlite-changes-opened.txt` | `changes` and `opened` normalization. |
+| `70-sqlite-have.txt` | `have` and `have_rev` normalization. |
+| `71-sqlite-concurrency.txt` | SQLite WAL concurrency. |
+| `72-sqlite-specs.txt` | Generic specs and admin normalization. |
+| `73-metadata-verify.txt` | Shadow verification of metadata sections. |
+| `74-quotas.txt` | Server quota enforcement. |
+| `75-resume-uploads.txt` | Resumable and chunked uploads. |
+| `76-fstat-parity.txt` | Reference parity after the storage, quota and resume work. |
+| `77-load-harness.txt` | Load harness and stability pass. |
+| `78-session-storm.txt` | 1,000-connection session storm. |
+| `79-typemap-history.txt` | Typemap audit history. |
+| `80-durable-submit.txt` | Durable submit and shelve before success is reported. |
+| `81-replica-mode.txt` | Read-only replica mode. |
+| `82-single-instance-and-drop.txt` | Single-instance focus and local file drop. |
+| `83-remote-workspace-io.txt` | Remote workspace I/O hardening. |
+| `84-default-authz.txt` | Default authorization fix. |
+| `85-security-hardening.txt` | Security hardening pass. |
+| `86-security-followup.txt` | Security follow-up. |
+| `87-final-acceptance.txt` | Final acceptance pass. |
+| `88-review2-fixes.txt` | Second-review fixes. |
+| `89-final-gaps.txt` | Final gap closure. |
+| `90-final-review-fixes.txt` | Final-review fixes. |
+| `91-strict-release-save.txt` | Strict save-before-release. |
+| `92-remote-resolve.txt` | Remote accept-source resolve. |
+| `93-mtls-audit.txt` | Mutual TLS and audit log. |
+| `94-metadata-scale.txt` | 1M-file metadata scale. |
+| `95-current-large-asset.txt` | 4.5 GiB transfer on the current code. |
+| `96-sync-open-protection.txt` | Targeted sync and open-file protection. |
+| `97-per-ip-and-proxy-streaming.txt` | Per-IP caps and streaming proxy misses. |
+| `98-audit-rotation-cert-reload.txt` | Audit rotation and certificate-map reload. |
+| `99-open-file-sync-parity.txt` | Open-file sync parity. |
+| `100-1m-compact-listing.txt` | Compact 1M full-listing rows and memory. |
+| `101-large-cache-and-submit-retry.txt` | Large proxy objects, submit retry and configurable ceilings. |
+| `102-1m-realistic-metadata.txt` | 1M-file metadata re-test with realistic bodies. |
+| `103-proxy-submit-streaming.txt` | Proxy submit cache streaming. |
+| `104-replication-hmac.txt` | Replication HMAC and replay guard. |
+| `105-diff3-engine.txt` | diff3 merge engine. |
+| `106-resolve-merge-integration.txt` | Resolve merge integration. |
+| `107-gui-resolve-results.txt` | GUI resolve result handling. |
+| `108-audit-outcome.txt` | Audit outcome field. |
+| `109-audit-shipping.txt` | Bounded audit shipping. |
+| `110-per-revision-resolve-preview.txt` | Per-revision resolve preview. |
+| `111-group-commit.txt` | Group-commit persistence. |
+| `112-blob-transfer-module.txt` | Blob-transfer module. |
+| `113-replica-pull-content.txt` | Replica pull content hydration. |
+| `114-replica-push-content.txt` | Replica push content hydration. |
+| `115-activity-cancel.txt` | Cancelling a running GUI command. |
+| `116-m0-metrics.txt` | M0 metadata instrumentation. |
+| `117-m1-lazy-revisions.txt` | M1 interim lazy clean revisions. |
+| `118-integrity-followups.txt` | Integrity follow-ups. |
+| `119-m3-reads.txt` | Store-backed metadata reads. |
+| `120-m4-reads.txt` | Store-backed read commands. |
+| `121-m5-listings.txt` | Compact listings and early `-m`. |
+| `122-m6-writes.txt` | Write paths with lazy revision histories. |
+| `123-m7-cache.txt` | Whole-map reduction and bounded cache. |
+| `124-m7-1m.txt` | M8 large-metadata acceptance summary at 1M. |
+| `125-verify-backup.txt` | Backup bundle verification. |
+| `126-release-string-scan.txt` | Release string scan smoke. |
+| `127-restore-drill.txt` | Restore drill from a verified backup. |
+| `128-m8-acceptance.txt` | M8 large-metadata acceptance harness smoke. |
+| `129-evidence-index-check.txt` | Read-only evidence-index gate; before/after output for issue #130. |

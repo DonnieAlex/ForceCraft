@@ -22,6 +22,9 @@ later.
 ## 2. Prose and compatibility
 
 - [ ] `scripts/check-original-prose.sh` passes.
+- [ ] `scripts/check-evidence-index.sh` passes: every numbered
+      `docs/gui-parity/evidence/EV-010/` file has a unique, contiguous number
+      and is named by the evidence index.
 - [ ] New help text, manuals, dialogs, tooltips and long literals were written
       for ForceCraft, not copied from the reference.
 - [ ] Parity runs compare fields and syntax with comment/help blocks stripped;
@@ -171,7 +174,8 @@ They do not grant any licence or endorsement.
 - [ ] Review comments identify any intentional compatibility string and why it
       is functional.
 - [ ] Numbered evidence under `docs/gui-parity/evidence/EV-010/` covers the
-      behaviour claimed in the release notes.
+      behaviour claimed in the release notes, is listed in that directory's
+      `README.md` and passes `scripts/check-evidence-index.sh`.
 - [ ] The release notes are original ForceCraft prose and describe only what
       the build actually does.
 - [ ] A second reviewer signed the checklist; security-sensitive changes also
@@ -204,6 +208,7 @@ Record the release version, commit, reviewer, date and any accepted exception:
 - `ASSETS.md` — asset provenance.
 - `docs/third-party.md` — dependency licences, notices and release actions.
 - `scripts/check-original-prose.sh` — source prose gate.
+- `scripts/check-evidence-index.sh` — numbered GUI evidence index gate.
 - `scripts/audit-third-party.sh` — locked dependency licence audit.
 - `scripts/scan-release-strings.sh` — shipped-binary marker scan.
 - `.github/workflows/build.yaml` — checksum generation and optional signing

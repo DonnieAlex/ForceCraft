@@ -1,0 +1,46 @@
+GUI evidence index check — 2026-12-03
+
+Issue #130. Added scripts/check-evidence-index.sh as a read-only gate for the
+numbered files under docs/gui-parity/evidence/EV-010/. The check reports
+duplicate numbers, gaps in the 1..N sequence and files that the evidence
+index/README does not name.
+
+Before the cleanup the check exited 1 and reported:
+
+  duplicate number 100: 100-1m-compact-listing.txt, 100-activity-cancel.txt,
+                        100-integrity-followups.txt, 100-verify-backup.txt
+  duplicate number 101: 101-large-cache-and-submit-retry.txt,
+                        101-restore-drill.txt
+  duplicate number 117: 117-m1-lazy-revisions.txt, 117-m8-acceptance.txt
+  missing number 115 (no 115-* file)
+  missing number 118 (no 118-* file)
+  missing number 125 (no 125-* file)
+  orphaned files 51-53 and 56-126 were not named by the index/README
+
+Cleanup:
+
+  100-activity-cancel.txt        -> 115-activity-cancel.txt
+  100-integrity-followups.txt    -> 118-integrity-followups.txt
+  100-verify-backup.txt          -> 125-verify-backup.txt
+  101-restore-drill.txt          -> 127-restore-drill.txt
+  117-m8-acceptance.txt          -> 128-m8-acceptance.txt
+
+The two plan links that cited the renamed restore drill and M8 smoke record
+were updated. Files 51-55 were added to the observed-results table and a
+complete numbered index now covers 56-129. The gate is named in the round and
+release checklists and in scripts/README.md.
+
+After the cleanup:
+
+  $ scripts/check-evidence-index.sh
+  evidence-index: ok: 129 numbered files, contiguous 1..129, all indexed
+
+  $ ./scripts/check-original-prose.sh
+  original-prose: ok
+
+  $ bash -n scripts/check-evidence-index.sh
+  (no output)
+
+The check is read-only: it never creates, moves, renames or edits a file. The
+renames and index edits above were manual. No server, GUI, parity, load or CI
+run was made for this record.

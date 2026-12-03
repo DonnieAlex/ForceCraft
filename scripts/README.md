@@ -55,6 +55,20 @@ SQLite metadata transition. It exports a `state.json` into normalized tables
 canonical equality, and benchmarks JSON versus SQLite. It does not touch a
 running server.
 
+# GUI evidence index
+
+`check-evidence-index.sh` is a read-only round/release gate for the numbered
+files under `docs/gui-parity/evidence/EV-010/`. It fails on a duplicate number,
+a gap in the `1..N` sequence, or a file that the evidence index/README does not
+name. It never moves or renames anything; failures list every problem so a
+human can assign the next free number and update the index.
+
+```sh
+scripts/check-evidence-index.sh
+scripts/check-evidence-index.sh --quiet
+scripts/check-evidence-index.sh --dir docs/gui-parity/evidence/EV-010
+```
+
 # Replication signing
 
 `repl-sign.py` (standard library only) produces or verifies the `ts`/`mac`
