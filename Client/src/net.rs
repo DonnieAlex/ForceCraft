@@ -13,10 +13,83 @@ use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureSch
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
+
+/// The single message a cancelled session returns. It is intentionally short
+/// and stable so the GUI can distinguish a real cancellation from a transport
+/// failure when it updates the activity entry.
+pub const CANCELLED: &str = "Operation cancelled";
+
+pub fn cancelled_message() -> String {
+    CANCELLED.to_string()
+}
+
+/// A handle the front end can keep while a command runs. Cancelling sets the
+/// flag and shuts down the registered socket, which wakes a blocked protocol
+/// read instead of leaving the worker waiting for the server or the timeout.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    inner: Arc<CancelState>,
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    socket: Mutex<Option<TcpStream>>,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Set the flag and shut down the active socket. Shutting down a cloned
+    /// handle closes the same connection, so a read on the original stream
+    /// returns immediately.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.inner.socket.lock() {
+            if let Some(stream) = slot.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Replace the registered socket. Only one session runs per token at a
+    /// time, so the newest registration is the one a cancel must interrupt.
+    pub(crate) fn register(&self, stream: &TcpStream) -> Result<(), String> {
+        let clone = stream
+            .try_clone()
+            .map_err(|error| format!("register cancel socket: {error}"))?;
+        let mut slot = self
+            .inner
+            .socket
+            .lock()
+            .map_err(|_| "cancellation state is unavailable".to_string())?;
+        // Check while holding the slot lock: cancel() takes the same lock, so
+        // a socket registered after cancellation is caught and never left
+        // blocking.
+        if self.is_cancelled() {
+            return Err(cancelled_message());
+        }
+        *slot = Some(clone);
+        if self.is_cancelled() {
+            if let Some(stream) = slot.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            return Err(cancelled_message());
+        }
+        Ok(())
+    }
+}
 
 /// A parsed `P4PORT`-style address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,14 +471,30 @@ pub struct Link {
 }
 
 pub fn connect(addr: &ServerAddr, policy: TrustPolicy) -> Result<Link, String> {
+    connect_with_cancel(addr, policy, None)
+}
+
+pub fn connect_with_cancel(
+    addr: &ServerAddr,
+    policy: TrustPolicy,
+    cancel: Option<&CancelToken>,
+) -> Result<Link, String> {
+    if let Some(token) = cancel {
+        if token.is_cancelled() {
+            return Err(cancelled_message());
+        }
+    }
     if addr.tls {
-        connect_tls(addr, policy)
+        connect_tls(addr, policy, cancel)
     } else {
         let tcp = TcpStream::connect((addr.host.as_str(), addr.port))
             .map_err(|e| format!("connect {}:{}: {e}", addr.host, addr.port))?;
         tcp.set_nodelay(true).ok();
         tcp.set_read_timeout(Some(Duration::from_secs(120))).ok();
         tcp.set_write_timeout(Some(Duration::from_secs(120))).ok();
+        if let Some(token) = cancel {
+            token.register(&tcp)?;
+        }
         Ok(Link {
             conn: Conn::Plain(tcp),
             cert: None,
@@ -413,7 +502,11 @@ pub fn connect(addr: &ServerAddr, policy: TrustPolicy) -> Result<Link, String> {
     }
 }
 
-fn connect_tls(addr: &ServerAddr, policy: TrustPolicy) -> Result<Link, String> {
+fn connect_tls(
+    addr: &ServerAddr,
+    policy: TrustPolicy,
+    cancel: Option<&CancelToken>,
+) -> Result<Link, String> {
     ensure_provider();
 
     let (expected, accept_any) = match policy {
@@ -477,12 +570,22 @@ fn connect_tls(addr: &ServerAddr, policy: TrustPolicy) -> Result<Link, String> {
     tcp.set_nodelay(true).ok();
     tcp.set_read_timeout(Some(Duration::from_secs(120))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(120))).ok();
+    if let Some(token) = cancel {
+        // Register the raw socket before the handshake so a cancel also wakes
+        // a TLS read, not just a plain one.
+        token.register(&tcp)?;
+    }
 
     let mut stream = rustls::StreamOwned::new(conn, tcp);
     // Drive the handshake now so certificate errors name the right step.
     stream
         .flush()
         .map_err(|e| format!("TLS handshake with {}:{} failed: {e}", addr.host, addr.port))?;
+    if let Some(token) = cancel {
+        if token.is_cancelled() {
+            return Err(cancelled_message());
+        }
+    }
     let cert = stream
         .conn
         .peer_certificates()

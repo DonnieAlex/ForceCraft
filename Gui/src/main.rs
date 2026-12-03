@@ -504,8 +504,8 @@ const UNLOADED_DELETED_NOTE: &str =
     "The core's unloaded listing reports archived objects only; it has no deleted-object state.";
 const STREAM_RESOLVE_REASON: &str =
     "The client core has no stream-resolve command (p4 resolve -S); resolve files individually.";
-const CANCEL_UNAVAILABLE: &str =
-    "Cancellation is not supported by the client core; wait for the command to finish.";
+const CANCEL_OPERATION_TOOLTIP: &str =
+    "Stop the running command and drop the queued commands.";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum SpecType {
@@ -1842,7 +1842,11 @@ enum Action {
 enum UiEvent {
     Line { text: String, error: bool },
     Text(Vec<u8>),
-    Finished { job: Job, error: bool },
+    Finished {
+        job: Job,
+        error: bool,
+        cancelled: bool,
+    },
 }
 
 struct ChannelUi {
@@ -1882,10 +1886,11 @@ struct LogLine {
 // Command activity + error list (P0-10)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ActivityState {
     Running,
     Ok,
+    Cancelled,
     Error,
 }
 
@@ -8401,11 +8406,14 @@ fn paint_status_overlay(
     }
 }
 
-fn trust_server(cfg: &Config) -> Result<String, String> {
+fn trust_server(
+    cfg: &Config,
+    cancel: Option<&net::CancelToken>,
+) -> Result<String, String> {
     if !cfg.addr.tls {
         return Err("the server is not using TLS".to_string());
     }
-    let link = net::connect(&cfg.addr, net::TrustPolicy::AcceptAny)?;
+    let link = net::connect_with_cancel(&cfg.addr, net::TrustPolicy::AcceptAny, cancel)?;
     let cert = link
         .cert
         .ok_or_else(|| "server did not present a certificate".to_string())?;
@@ -14915,6 +14923,7 @@ struct App {
     log: Vec<LogLine>,
     busy: Option<Job>,
     rx: Option<Receiver<UiEvent>>,
+    cancel_token: Option<net::CancelToken>,
     status: String,
     activity: VecDeque<ActivityEntry>,
     activity_seq: u64,
@@ -16999,6 +17008,7 @@ impl App {
             log: Vec::new(),
             busy: None,
             rx: None,
+            cancel_token: None,
             status: "Ready".to_string(),
             activity: VecDeque::new(),
             activity_seq: 0,
@@ -20383,6 +20393,8 @@ impl App {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.busy = Some(Job::Passwd);
+        let token = net::CancelToken::new();
+        self.cancel_token = Some(token.clone());
         self.begin_activity(command);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -20394,9 +20406,10 @@ impl App {
             // whose two prompts can then both carry the new password. Leaving
             // the current field empty supports a first-time password on a
             // server that allows `setinitialpasswd`.
-            if login_cfg.password.is_some() {
-                let outcome = Session::open(&login_cfg, &mut ui)
-                    .and_then(|session| session.run("user-login", &[]));
+            if login_cfg.password.is_some() && !token.is_cancelled() {
+                let outcome =
+                    Session::open_with_cancel(&login_cfg, &mut ui, Some(token.clone()))
+                        .and_then(|session| session.run("user-login", &[]));
                 match outcome {
                     Ok(outcome) => error = outcome.error,
                     Err(message) => {
@@ -20405,9 +20418,10 @@ impl App {
                     }
                 }
             }
-            if !error {
-                let outcome = Session::open(&passwd_cfg, &mut ui)
-                    .and_then(|session| session.run("user-passwd", &[]));
+            if !error && !token.is_cancelled() {
+                let outcome =
+                    Session::open_with_cancel(&passwd_cfg, &mut ui, Some(token.clone()))
+                        .and_then(|session| session.run("user-passwd", &[]));
                 match outcome {
                     Ok(outcome) => error = outcome.error,
                     Err(message) => {
@@ -20423,9 +20437,11 @@ impl App {
                     store.remove(&passwd_cfg.addr.key(), &passwd_cfg.user);
                 }
             }
+            let cancelled = error && token.is_cancelled();
             let _ = tx.send(UiEvent::Finished {
                 job: Job::Passwd,
                 error,
+                cancelled,
             });
             ctx.request_repaint();
         });
@@ -20554,6 +20570,8 @@ impl App {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.busy = Some(job);
+        let token = net::CancelToken::new();
+        self.cancel_token = Some(token.clone());
         // A command can change server-side metadata or local files; the tree
         // is rebuilt once when it finishes rather than on every frame.
         if job == Job::Info {
@@ -20568,7 +20586,7 @@ impl App {
             std::thread::spawn(move || {
                 let tx_events = tx.clone();
                 let mut ui = ChannelUi { tx: tx_events };
-                let error = match trust_server(&cfg) {
+                let error = match trust_server(&cfg, Some(&token)) {
                     Ok(message) => {
                         ui.line(&message, false);
                         false
@@ -20578,7 +20596,12 @@ impl App {
                         true
                     }
                 };
-                let _ = tx.send(UiEvent::Finished { job, error });
+                let cancelled = error && token.is_cancelled();
+                let _ = tx.send(UiEvent::Finished {
+                    job,
+                    error,
+                    cancelled,
+                });
                 ctx.request_repaint();
             });
             return;
@@ -20862,7 +20885,7 @@ impl App {
         std::thread::spawn(move || {
             let tx_events = tx.clone();
             let mut ui = ChannelUi { tx: tx_events };
-            let outcome = Session::open(&cfg, &mut ui)
+            let outcome = Session::open_with_cancel(&cfg, &mut ui, Some(token.clone()))
                 .and_then(|session| session.run(func.as_str(), &args));
             let error = match outcome {
                 Ok(outcome) => {
@@ -20876,7 +20899,12 @@ impl App {
                     true
                 }
             };
-            let _ = tx.send(UiEvent::Finished { job, error });
+            let cancelled = error && token.is_cancelled();
+            let _ = tx.send(UiEvent::Finished {
+                job,
+                error,
+                cancelled,
+            });
             ctx.request_repaint();
         });
     }
@@ -20925,6 +20953,8 @@ impl App {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.busy = Some(job);
+        let token = net::CancelToken::new();
+        self.cancel_token = Some(token.clone());
         self.begin_activity(command);
         self.status = match job {
             Job::Reopen => "Moving files between changelists…",
@@ -20939,8 +20969,14 @@ impl App {
             for args in arg_sets {
                 let tx_events = tx.clone();
                 let mut ui = ChannelUi { tx: tx_events };
-                let outcome = Session::open(&cfg, &mut ui)
-                    .and_then(|session| session.run(func.as_str(), &args));
+                if token.is_cancelled() {
+                    ui.line(&format!("fcc: {}", net::CANCELLED), true);
+                    error = true;
+                    break;
+                }
+                let outcome =
+                    Session::open_with_cancel(&cfg, &mut ui, Some(token.clone()))
+                        .and_then(|session| session.run(func.as_str(), &args));
                 match outcome {
                     Ok(outcome) => {
                         if let Some(spec) = outcome.spec {
@@ -20951,12 +20987,21 @@ impl App {
                         }
                     }
                     Err(message) => {
+                        let cancelled = token.is_cancelled();
                         ui.line(&format!("fcc: {message}"), true);
                         error = true;
+                        if cancelled {
+                            break;
+                        }
                     }
                 }
             }
-            let _ = tx.send(UiEvent::Finished { job, error });
+            let cancelled = error && token.is_cancelled();
+            let _ = tx.send(UiEvent::Finished {
+                job,
+                error,
+                cancelled,
+            });
             ctx.request_repaint();
         });
     }
@@ -21077,14 +21122,41 @@ impl App {
         }
     }
 
-    fn finish_activity(&mut self, job: Job, error: bool) {
+    /// Ask the running worker to stop and drop anything still waiting. The
+    /// activity entry stays running until the worker reports its Finished
+    /// event, so the UI never claims a stop before the socket is actually gone.
+    fn cancel_operation(&mut self) {
+        let Some(token) = self.cancel_token.as_ref() else {
+            self.status = "No operation is running".to_string();
+            return;
+        };
+        if token.is_cancelled() {
+            return;
+        }
+        let dropped = self.queued.len();
+        self.queued.clear();
+        token.cancel();
+        self.status = "Cancelling the running command…".to_string();
+        if dropped == 0 {
+            self.push("fcc: cancellation requested".to_string(), false);
+        } else {
+            self.push(
+                format!("fcc: cancellation requested; dropped {dropped} queued command(s)"),
+                false,
+            );
+        }
+    }
+
+    fn finish_activity(&mut self, job: Job, error: bool, cancelled: bool) {
         let items = self.activity_item_count(job);
         let Some(id) = self.active_activity.take() else {
             return;
         };
         if let Some(entry) = self.activity.iter_mut().find(|entry| entry.id == id) {
             entry.finished = Some(Instant::now());
-            entry.state = if error {
+            entry.state = if cancelled {
+                ActivityState::Cancelled
+            } else if error {
                 ActivityState::Error
             } else {
                 ActivityState::Ok
@@ -22407,17 +22479,22 @@ impl App {
                         self.push(String::from_utf8_lossy(&data).into_owned(), false);
                     }
                 }
-                UiEvent::Finished { job, error } => finished = Some((job, error)),
+                UiEvent::Finished {
+                    job,
+                    error,
+                    cancelled,
+                } => finished = Some((job, error, cancelled)),
             }
         }
-        if let Some((job, error)) = finished {
+        if let Some((job, error, cancelled)) = finished {
             if error && self.active_activity_errors() == 0 {
                 let command = self.active_activity_command(job);
                 self.record_error(&format!("{job:?} failed"), &command, false);
             }
-            self.finish_activity(job, error);
+            self.finish_activity(job, error, cancelled);
             self.busy = None;
             self.rx = None;
+            self.cancel_token = None;
             self.in_finish = true;
             // File/opened/have replies and file-changing commands can change
             // the rows; rescan once after they finish instead of caching a
@@ -32241,10 +32318,7 @@ impl App {
             Action::OpenTerminalHere => self.open_terminal_here(),
             Action::CancelOperation => {
                 if self.busy.is_some() {
-                    // The core exposes no cancellation hook. Say so instead of
-                    // pretending the command stopped.
-                    self.status = CANCEL_UNAVAILABLE.to_string();
-                    self.push(CANCEL_UNAVAILABLE.to_string(), false);
+                    self.cancel_operation();
                 } else {
                     self.status = "No operation is running".to_string();
                 }
@@ -33913,7 +33987,7 @@ impl App {
                         "Cancel",
                         "cancel",
                         55.0,
-                        CANCEL_UNAVAILABLE,
+                        CANCEL_OPERATION_TOOLTIP,
                         busy,
                         Action::CancelOperation,
                     ),
@@ -49834,6 +49908,7 @@ impl App {
         );
         let mut rect = Rect::ZERO;
         let mut clear_requested = false;
+        let mut cancel_requested = false;
         egui::Area::new(Id::new("activity-popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -49951,6 +50026,16 @@ impl App {
                                     Color32::from_rgb(0x7F, 0xCF, 0x8A),
                                 );
                             }
+                            ActivityState::Cancelled => {
+                                painter.circle_filled(icon, 7.0, Color32::from_rgb(0x6B, 0x5A, 0x1A));
+                                painter.text(
+                                    icon,
+                                    Align2::CENTER_CENTER,
+                                    "×",
+                                    FontId::proportional(11.0),
+                                    Color32::from_rgb(0xE8, 0xC9, 0x5A),
+                                );
+                            }
                             ActivityState::Error => {
                                 painter.circle_filled(icon, 7.0, Color32::from_rgb(0x6B, 0x1A, 0x1A));
                                 painter.text(
@@ -49973,6 +50058,7 @@ impl App {
                             ActivityState::Running => "running",
                             ActivityState::Ok if entry.warnings > 0 => "finished with warnings",
                             ActivityState::Ok => "completed",
+                            ActivityState::Cancelled => "cancelled",
                             ActivityState::Error => "failed",
                         };
                         let detail = format!("{state} · {}", entry.detail());
@@ -49987,6 +50073,9 @@ impl App {
                                     Color32::from_rgb(0xE8, 0xC9, 0x5A)
                                 }
                                 ActivityState::Ok => TEXT_MUTED,
+                                ActivityState::Cancelled => {
+                                    Color32::from_rgb(0xE8, 0xC9, 0x5A)
+                                }
                                 ActivityState::Error => RED,
                             },
                         );
@@ -50047,27 +50136,36 @@ impl App {
                     1.0,
                     Stroke::new(1.0_f32, HAIRLINE_DARK),
                 );
+                let cancel = ui.interact(
+                    cancel_rect,
+                    Id::new("activity-cancel"),
+                    if busy { Sense::click() } else { Sense::hover() },
+                );
+                if cancel.hovered() && busy {
+                    painter.rect_filled(cancel_rect, 1.0, HOVER);
+                }
                 painter.text(
                     cancel_rect.center(),
                     Align2::CENTER_CENTER,
                     "Cancel",
                     FontId::proportional(10.5),
-                    TEXT_DISABLED,
+                    if busy { ACCENT } else { TEXT_DISABLED },
                 );
-                let cancel = ui.interact(
-                    cancel_rect,
-                    Id::new("activity-cancel"),
-                    Sense::hover(),
-                );
-                let _ = cancel.on_hover_text(if busy {
-                    "Cancellation is not supported by the client core; wait for the command to finish."
+                let cancel = cancel.on_hover_text(if busy {
+                    "Stop the running command and drop the queued commands."
                 } else {
                     "No command is running."
                 });
+                if cancel.clicked() && busy {
+                    cancel_requested = true;
+                }
             });
         if clear_requested {
             self.activity.clear();
             self.active_activity = None;
+        }
+        if cancel_requested {
+            self.cancel_operation();
         }
         if ctx.input(|input| input.pointer.any_pressed()) {
             if let Some(position) = ctx.input(|input| input.pointer.interact_pos()) {
@@ -61408,6 +61506,7 @@ impl App {
                     ActivityState::Running => "running",
                     ActivityState::Ok if entry.warnings > 0 => "finished with warnings",
                     ActivityState::Ok => "completed",
+                    ActivityState::Cancelled => "cancelled",
                     ActivityState::Error => "failed",
                 };
                 out.push_str(&format!(
@@ -69709,5 +69808,111 @@ mod export_table_tests {
             .expect_err("placeholder must not be exported"),
             EXPORT_NO_ROWS
         );
+    }
+}
+
+#[cfg(test)]
+mod activity_cancel_tests {
+    use super::*;
+
+    fn test_app() -> App {
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-gui-cancel-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
+        App::new(egui::Context::default(), None)
+    }
+
+    fn queued(job: Job, func: &str) -> QueuedCommand {
+        QueuedCommand {
+            job,
+            func: func.to_string(),
+            args: Vec::new(),
+            input_spec: None,
+            client: None,
+            cwd: None,
+            batch: None,
+        }
+    }
+
+    #[test]
+    fn cancel_clears_queue_and_refresh_keeps_errors_reviewable() {
+        let mut app = test_app();
+        app.record_error("fcc: earlier failure", "fcc sync", false);
+        app.record_error("fcc: earlier warning", "fcc sync", true);
+        app.begin_activity("fcc sync".to_string());
+        app.busy = Some(Job::Sync);
+        app.cancel_token = Some(net::CancelToken::new());
+        app.queued.push_back(queued(Job::Info, "user-info"));
+        app.queued.push_back(queued(Job::Files, "user-files"));
+        let activity_count = app.activity.len();
+
+        app.cancel_operation();
+
+        assert!(app.queued.is_empty(), "queued commands are discarded");
+        assert!(app.cancel_token.as_ref().unwrap().is_cancelled());
+        assert_eq!(app.activity.len(), activity_count, "history is kept");
+        assert!(app.status.to_lowercase().contains("cancelling"));
+        app.cancel_operation();
+        assert_eq!(
+            app.log
+                .iter()
+                .filter(|line| line.text.contains("dropped 2 queued"))
+                .count(),
+            1,
+            "a second click does not duplicate the cancellation note"
+        );
+
+        // The worker reports its Finished event with the cancellation flag and
+        // the socket error line that the poll loop turns into an error entry.
+        app.record_error("fcc: Operation cancelled", "fcc sync", false);
+        app.finish_activity(Job::Sync, true, true);
+        app.busy = None;
+        app.cancel_token = None;
+
+        let entry = app.activity.back().expect("activity entry");
+        assert_eq!(entry.state, ActivityState::Cancelled);
+        assert!(app
+            .errors
+            .entries
+            .iter()
+            .any(|error| error.message.contains("Operation cancelled")));
+        assert!(app
+            .errors
+            .entries
+            .iter()
+            .any(|error| error.message.contains("earlier failure")));
+
+        // A timed refresh that fails must leave the existing history and the
+        // selected error row alone.
+        app.errors.open = true;
+        app.errors.selected = 0;
+        let selected = app.errors.selected;
+        let before = app.errors.entries.len();
+        app.refresh_interval_secs = 60;
+        app.next_refresh = Instant::now() - Duration::from_secs(1);
+        app.connected = true;
+        app.server = "not a valid server address".to_string();
+        app.active_tab = MainTab::Files;
+
+        app.maybe_auto_refresh();
+
+        assert_eq!(app.errors.selected, selected, "selection survives refresh");
+        assert!(app.errors.entries.len() >= before, "refresh keeps errors");
+        assert!(app
+            .errors
+            .entries
+            .iter()
+            .any(|error| error.message.contains("earlier failure")));
+        assert!(app
+            .errors
+            .entries
+            .iter()
+            .any(|error| error.message.contains("Operation cancelled")));
     }
 }
