@@ -3241,6 +3241,19 @@ fn run_server() -> std::io::Result<()> {
         .filter(|value| *value > 0)
         .unwrap_or(4096);
     let active_connections = Arc::new(AtomicUsize::new(0));
+    let admission = Arc::new(AdmissionStats::default());
+    let admission_secs = admission_stats_secs();
+    if admission_secs > 0 {
+        let stats = Arc::clone(&admission);
+        let active = Arc::clone(&active_connections);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(admission_secs));
+            println!(
+                "forcecraft: admission stats {}",
+                stats.snapshot(active.load(Ordering::Relaxed))
+            );
+        });
+    }
     let ip_limiter = forcecraft::limits::IpLimiter::from_env();
     let mut conn_seq: u32 = 0;
 
@@ -3257,8 +3270,10 @@ fn run_server() -> std::io::Result<()> {
                 let monitors = Arc::clone(&monitors);
                 let persist = persist_tx.clone();
                 let cert_map = client_cert_map.clone();
+                let admission = Arc::clone(&admission);
                 let Some(guard) = acquire_connection(&active_connections, max_connections)
                 else {
+                    admission.rejected_global.fetch_add(1, Ordering::Relaxed);
                     eprintln!(
                         "forcecraft: connection limit {} reached; rejecting {:?}",
                         max_connections, peer
@@ -3268,6 +3283,7 @@ fn run_server() -> std::io::Result<()> {
                 };
                 let ip_guard = peer.and_then(|addr| ip_limiter.acquire(addr.ip()));
                 if peer.is_some() && ip_guard.is_none() {
+                    admission.rejected_per_ip.fetch_add(1, Ordering::Relaxed);
                     eprintln!(
                         "forcecraft: per-IP connection limit {} reached; rejecting {:?}",
                         ip_limiter.limit(),
@@ -3276,6 +3292,7 @@ fn run_server() -> std::io::Result<()> {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     continue;
                 }
+                admission.accepted.fetch_add(1, Ordering::Relaxed);
                 conn_seq = conn_seq.wrapping_add(1);
                 let conn_id = std::process::id().wrapping_add(conn_seq);
                 match tls_config.clone() {
@@ -3291,7 +3308,7 @@ fn run_server() -> std::io::Result<()> {
                                     let _ip_guard = ip_guard;
                                     if let Err(e) = handle_client(
                                         tls_stream, peer, local, &root, &state, &monitors,
-                                        conn_id, &persist, replica, cert_map,
+                                        conn_id, &persist, replica, cert_map, &admission,
                                     ) {
                                         if !is_disconnect_error(&e) {
                                             eprintln!("forcecraft: connection error: {e}");
@@ -3299,7 +3316,10 @@ fn run_server() -> std::io::Result<()> {
                                     }
                                 });
                         }
-                        Err(e) => eprintln!("forcecraft: TLS setup error: {e}"),
+                        Err(e) => {
+                            admission.tls_failures.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("forcecraft: TLS setup error: {e}");
+                        }
                     },
                     None => {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -3311,7 +3331,7 @@ fn run_server() -> std::io::Result<()> {
                                 let _ip_guard = ip_guard;
                                 if let Err(e) = handle_client(
                                     stream, peer, local, &root, &state, &monitors, conn_id,
-                                    &persist, replica, cert_map,
+                                    &persist, replica, cert_map, &admission,
                                 ) {
                                     if !is_disconnect_error(&e) {
                                         eprintln!("forcecraft: connection error: {e}");
@@ -5380,6 +5400,47 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// Connection admission counters. These stay separate from the per-command
+/// monitor rows so rejected sockets and failed handshakes remain visible even
+/// when no accepted connection ever reaches a handler.
+#[derive(Default)]
+struct AdmissionStats {
+    accepted: AtomicU64,
+    rejected_global: AtomicU64,
+    rejected_per_ip: AtomicU64,
+    tls_failures: AtomicU64,
+    auth_failures: AtomicU64,
+    idle_timeouts: AtomicU64,
+    disconnects: AtomicU64,
+}
+
+impl AdmissionStats {
+    fn snapshot(&self, active: usize) -> String {
+        format!(
+            "accepted={} rejected_global={} rejected_per_ip={} tls_failures={} auth_failures={} idle_timeouts={} disconnects={} active={active}",
+            self.accepted.load(Ordering::Relaxed),
+            self.rejected_global.load(Ordering::Relaxed),
+            self.rejected_per_ip.load(Ordering::Relaxed),
+            self.tls_failures.load(Ordering::Relaxed),
+            self.auth_failures.load(Ordering::Relaxed),
+            self.idle_timeouts.load(Ordering::Relaxed),
+            self.disconnects.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Periodic admission summary interval. `0` disables the line; the default
+/// keeps a low-volume heartbeat without a protocol command.
+fn parse_admission_stats_secs(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(60)
+}
+
+fn admission_stats_secs() -> u64 {
+    parse_admission_stats_secs(std::env::var("FORCECRAFT_ADMISSION_STATS_SECS").ok().as_deref())
+}
+
 fn acquire_connection(
     active: &Arc<AtomicUsize>,
     max: usize,
@@ -5413,6 +5474,7 @@ fn handle_client<S: ClientIo + Send>(
     persist: &PersistSender,
     replica: bool,
     cert_map: Option<Arc<ClientCertMap>>,
+    admission: &Arc<AdmissionStats>,
 ) -> std::io::Result<()> {
     let started = Instant::now();
     let _monitor_cleanup = MonitorCleanup {
@@ -5493,19 +5555,33 @@ fn handle_client<S: ClientIo + Send>(
                 Err(e)
                     if matches!(
                         e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    admission.idle_timeouts.fetch_add(1, Ordering::Relaxed);
+                    if std::env::var("FORCECRAFT_DEBUG").is_ok() {
+                        eprintln!("forcecraft[{}]: connection idle: {e}", conn_id);
+                    }
+                    break
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
                         std::io::ErrorKind::UnexpectedEof
-                            | std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
                             | std::io::ErrorKind::ConnectionReset
                             | std::io::ErrorKind::BrokenPipe
                     ) =>
                 {
+                    admission.disconnects.fetch_add(1, Ordering::Relaxed);
                     if std::env::var("FORCECRAFT_DEBUG").is_ok() {
                         eprintln!("forcecraft[{}]: connection closed: {e}", conn_id);
                     }
                     break
                 }
                 Err(e) => {
+                    if stream.is_tls() && !auth_ok {
+                        admission.tls_failures.fetch_add(1, Ordering::Relaxed);
+                    }
                     if std::env::var("FORCECRAFT_DEBUG").is_ok() {
                         eprintln!("forcecraft[{}]: read error: {e}", conn_id);
                     }
@@ -5825,6 +5901,7 @@ fn handle_client<S: ClientIo + Send>(
                             auth_ok = true;
                             auth_user = Some(user.clone());
                         } else {
+                            admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                             auth_failed = true;
                         }
                         break;
@@ -13389,6 +13466,7 @@ fn handle_client<S: ClientIo + Send>(
 
             "dm-Login" => {
                 if let Some(seconds) = login_backoff(&user, peer) {
+                    admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                     send_message_line(
                         &mut stream,
                         "819997170",
@@ -13402,6 +13480,7 @@ fn handle_client<S: ClientIo + Send>(
                 let stored = { state.write_ok().passwords.get(&user).cloned() };
                 match stored {
                     None => {
+                        admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                         record_login_failure(&user, peer);
                         send_message_line(&mut stream, "805379379", "Password must be set before access can be granted.", &[])?;
                         send_release(&mut stream)?;
@@ -13469,6 +13548,7 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                     Some(_) => {
+                        admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                         record_login_failure(&user, peer);
                         send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
                         send_release(&mut stream)?;
@@ -13487,6 +13567,7 @@ fn handle_client<S: ClientIo + Send>(
                     if token.is_empty()
                         || !validate_ticket_response(state, &user, &token, &challenge, &daddr)
                     {
+                        admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                         record_login_failure(&user, peer);
                         send_message_line(&mut stream, "822220069", "Password invalid.", &[])?;
                         send_release(&mut stream)?;
@@ -13502,6 +13583,7 @@ fn handle_client<S: ClientIo + Send>(
                         auth_ok = true;
                         auth_user = Some(user.clone());
                     } else {
+                        admission.auth_failures.fetch_add(1, Ordering::Relaxed);
                         auth_failed = true;
                     }
                 }
@@ -22284,8 +22366,10 @@ mod audit_tests {
         let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
         let monitors = Arc::new(Mutex::new(Vec::new()));
         let cert_map: Option<Arc<ClientCertMap>> = None;
+        let admission = Arc::new(AdmissionStats::default());
         handle_client(
             stream, None, None, &root, state, &monitors, 1, &persist, false, cert_map,
+            &admission,
         )
         .unwrap();
     }
@@ -22701,8 +22785,10 @@ mod persistence_commit_tests {
         };
         let monitors = Arc::new(Mutex::new(Vec::new()));
         let cert_map: Option<Arc<ClientCertMap>> = None;
+        let admission = Arc::new(AdmissionStats::default());
         handle_client(
             stream, None, None, root, state, &monitors, 1, persist, false, cert_map,
+            &admission,
         )
         .unwrap();
         let bytes = output.lock().unwrap().clone();
@@ -22936,9 +23022,10 @@ mod persistence_commit_tests {
                 };
                 let monitors = Arc::new(Mutex::new(Vec::new()));
                 let cert_map: Option<Arc<ClientCertMap>> = None;
+                let admission = Arc::new(AdmissionStats::default());
                 handle_client(
                     stream, None, None, &root, &state, &monitors, index as u32 + 1,
-                    &persist, false, cert_map,
+                    &persist, false, cert_map, &admission,
                 )
                 .unwrap();
                 let bytes = output.lock().unwrap().clone();
@@ -23004,5 +23091,37 @@ mod persistence_commit_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod admission_stats_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_reports_every_admission_reason_and_active_count() {
+        let stats = AdmissionStats::default();
+        stats.accepted.fetch_add(2, Ordering::Relaxed);
+        stats.rejected_global.fetch_add(1, Ordering::Relaxed);
+        stats.rejected_per_ip.fetch_add(3, Ordering::Relaxed);
+        stats.tls_failures.fetch_add(4, Ordering::Relaxed);
+        stats.auth_failures.fetch_add(5, Ordering::Relaxed);
+        stats.idle_timeouts.fetch_add(6, Ordering::Relaxed);
+        stats.disconnects.fetch_add(7, Ordering::Relaxed);
+
+        let text = stats.snapshot(9);
+        assert_eq!(
+            text,
+            "accepted=2 rejected_global=1 rejected_per_ip=3 tls_failures=4 \
+             auth_failures=5 idle_timeouts=6 disconnects=7 active=9"
+        );
+    }
+
+    #[test]
+    fn stats_interval_defaults_to_a_minute_and_can_be_disabled() {
+        assert_eq!(parse_admission_stats_secs(None), 60);
+        assert_eq!(parse_admission_stats_secs(Some("")), 60);
+        assert_eq!(parse_admission_stats_secs(Some("0")), 0);
+        assert_eq!(parse_admission_stats_secs(Some("15")), 15);
     }
 }
