@@ -44,16 +44,21 @@ fn diff_buffer_limit_text() -> String {
 const UPLOAD_CHUNK: usize = 4 * 1024 * 1024;
 
 /// Streaming MD5 of a whole file: size and uppercase digest without loading
-/// the body into memory.
-fn md5_file(path: &Path) -> Result<(u64, String), String> {
-    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+/// the body into memory. The I/O error is preserved so callers can tell an
+/// absent path from a file that exists but could not be read.
+fn md5_file(path: &Path) -> std::io::Result<(u64, String)> {
+    let mut file = fs::File::open(path)?;
+    md5_reader(&mut file)
+}
+
+/// Digest a reader in a fixed 64 KiB window. Kept separate from `md5_file` so
+/// the bounded buffer and read-failure behavior can be exercised directly.
+fn md5_reader(reader: &mut impl Read) -> std::io::Result<(u64, String)> {
     let mut context = md5::Context::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut size = 0u64;
     loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| error.to_string())?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -61,6 +66,26 @@ fn md5_file(path: &Path) -> Result<(u64, String), String> {
         size += read as u64;
     }
     Ok((size, format!("{:X}", context.compute())))
+}
+
+/// Reconcile status for a tracked workspace file: `same`, `modified`, or
+/// `missing`. Only a path that is genuinely absent is `missing`; an existing
+/// file that cannot be read is `modified`, because reporting it as missing
+/// would let a transient read failure turn into a delete.
+fn reconcile_status(path: &Path, expected_digest: &str) -> &'static str {
+    reconcile_status_from(md5_file(path), expected_digest)
+}
+
+fn reconcile_status_from(
+    hashed: std::io::Result<(u64, String)>,
+    expected_digest: &str,
+) -> &'static str {
+    match hashed {
+        Ok((_, actual)) if actual == expected_digest => "same",
+        Ok(_) => "modified",
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+        Err(_) => "modified",
+    }
 }
 
 #[derive(Clone)]
@@ -846,7 +871,7 @@ impl<'a> Session<'a> {
         };
         let (size, digest) = match md5_file(&safe_path) {
             Ok(value) => value,
-            Err(error) => return self.abort_unreadable(&path, &error),
+            Err(error) => return self.abort_unreadable(&path, &error.to_string()),
         };
 
         let mut opened = Message::new();
@@ -1101,11 +1126,7 @@ impl<'a> Session<'a> {
         // Stream the digest: a large tracked file must not be reported as
         // "missing", which the server would turn into a delete.
         let status = match self.safe_workspace_path(&path) {
-            Some(safe) => match md5_file(&safe) {
-                Ok((_, actual)) if actual == digest => "same",
-                Ok(_) => "modified",
-                Err(_) => "missing",
-            },
+            Some(safe) => reconcile_status(&safe, &digest),
             None => "missing",
         };
         let mut reply = Message::new();
@@ -1619,6 +1640,19 @@ mod tests {
         m
     }
 
+    fn temp_dir(name: &str) -> PathBuf {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-{name}-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn renders_substitutions_and_plural_groups() {
         let m = msg(&[
@@ -1753,6 +1787,145 @@ mod tests {
         assert_eq!(size, data.len() as u64);
         assert_eq!(digest, md5_hex(&data));
         let _ = std::fs::remove_file(&path);
+    }
+
+    struct PatternReader {
+        remaining: usize,
+        max_request: usize,
+    }
+
+    impl Read for PatternReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.max_request = self.max_request.max(buf.len());
+            let read = self.remaining.min(buf.len());
+            for byte in &mut buf[..read] {
+                *byte = b'x';
+            }
+            self.remaining -= read;
+            Ok(read)
+        }
+    }
+
+    struct FailingReader {
+        remaining_before_failure: usize,
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining_before_failure == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "transient read failure",
+                ));
+            }
+            let read = self.remaining_before_failure.min(buf.len());
+            for byte in &mut buf[..read] {
+                *byte = b'x';
+            }
+            self.remaining_before_failure -= read;
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn streaming_md5_reads_in_bounded_chunks() {
+        let total = 1024 * 1024;
+        let mut reader = PatternReader {
+            remaining: total,
+            max_request: 0,
+        };
+        let (size, digest) = md5_reader(&mut reader).unwrap();
+        assert_eq!(size, total as u64);
+        // The whole body is never requested in one call.
+        assert_eq!(reader.max_request, 64 * 1024);
+
+        let mut expected = md5::Context::new();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut left = total;
+        while left > 0 {
+            let take = left.min(chunk.len());
+            expected.consume(&chunk[..take]);
+            left -= take;
+        }
+        assert_eq!(digest, format!("{:X}", expected.compute()));
+    }
+
+    #[test]
+    fn a_transient_read_failure_is_modified_not_missing() {
+        let mut reader = FailingReader {
+            remaining_before_failure: 4096,
+        };
+        let error = md5_reader(&mut reader).expect_err("the read must fail");
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        // Reporting "missing" here would let the server turn a transient
+        // failure into a delete.
+        assert_eq!(
+            reconcile_status_from(Err(error), &"0".repeat(32)),
+            "modified"
+        );
+    }
+
+    #[test]
+    fn reconcile_reports_missing_truncated_unreadable_and_changed_files() {
+        let dir = temp_dir("reconcile-edge");
+        let path = dir.join("tracked.txt");
+        let data = b"alpha\nbeta\ngamma\n";
+        std::fs::write(&path, data).unwrap();
+        let tracked_digest = md5_hex(data);
+        assert_eq!(reconcile_status(&path, &tracked_digest), "same");
+
+        // Truncated: present but no longer the tracked revision.
+        std::fs::write(&path, b"alpha\n").unwrap();
+        assert_eq!(reconcile_status(&path, &tracked_digest), "modified");
+
+        // Changed without changing length.
+        std::fs::write(&path, b"alpha\nBETA\ngamma\n").unwrap();
+        assert_eq!(reconcile_status(&path, &tracked_digest), "modified");
+
+        // Missing: the path is genuinely gone, so the documented answer is a
+        // delete candidate rather than an edit.
+        let missing = dir.join("gone.txt");
+        assert_eq!(reconcile_status(&missing, &tracked_digest), "missing");
+
+        // Unreadable: the path exists but no digest can be produced. A
+        // directory opens on Unix and fails on read, modelling a file that is
+        // present but cannot be read; other platforms fail the open instead.
+        // Neither case may be reported as missing.
+        let unreadable = dir.join("unreadable");
+        std::fs::create_dir(&unreadable).unwrap();
+        assert_eq!(reconcile_status(&unreadable, &tracked_digest), "modified");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_streams_a_large_sparse_file_as_same() {
+        let dir = temp_dir("reconcile-large");
+        let path = dir.join("large.bin");
+        let size: u64 = 64 * 1024 * 1024 + 7;
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+
+        // Compute the expected digest without allocating the file body.
+        let mut expected = md5::Context::new();
+        let zeros = vec![0u8; 64 * 1024];
+        let mut left = size;
+        while left > 0 {
+            let take = left.min(zeros.len() as u64) as usize;
+            expected.consume(&zeros[..take]);
+            left -= take as u64;
+        }
+        let tracked_digest = format!("{:X}", expected.compute());
+
+        let (hashed_size, digest) = md5_file(&path).unwrap();
+        assert_eq!(hashed_size, size);
+        assert_eq!(digest, tracked_digest);
+        assert_eq!(reconcile_status(&path, &tracked_digest), "same");
+        // A changed large file is an edit, never a missing/delete.
+        assert_eq!(reconcile_status(&path, &"0".repeat(32)), "modified");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct SilentUi;
