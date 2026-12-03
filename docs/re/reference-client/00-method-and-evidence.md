@@ -7,6 +7,9 @@ directory is the mechanics knowledge base).
 All statements below are static observations of a shipped binary. No client was
 launched, no server contacted, no vendor asset was extracted or reused.
 
+Companion: [`../reference-binaries-audit.md`](../reference-binaries-audit.md)
+covers the shipped server, proxy and broker binaries.
+
 ## 1. Target
 
 | Item | Value |
