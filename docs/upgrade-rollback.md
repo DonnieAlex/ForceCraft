@@ -71,7 +71,16 @@ the portable recovery artifact.
 
 ## 4. Install the new release
 
-1. Stage the new binary outside the service path and verify its checksum.
+1. Stage the new binary outside the service path and verify the release
+   download before extracting it:
+
+   ```sh
+   sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+   tar -xzf forcecraft-linux-x86_64.tar.gz
+   ```
+
+   A `.asc` beside the checksum is an optional detached signature; verify it as
+   described in [`release-clean-room.md`](release-clean-room.md) when present.
 2. Stop the service if it is still running.
 3. Replace the binary atomically:
 
