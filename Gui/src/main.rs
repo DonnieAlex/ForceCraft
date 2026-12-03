@@ -12169,7 +12169,7 @@ enum TreeToggle {
     Deleted,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct TreeViewKey {
     filter: String,
     show_local: bool,
@@ -12178,6 +12178,123 @@ struct TreeViewKey {
     show_deleted: bool,
     type_filter: TreeTypeFilter,
     sort: TreeSortMode,
+}
+
+/// Build the visibility/filter key the tree cache compares against. Every
+/// field is display-only, so a key change never requires another disk or
+/// depot scan; only a dirty cache, a different depot mode or a new root does.
+fn tree_view_key_for(
+    filter: &str,
+    show_local: bool,
+    show_hidden: bool,
+    show_ignored: bool,
+    show_deleted: bool,
+    type_filter: TreeTypeFilter,
+    sort: TreeSortMode,
+) -> TreeViewKey {
+    TreeViewKey {
+        filter: filter.to_string(),
+        show_local,
+        show_hidden,
+        show_ignored,
+        show_deleted,
+        type_filter,
+        sort,
+    }
+}
+
+/// Additive snapshot of the saved tree preferences. `None` means the key was
+/// missing or malformed, which keeps the current in-memory value.
+#[derive(Default, PartialEq, Eq, Debug)]
+struct TreeSettingsPatch {
+    filter: Option<String>,
+    show_local: Option<bool>,
+    show_hidden: Option<bool>,
+    show_ignored: Option<bool>,
+    show_deleted: Option<bool>,
+    type_filter: Option<TreeTypeFilter>,
+    sort: Option<TreeSortMode>,
+}
+
+impl TreeSettingsPatch {
+    fn apply(&self, view: &mut TreeViewKey) {
+        if let Some(value) = &self.filter {
+            view.filter = value.clone();
+        }
+        if let Some(value) = self.show_local {
+            view.show_local = value;
+        }
+        if let Some(value) = self.show_hidden {
+            view.show_hidden = value;
+        }
+        if let Some(value) = self.show_ignored {
+            view.show_ignored = value;
+        }
+        if let Some(value) = self.show_deleted {
+            view.show_deleted = value;
+        }
+        if let Some(value) = self.type_filter {
+            view.type_filter = value;
+        }
+        if let Some(value) = self.sort {
+            view.sort = value;
+        }
+    }
+}
+
+fn tree_settings_patch(settings: &std::collections::HashMap<String, String>) -> TreeSettingsPatch {
+    TreeSettingsPatch {
+        filter: settings.get("ui.tree.filter").map(|value| {
+            sanitize_graph_text(&unescape_filter_value(value), 512)
+        }),
+        show_local: settings.get("ui.tree.local").and_then(|value| parse_bool(value)),
+        show_hidden: settings.get("ui.tree.hidden").and_then(|value| parse_bool(value)),
+        show_ignored: settings.get("ui.tree.ignored").and_then(|value| parse_bool(value)),
+        show_deleted: settings.get("ui.tree.deleted").and_then(|value| parse_bool(value)),
+        type_filter: settings
+            .get("ui.tree.type")
+            .and_then(|value| TreeTypeFilter::from_key(value)),
+        sort: settings
+            .get("ui.tree.sort")
+            .and_then(|value| TreeSortMode::from_key(value)),
+    }
+}
+
+/// Serialize the display state back to the persisted `ui.tree.*` keys.
+fn tree_settings_values(view: &TreeViewKey) -> [(&'static str, String); 7] {
+    [
+        ("ui.tree.local", u8::from(view.show_local).to_string()),
+        ("ui.tree.hidden", u8::from(view.show_hidden).to_string()),
+        ("ui.tree.ignored", u8::from(view.show_ignored).to_string()),
+        ("ui.tree.deleted", u8::from(view.show_deleted).to_string()),
+        ("ui.tree.type", view.type_filter.key().to_string()),
+        ("ui.tree.sort", view.sort.key().to_string()),
+        (
+            "ui.tree.filter",
+            escape_filter_value(&sanitize_graph_text(&view.filter, 512)),
+        ),
+    ]
+}
+
+/// The raw tree is reusable whenever the depot mode, root and data-generation
+/// flag still match. Visibility toggles and the text filter live in
+/// `TreeViewKey` and are applied without rescanning.
+fn tree_raw_cache_valid(
+    cache: Option<&LiveTreeCache>,
+    depot: bool,
+    root: &str,
+    dirty: bool,
+) -> bool {
+    cache.is_some_and(|cache| cache.depot == depot && cache.root == root && !dirty)
+}
+
+/// True when the only difference between two view keys is the text filter, so
+/// the typed-filter debounce can defer the re-prune. A visibility or type
+/// change always re-prunes immediately.
+fn tree_view_change_is_filter_only(cached: &TreeViewKey, current: &TreeViewKey) -> bool {
+    let mut prior = current.clone();
+    prior.filter = cached.filter.clone();
+    prior == *cached
 }
 
 #[derive(Clone, Default)]
@@ -16979,46 +17096,16 @@ impl App {
         // Workspace-tree display preferences are additive, like Find File, so
         // an older UI snapshot does not silently reset them. Each key falls
         // back independently when missing or malformed.
-        if let Some(value) = settings
-            .get("ui.tree.local")
-            .and_then(|value| parse_bool(value))
-        {
-            self.tree_show_local = value;
-        }
-        if let Some(value) = settings
-            .get("ui.tree.hidden")
-            .and_then(|value| parse_bool(value))
-        {
-            self.tree_show_hidden = value;
-        }
-        if let Some(value) = settings
-            .get("ui.tree.ignored")
-            .and_then(|value| parse_bool(value))
-        {
-            self.tree_show_ignored = value;
-        }
-        if let Some(value) = settings
-            .get("ui.tree.deleted")
-            .and_then(|value| parse_bool(value))
-        {
-            self.tree_show_deleted = value;
-        }
-        if let Some(filter) = settings
-            .get("ui.tree.type")
-            .and_then(|value| TreeTypeFilter::from_key(value))
-        {
-            self.tree_type_filter = filter;
-        }
-        if let Some(sort) = settings
-            .get("ui.tree.sort")
-            .and_then(|value| TreeSortMode::from_key(value))
-        {
-            self.tree_sort = sort;
-        }
-        if let Some(value) = settings.get("ui.tree.filter") {
-            self.tree_filter =
-                sanitize_graph_text(&unescape_filter_value(value), 512);
-        }
+        let tree_patch = tree_settings_patch(settings);
+        let mut tree_view = self.tree_view_key();
+        tree_patch.apply(&mut tree_view);
+        self.tree_show_local = tree_view.show_local;
+        self.tree_show_hidden = tree_view.show_hidden;
+        self.tree_show_ignored = tree_view.show_ignored;
+        self.tree_show_deleted = tree_view.show_deleted;
+        self.tree_type_filter = tree_view.type_filter;
+        self.tree_sort = tree_view.sort;
+        self.tree_filter = tree_view.filter;
         // Files presentation (P2-4) is additive so a UI schema mismatch keeps
         // the last thumbnail mode, size and scroll position. Every value falls
         // back independently when missing or malformed.
@@ -18373,34 +18460,10 @@ impl App {
             "ui.find.asc".to_string(),
             (self.find.ascending as u8).to_string(),
         );
-        values.insert(
-            "ui.tree.local".to_string(),
-            (self.tree_show_local as u8).to_string(),
-        );
-        values.insert(
-            "ui.tree.hidden".to_string(),
-            (self.tree_show_hidden as u8).to_string(),
-        );
-        values.insert(
-            "ui.tree.ignored".to_string(),
-            (self.tree_show_ignored as u8).to_string(),
-        );
-        values.insert(
-            "ui.tree.deleted".to_string(),
-            (self.tree_show_deleted as u8).to_string(),
-        );
-        values.insert(
-            "ui.tree.type".to_string(),
-            self.tree_type_filter.key().to_string(),
-        );
-        values.insert(
-            "ui.tree.sort".to_string(),
-            self.tree_sort.key().to_string(),
-        );
-        values.insert(
-            "ui.tree.filter".to_string(),
-            escape_filter_value(&sanitize_graph_text(&self.tree_filter, 512)),
-        );
+        let tree_view = self.tree_view_key();
+        for (key, value) in tree_settings_values(&tree_view) {
+            values.insert(key.to_string(), value);
+        }
         values.insert(
             "ui.files.view".to_string(),
             self.file_view_mode.key().to_string(),
@@ -35383,15 +35446,15 @@ impl App {
     }
 
     fn tree_view_key(&self) -> TreeViewKey {
-        TreeViewKey {
-            filter: self.tree_filter.clone(),
-            show_local: self.tree_show_local,
-            show_hidden: self.tree_show_hidden,
-            show_ignored: self.tree_show_ignored,
-            show_deleted: self.tree_show_deleted,
-            type_filter: self.tree_type_filter,
-            sort: self.tree_sort,
-        }
+        tree_view_key_for(
+            &self.tree_filter,
+            self.tree_show_local,
+            self.tree_show_hidden,
+            self.tree_show_ignored,
+            self.tree_show_deleted,
+            self.tree_type_filter,
+            self.tree_sort,
+        )
     }
 
     /// Build or reuse the raw tree and then apply the current visibility
@@ -35400,12 +35463,12 @@ impl App {
     /// walking the filesystem again.
     fn ensure_tree(&mut self, depot: bool) {
         let (root, source) = self.workspace_root();
-        let rebuild = match &self.tree_cache {
-            Some(cache) => {
-                cache.depot != depot || cache.root != root || self.tree_dirty
-            }
-            None => true,
-        };
+        let rebuild = !tree_raw_cache_valid(
+            self.tree_cache.as_ref(),
+            depot,
+            &root,
+            self.tree_dirty,
+        );
         if rebuild {
             let mut raw = TreeNode {
                 id: if depot { "depot:" } else { "ws:" }.to_string(),
@@ -35462,9 +35525,8 @@ impl App {
         if cache.view_key == view_key {
             return;
         }
-        let mut prior_key = view_key.clone();
-        prior_key.filter = cache.view_key.filter.clone();
-        let only_filter_changed = prior_key == cache.view_key;
+        let only_filter_changed =
+            tree_view_change_is_filter_only(&cache.view_key, &view_key);
         if only_filter_changed
             && !view_key.filter.is_empty()
             && self
@@ -67549,7 +67611,14 @@ fn view_pattern_match(pattern: &str, value: &str) -> Option<String> {
 fn client_path_relative(pattern: &str) -> Option<String> {
     let rest = pattern.strip_prefix("//")?;
     let (_, tail) = rest.split_once('/')?;
-    let tail = tail.trim_end_matches("/...").trim_end_matches('/');
+    // `//client/...` is the common whole-root mapping: the wildcard is not a
+    // literal path component. Without this the row resolves to `.../file`
+    // and a synced tracked file is misread as local-only.
+    let tail = if tail == "..." {
+        ""
+    } else {
+        tail.trim_end_matches("/...").trim_end_matches('/')
+    };
     Some(tail.to_string()).filter(|value| !value.is_empty())
 }
 
@@ -68676,6 +68745,422 @@ mod workspace_tree_tests {
         assert!(!contains(&tree, "b.txt"), "missing sibling must stay out");
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Toggle composition: the raw tree always holds every scanned row; the
+    // visible tree is a pure function of that raw tree plus `TreeViewKey`.
+    // -----------------------------------------------------------------------
+
+    fn default_view() -> TreeViewKey {
+        tree_view_key_for(
+            "",
+            true,
+            false,
+            false,
+            true,
+            TreeTypeFilter::All,
+            TreeSortMode::NameAsc,
+        )
+    }
+
+    fn temp_root(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fc-tree-{label}-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn head_file(depot: &str, kind: &str, action: &str) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev: 3,
+            change: 7,
+            action: action.to_string(),
+            kind: kind.to_string(),
+            locked: false,
+        }
+    }
+
+    fn build_raw_depot(files: &[FileEntry]) -> TreeNode {
+        let mut tree = empty_node();
+        build_live_tree(
+            files,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+            "/tmp/fc-depot-root",
+            &[],
+            &mut tree,
+        );
+        tree
+    }
+
+    #[test]
+    fn hidden_local_files_follow_the_hidden_toggle() {
+        let root = temp_root("hidden");
+        std::fs::write(root.join(".hidden.txt"), b"x").unwrap();
+        std::fs::write(root.join("visible.txt"), b"x").unwrap();
+
+        let mut raw = empty_node();
+        let stats = build_live_tree(
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root.to_str().unwrap(),
+            &[],
+            &mut raw,
+        );
+        assert!(contains(&raw, ".hidden.txt"));
+        assert_eq!(stats.hidden, 1);
+
+        let hidden_off = default_view();
+        let (visible, shown) = build_visible_tree(&raw, &hidden_off, root.to_str().unwrap());
+        assert!(!contains(&visible, ".hidden.txt"), "hidden file stays hidden by default");
+        assert!(contains(&visible, "visible.txt"));
+        assert_eq!(shown, 1);
+
+        let mut hidden_on = hidden_off.clone();
+        hidden_on.show_hidden = true;
+        let (visible, shown) = build_visible_tree(&raw, &hidden_on, root.to_str().unwrap());
+        assert!(contains(&visible, ".hidden.txt"), "toggle reveals the cached hidden row");
+        assert_eq!(shown, 2);
+        assert!(contains(&raw, ".hidden.txt"), "raw tree is untouched");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignored_files_follow_the_ignored_toggle() {
+        let root = temp_root("ignored");
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".p4ignore"), b"build/\n").unwrap();
+        std::fs::write(root.join("build/out.o"), b"x").unwrap();
+        std::fs::write(root.join("src/main.rs"), b"x").unwrap();
+
+        let mut raw = empty_node();
+        let stats = build_live_tree(
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root.to_str().unwrap(),
+            &[],
+            &mut raw,
+        );
+        assert!(stats.ignore_available);
+        assert!(contains(&raw, "out.o"), "ignore matches are scanned, not dropped");
+        assert_eq!(stats.ignored, 1);
+
+        let (visible, _) = build_visible_tree(&raw, &default_view(), root.to_str().unwrap());
+        assert!(!contains(&visible, "out.o"), "ignored file stays hidden by default");
+        assert!(contains(&visible, "main.rs"));
+
+        let mut ignored_on = default_view();
+        ignored_on.show_ignored = true;
+        let (visible, _) = build_visible_tree(&raw, &ignored_on, root.to_str().unwrap());
+        assert!(contains(&visible, "out.o"), "toggle reveals the ignored file");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_only_toggle_keeps_tracked_rows() {
+        let root = temp_root("local");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a.txt"), b"x").unwrap();
+        std::fs::write(root.join("sub/untracked.txt"), b"x").unwrap();
+        let view = vec![ClientViewLine {
+            depot: "//depot/...".to_string(),
+            client: "//ws/...".to_string(),
+            exclude: false,
+        }];
+        let files = vec![head_file("//depot/sub/a.txt", "text", "")];
+
+        let mut raw = empty_node();
+        build_live_tree(
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root.to_str().unwrap(),
+            &view,
+            &mut raw,
+        );
+
+        let mut local_off = default_view();
+        local_off.show_local = false;
+        let (visible, _) = build_visible_tree(&raw, &local_off, root.to_str().unwrap());
+        assert!(contains(&visible, "a.txt"), "tracked row is not a local-only row");
+        assert!(!contains(&visible, "untracked.txt"));
+
+        let (visible, _) = build_visible_tree(&raw, &default_view(), root.to_str().unwrap());
+        assert!(contains(&visible, "untracked.txt"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleted_and_type_toggles_apply_to_the_depot_tree() {
+        let files = vec![
+            head_file("//depot/docs/a.txt", "text", ""),
+            head_file("//depot/img/b.png", "binary+l", ""),
+            head_file("//depot/old/c.txt", "text", "delete"),
+            head_file("//depot/link/s", "symlink", ""),
+        ];
+        let raw = build_raw_depot(&files);
+
+        let (visible, _) = build_visible_tree(&raw, &default_view(), "/tmp/fc-depot-root");
+        assert!(contains(&visible, "c.txt"), "deleted files show by default");
+
+        let mut hide_deleted = default_view();
+        hide_deleted.show_deleted = false;
+        let (visible, _) = build_visible_tree(&raw, &hide_deleted, "/tmp/fc-depot-root");
+        assert!(!contains(&visible, "c.txt"));
+        assert!(contains(&visible, "a.txt"));
+
+        let mut text_only = default_view();
+        text_only.type_filter = TreeTypeFilter::Text;
+        let (visible, _) = build_visible_tree(&raw, &text_only, "/tmp/fc-depot-root");
+        assert!(contains(&visible, "a.txt"));
+        assert!(!contains(&visible, "b.png"), "binary row filtered out");
+        assert!(!contains(&visible, "s"), "symlink row filtered out");
+
+        let mut binary_only = default_view();
+        binary_only.type_filter = TreeTypeFilter::Binary;
+        let (visible, _) = build_visible_tree(&raw, &binary_only, "/tmp/fc-depot-root");
+        assert!(contains(&visible, "b.png"));
+        assert!(!contains(&visible, "a.txt"));
+
+        let mut symlink_only = default_view();
+        symlink_only.type_filter = TreeTypeFilter::Symlink;
+        let (visible, _) = build_visible_tree(&raw, &symlink_only, "/tmp/fc-depot-root");
+        assert!(contains(&visible, "s"));
+        assert!(!contains(&visible, "a.txt"));
+
+        // Type and deleted compose: the deleted text row is only visible when
+        // both toggles allow it.
+        let mut deleted_text = hide_deleted.clone();
+        deleted_text.type_filter = TreeTypeFilter::Text;
+        let (visible, _) =
+            build_visible_tree(&raw, &deleted_text, "/tmp/fc-depot-root");
+        assert!(!contains(&visible, "c.txt"));
+        assert!(contains(&visible, "a.txt"));
+    }
+
+    #[test]
+    fn text_filter_composes_with_visibility_and_type() {
+        let root = temp_root("compose");
+        std::fs::write(root.join(".secret.txt"), b"x").unwrap();
+        std::fs::write(root.join(".secret.bin"), b"x").unwrap();
+        std::fs::write(root.join("keep.txt"), b"x").unwrap();
+        std::fs::write(root.join("keep.bin"), b"x").unwrap();
+
+        let mut raw = empty_node();
+        build_live_tree(
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root.to_str().unwrap(),
+            &[],
+            &mut raw,
+        );
+
+        let mut view = default_view();
+        view.filter = "keep".to_string();
+        view.type_filter = TreeTypeFilter::Text;
+        let (visible, shown) = build_visible_tree(&raw, &view, root.to_str().unwrap());
+        assert!(contains(&visible, "keep.txt"));
+        assert!(!contains(&visible, "keep.bin"), "type filter still applies to matches");
+        assert!(!contains(&visible, ".secret.txt"), "filter does not reveal hidden rows");
+        assert_eq!(shown, 1);
+
+        view.filter = "secret".to_string();
+        let (visible, _) = build_visible_tree(&raw, &view, root.to_str().unwrap());
+        assert!(!contains(&visible, ".secret.txt"), "hidden wins over a matching filter");
+
+        view.show_hidden = true;
+        let (visible, _) = build_visible_tree(&raw, &view, root.to_str().unwrap());
+        assert!(contains(&visible, ".secret.txt"));
+        assert!(!contains(&visible, ".secret.bin"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tree_view_key_tracks_every_toggle_except_raw_cache_inputs() {
+        let base = default_view();
+        assert_eq!(
+            base,
+            tree_view_key_for("", true, false, false, true, TreeTypeFilter::All, TreeSortMode::NameAsc)
+        );
+
+        let mut changed = base.clone();
+        changed.show_local = false;
+        assert_ne!(base, changed);
+
+        let mut changed = base.clone();
+        changed.show_hidden = true;
+        assert_ne!(base, changed);
+
+        let mut changed = base.clone();
+        changed.show_ignored = true;
+        assert_ne!(base, changed);
+
+        let mut changed = base.clone();
+        changed.show_deleted = false;
+        assert_ne!(base, changed);
+
+        let mut changed = base.clone();
+        changed.type_filter = TreeTypeFilter::Text;
+        assert_ne!(base, changed);
+
+        let mut changed = base.clone();
+        changed.sort = TreeSortMode::Status;
+        assert_ne!(base, changed);
+
+        let mut changed = base.clone();
+        changed.filter = "readme".to_string();
+        assert_ne!(base, changed);
+    }
+
+    #[test]
+    fn only_filter_edits_take_the_debounced_path() {
+        let cached = default_view();
+        let mut typed = cached.clone();
+        typed.filter = "mai".to_string();
+        assert!(tree_view_change_is_filter_only(&cached, &typed));
+
+        let mut toggled = cached.clone();
+        toggled.show_hidden = true;
+        assert!(!tree_view_change_is_filter_only(&cached, &toggled));
+
+        let mut typed_and_toggled = typed.clone();
+        typed_and_toggled.show_ignored = true;
+        assert!(!tree_view_change_is_filter_only(&cached, &typed_and_toggled));
+    }
+
+    #[test]
+    fn raw_cache_reuse_only_depends_on_depot_root_and_dirtiness() {
+        let cache = LiveTreeCache {
+            depot: false,
+            root: "/ws".to_string(),
+            source: "test",
+            raw: empty_node(),
+            visible: empty_node(),
+            view_key: default_view(),
+            stats: TreeScanStats::default(),
+            shown_files: 0,
+        };
+        assert!(tree_raw_cache_valid(Some(&cache), false, "/ws", false));
+        assert!(!tree_raw_cache_valid(Some(&cache), false, "/ws", true));
+        assert!(!tree_raw_cache_valid(Some(&cache), false, "/other", false));
+        assert!(!tree_raw_cache_valid(Some(&cache), true, "/ws", false));
+        assert!(!tree_raw_cache_valid(None, false, "/ws", false));
+    }
+
+    #[test]
+    fn toggling_visibility_reuses_the_raw_tree() {
+        let root = temp_root("reuse");
+        std::fs::write(root.join(".hidden.txt"), b"x").unwrap();
+        std::fs::write(root.join("shown.txt"), b"x").unwrap();
+        let mut raw = empty_node();
+        build_live_tree(
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+            root.to_str().unwrap(),
+            &[],
+            &mut raw,
+        );
+        let raw_rows = raw.children.len();
+
+        let (hidden_view, _) =
+            build_visible_tree(&raw, &default_view(), root.to_str().unwrap());
+        let mut shown_view_key = default_view();
+        shown_view_key.show_hidden = true;
+        let (shown_view, _) =
+            build_visible_tree(&raw, &shown_view_key, root.to_str().unwrap());
+
+        assert!(!contains(&hidden_view, ".hidden.txt"));
+        assert!(contains(&shown_view, ".hidden.txt"));
+        assert_eq!(raw.children.len(), raw_rows, "raw cache is not rebuilt");
+        assert!(contains(&raw, ".hidden.txt"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tree_settings_round_trip_preserves_every_visibility_key() {
+        let saved = tree_view_key_for(
+            "a|b\\c",
+            false,
+            true,
+            true,
+            false,
+            TreeTypeFilter::Binary,
+            TreeSortMode::Status,
+        );
+        let map: std::collections::HashMap<String, String> = tree_settings_values(&saved)
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        assert_eq!(map.get("ui.tree.local").map(String::as_str), Some("0"));
+        assert_eq!(map.get("ui.tree.hidden").map(String::as_str), Some("1"));
+        assert_eq!(map.get("ui.tree.ignored").map(String::as_str), Some("1"));
+        assert_eq!(map.get("ui.tree.deleted").map(String::as_str), Some("0"));
+        assert_eq!(map.get("ui.tree.type").map(String::as_str), Some("binary"));
+        assert_eq!(map.get("ui.tree.sort").map(String::as_str), Some("status"));
+        assert_eq!(map.get("ui.tree.filter").map(String::as_str), Some("a\\|b\\\\c"));
+
+        let mut restored = default_view();
+        tree_settings_patch(&map).apply(&mut restored);
+        assert_eq!(restored, saved, "save then load is lossless");
+    }
+
+    #[test]
+    fn malformed_tree_settings_keep_the_current_value() {
+        let mut settings = std::collections::HashMap::new();
+        settings.insert("ui.tree.local".to_string(), "perhaps".to_string());
+        settings.insert("ui.tree.hidden".to_string(), "1".to_string());
+        settings.insert("ui.tree.ignored".to_string(), "no".to_string());
+        settings.insert("ui.tree.deleted".to_string(), "".to_string());
+        settings.insert("ui.tree.type".to_string(), "hologram".to_string());
+        settings.insert("ui.tree.sort".to_string(), "sideways".to_string());
+
+        let patch = tree_settings_patch(&settings);
+        assert_eq!(patch.show_local, None);
+        assert_eq!(patch.show_hidden, Some(true));
+        assert_eq!(patch.show_ignored, Some(false));
+        assert_eq!(patch.show_deleted, None);
+        assert_eq!(patch.type_filter, None);
+        assert_eq!(patch.sort, None);
+
+        let mut view = default_view();
+        patch.apply(&mut view);
+        assert!(view.show_local, "unreadable local key keeps the default");
+        assert!(view.show_hidden);
+        assert!(!view.show_ignored);
+        assert!(view.show_deleted);
+        assert_eq!(view.type_filter, TreeTypeFilter::All);
+        assert_eq!(view.sort, TreeSortMode::NameAsc);
+
+        let empty = tree_settings_patch(&std::collections::HashMap::new());
+        assert_eq!(empty, TreeSettingsPatch::default(), "no tree keys means no change");
     }
 }
 
