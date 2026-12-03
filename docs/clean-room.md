@@ -73,6 +73,7 @@ Keep a record that supports the clean-room claim:
 
 - this policy and `docs/agents/original-prose.md`,
 - `NOTICE` and `ASSETS.md`,
+- [`docs/third-party.md`](third-party.md) and the dependency licence audit,
 - black-box notes under `docs/re/reference-client/`,
 - the CI prose check,
 - review comments that identify any compatibility-only string and why it is
@@ -87,6 +88,7 @@ Pull-request checklist:
 - [ ] Any long literal has been reviewed as functional or rewritten.
 - [ ] New assets have an `ASSETS.md` row.
 - [ ] No vendor binary, screenshot or translation is added.
+- [ ] Third-party dependency licences still pass `scripts/audit-third-party.sh`.
 - [ ] Compatibility fields/syntax were not changed.
 
 ## 5. Remediation history
