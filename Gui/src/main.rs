@@ -7889,6 +7889,55 @@ fn resolve_result_was_skipped(text: &str) -> bool {
 #[cfg(test)]
 static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Holds [`SETTINGS_TEST_LOCK`] for the whole test scope, points the settings
+/// file at a private temporary path, and restores the previous environment
+/// value (or removes it) on drop so parallel tests cannot observe the redirect.
+#[cfg(test)]
+struct SettingsTestGuard {
+    previous: Option<std::ffi::OsString>,
+    path: std::path::PathBuf,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl SettingsTestGuard {
+    fn new(tag: &str) -> Self {
+        let lock = SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous = std::env::var_os("FORCECRAFT_GUI_SETTINGS");
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-gui-{tag}-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
+        Self {
+            previous,
+            path,
+            _lock: lock,
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+impl Drop for SettingsTestGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var("FORCECRAFT_GUI_SETTINGS", value),
+            None => std::env::remove_var("FORCECRAFT_GUI_SETTINGS"),
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 fn settings_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("FORCECRAFT_GUI_SETTINGS") {
         return std::path::PathBuf::from(path);
@@ -69020,17 +69069,35 @@ mod help_redaction_tests {
 mod submit_gate_tests {
     use super::*;
 
-    fn test_app() -> App {
-        let path = std::env::temp_dir().join(format!(
-            "forcecraft-gui-submit-{}-{}.conf",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
-        App::new(egui::Context::default(), None)
+    /// Owns the settings redirect for the whole test, not just for `App::new`,
+    /// so a parallel test cannot replace the path between construction and the
+    /// assertions.
+    struct TestApp {
+        app: App,
+        _settings: SettingsTestGuard,
+    }
+
+    impl std::ops::Deref for TestApp {
+        type Target = App;
+
+        fn deref(&self) -> &App {
+            &self.app
+        }
+    }
+
+    impl std::ops::DerefMut for TestApp {
+        fn deref_mut(&mut self) -> &mut App {
+            &mut self.app
+        }
+    }
+
+    fn test_app() -> TestApp {
+        let settings = SettingsTestGuard::new("submit");
+        let app = App::new(egui::Context::default(), None);
+        TestApp {
+            app,
+            _settings: settings,
+        }
     }
 
     fn submit_file(depot: &str, change: u32, included: bool) -> SubmitFileState {
@@ -70215,17 +70282,10 @@ mod export_table_tests {
 mod activity_cancel_tests {
     use super::*;
 
-    fn test_app() -> App {
-        let path = std::env::temp_dir().join(format!(
-            "forcecraft-gui-cancel-{}-{}.conf",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
-        App::new(egui::Context::default(), None)
+    fn test_app() -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new("cancel");
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
     }
 
     fn queued(job: Job, func: &str) -> QueuedCommand {
@@ -70242,10 +70302,7 @@ mod activity_cancel_tests {
 
     #[test]
     fn cancel_clears_queue_and_refresh_keeps_errors_reviewable() {
-        let _guard = SETTINGS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let mut app = test_app();
+        let (mut app, _settings) = test_app();
         app.record_error("fcc: earlier failure", "fcc sync", false);
         app.record_error("fcc: earlier warning", "fcc sync", true);
         app.begin_activity("fcc sync".to_string());
@@ -70356,14 +70413,9 @@ mod connection_tests {
     }
 
     fn app_with_settings(tag: &str, run: impl FnOnce(&mut App, &Path)) {
-        let _guard = SETTINGS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let path = temp_settings_path(tag);
-        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
+        let settings = SettingsTestGuard::new(tag);
         let mut app = App::new(egui::Context::default(), None);
-        run(&mut app, &path);
-        let _ = std::fs::remove_file(&path);
+        run(&mut app, settings.path());
     }
 
     #[test]
