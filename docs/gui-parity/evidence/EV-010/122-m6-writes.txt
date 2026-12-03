@@ -1,0 +1,46 @@
+Write paths with lazy revision histories (2026-12-03)
+
+Change:
+- Added one write-path history gate in `Server/src/main.rs`. It asks the
+  metadata store for the revision list first; when the row cannot be read it
+  rebuilds the single head revision from the authoritative head fields that
+  the lazy pass proved identical. A record whose history still cannot be
+  completed makes the caller leave the file untouched instead of saving a
+  truncated revision list.
+- Submit and resubmit preflight every touched depot under the write lock before
+  appending a revision.
+- Unsubmit preflights its whole changelist before removing a head revision.
+- Archive and restore refresh only the matched depot and skip it when the
+  history is unavailable.
+- Undo, resolve and integrate hydrate or reconstruct the heads they read.
+- Shelve and revert keep their existing write behavior; their tests confirm the
+  depot history is not rewritten.
+
+Durability and protocol:
+- Submit and shelve still persist before reporting success; the group-commit
+  writer and its save counts are unchanged.
+- No schema, store-interface or wire-message change.
+
+Tests (`mod lazy_write_tests`), each run twice with lazy revisions off and on:
+- submit: appends rev 2, head fields/time/type, revision order, content ids,
+  digests, save and restart, no duplicate after saving again.
+- missing store row: reconstructs exactly the lazy head before a dirty save.
+- shelve: shelf content/digest is durable and the depot history stays at rev 1.
+- resubmit: two auto-resubmits append one revision, not two.
+- unsubmit: removes the submitted head and shelves exactly that revision.
+- resolve: accepts the target and leaves the revision list unchanged.
+- revert: clears the open without changing the revision list.
+- integrate: leaves the source history unchanged and opens only the target.
+- undo: keeps one revision and records the undo state.
+- archive: rewrites the head action without dropping the revision row.
+
+Checks run in the issue worktree:
+- `cargo test -p forcecraft --bin forcecraft` - 180 passed.
+- `cargo test -p forcecraft metadata` - 36 passed (plus the lib filter match).
+- `cargo check -p forcecraft` - clean.
+- `./scripts/check-original-prose.sh` - ok.
+
+Residual:
+- A store miss reconstructs only the single revision that the lazy pass drops;
+  older revisions were never lazy. If a future pass drops multi-revision
+  histories, this helper must grow a full-history source.
