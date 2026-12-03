@@ -74375,3 +74375,285 @@ mod selection_keyboard_tests {
         assert!(selected(&app, tab).is_empty());
     }
 }
+
+#[cfg(test)]
+mod tab_lifecycle_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    fn column_text(app: &App, tab: MainTab) -> String {
+        format_column_state(&app.column_state[tab.index()])
+    }
+
+    fn filter_text(app: &App, tab: MainTab) -> String {
+        encode_filter_state(&app.filters[tab.index()])
+    }
+
+    fn window_menu(app: &App) -> Vec<MenuNode> {
+        app.menu_defs()
+            .into_iter()
+            .find_map(|(label, entries)| (label == "Window").then_some(entries))
+            .expect("the Window menu is always present")
+    }
+
+    fn node_action(node: &MenuNode) -> Option<Action> {
+        match node {
+            MenuNode::Item { action, .. } => *action,
+            _ => None,
+        }
+    }
+
+    fn dock_actions(entries: &[MenuNode]) -> Vec<Action> {
+        entries
+            .iter()
+            .find_map(|node| match node {
+                MenuNode::Submenu { label, children, .. } if label == "Dock Window" => {
+                    Some(children.iter().filter_map(node_action).collect())
+                }
+                _ => None,
+            })
+            .expect("Window > Dock Window")
+    }
+
+    fn focus_actions(entries: &[MenuNode]) -> Vec<Action> {
+        entries
+            .iter()
+            .filter_map(node_action)
+            .filter(|action| matches!(action, Action::FocusTornTab(_)))
+            .collect()
+    }
+
+    /// Move the Root column first, widen it and hide Owner so every persisted
+    /// column property (order, width, visibility) is distinguishable.
+    fn configure_workspace_columns(app: &mut App) -> String {
+        let state = &mut app.column_state[MainTab::Workspaces.index()];
+        let root = state
+            .iter()
+            .position(|entry| entry.id == "root")
+            .expect("Root column");
+        let mut root = state.remove(root);
+        root.width = 240.0;
+        state.insert(0, root);
+        state
+            .iter_mut()
+            .find(|entry| entry.id == "owner")
+            .expect("Owner column")
+            .visible = false;
+        format_column_state(state)
+    }
+
+    #[test]
+    fn close_reopen_and_add_keep_and_restore_per_view_state() {
+        let (mut app, _settings) = test_app("tabs-lifecycle");
+        let tab = MainTab::Workspaces;
+
+        app.select_tab(tab);
+        let columns = configure_workspace_columns(&mut app);
+        app.set_sort_state(tab, 2, true); // Owner
+        app.filters[tab.index()].expanded = false;
+        app.filters[tab.index()].match_case = true;
+        app.filters[tab.index()].rows = vec![FilterRow {
+            field: 1,
+            op: 3,
+            value: "alpha build".to_string(),
+        }];
+        let filters = filter_text(&app, tab);
+        let sort = app.sort_state(tab);
+
+        app.close_tab(tab);
+        assert!(!app.open_tabs.contains(&tab));
+        assert_eq!(column_text(&app, tab), columns, "closing keeps columns");
+        assert_eq!(filter_text(&app, tab), filters, "closing keeps filters");
+        assert_eq!(app.sort_state(tab), sort, "closing keeps the sort");
+
+        app.handle_action(Action::AddTab(tab));
+        assert!(app.open_tabs.contains(&tab));
+        assert_eq!(app.active_tab, tab);
+        assert_eq!(column_text(&app, tab), columns, "adding keeps columns");
+        assert_eq!(filter_text(&app, tab), filters, "adding keeps filters");
+        assert_eq!(app.sort_state(tab), sort, "adding keeps the sort");
+
+        // Close it again and restart. The per-view state is restored even
+        // though the view is not part of the saved open-tab set; adding it
+        // back from the "+" menu exposes the restored state.
+        app.close_tab(tab);
+        app.persist_ui_state();
+        let mut reloaded = App::new(egui::Context::default(), None);
+        assert!(!reloaded.open_tabs.contains(&tab));
+        assert_eq!(column_text(&reloaded, tab), columns);
+        assert_eq!(filter_text(&reloaded, tab), filters);
+        assert_eq!(reloaded.sort_state(tab), sort);
+
+        reloaded.handle_action(Action::AddTab(tab));
+        assert!(reloaded.open_tabs.contains(&tab));
+        assert_eq!(reloaded.active_tab, tab);
+        assert_eq!(column_text(&reloaded, tab), columns);
+        assert_eq!(filter_text(&reloaded, tab), filters);
+        assert_eq!(reloaded.sort_state(tab), sort);
+    }
+
+    #[test]
+    fn corrupt_saved_tab_entries_do_not_drop_other_tabs() {
+        let _settings = SettingsTestGuard::new("tabs-corrupt");
+        let mut values = std::collections::HashMap::new();
+        values.insert("ui.version".to_string(), UI_VERSION.to_string());
+        values.insert(
+            "ui.tabs".to_string(),
+            "files,not-a-tab,pending,,history,not-a-tab,pending".to_string(),
+        );
+        values.insert("ui.current_tab".to_string(), "not-a-tab".to_string());
+        values.insert("ui.view.pending.columns".to_string(), "bad".to_string());
+        values.insert(
+            "ui.view.pending.sort".to_string(),
+            "no-such-column:1".to_string(),
+        );
+        values.insert("ui.view.pending.filter".to_string(), "bad".to_string());
+        save_settings(&values).expect("write corrupt tab fixture");
+
+        let app = App::new(egui::Context::default(), None);
+        assert_eq!(
+            app.open_tabs,
+            vec![MainTab::Files, MainTab::Pending, MainTab::History],
+            "unknown and duplicate entries are skipped, valid order kept"
+        );
+        assert_eq!(app.active_tab, MainTab::Files);
+        assert_eq!(
+            app.column_state[MainTab::Pending.index()].len(),
+            MainTab::Pending.columns().len(),
+            "a corrupt column list falls back to the schema"
+        );
+        assert_eq!(app.sort_state(MainTab::Pending), (0, true));
+        assert_eq!(
+            app.filters[MainTab::Pending.index()].rows.len(),
+            FilterState::new(MainTab::Pending).rows.len()
+        );
+    }
+
+    #[test]
+    fn corrupt_saved_torn_entries_keep_the_valid_registry() {
+        let _settings = SettingsTestGuard::new("tabs-torn-corrupt");
+        let mut values = std::collections::HashMap::new();
+        values.insert("ui.version".to_string(), UI_VERSION.to_string());
+        values.insert(
+            "ui.tabs".to_string(),
+            "files,pending,history,workspaces".to_string(),
+        );
+        values.insert(
+            "ui.torn".to_string(),
+            "not-a-tab,pending,streamgraph,pending,history".to_string(),
+        );
+        values.insert(
+            torn_size_key(MainTab::Pending),
+            "not-a-size".to_string(),
+        );
+        values.insert(
+            torn_size_key(MainTab::History),
+            "10,20".to_string(),
+        );
+        save_settings(&values).expect("write corrupt torn fixture");
+
+        let app = App::new(egui::Context::default(), None);
+        assert_eq!(
+            app.torn_tabs,
+            vec![MainTab::Pending, MainTab::History],
+            "unknown, non-tearable and duplicate keys are dropped"
+        );
+        assert_eq!(app.open_tabs, vec![MainTab::Files, MainTab::Workspaces]);
+        assert_eq!(app.active_tab, MainTab::Files);
+        assert!(
+            !app.torn_sizes.contains_key(&torn_size_key(MainTab::Pending)),
+            "a malformed size keeps the default instead of being stored"
+        );
+        assert_eq!(
+            app.torn_sizes.get(&torn_size_key(MainTab::History)),
+            Some(&TORN_MIN_SIZE),
+            "a tiny saved size is clamped to the window minimum"
+        );
+    }
+
+    #[test]
+    fn torn_windows_register_and_dock_in_stable_menu_order() {
+        let (mut app, _settings) = test_app("tabs-torn-menu");
+        app.open_tabs = vec![MainTab::Files, MainTab::Pending, MainTab::History];
+        app.active_tab = MainTab::Files;
+
+        app.tear_off_tab(MainTab::Pending);
+        app.tear_off_tab(MainTab::History);
+        assert_eq!(
+            app.torn_tabs,
+            vec![MainTab::Pending, MainTab::History],
+            "torn windows register in tear-off order"
+        );
+        let window = window_menu(&app);
+        assert_eq!(
+            dock_actions(&window),
+            vec![
+                Action::DockTab(MainTab::Pending),
+                Action::DockTab(MainTab::History)
+            ]
+        );
+        assert_eq!(
+            focus_actions(&window),
+            vec![
+                Action::FocusTornTab(MainTab::Pending),
+                Action::FocusTornTab(MainTab::History)
+            ]
+        );
+
+        // Restart with both windows torn off; the saved registry order drives
+        // the menu again.
+        app.persist_ui_state();
+        let mut reloaded = App::new(egui::Context::default(), None);
+        assert_eq!(reloaded.open_tabs, vec![MainTab::Files]);
+        assert_eq!(
+            reloaded.torn_tabs,
+            vec![MainTab::Pending, MainTab::History]
+        );
+        let window = window_menu(&reloaded);
+        assert_eq!(
+            dock_actions(&window),
+            vec![
+                Action::DockTab(MainTab::Pending),
+                Action::DockTab(MainTab::History)
+            ]
+        );
+        assert_eq!(
+            focus_actions(&window),
+            vec![
+                Action::FocusTornTab(MainTab::Pending),
+                Action::FocusTornTab(MainTab::History)
+            ]
+        );
+
+        // Docking removes only the chosen window and leaves the remaining
+        // menu order untouched.
+        reloaded.handle_action(Action::DockTab(MainTab::Pending));
+        assert_eq!(reloaded.torn_tabs, vec![MainTab::History]);
+        assert_eq!(
+            reloaded.open_tabs,
+            vec![MainTab::Files, MainTab::Pending]
+        );
+        let window = window_menu(&reloaded);
+        assert_eq!(
+            dock_actions(&window),
+            vec![Action::DockTab(MainTab::History)]
+        );
+        assert_eq!(
+            focus_actions(&window),
+            vec![Action::FocusTornTab(MainTab::History)]
+        );
+
+        // A fresh tear-off appends to the surviving registry rather than
+        // reusing a stale slot or re-sorting the menu.
+        reloaded.tear_off_tab(MainTab::Pending);
+        assert_eq!(
+            reloaded.torn_tabs,
+            vec![MainTab::History, MainTab::Pending]
+        );
+    }
+}
