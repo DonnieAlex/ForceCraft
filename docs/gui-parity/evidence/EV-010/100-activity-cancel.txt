@@ -1,0 +1,52 @@
+Cancelling a running GUI command — 2026-12-03
+
+The activity queue and error window already existed. This change adds an honest
+stop path instead of the previous "not supported" status.
+
+Core
+
+- `forcecraft_client::net::CancelToken` is an optional handle around a flag and
+  one registered socket. `cancel()` sets the flag and shuts the socket down, so
+  a read blocked in the protocol loop returns at once.
+- Plain and TLS connections register the same underlying TCP socket; for TLS the
+  registration happens before the handshake. `Session::open_with_cancel` and
+  `connect_with_cancel` are additive; `Session::open` and `connect` keep their
+  old signatures for the CLI.
+- The session checks the flag before sends and around reads in `drive` and
+  `read_open_reply`. A shutdown during a read is reported as `Operation
+  cancelled`, never as a successful or partial outcome.
+- `Download`'s existing `Drop` still removes the temporary workspace file when a
+  cancelled transfer ends.
+
+GUI
+
+- `start_with`, `start_batch`, the password worker and the trust worker each
+  create and store one token. The worker sends a `Finished` event with a
+  `cancelled` flag.
+- `CancelOperation` cancels the token, clears the queued commands, writes one
+  short log note, and sets the status to "Cancelling the running command…".
+  The activity entry changes to cancelled only when the worker's Finished event
+  arrives.
+- The worker's error line stays in the Errors window. Timed refresh does not
+  clear activity history, recorded errors or the selected error row.
+- The activity popup Cancel button is clickable while a command runs; the
+  toolbar Cancel action uses the same path.
+
+Checks
+
+  CARGO_TARGET_DIR=.../target cargo test -p forcecraft-client
+  CARGO_TARGET_DIR=.../target cargo test -p forcecraft-gui
+  CARGO_TARGET_DIR=.../target cargo check -p forcecraft-client
+  CARGO_TARGET_DIR=.../target cargo check -p forcecraft-gui
+  ./scripts/check-original-prose.sh
+
+Client coverage includes a blocked socket that returns after `cancel()`, a
+fake in-process server where a session is cancelled while waiting for a reply,
+and a pre-cancelled token that refuses to open. The GUI state test clears two
+queued commands, finishes the activity entry as cancelled, keeps the recorded
+cancel error, and confirms a failed timed refresh leaves the selected error row
+alone.
+
+Residual: an upload already accepted by the server is aborted locally, but the
+server may keep its spooled upload until its own cleanup policy removes it. This
+change does not add a server command or alter wire messages.

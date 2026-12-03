@@ -1,7 +1,7 @@
 //! One protocol session: command framing, prompts, file transfer, and spec
 //! exchange. A session is opened per command, matching the server's model.
 
-use crate::net::{self, Conn, ServerAddr, TicketStore, TrustStore};
+use crate::net::{self, CancelToken, Conn, ServerAddr, TicketStore, TrustStore};
 use crate::protocol::{decode, encode, Message};
 use crate::ui::Ui;
 use std::collections::{HashMap, VecDeque};
@@ -120,11 +120,25 @@ pub struct Session<'a> {
     error: bool,
     received: u64,
     tracked: Vec<String>,
+    cancel: Option<CancelToken>,
 }
 
 
 impl<'a> Session<'a> {
     pub fn open(cfg: &'a Config, ui: &'a mut dyn Ui) -> Result<Self, String> {
+        Self::open_with_cancel(cfg, ui, None)
+    }
+
+    /// Open a session that a front end can cancel. The token is optional so
+    /// the CLI and every existing caller keep the plain `open` entry point.
+    pub fn open_with_cancel(
+        cfg: &'a Config,
+        ui: &'a mut dyn Ui,
+        cancel: Option<CancelToken>,
+    ) -> Result<Self, String> {
+        if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(net::cancelled_message());
+        }
         let pinned = if cfg.addr.tls {
             TrustStore::load_from(&cfg.trust).get(&cfg.addr.key())
         } else {
@@ -134,8 +148,12 @@ impl<'a> Session<'a> {
             pinned,
             insecure: cfg.insecure,
         };
-        let mut link = net::connect(&cfg.addr, policy)?;
-        net::greet(&mut link.conn, &cfg.addr, &cfg.user, &cfg.client, &cfg.cwd)?;
+        let mut link = net::connect_with_cancel(&cfg.addr, policy, cancel.as_ref())?;
+        let greeted = net::greet(&mut link.conn, &cfg.addr, &cfg.user, &cfg.client, &cfg.cwd);
+        if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(net::cancelled_message());
+        }
+        greeted?;
 
         let tickets = TicketStore::load_from(&cfg.tickets);
         let ticket = tickets.get(&cfg.addr.key(), &cfg.user);
@@ -150,7 +168,30 @@ impl<'a> Session<'a> {
             error: false,
             received: 0,
             tracked: Vec::new(),
+            cancel,
         })
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    }
+
+    fn check_cancelled(&self) -> Result<(), String> {
+        if self.cancelled() {
+            Err(net::cancelled_message())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn read_error(&self, error: impl std::fmt::Display) -> String {
+        if self.cancelled() {
+            net::cancelled_message()
+        } else {
+            format!("read from server: {error}")
+        }
     }
 
     /// Run one command and drive the server's follow-up messages.
@@ -190,12 +231,16 @@ impl<'a> Session<'a> {
 
     fn drive(&mut self) -> Result<(), String> {
         loop {
+            self.check_cancelled()?;
             let msg = match self.deferred.pop_front() {
                 Some(msg) => msg,
                 None => match decode(&mut self.conn) {
                     Ok(Some(m)) => m,
+                    Ok(None) if self.cancelled() => {
+                        return Err(net::cancelled_message());
+                    }
                     Ok(None) => return Err("server closed the connection".to_string()),
-                    Err(e) => return Err(format!("read from server: {e}")),
+                    Err(e) => return Err(self.read_error(e)),
                 },
             };
             if self.cfg.verbose {
@@ -258,14 +303,21 @@ impl<'a> Session<'a> {
     }
 
     fn send(&mut self, msg: &Message) -> Result<(), String> {
+        self.check_cancelled()?;
         if self.cfg.verbose {
             self.ui
                 .debug(&format!("-> {}", msg.func().unwrap_or("(none)")));
         }
-        self.conn
-            .write_all(&encode(msg))
-            .map_err(|e| format!("send to server: {e}"))?;
-        self.conn.flush().ok();
+        if let Err(error) = self.conn.write_all(&encode(msg)) {
+            return Err(if self.cancelled() {
+                net::cancelled_message()
+            } else {
+                format!("send to server: {error}")
+            });
+        }
+        if self.conn.flush().is_err() {
+            self.check_cancelled()?;
+        }
         Ok(())
     }
 
@@ -899,10 +951,14 @@ impl<'a> Session<'a> {
     /// handling protocol chatter that may arrive first.
     fn read_open_reply(&mut self) -> Result<Message, String> {
         for _ in 0..10_000 {
+            self.check_cancelled()?;
             let msg = match decode(&mut self.conn) {
                 Ok(Some(msg)) => msg,
+                Ok(None) if self.cancelled() => {
+                    return Err(net::cancelled_message());
+                }
                 Ok(None) => return Err("server closed the connection".to_string()),
-                Err(error) => return Err(format!("read from server: {error}")),
+                Err(error) => return Err(self.read_error(error)),
             };
             if self.cfg.verbose {
                 self.ui
@@ -1690,5 +1746,118 @@ mod tests {
         assert_eq!(size, data.len() as u64);
         assert_eq!(digest, md5_hex(&data));
         let _ = std::fs::remove_file(&path);
+    }
+
+    struct SilentUi;
+
+    impl Ui for SilentUi {
+        fn line(&mut self, _text: &str, _error: bool) {}
+        fn text(&mut self, _data: &[u8]) {}
+        fn debug(&mut self, _text: &str) {}
+        fn password(&mut self, _prompt: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    fn test_config(port: u16) -> Config {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Config {
+            addr: ServerAddr::parse(&format!("127.0.0.1:{port}")).unwrap(),
+            user: "tester".to_string(),
+            client: "test-client".to_string(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            host: "test-host".to_string(),
+            insecure: false,
+            password: None,
+            input_spec: None,
+            verbose: false,
+            tickets: std::env::temp_dir().join(format!("fc-tickets-{suffix}")),
+            trust: std::env::temp_dir().join(format!("fc-trust-{suffix}")),
+        }
+    }
+
+    #[test]
+    fn cancel_token_shuts_down_a_registered_socket() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let _server = listener.accept().unwrap().0;
+        let probe = client.try_clone().unwrap();
+        let token = CancelToken::new();
+        token.register(&client).unwrap();
+
+        let reader = std::thread::spawn(move || {
+            let mut byte = [0u8; 1];
+            client.read(&mut byte)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        token.cancel();
+        assert!(token.is_cancelled());
+        let read = reader.join().unwrap();
+        assert!(read.is_err() || read.unwrap() == 0);
+        assert_eq!(token.register(&probe).unwrap_err(), net::CANCELLED);
+    }
+
+    #[test]
+    fn a_cancelled_session_returns_the_cancellation_error() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = decode(&mut stream).unwrap().unwrap();
+            assert_eq!(hello.func(), Some("protocol"));
+            let mut reply = Message::new();
+            reply.put("func", "protocol");
+            stream.write_all(&encode(&reply)).unwrap();
+            stream.flush().unwrap();
+            // Read the command, then stay silent so the client blocks waiting
+            // for a reply until the token shuts the socket down.
+            let _command = decode(&mut stream).unwrap().unwrap();
+            ready_tx.send(()).unwrap();
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let cfg = test_config(port);
+        let runner = std::thread::spawn(move || {
+            let mut ui = SilentUi;
+            let session =
+                Session::open_with_cancel(&cfg, &mut ui, Some(worker_token))?;
+            session.run("user-info", &[])
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the fake server saw the command");
+        token.cancel();
+        let outcome = runner.join().unwrap();
+        assert_eq!(outcome.err().as_deref(), Some(net::CANCELLED));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_token_refuses_to_open() {
+        let token = CancelToken::new();
+        token.cancel();
+        let cfg = test_config(1);
+        let mut ui = SilentUi;
+        let error = Session::open_with_cancel(&cfg, &mut ui, Some(token))
+            .err()
+            .expect("open must fail");
+        assert_eq!(error, net::CANCELLED);
     }
 }
