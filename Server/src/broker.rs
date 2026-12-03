@@ -3481,6 +3481,71 @@ redirection = selective;
         assert!(text.contains("Arg1: a%09b\n"));
     }
 
+    #[cfg(unix)]
+    fn run_test_trigger(script: &str) -> Result<ProgramOutcome, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-broker-trigger-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trigger.sh");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = broker_state_for(Endpoint {
+            host: "127.0.0.1".to_string(),
+            port: 1666,
+            tls: false,
+        });
+        let info = CommandInfo {
+            name: "changes".to_string(),
+            ..CommandInfo::default()
+        };
+        let outcome = run_program(
+            &state,
+            path.to_str().unwrap(),
+            ProgramMode::Trigger,
+            &info,
+            &ClientContext::default(),
+            None,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trigger_program_continue_and_fail_closed() {
+        let outcome = run_test_trigger("#!/bin/sh
+cat >/dev/null
+printf 'action: CONTINUE\n'
+")
+            .expect("valid trigger output");
+        assert_eq!(outcome.action, ProgramAction::Continue);
+
+        let error = run_test_trigger("#!/bin/sh
+cat >/dev/null
+echo not-a-trigger-response
+")
+            .expect_err("invalid output must fail closed");
+        assert!(error.contains("Invalid response from broker trigger"), "{error}");
+    }
+
+    #[test]
+    fn trigger_rule_requires_an_execute_program() {
+        let error = BrokerConfig::parse_str(
+            "target = localhost:1666;\nlisten = 1667;\ndirectory = /tmp/p4broker;\n             command: changes\n{\n    action = filter;\n}\n",
+            "test",
+        )
+        .expect_err("trigger without execute must be rejected");
+        assert!(error.contains("execute"), "{error}");
+    }
+
     #[test]
     fn rejects_conflicting_identity_fields() {
         let mut frame = Message::new();
