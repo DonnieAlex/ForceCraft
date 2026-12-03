@@ -19,7 +19,7 @@ use crate::relay::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1483,6 +1483,89 @@ fn handle_connection(
                     continue;
                 }
 
+                if func == "client-ResumeFile" {
+                    let handle = frame.get_str("handle").unwrap_or("").to_string();
+                    let hit = pending.get(&handle).and_then(|entry| match &entry.kind {
+                        PendingKind::Hit {
+                            path,
+                            size,
+                            digest,
+                            body_sent: false,
+                        } => Some((path.clone(), *size, digest.clone())),
+                        _ => None,
+                    });
+                    if relay.config.debug_enabled() {
+                        crate::safe_eprintln!(
+                            "forcecraft-proxy: resume intercept handle={handle} hit={}",
+                            hit.is_some()
+                        );
+                    }
+                    if let Some((path, size, digest)) = hit {
+                        let requested = frame
+                            .get_str("offset")
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .unwrap_or(0)
+                            .min(size);
+                        let requested_size = frame
+                            .get_str("fileSize")
+                            .and_then(|value| value.parse::<u64>().ok());
+                        let requested_digest = frame.get_str("digest").unwrap_or("");
+                        let offset = if requested_size == Some(size)
+                            && requested_digest.eq_ignore_ascii_case(&digest)
+                        {
+                            requested
+                        } else {
+                            0
+                        };
+                        let mut reply = Message::new();
+                        reply
+                            .put("handle", handle.as_str())
+                            .put("offset", offset.to_string())
+                            .put("fileSize", size.to_string())
+                            .put("digest", digest.as_str())
+                            .put("status", if offset > 0 { "resume" } else { "restart" })
+                            .put("func", "dm-OpenFile");
+                        client
+                            .write(&reply)
+                            .map_err(|e| format!("cache hit resume reply: {e}"))?;
+                        send_cached_body_file(&mut client, &handle, &path, size, offset)?;
+                        relay
+                            .stats
+                            .bytes_served
+                            .fetch_add(size.saturating_sub(offset), Ordering::Relaxed);
+                        if relay.config.debug_enabled() {
+                            crate::safe_eprintln!(
+                                "forcecraft-proxy: cache-hit resume served handle={handle} offset={offset} size={size}"
+                            );
+                        }
+                        if let Some(entry) = pending.get_mut(&handle) {
+                            if let PendingKind::Hit { body_sent, .. } = &mut entry.kind {
+                                *body_sent = true;
+                            }
+                        }
+                        // The client already has the whole (or remaining) body.
+                        // Tell the upstream the transfer is complete so it emits
+                        // the CloseFile/Ack/release frames without streaming the
+                        // body again; the proxy swallows its dm-OpenFile reply.
+                        let mut done = Message::new();
+                        done.put("handle", handle.as_str())
+                            .put("offset", size.to_string())
+                            .put("fileSize", size.to_string())
+                            .put("digest", digest.as_str())
+                            .put("func", "client-ResumeFile");
+                        upstream
+                            .write(&done)
+                            .map_err(|e| format!("cache hit resume completion: {e}"))?;
+                        continue;
+                    }
+                    // A hit that already sent its body gets no second reply.
+                    if matches!(
+                        pending.get(&handle).map(|entry| &entry.kind),
+                        Some(PendingKind::Hit { body_sent: true, .. })
+                    ) {
+                        continue;
+                    }
+                }
                 if func == "user-discover" {
                     client_sent_discover = true;
                 }
@@ -1709,7 +1792,12 @@ fn observe_submit<'a>(
 }
 
 enum PendingKind<'a> {
-    Hit,
+    Hit {
+        path: PathBuf,
+        size: u64,
+        digest: String,
+        body_sent: bool,
+    },
     /// A cache miss streamed straight to a temporary cache object. The body is
     /// never buffered in proxy memory.
     Stream {
@@ -1744,6 +1832,16 @@ fn handle_server_frame<'a>(
     }
 
     let func = frame.func().unwrap_or("").to_string();
+    if func == "dm-OpenFile" {
+        let handle = frame.get_str("handle").unwrap_or("").to_string();
+        if matches!(
+            pending.get(&handle).map(|entry| &entry.kind),
+            Some(PendingKind::Hit { body_sent: true, .. })
+        ) {
+            // The client already received the proxy's cache-hit dm-OpenFile.
+            return Ok(());
+        }
+    }
     if func == "client-OpenFile" {
         let handle = frame.get_str("handle").unwrap_or("").to_string();
         if handle.is_empty() {
@@ -1790,19 +1888,45 @@ fn handle_server_frame<'a>(
                     );
                 }
                 write_to_client(client, &frame)?;
-                send_cached_body_file(client, &handle, &path, length)?;
+                let resume = frame.get_str("resumeSupported") == Some("1");
+                if resume {
+                    // fcc waits for dm-OpenFile before writing. Defer the body
+                    // until its client-ResumeFile so the requested offset can
+                    // be honoured from the cached object.
+                    pending.insert(
+                        handle,
+                        Pending {
+                            kind: PendingKind::Hit {
+                                path,
+                                size: length,
+                                digest: digest.clone(),
+                                body_sent: false,
+                            },
+                            _gate: None,
+                        },
+                    );
+                } else {
+                    send_cached_body_file(client, &handle, &path, length, 0)?;
+                    pending.insert(
+                        handle,
+                        Pending {
+                            kind: PendingKind::Hit {
+                                path,
+                                size: length,
+                                digest: digest.clone(),
+                                body_sent: true,
+                            },
+                            _gate: None,
+                        },
+                    );
+                }
                 relay.stats.hits.fetch_add(1, Ordering::Relaxed);
-                relay
-                    .stats
-                    .bytes_served
-                    .fetch_add(length, Ordering::Relaxed);
-                pending.insert(
-                    handle,
-                    Pending {
-                        kind: PendingKind::Hit,
-                        _gate: None,
-                    },
-                );
+                if !resume {
+                    relay
+                        .stats
+                        .bytes_served
+                        .fetch_add(length, Ordering::Relaxed);
+                }
                 return Ok(());
             }
         }
@@ -1847,20 +1971,43 @@ fn handle_server_frame<'a>(
             let mismatched = size > 0 && length != size;
             if !mismatched {
                 write_to_client(client, &frame)?;
-                send_cached_body_file(client, &handle, &path, length)?;
+                let resume = frame.get_str("resumeSupported") == Some("1");
+                if resume {
+                    pending.insert(
+                        handle,
+                        Pending {
+                            kind: PendingKind::Hit {
+                                path,
+                                size: length,
+                                digest: digest.clone(),
+                                body_sent: false,
+                            },
+                            _gate: None,
+                        },
+                    );
+                } else {
+                    send_cached_body_file(client, &handle, &path, length, 0)?;
+                    pending.insert(
+                        handle,
+                        Pending {
+                            kind: PendingKind::Hit {
+                                path,
+                                size: length,
+                                digest: digest.clone(),
+                                body_sent: true,
+                            },
+                            _gate: None,
+                        },
+                    );
+                }
                 relay.stats.hits.fetch_add(1, Ordering::Relaxed);
-                relay
-                    .stats
-                    .bytes_served
-                    .fetch_add(length, Ordering::Relaxed);
+                if !resume {
+                    relay
+                        .stats
+                        .bytes_served
+                        .fetch_add(length, Ordering::Relaxed);
+                }
                 drop(gate);
-                pending.insert(
-                    handle,
-                    Pending {
-                        kind: PendingKind::Hit,
-                        _gate: None,
-                    },
-                );
                 return Ok(());
             }
             let _ = relay.cache.discard(&digest);
@@ -1928,7 +2075,7 @@ fn handle_server_frame<'a>(
         let handle = frame.get_str("handle").unwrap_or("").to_string();
         if let Some(entry) = pending.get_mut(&handle) {
             match &mut entry.kind {
-                PendingKind::Hit => {
+                PendingKind::Hit { .. } => {
                     // This body was served from the local cache.
                     return Ok(());
                 }
@@ -1966,7 +2113,7 @@ fn handle_server_frame<'a>(
         let handle = frame.get_str("handle").unwrap_or("").to_string();
         if let Some(entry) = pending.remove(&handle) {
             match entry.kind {
-                PendingKind::Hit => {
+                PendingKind::Hit { .. } => {
                     // Keep the server's CloseFile metadata (commit, handle,
                     // type fields) while the body itself came from cache.
                     return write_to_client(client, &frame);
@@ -2076,10 +2223,15 @@ fn send_cached_body_file(
     handle: &str,
     path: &std::path::Path,
     size: u64,
+    offset: u64,
 ) -> Result<(), String> {
     const CHUNK: usize = 1024 * 1024;
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("open cached body {path:?}: {e}"))?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek cached body {path:?}: {e}"))?;
+    }
     let mut buffer = vec![0u8; CHUNK];
     let mut total = 0u64;
     loop {
@@ -2099,9 +2251,11 @@ fn send_cached_body_file(
             .write(&write)
             .map_err(|e| format!("write cached body: {e}"))?;
     }
-    if total != size {
+    if total != size.saturating_sub(offset) {
         return Err(format!(
-            "cached body {path:?} changed size while serving ({total} != {size})"
+            "cached body {path:?} changed size while serving ({} != {})",
+            total,
+            size.saturating_sub(offset)
         ));
     }
     Ok(())
