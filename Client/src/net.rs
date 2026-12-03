@@ -11,13 +11,14 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The single message a cancelled session returns. It is intentionally short
 /// and stable so the GUI can distinguish a real cancellation from a transport
@@ -178,11 +179,22 @@ pub fn fingerprint(der: &[u8]) -> String {
         .join(":")
 }
 
-fn normalise(fp: &str) -> String {
-    fp.chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect::<String>()
-        .to_ascii_lowercase()
+/// Return the lowercase, separator-free form of a SHA-256 fingerprint.
+///
+/// A pin is only meaningful when it is a complete 32-byte digest. Values that
+/// are shorter, longer or contain anything other than hex digits and the usual
+/// separators are rejected instead of being silently truncated into a pin that
+/// could never match (or, worse, accidentally match another digest).
+fn canonical_pin(fp: &str) -> Option<String> {
+    let text = fp.trim();
+    let hex: String = text
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t'))
+        .collect();
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
 }
 
 /// The trust-on-first-use store: one `host:port fingerprint` line per server.
@@ -202,7 +214,9 @@ impl TrustStore {
                     continue;
                 }
                 if let Some((key, fp)) = line.split_once(char::is_whitespace) {
-                    entries.push((key.to_string(), normalise(fp)));
+                    if let Some(fp) = canonical_pin(fp) {
+                        entries.push((key.to_string(), fp));
+                    }
                 }
             }
         }
@@ -216,14 +230,18 @@ impl TrustStore {
             .map(|(_, v)| v.clone())
     }
 
-    pub fn set(&mut self, key: &str, fp: &str) {
-        let fp = normalise(fp);
+    /// Pin a certificate. Calling this for an existing key replaces the old
+    /// pin, which is the explicit path after a deliberate certificate change.
+    pub fn set(&mut self, key: &str, fp: &str) -> Result<(), String> {
+        let fp = canonical_pin(fp)
+            .ok_or_else(|| "the certificate pin is not a SHA-256 fingerprint".to_string())?;
         if let Some(slot) = self.entries.iter_mut().find(|(k, _)| k == key) {
             slot.1 = fp;
         } else {
             self.entries.push((key.to_string(), fp));
         }
         self.save();
+        Ok(())
     }
 
     pub fn remove(&mut self, key: &str) -> bool {
@@ -252,20 +270,63 @@ impl TrustStore {
     }
 }
 
+/// Ticket lines keep the interoperable `host:port=user:ticket` shape. The
+/// expiry is an adjacent comment so other clients can ignore it rather than
+/// misreading the ticket value.
+const TICKET_EXPIRY_PREFIX: &str = "# forcecraft-ticket-expiry";
+const TICKET_LIFETIME_SECS: i64 = 12 * 60 * 60;
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct TicketEntry {
+    server: String,
+    user: String,
+    ticket: String,
+    expires: Option<i64>,
+}
+
 /// Ticket store in the familiar `host:port=user:ticket` line format.
 pub struct TicketStore {
     path: PathBuf,
-    entries: Vec<(String, String, String)>, // server, user, ticket
+    entries: Vec<TicketEntry>,
 }
 
 impl TicketStore {
     pub fn load_from(path: &Path) -> Self {
+        Self::load_from_at(path, unix_now())
+    }
+
+    fn load_from_at(path: &Path, now: i64) -> Self {
         let path = path.to_path_buf();
-        let mut entries = Vec::new();
+        let mut raw = Vec::new();
+        let mut expiries = HashMap::new();
         if let Ok(text) = fs::read_to_string(&path) {
             for line in text.lines() {
                 let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix(TICKET_EXPIRY_PREFIX) {
+                    let mut fields = rest.split_whitespace();
+                    if let (Some(server), Some(user), Some(expiry)) =
+                        (fields.next(), fields.next(), fields.next())
+                    {
+                        if let Ok(expiry) = expiry.parse::<i64>() {
+                            expiries.insert(
+                                (server.to_string(), user.to_string()),
+                                expiry,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if line.starts_with('#') {
                     continue;
                 }
                 let Some((server, rest)) = line.split_once('=') else {
@@ -274,47 +335,113 @@ impl TicketStore {
                 let Some((user, ticket)) = rest.split_once(':') else {
                     continue;
                 };
-                entries.push((server.to_string(), user.to_string(), ticket.to_string()));
+                if server.is_empty() || user.is_empty() || ticket.is_empty() {
+                    continue;
+                }
+                raw.push((server.to_string(), user.to_string(), ticket.to_string()));
             }
         }
-        Self { path, entries }
+        let entries = raw
+            .into_iter()
+            .map(|(server, user, ticket)| {
+                let expires = expiries
+                    .get(&(server.clone(), user.clone()))
+                    .copied();
+                TicketEntry {
+                    server,
+                    user,
+                    ticket,
+                    expires,
+                }
+            })
+            .collect();
+        let mut store = Self { path, entries };
+        // Drop anything that outlived its recorded lifetime before the caller
+        // can select it. The rewrite also removes the stale ticket text.
+        store.remove_expired(now);
+        store
     }
 
     pub fn get(&self, server: &str, user: &str) -> Option<String> {
         self.entries
             .iter()
-            .find(|(s, u, _)| s == server && u == user)
-            .map(|(_, _, t)| t.clone())
+            .find(|entry| entry.server == server && entry.user == user)
+            .map(|entry| entry.ticket.clone())
     }
 
     pub fn set(&mut self, server: &str, user: &str, ticket: &str) {
+        self.set_with_expiry(
+            server,
+            user,
+            ticket,
+            Some(unix_now() + TICKET_LIFETIME_SECS),
+        );
+    }
+
+    fn set_with_expiry(
+        &mut self,
+        server: &str,
+        user: &str,
+        ticket: &str,
+        expires: Option<i64>,
+    ) {
         if let Some(slot) = self
             .entries
             .iter_mut()
-            .find(|(s, u, _)| s == server && u == user)
+            .find(|entry| entry.server == server && entry.user == user)
         {
-            slot.2 = ticket.to_string();
+            slot.ticket = ticket.to_string();
+            slot.expires = expires;
         } else {
-            self.entries
-                .push((server.to_string(), user.to_string(), ticket.to_string()));
+            self.entries.push(TicketEntry {
+                server: server.to_string(),
+                user: user.to_string(),
+                ticket: ticket.to_string(),
+                expires,
+            });
         }
         self.save();
     }
 
     pub fn remove(&mut self, server: &str, user: &str) {
         self.entries
-            .retain(|(s, u, _)| !(s == server && u == user));
+            .retain(|entry| !(entry.server == server && entry.user == user));
         self.save();
+    }
+
+    /// Remove tickets whose recorded expiry is at or before `now` and persist
+    /// the cleaned store. Returns the number removed.
+    fn remove_expired(&mut self, now: i64) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| entry.expires.map_or(true, |expires| expires > now));
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.save();
+        }
+        removed
     }
 
     fn save(&self) {
         let mut text = String::new();
-        for (server, user, ticket) in &self.entries {
-            text.push_str(server);
+        for entry in &self.entries {
+            if let Some(expires) = entry.expires {
+                text.push_str(TICKET_EXPIRY_PREFIX);
+                text.push(' ');
+                text.push_str(&entry.server);
+                text.push(' ');
+                text.push_str(&entry.user);
+                text.push(' ');
+                text.push_str(&expires.to_string());
+                text.push('\n');
+            }
+        }
+        for entry in &self.entries {
+            text.push_str(&entry.server);
             text.push('=');
-            text.push_str(user);
+            text.push_str(&entry.user);
             text.push(':');
-            text.push_str(ticket);
+            text.push_str(&entry.ticket);
             text.push('\n');
         }
         let _ = write_private(&self.path, text.as_bytes());
@@ -374,9 +501,19 @@ impl ServerCertVerifier for FingerprintVerifier {
         if self.accept_any {
             return Ok(ServerCertVerified::assertion());
         }
-        let got = normalise(&fingerprint(end_entity.as_ref()));
-        match &self.expected {
-            Some(want) if normalise(want) == got => Ok(ServerCertVerified::assertion()),
+        let got = canonical_pin(&fingerprint(end_entity.as_ref())).unwrap_or_default();
+        let expected = match &self.expected {
+            Some(raw) => Some(canonical_pin(raw).ok_or_else(|| {
+                rustls::Error::General(
+                    "the stored certificate pin is not a SHA-256 fingerprint; \
+                     replace it with `fcc trust -y`"
+                        .to_string(),
+                )
+            })?),
+            None => None,
+        };
+        match expected {
+            Some(want) if want == got => Ok(ServerCertVerified::assertion()),
             Some(want) => Err(rustls::Error::General(format!(
                 "server certificate fingerprint changed (expected {}, got {}); \
                  remove the old pin with `fcc trust -d` only if this is intentional",
@@ -653,6 +790,213 @@ mod tests {
 
         assert!(ServerAddr::parse("2001:db8::1").is_err());
         assert!(ServerAddr::parse("[::1]1666").is_err());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fcc-net-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn verify_pin(expected: Option<String>, cert: &[u8]) -> Result<(), String> {
+        let verifier = FingerprintVerifier {
+            expected,
+            accept_any: false,
+        };
+        let cert = CertificateDer::from(cert.to_vec());
+        let name = ServerName::try_from("example.com").unwrap();
+        verifier
+            .verify_server_cert(
+                &cert,
+                &[],
+                &name,
+                &[],
+                UnixTime::since_unix_epoch(Duration::from_secs(1)),
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn ticket_store_removes_expired_entries_and_ignores_bad_lines() {
+        let dir = temp_dir("tickets");
+        let path = dir.join("tickets");
+        let now = 1_700_000_000;
+        let expired = "00112233445566778899AABBCCDDEEFF";
+        let active = "FFEEDDCCBBAA99887766554433221100";
+        fs::write(
+            &path,
+            format!(
+                "{TICKET_EXPIRY_PREFIX} localhost:1666 alice {}\n\
+                 localhost:1666=alice:{expired}\n\
+                 {TICKET_EXPIRY_PREFIX} localhost:1667 bob {}\n\
+                 localhost:1667=bob:{active}\n\
+                 malformed line without a separator\n\
+                 localhost:1668=:missing-user\n\
+                 localhost:1669=user:\n\
+                 # comment only\n",
+                now - 1,
+                now + 60
+            ),
+        )
+        .unwrap();
+
+        let store = TicketStore::load_from_at(&path, now);
+        assert_eq!(store.get("localhost:1666", "alice"), None);
+        assert_eq!(
+            store.get("localhost:1667", "bob").as_deref(),
+            Some(active)
+        );
+
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains(expired), "expired ticket remained: {saved}");
+        assert!(saved.contains(active));
+        assert!(!saved.contains("malformed line"));
+
+        let missing = TicketStore::load_from_at(&dir.join("does-not-exist"), now);
+        assert_eq!(missing.get("localhost:1666", "alice"), None);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ticket_store_expiry_is_written_and_boundary_is_expired() {
+        let dir = temp_dir("ticket-write");
+        let path = dir.join("tickets");
+        let now = 1_700_000_000;
+
+        let mut store = TicketStore::load_from_at(&path, now);
+        store.set_with_expiry("localhost:1666", "alice", "AABB", Some(now + 10));
+        assert_eq!(
+            store.get("localhost:1666", "alice").as_deref(),
+            Some("AABB")
+        );
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(TICKET_EXPIRY_PREFIX));
+        assert!(text.contains("localhost:1666=alice:AABB"));
+
+        let still_valid = TicketStore::load_from_at(&path, now + 9);
+        assert_eq!(
+            still_valid.get("localhost:1666", "alice").as_deref(),
+            Some("AABB")
+        );
+        let expired = TicketStore::load_from_at(&path, now + 10);
+        assert_eq!(expired.get("localhost:1666", "alice"), None);
+        assert!(!fs::read_to_string(&path).unwrap().contains("AABB"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trust_pin_add_verify_replace_and_remove_are_explicit() {
+        let dir = temp_dir("trust");
+        let path = dir.join("trust");
+        let key = "localhost:1666";
+        let first_cert = [0x11u8; 32];
+        let first = fingerprint(&first_cert);
+        let second_cert = [0x22u8; 32];
+        let second = fingerprint(&second_cert);
+        let first_pin = canonical_pin(&first).unwrap();
+        let second_pin = canonical_pin(&second).unwrap();
+
+        let mut store = TrustStore::load_from(&path);
+        assert_eq!(store.get(key), None);
+        store.set(key, &first).unwrap();
+        assert_eq!(store.get(key).as_deref(), Some(first_pin.as_str()));
+
+        let loaded = TrustStore::load_from(&path);
+        let pinned = loaded.get(key);
+        assert_eq!(pinned.as_deref(), Some(first_pin.as_str()));
+        assert!(verify_pin(pinned.clone(), &first_cert).is_ok());
+        let changed = verify_pin(pinned, &second_cert).unwrap_err();
+        assert!(changed.contains("fingerprint changed"), "{changed}");
+        assert!(changed.contains(&first_pin), "{changed}");
+        assert!(changed.contains(&second_pin), "{changed}");
+
+        let mut store = TrustStore::load_from(&path);
+        store.set(key, &second).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&first_pin), "old pin remained: {text}");
+        assert!(text.contains(&second_pin));
+        let loaded = TrustStore::load_from(&path);
+        let pinned = loaded.get(key);
+        assert_eq!(pinned.as_deref(), Some(second_pin.as_str()));
+        assert!(verify_pin(pinned.clone(), &second_cert).is_ok());
+        assert!(verify_pin(pinned, &first_cert).is_err());
+
+        let mut store = TrustStore::load_from(&path);
+        assert!(store.remove(key));
+        assert!(!store.remove(key));
+        assert_eq!(TrustStore::load_from(&path).get(key), None);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_pins_are_rejected_and_failed_reads_fail_closed() {
+        let dir = temp_dir("trust-bad");
+        let path = dir.join("trust");
+        fs::write(
+            &path,
+            "# forcecraft trust store v1\n\
+             localhost:1666 short-pin\n\
+             localhost:1667=not-a-fingerprint\n\
+             localhost:1668 **++**:11:22\n",
+        )
+        .unwrap();
+
+        let store = TrustStore::load_from(&path);
+        assert_eq!(store.get("localhost:1666"), None);
+        assert_eq!(store.get("localhost:1667"), None);
+        assert_eq!(store.get("localhost:1668"), None);
+        let error = verify_pin(store.get("localhost:1666"), &[0x11u8; 32]).unwrap_err();
+        assert!(error.contains("unknown server certificate"), "{error}");
+
+        let original = fs::read_to_string(&path).unwrap();
+        let mut store = TrustStore::load_from(&path);
+        let error = store.set("localhost:1666", "not-a-pin").unwrap_err();
+        assert!(!error.contains("not-a-pin"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(store.get("localhost:1666"), None);
+
+        // A failed read (here: a directory instead of a file) behaves like an
+        // empty trust store, so the verifier rejects instead of accepting.
+        let unreadable = dir.join("as-directory");
+        fs::create_dir_all(&unreadable).unwrap();
+        let store = TrustStore::load_from(&unreadable);
+        let error = verify_pin(store.get("localhost:1666"), &[0x11u8; 32]).unwrap_err();
+        assert!(error.contains("unknown server certificate"), "{error}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trust_errors_do_not_echo_certificate_or_private_key_material() {
+        let cert = b"-----BEGIN CERTIFICATE-----\n\
+                     CERT-BODY-MATERIAL\n\
+                     -----END CERTIFICATE-----\n\
+                     -----BEGIN PRIVATE KEY-----\n\
+                     PRIVATE-KEY-MATERIAL\n\
+                     -----END PRIVATE KEY-----\n";
+        let unknown = verify_pin(None, cert).unwrap_err();
+        assert!(unknown.contains("unknown server certificate"), "{unknown}");
+        for secret in ["CERT-BODY-MATERIAL", "PRIVATE-KEY-MATERIAL", "BEGIN"] {
+            assert!(!unknown.contains(secret), "error leaked {secret}: {unknown}");
+        }
+
+        let expected = Some(canonical_pin(&fingerprint(&[0x11u8; 32])).unwrap());
+        let changed = verify_pin(expected, cert).unwrap_err();
+        for secret in ["CERT-BODY-MATERIAL", "PRIVATE-KEY-MATERIAL", "BEGIN"] {
+            assert!(!changed.contains(secret), "error leaked {secret}: {changed}");
+        }
     }
 }
 

@@ -499,7 +499,7 @@ fn cmd_trust(port: &str, trust: &Path, args: &[String]) -> Result<u8, String> {
     println!("{fp}");
     if args.iter().any(|a| a == "-y" || a == "--yes") {
         let mut store = store;
-        store.set(&addr.key(), &fp);
+        store.set(&addr.key(), &fp)?;
         println!("Trusted {}.", addr.key());
     } else {
         println!();
