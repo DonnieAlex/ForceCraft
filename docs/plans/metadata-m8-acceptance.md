@@ -240,3 +240,23 @@ the drill. The sandbox is removed unless `--keep` is given; no system service,
 package installation or outbound network is involved. The checked-in smoke
 record is
 [`../gui-parity/evidence/EV-010/101-restore-drill.txt`](../gui-parity/evidence/EV-010/101-restore-drill.txt).
+
+A passing drill is also the restore evidence required before production bundles
+may be pruned; see section 9.
+
+## 9. Retention of acceptance and production backups
+
+M8 sandboxes, bundles and restored roots are disposable. Delete them with the
+sandbox unless `--keep` was passed, and never point retention at a live root.
+
+Production bundle retention is separate: keep 7 daily, 4 weekly and 6 monthly
+bundles, with at least three verified bundles and one copy off-host. A bundle
+may be deleted only after `scripts/verify-backup.sh` passes at deletion time, a
+newer verified bundle exists, and the most recent restore drill from this
+section passed within 90 days. The live root, the rollback copy and the
+off-host backup are different copies; never prune the only verified one.
+
+The schedule, the full deletion checklist and the checkpoint/blob-GC order are
+in [`../backup-retention.md`](../backup-retention.md). In particular, remove a
+live `checkpoint.N.db` only after the bundle it produced is verified and stored
+off-host, then let `fcc admin gcblobs` collect the newly unreachable blobs.
