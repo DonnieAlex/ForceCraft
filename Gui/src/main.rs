@@ -12500,6 +12500,46 @@ impl TableRow {
     }
 }
 
+/// How one table-row response changes selection and expansion. Kept separate
+/// from the drawing code so mouse and keyboard paths share one decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowClick {
+    /// The disclosure triangle was hit; toggle expansion and keep the rows.
+    ToggleDisclosure,
+    /// Double-click: select this row alone and run the primary action.
+    Open,
+    /// Plain, Ctrl/Cmd or Shift click on the row body.
+    Select { additive: bool, extend: bool },
+}
+
+/// Resolve a row response into the action the table should take.
+///
+/// The disclosure triangle wins over a double-click so expansion stays
+/// predictable. A double-click then wins over the plain click that egui also
+/// reports, and Ctrl/Cmd plus Shift keep their extended-selection meaning.
+fn resolve_row_click(
+    clicked: bool,
+    double_clicked: bool,
+    expandable: bool,
+    near_triangle: bool,
+    ctrl: bool,
+    shift: bool,
+) -> Option<RowClick> {
+    if expandable && clicked && near_triangle {
+        return Some(RowClick::ToggleDisclosure);
+    }
+    if double_clicked {
+        return Some(RowClick::Open);
+    }
+    if clicked {
+        return Some(RowClick::Select {
+            additive: ctrl,
+            extend: shift,
+        });
+    }
+    None
+}
+
 fn empty_items_row(columns: usize) -> Vec<TableRow> {
     let mut cells = vec![cell_colored("No Items Available", TEXT_DIM)];
     for _ in 1..columns.max(1) {
@@ -27484,14 +27524,26 @@ impl App {
         let removed = self.selected_rows[slot].remove(&index);
         if !removed {
             self.selected_rows[slot].insert(index);
-        }
-        self.selected_row[slot] = if removed && self.selected_rows[slot].is_empty() {
-            None
-        } else {
-            Some(index)
-        };
-        if self.selection_anchor[slot].is_none() {
+            self.selected_row[slot] = Some(index);
             self.selection_anchor[slot] = Some(index);
+            return;
+        }
+        if self.selected_rows[slot].is_empty() {
+            self.selected_row[slot] = None;
+            self.selection_anchor[slot] = None;
+            return;
+        }
+        // Removing the lead row must not leave the lead pointing at a row that
+        // is no longer selected; keyboard moves and range actions start there.
+        if self.selected_row[slot] == Some(index) {
+            self.selected_row[slot] = self.selected_rows[slot]
+                .range(..index)
+                .next_back()
+                .or_else(|| self.selected_rows[slot].range(index..).next())
+                .copied();
+        }
+        if self.selection_anchor[slot] == Some(index) {
+            self.selection_anchor[slot] = self.selected_row[slot];
         }
     }
 
@@ -27515,6 +27567,7 @@ impl App {
 
     fn select_all_visible(&mut self, tab: MainTab, row_count: usize) {
         if row_count == 0 {
+            self.clear_selection(tab);
             return;
         }
         let slot = tab.index();
@@ -32120,9 +32173,6 @@ impl App {
             self.handle_action(Action::RenameMove);
             return None;
         }
-        if rows.is_empty() {
-            return None;
-        }
         // Focus is checked by the caller (the table body id), so text fields
         // and dialogs keep their own keys even though egui reports keyboard
         // "wants" for any focused widget.
@@ -32138,6 +32188,8 @@ impl App {
             return None;
         }
         if ctrl && pressed(egui::Key::A) {
+            // Select All on an empty or fully filtered table selects nothing,
+            // and must clear a stale set left from the previous row model.
             self.select_all_visible(tab, rows.len());
             let lead = self.selected_row[tab.index()];
             if let Some(index) = lead {
@@ -32146,6 +32198,9 @@ impl App {
                 }
             }
             return lead;
+        }
+        if rows.is_empty() {
+            return None;
         }
         let len = rows.len();
         let lead_opt = self.selected_row[tab.index()].or(self.selection_anchor[tab.index()]);
@@ -40524,25 +40579,34 @@ impl App {
                                     TEXT_MUTED,
                                 );
                             }
-                            if response.double_clicked() {
-                                ui.memory_mut(|memory| {
-                                    memory.request_focus(body_focus_id)
-                                });
-                                clicked = Some(index);
-                                opened = Some(index);
-                            } else if response.clicked() {
-                                ui.memory_mut(|memory| {
-                                    memory.request_focus(body_focus_id)
-                                });
-                                clicked = Some(index);
-                                let (ctrl, shift) = ui.input(|input| {
-                                    (
-                                        input.modifiers.command || input.modifiers.ctrl,
-                                        input.modifiers.shift,
-                                    )
-                                });
-                                clicked_additive = ctrl;
-                                clicked_shift = shift;
+                            if let Some(click) = resolve_row_click(
+                                response.clicked(),
+                                response.double_clicked(),
+                                false,
+                                false,
+                                ui.input(|input| {
+                                    input.modifiers.command || input.modifiers.ctrl
+                                }),
+                                ui.input(|input| input.modifiers.shift),
+                            ) {
+                                match click {
+                                    RowClick::Open => {
+                                        ui.memory_mut(|memory| {
+                                            memory.request_focus(body_focus_id)
+                                        });
+                                        clicked = Some(index);
+                                        opened = Some(index);
+                                    }
+                                    RowClick::Select { additive, extend } => {
+                                        ui.memory_mut(|memory| {
+                                            memory.request_focus(body_focus_id)
+                                        });
+                                        clicked = Some(index);
+                                        clicked_additive = additive;
+                                        clicked_shift = extend;
+                                    }
+                                    RowClick::ToggleDisclosure => {}
+                                }
                             }
                             if response.secondary_clicked()
                                 || (response.hovered()
@@ -40782,23 +40846,36 @@ impl App {
                                         < row_rect.left() + 26.0 + row.depth as f32 * 20.0
                                 })
                                 .unwrap_or(false);
-                            if row.expandable && response.clicked() && near_triangle {
-                                toggled = Some(row.toggle);
-                            } else if response.double_clicked() {
-                                ui.memory_mut(|memory| memory.request_focus(table_focus_id));
-                                clicked = Some(index);
-                                opened = Some(index);
-                            } else if response.clicked() {
-                                ui.memory_mut(|memory| memory.request_focus(table_focus_id));
-                                clicked = Some(index);
-                                let (ctrl, shift) = ui.input(|input| {
-                                    (
-                                        input.modifiers.command || input.modifiers.ctrl,
-                                        input.modifiers.shift,
-                                    )
-                                });
-                                clicked_additive = ctrl;
-                                clicked_shift = shift;
+                            if let Some(click) = resolve_row_click(
+                                response.clicked(),
+                                response.double_clicked(),
+                                row.expandable,
+                                near_triangle,
+                                ui.input(|input| {
+                                    input.modifiers.command || input.modifiers.ctrl
+                                }),
+                                ui.input(|input| input.modifiers.shift),
+                            ) {
+                                match click {
+                                    RowClick::ToggleDisclosure => {
+                                        toggled = Some(row.toggle);
+                                    }
+                                    RowClick::Open => {
+                                        ui.memory_mut(|memory| {
+                                            memory.request_focus(table_focus_id)
+                                        });
+                                        clicked = Some(index);
+                                        opened = Some(index);
+                                    }
+                                    RowClick::Select { additive, extend } => {
+                                        ui.memory_mut(|memory| {
+                                            memory.request_focus(table_focus_id)
+                                        });
+                                        clicked = Some(index);
+                                        clicked_additive = additive;
+                                        clicked_shift = extend;
+                                    }
+                                }
                             }
                             if response.secondary_clicked()
                                 || (response.hovered()
@@ -73900,5 +73977,401 @@ mod file_ops_tests {
         assert_eq!(row_value(&rows, "Size (depot)"), "not reported by fstat");
         assert_eq!(row_value(&rows, "Size (workspace)"), "8 bytes");
         assert_eq!(row_value(&rows, "Digest"), "not reported by fstat");
+    }
+}
+
+#[cfg(test)]
+mod selection_keyboard_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    fn workspace(name: &str) -> WorkspaceEntry {
+        WorkspaceEntry {
+            name: name.to_string(),
+            accessed: String::new(),
+            owner: "alice".to_string(),
+            host: "host".to_string(),
+            root: format!("/ws/{name}"),
+        }
+    }
+
+    fn named_rows(names: &[&str]) -> Vec<TableRow> {
+        names
+            .iter()
+            .map(|name| {
+                TableRow::new(vec![cell(*name)], Some("workspaces")).with_path(*name)
+            })
+            .collect()
+    }
+
+    fn selected(app: &App, tab: MainTab) -> Vec<usize> {
+        app.selected_rows[tab.index()].iter().copied().collect()
+    }
+
+    /// Run one key press for the duration of a single egui pass so
+    /// `ctx.input(...)` reports it exactly like a real frame.
+    fn press<T>(
+        ctx: &egui::Context,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        let event = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        ctx.begin_pass(egui::RawInput {
+            modifiers,
+            events: vec![event],
+            ..Default::default()
+        });
+        let result = action();
+        let _ = ctx.end_pass();
+        result
+    }
+
+    #[test]
+    fn shift_range_selects_every_row_between_anchor_and_target() {
+        let (mut app, _settings) = test_app("selection-shift-range");
+        let tab = MainTab::Workspaces;
+
+        app.select_single(tab, 1);
+        app.extend_selection_to(tab, 4);
+
+        assert_eq!(selected(&app, tab), vec![1, 2, 3, 4]);
+        assert_eq!(app.selected_row[tab.index()], Some(4));
+        assert_eq!(app.selection_anchor[tab.index()], Some(1));
+
+        // Extending back toward the anchor replaces the range; it does not
+        // accumulate rows the pointer already left.
+        app.extend_selection_to(tab, 2);
+        assert_eq!(selected(&app, tab), vec![1, 2]);
+        assert_eq!(app.selected_row[tab.index()], Some(2));
+        assert_eq!(app.selection_anchor[tab.index()], Some(1));
+    }
+
+    #[test]
+    fn ctrl_toggle_adds_and_removes_and_keeps_the_lead_selected() {
+        let (mut app, _settings) = test_app("selection-ctrl-toggle");
+        let tab = MainTab::Workspaces;
+
+        app.select_single(tab, 0);
+        app.toggle_row(tab, 2);
+        assert_eq!(selected(&app, tab), vec![0, 2]);
+        assert_eq!(app.selected_row[tab.index()], Some(2));
+        assert_eq!(app.selection_anchor[tab.index()], Some(2));
+
+        // Removing a non-lead row leaves the lead alone.
+        app.toggle_row(tab, 0);
+        assert_eq!(selected(&app, tab), vec![2]);
+        assert_eq!(app.selected_row[tab.index()], Some(2));
+
+        // Removing the lead row moves the lead to a row that is still
+        // selected instead of pointing at an unselected index.
+        app.toggle_row(tab, 2);
+        assert!(selected(&app, tab).is_empty());
+        assert_eq!(app.selected_row[tab.index()], None);
+        assert_eq!(app.selection_anchor[tab.index()], None);
+    }
+
+    #[test]
+    fn ctrl_toggle_removing_the_lead_uses_the_previous_selected_row() {
+        let (mut app, _settings) = test_app("selection-ctrl-toggle-lead");
+        let tab = MainTab::Workspaces;
+
+        app.select_single(tab, 0);
+        app.toggle_row(tab, 4);
+        app.toggle_row(tab, 2);
+        assert_eq!(selected(&app, tab), vec![0, 2, 4]);
+        assert_eq!(app.selected_row[tab.index()], Some(2));
+
+        app.toggle_row(tab, 4);
+        assert_eq!(selected(&app, tab), vec![0, 2]);
+        assert_eq!(app.selected_row[tab.index()], Some(2));
+    }
+
+    #[test]
+    fn select_all_covers_visible_rows_and_a_range_action_uses_each_once() {
+        let (mut app, _settings) = test_app("selection-select-all");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        app.workspaces = ["a-ws", "b-ws", "c-ws", "d-ws", "e-ws"]
+            .into_iter()
+            .map(workspace)
+            .collect();
+
+        let rows = app.visible_rows(tab);
+        assert_eq!(rows.len(), 5);
+        app.select_all_visible(tab, rows.len());
+
+        assert_eq!(selected(&app, tab), vec![0, 1, 2, 3, 4]);
+        let paths = app.selection_paths(tab);
+        assert_eq!(paths.len(), 5, "every selected row contributes one path");
+        for name in ["a-ws", "b-ws", "c-ws", "d-ws", "e-ws"] {
+            assert_eq!(
+                paths.iter().filter(|path| path.as_str() == name).count(),
+                1,
+                "{name} is acted on exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn arrow_home_end_and_page_keys_move_within_bounds() {
+        let (mut app, _settings) = test_app("selection-keys-bounds");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+
+        app.select_single(tab, 2);
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, egui::Modifiers::NONE, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(3)
+        );
+        assert_eq!(selected(&app, tab), vec![3]);
+
+        press(&ctx, egui::Key::ArrowDown, egui::Modifiers::NONE, || {
+            app.handle_table_keyboard(&ctx, tab, &rows, 2)
+        });
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, egui::Modifiers::NONE, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(4),
+            "ArrowDown clamps at the last row"
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, egui::Modifiers::NONE, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(3)
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::Home, egui::Modifiers::NONE, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::End, egui::Modifiers::NONE, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(4)
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::PageUp, egui::Modifiers::NONE, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(2)
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::PageDown, egui::Modifiers::NONE, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(4)
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::Home, egui::Modifiers::NONE, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, egui::Modifiers::NONE, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(0),
+            "ArrowUp clamps at the first row"
+        );
+    }
+
+    #[test]
+    fn shift_arrows_extend_the_range_and_ctrl_a_selects_visible_rows() {
+        let (mut app, _settings) = test_app("selection-keys-shift");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+        let rows = named_rows(&["a", "b", "c", "d", "e"]);
+        let ctx = egui::Context::default();
+
+        app.select_single(tab, 1);
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, egui::Modifiers::SHIFT, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(2)
+        );
+        assert_eq!(selected(&app, tab), vec![1, 2]);
+        assert_eq!(app.selection_anchor[tab.index()], Some(1));
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowDown, egui::Modifiers::SHIFT, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(3)
+        );
+        assert_eq!(selected(&app, tab), vec![1, 2, 3]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::ArrowUp, egui::Modifiers::SHIFT, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(2)
+        );
+        assert_eq!(selected(&app, tab), vec![1, 2]);
+
+        assert_eq!(
+            press(&ctx, egui::Key::A, egui::Modifiers::CTRL, || {
+                app.handle_table_keyboard(&ctx, tab, &rows, 2)
+            }),
+            Some(0)
+        );
+        assert_eq!(selected(&app, tab), vec![0, 1, 2, 3, 4]);
+        assert_eq!(app.selection_anchor[tab.index()], Some(0));
+    }
+
+    #[test]
+    fn enter_and_double_click_run_the_row_primary_action() {
+        let (mut app, _settings) = test_app("selection-enter");
+        app.active_tab = MainTab::Pending;
+        let rows = vec![TableRow::new(vec![cell("7")], Some("change")).tree(
+            0,
+            false,
+            RowToggle::Change(7),
+            Some(7),
+        )];
+        let ctx = egui::Context::default();
+
+        app.select_single(MainTab::Pending, 0);
+        press(&ctx, egui::Key::Enter, egui::Modifiers::NONE, || {
+            app.handle_table_keyboard(&ctx, MainTab::Pending, &rows, 1)
+        });
+        assert!(
+            app.expanded_changes.contains(&7),
+            "Enter toggles the selected expandable row"
+        );
+
+        app.expanded_changes.clear();
+        app.double_click_table_row(MainTab::Pending, 0, &rows);
+        assert!(
+            app.expanded_changes.contains(&7),
+            "double-click runs the same primary action"
+        );
+    }
+
+    #[test]
+    fn row_click_resolution_separates_select_open_and_disclosure() {
+        assert_eq!(
+            resolve_row_click(false, false, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_row_click(true, false, false, false, false, false),
+            Some(RowClick::Select {
+                additive: false,
+                extend: false
+            })
+        );
+        assert_eq!(
+            resolve_row_click(true, false, false, false, true, false),
+            Some(RowClick::Select {
+                additive: true,
+                extend: false
+            })
+        );
+        assert_eq!(
+            resolve_row_click(true, false, false, false, false, true),
+            Some(RowClick::Select {
+                additive: false,
+                extend: true
+            })
+        );
+        // A double-click wins over the plain click egui also reports.
+        assert_eq!(
+            resolve_row_click(true, true, false, false, true, true),
+            Some(RowClick::Open)
+        );
+        // The disclosure triangle is checked first, even on a double-click.
+        assert_eq!(
+            resolve_row_click(true, true, true, true, false, false),
+            Some(RowClick::ToggleDisclosure)
+        );
+    }
+
+    #[test]
+    fn empty_and_filtered_tables_do_not_select_hidden_rows() {
+        let (mut app, _settings) = test_app("selection-empty-filtered");
+        let tab = MainTab::Workspaces;
+        app.active_tab = tab;
+
+        // Empty table: Select All selects nothing and clears a stale set.
+        let rows = app.visible_rows(tab);
+        assert!(rows.is_empty());
+        app.select_single(tab, 3);
+        app.select_all_visible(tab, rows.len());
+        assert!(selected(&app, tab).is_empty());
+        assert_eq!(app.selected_row[tab.index()], None);
+
+        // Ctrl+A on the empty row model also clears rather than keeping a
+        // stale index with no visible row behind it.
+        let ctx = egui::Context::default();
+        app.select_single(tab, 3);
+        press(&ctx, egui::Key::A, egui::Modifiers::CTRL, || {
+            app.handle_table_keyboard(&ctx, tab, &rows, 1)
+        });
+        assert!(selected(&app, tab).is_empty());
+
+        // Filtered table: only the surviving row participates in Select All
+        // and in the action path list.
+        app.workspaces = vec![
+            workspace("alpha-ws"),
+            workspace("beta-ws"),
+            workspace("gamma-ws"),
+        ];
+        app.filters[tab.index()].rows = vec![FilterRow {
+            field: 1,
+            op: 3,
+            value: "alpha".to_string(),
+        }];
+        let rows = app.visible_rows(tab);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path.as_deref(), Some("alpha-ws"));
+
+        app.select_single(tab, 2);
+        app.prune_selection(tab, rows.len());
+        assert!(
+            selected(&app, tab).is_empty(),
+            "an out-of-range index is dropped"
+        );
+
+        app.select_all_visible(tab, rows.len());
+        assert_eq!(selected(&app, tab), vec![0]);
+        let paths = app.selection_paths(tab);
+        assert_eq!(paths, vec!["alpha-ws"]);
+        assert!(!paths.iter().any(|path| path == "beta-ws"));
+        assert!(!paths.iter().any(|path| path == "gamma-ws"));
+
+        // A filter that hides every row leaves nothing to select.
+        app.filters[tab.index()].rows = vec![FilterRow {
+            field: 1,
+            op: 3,
+            value: "no-such-workspace".to_string(),
+        }];
+        let rows = app.visible_rows(tab);
+        assert!(rows.is_empty());
+        app.prune_selection(tab, rows.len());
+        assert!(selected(&app, tab).is_empty());
+        app.select_all_visible(tab, rows.len());
+        assert!(selected(&app, tab).is_empty());
     }
 }
