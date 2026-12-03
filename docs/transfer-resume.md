@@ -1,9 +1,57 @@
 # Resumable transfers
 
-ForceCraft resumes **uploads** (submit and shelve). Downloads cannot be
-resumed because the reference `client-OpenFile` / `client-WriteFile` flow is a
-server push with no byte-range request. `p4 sync` and `p4 print` restart from
-zero when interrupted.
+ForceCraft resumes **uploads** (submit and shelve) and **fcc/GUI downloads**
+(`sync`-driven file opens). Upload resume is negotiated on `client-SendFile`;
+download resume is a ForceCraft-only extension negotiated in the `protocol`
+handshake. A client that does not advertise the extension still gets the
+original server push and restarts from zero when interrupted.
+
+## How a download resumes
+
+1. `fcc` (and therefore the GUI, which uses the shared client crate) puts
+   `downloadResume=1` in its `protocol` greeting. The server echoes
+   `downloadResume=1` in the protocol reply only when the client asked.
+2. For a negotiated session the server marks each `sync` `client-OpenFile`
+   with `resumeSupported=1` and the revision's exact `fileSize` and `digest`.
+   It then waits for the client's `client-ResumeFile` request instead of
+   streaming immediately.
+3. The client keeps a stable part file named from the target path, advertised
+   size and digest. Its length is the offset it offers, and the prefix is
+   re-hashed so close-time verification still covers the whole file.
+4. The server accepts the offset only when the requested size and digest match
+   the revision exactly and the offset is within the body. Anything else is a
+   safe full restart at zero.
+5. The server replies `dm-OpenFile` with the accepted `offset` and a `status`
+   of `resume` or `restart`, then streams only the remaining bytes straight
+   from the blob store. The client truncates its part to the accepted offset
+   before writing.
+6. `client-CloseFile` still carries the whole-file size and digest. The client
+   publishes the target only after the size and MD5 match; a mismatch deletes
+   the part so the next attempt starts clean.
+
+Parts older than 24 hours, parts longer than the advertised size, and parts
+whose key no longer matches the advertised size/digest are discarded rather
+than resumed. A successful download renames the part into place, so no stale
+part remains.
+
+## Residual limits
+
+- Resume covers `sync` file opens. `print` uses `client-OutputBinary` and still
+  restarts; the other server-push opens (revert, unshelve, integrate, remote
+  resolve) remain full transfers because they are not the large-asset path.
+- Two processes writing the same workspace target with the same revision can
+  contend for one part name. A single client connection drives one sync at a
+  time, and the close-time digest rejects a mixed body instead of publishing
+  it.
+- The server trusts the client's offset up to the exact revision size. A
+  malicious client can request any prefix length; the final digest still
+  protects the client's own file, and the server never buffers the body.
+- A capability client that never answers `client-ResumeFile` keeps only its own
+  connection waiting until the normal idle timeout; no shared state or other
+  connection is blocked.
+- A broker that synthesizes a protocol reply because the upstream stayed silent
+  does not advertise resume, so brokered downloads safely use the original
+  full-stream path.
 
 ## How an upload resumes
 
@@ -42,6 +90,11 @@ reply. Their submit/shelve sequence is unchanged. The `fcc` client sends
 `client-SendFile` carries `resumeSupported=1`. Against an older or reference
 server that does not advertise support, it skips the resume fields and does not
 wait, so uploads still complete (chunked, without resume).
+
+The same rule protects downloads: reference clients never send
+`downloadResume`, so they see no `resumeSupported` field, no `dm-OpenFile`
+reply and no wait. Their `sync` output is byte-identical to the pre-change
+server.
 
 ## Abandoned uploads
 

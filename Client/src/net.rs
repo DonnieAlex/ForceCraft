@@ -746,6 +746,9 @@ pub fn greet(conn: &mut Conn, addr: &ServerAddr, user: &str, client: &str, cwd: 
         .put("enableGraph", "")
         .put("expandAndmaps", "")
         .put("chunking", "")
+        // ForceCraft-only capability: ask the server to negotiate a byte
+        // offset for interrupted downloads. Reference clients never send it.
+        .put("downloadResume", "1")
         .put("host", hostname())
         .put("port", addr.key())
         .put("sndbuf", "0")

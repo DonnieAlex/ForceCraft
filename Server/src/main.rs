@@ -6191,6 +6191,9 @@ fn handle_client<S: ClientIo + Send>(
     let mut client = String::new();
     let mut cwd = String::new();
     let mut prog = String::new();
+    // ForceCraft-only download-resume capability. It stays false for reference
+    // clients, which therefore receive no extra OpenFile fields or replies.
+    let mut download_resume = false;
 
     let mut certificate_user: Option<String> = None;
     let mut certificate_checked = false;
@@ -6840,6 +6843,9 @@ fn handle_client<S: ClientIo + Send>(
                     let st = state.read_ok();
                     configured_security(&st)
                 };
+                if msg.get_str("downloadResume") == Some("1") {
+                    download_resume = true;
+                }
                 send_protocol_reply(&mut stream, &msg, sec)?;
             }
 
@@ -8363,30 +8369,28 @@ fn handle_client<S: ClientIo + Send>(
                             rv.content_size,
                             &rv.content_digest,
                         );
-                        let size = size.to_string();
+                        let size_text = size.to_string();
                         let mut of = Message::new();
                         of.put("path", local.as_str())
                             .put("perms", "ro")
                             .put("type", wire_file_type(&rec.head_type))
-                            .put("serverSize", size.as_str())
-                            .put("fileSize", size.as_str())
+                            .put("serverSize", size_text.as_str())
+                            .put("fileSize", size_text.as_str())
                             .put("digest", digest.as_str())
                             .put("handle", "sync")
                             .put("func", "client-OpenFile");
-                        send(&mut stream, &of)?;
-                        send_content_file_chunks(
+                        send_open_file_download(
                             &mut stream,
+                            &mut deferred,
+                            of,
                             "sync",
                             root,
                             &rv.content,
                             &rv.content_id,
+                            size,
+                            &digest,
+                            download_resume,
                         )?;
-                        let mut cf = Message::new();
-                        cf.put("data", "")
-                            .put("commit", "")
-                            .put("handle", "sync")
-                            .put("func", "client-CloseFile");
-                        send(&mut stream, &cf)?;
                         let token = new_token();
                         let mut have_rec = Vec::new();
                         have_rec.extend_from_slice(format!("//{}/{}", client, basename(&local)).as_bytes());
@@ -8584,30 +8588,28 @@ fn handle_client<S: ClientIo + Send>(
                         rec.content_size,
                         &rec.content_digest,
                     );
-                    let size = size.to_string();
+                    let size_text = size.to_string();
                     let mut of = Message::new();
                     of.put("path", local.as_str())
                         .put("perms", "ro")
                         .put("type", wire_file_type(&rec.head_type))
-                        .put("serverSize", size.as_str())
-                        .put("fileSize", size.as_str())
+                        .put("serverSize", size_text.as_str())
+                        .put("fileSize", size_text.as_str())
                         .put("digest", digest.as_str())
                         .put("handle", "sync")
                         .put("func", "client-OpenFile");
-                    send(&mut stream, &of)?;
-                    send_content_file_chunks(
+                    send_open_file_download(
                         &mut stream,
+                        &mut deferred,
+                        of,
                         "sync",
                         root,
                         &rec.content,
                         &rec.content_id,
+                        size,
+                        &digest,
+                        download_resume,
                     )?;
-                    let mut cf = Message::new();
-                    cf.put("data", "")
-                        .put("commit", "")
-                        .put("handle", "sync")
-                        .put("func", "client-CloseFile");
-                    send(&mut stream, &cf)?;
                     let token = new_token();
                     let mut have_rec = Vec::new();
                     have_rec.extend_from_slice(format!("//{}/{}", client, basename(&local)).as_bytes());
@@ -15939,6 +15941,11 @@ fn send_protocol_reply(stream: &mut impl Write, req: &Message, security: u32) ->
     }
     m.put("extensionsEnabled", "1")
         .put("clientStatsFunc", "client-Stats");
+    // Only echo the ForceCraft extension when the client asked for it, so the
+    // reference handshake stays byte-compatible.
+    if req.get_str("downloadResume") == Some("1") {
+        m.put("downloadResume", "1");
+    }
     // Echo the client's socket-buffer preferences so it can size its buffers.
     for key in ["sndbuf", "rcvbuf", "autoTune"] {
         if let Some(v) = req.get_str(key) {
@@ -19294,6 +19301,185 @@ fn send_resolve_download(
         .put("data", "")
         .put("commit", "")
         .put("handle", "resolve")
+        .put("func", "client-CloseFile");
+    send(stream, &close)
+}
+
+/// A client's requested resume offset for one download handle.
+struct ResumeRequest {
+    offset: Option<u64>,
+    size: Option<u64>,
+    digest: String,
+}
+
+/// Accept a resume request only when it names the exact body being sent.
+/// A stale digest, a wrong size, an offset past the end or a missing digest
+/// all fall back to a safe full restart at zero.
+fn resume_offset(
+    requested: Option<u64>,
+    requested_size: Option<u64>,
+    requested_digest: &str,
+    size: u64,
+    digest: &str,
+) -> u64 {
+    match requested {
+        Some(offset)
+            if offset <= size
+                && requested_size == Some(size)
+                && !digest.is_empty()
+                && requested_digest.eq_ignore_ascii_case(digest) =>
+        {
+            offset
+        }
+        _ => 0,
+    }
+}
+
+/// Wait for the client's `client-ResumeFile` request while preserving any
+/// unrelated frames for the session loop. Only capability clients reach this
+/// path, so a reference client is never made to wait.
+fn read_download_resume(
+    stream: &mut impl Read,
+    deferred: &mut Vec<Message>,
+) -> std::io::Result<Option<ResumeRequest>> {
+    let mut pending: Vec<Message> = Vec::new();
+    loop {
+        match decode(stream) {
+            Ok(Some(msg)) => {
+                if msg.func() == Some("client-ResumeFile") {
+                    // `deferred` is a stack; push extras back in reverse so the
+                    // session loop sees them in arrival order.
+                    for queued in pending.drain(..).rev() {
+                        deferred.push(queued);
+                    }
+                    return Ok(Some(ResumeRequest {
+                        offset: msg.get_str("offset").and_then(|v| v.parse().ok()),
+                        size: msg.get_str("fileSize").and_then(|v| v.parse().ok()),
+                        digest: msg.get_str("digest").unwrap_or_default().to_string(),
+                    }));
+                }
+                pending.push(msg);
+            }
+            Ok(None) => {
+                for queued in pending.drain(..).rev() {
+                    deferred.push(queued);
+                }
+                return Ok(None);
+            }
+            Err(error) => {
+                for queued in pending.drain(..).rev() {
+                    deferred.push(queued);
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Stream a blob from an offset without loading the whole body.
+fn send_file_chunks_from_blob_at(
+    stream: &mut impl Write,
+    handle: &str,
+    root: &str,
+    content_id: &str,
+    offset: u64,
+) -> std::io::Result<()> {
+    let Some(path) = blob_path(root, content_id) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid blob id",
+        ));
+    };
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buffer = vec![0u8; TRANSFER_CHUNK];
+    let mut sent = false;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        send_file_chunk(stream, handle, &buffer[..read])?;
+        sent = true;
+    }
+    if !sent {
+        send_file_chunk(stream, handle, &[])?;
+    }
+    Ok(())
+}
+
+/// Send a body from `offset`. In-memory bodies are sliced (they are already in
+/// memory); blob-backed bodies seek so no extra copy is made.
+fn send_content_file_chunks_from(
+    stream: &mut impl Write,
+    handle: &str,
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+    offset: u64,
+) -> std::io::Result<()> {
+    if offset == 0 {
+        return send_content_file_chunks(stream, handle, root, content, content_id);
+    }
+    if content_streams_from_blob(content, content_id) {
+        return send_file_chunks_from_blob_at(stream, handle, root, content_id, offset);
+    }
+    if offset >= content.len() as u64 {
+        send_file_chunk(stream, handle, &[])
+    } else {
+        send_file_chunks(stream, handle, &content[offset as usize..])
+    }
+}
+
+/// Send one `client-OpenFile` download. For a capability client the server
+/// waits for the requested offset, validates it against the exact size and
+/// digest, and replies with the accepted offset before streaming. Every other
+/// client gets the original open-then-stream sequence with no extra fields.
+#[allow(clippy::too_many_arguments)]
+fn send_open_file_download(
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
+    mut open: Message,
+    handle: &str,
+    root: &str,
+    content: &[u8],
+    content_id: &str,
+    size: u64,
+    digest: &str,
+    resume_supported: bool,
+) -> std::io::Result<()> {
+    if resume_supported {
+        open.put("resumeSupported", "1");
+    }
+    send(stream, &open)?;
+    let mut offset = 0u64;
+    if resume_supported {
+        let request = read_download_resume(stream, deferred)?;
+        if let Some(request) = request {
+            offset = resume_offset(
+                request.offset,
+                request.size,
+                &request.digest,
+                size,
+                digest,
+            );
+        }
+        let mut reply = Message::new();
+        reply
+            .put("handle", handle)
+            .put("offset", offset.to_string())
+            .put("fileSize", size.to_string())
+            .put("digest", digest)
+            .put("status", if offset > 0 { "resume" } else { "restart" })
+            .put("func", "dm-OpenFile");
+        send(stream, &reply)?;
+    }
+    send_content_file_chunks_from(stream, handle, root, content, content_id, offset)?;
+    let mut close = Message::new();
+    close
+        .put("data", "")
+        .put("commit", "")
+        .put("handle", handle)
         .put("func", "client-CloseFile");
     send(stream, &close)
 }
@@ -26326,6 +26512,307 @@ mod admission_stats_tests {
         assert_eq!(parse_admission_stats_secs(Some("")), 60);
         assert_eq!(parse_admission_stats_secs(Some("0")), 0);
         assert_eq!(parse_admission_stats_secs(Some("15")), 15);
+    }
+}
+
+#[cfg(test)]
+mod download_resume_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-download-{tag}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state_with_file(content: &[u8], content_id: &str, size: u64, digest: &str) -> State {
+        let mut state = default_state();
+        let now = 1_700_000_000i64;
+        state.files.insert(
+            "//depot/a.bin".to_string(),
+            FileRecord {
+                head_rev: 1,
+                head_action: "add".to_string(),
+                head_type: "binary".to_string(),
+                head_time: now,
+                head_change: 1,
+                head_mod_time: now,
+                content: content.to_vec(),
+                content_id: content_id.to_string(),
+                content_size: size,
+                content_digest: digest.to_string(),
+                revisions: vec![Revision {
+                    rev: 1,
+                    action: "add".to_string(),
+                    change: 1,
+                    time: now,
+                    content: content.to_vec(),
+                    content_id: content_id.to_string(),
+                    content_size: size,
+                    content_digest: digest.to_string(),
+                }],
+                ..Default::default()
+            },
+        );
+        state
+    }
+
+    fn protocol_message(resume: bool) -> Message {
+        let mut m = Message::new();
+        m.put("func", "protocol")
+            .put("user", "alice")
+            .put("client", "ws")
+            .put("host", "test-host")
+            .put("cwd", "");
+        if resume {
+            m.put("downloadResume", "1");
+        }
+        m
+    }
+
+    fn sync_message(cwd: &str) -> Message {
+        let mut m = Message::new();
+        m.put("", "//depot/a.bin")
+            .put("func", "user-sync")
+            .put("user", "alice")
+            .put("client", "ws")
+            .put("cwd", cwd);
+        m
+    }
+
+    fn resume_message(offset: u64, size: u64, digest: &str) -> Message {
+        let mut m = Message::new();
+        m.put("func", "client-ResumeFile")
+            .put("handle", "sync")
+            .put("offset", offset.to_string())
+            .put("fileSize", size.to_string())
+            .put("digest", digest);
+        m
+    }
+
+    fn run_sync(content: &[u8], resume_cap: bool, request: Option<Message>) -> Vec<Message> {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("sync");
+        let root_s = root.to_string_lossy().into_owned();
+        // Store the body as a blob and keep the record lazy, matching the
+        // production sync path that streams from the content store.
+        let mut body_content = content.to_vec();
+        let mut content_id = String::new();
+        let mut content_size = 0u64;
+        let mut content_digest = String::new();
+        store_content_blob(
+            &root_s,
+            &mut body_content,
+            &mut content_id,
+            &mut content_size,
+            &mut content_digest,
+        )
+        .unwrap();
+        // The record itself keeps no inline body.
+        let state = Arc::new(RwLock::new(state_with_file(
+            &[],
+            &content_id,
+            content_size,
+            &content_digest,
+        )));
+        let (persist, _batches) = spawn_persist_writer_with_window(
+            root_s.clone(),
+            Arc::clone(&state),
+            Duration::ZERO,
+        );
+        let mut messages = vec![protocol_message(resume_cap), sync_message(&root_s)];
+        if let Some(request) = request {
+            messages.push(request);
+        }
+        let mut input = Vec::new();
+        for message in &messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let cert_map: Option<Arc<ClientCertMap>> = None;
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream, None, None, &root_s, &state, &monitors, 1, &persist, false, cert_map,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&root);
+        decode_all(&bytes)
+    }
+
+    fn body(frames: &[Message]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for frame in frames {
+            if frame.func() == Some("client-WriteFile") {
+                if let Some(data) = frame.get(b"data") {
+                    body.extend_from_slice(data);
+                }
+            }
+        }
+        body
+    }
+
+    #[test]
+    fn protocol_reply_advertises_download_resume_only_on_request() {
+        let mut requested = Message::new();
+        requested.put("func", "protocol").put("downloadResume", "1");
+        let mut out = Vec::new();
+        send_protocol_reply(&mut out, &requested, 0).unwrap();
+        let frames = decode_all(&out);
+        assert_eq!(frames[0].get_str("downloadResume"), Some("1"));
+
+        let mut plain = Message::new();
+        plain.put("func", "protocol");
+        let mut out = Vec::new();
+        send_protocol_reply(&mut out, &plain, 0).unwrap();
+        let frames = decode_all(&out);
+        assert_eq!(frames[0].get_str("downloadResume"), None);
+    }
+
+    #[test]
+    fn resume_offset_requires_matching_size_and_digest() {
+        let digest = md5_hex(b"0123456789");
+        assert_eq!(
+            resume_offset(Some(4), Some(10), &digest, 10, &digest),
+            4
+        );
+        assert_eq!(
+            resume_offset(Some(10), Some(10), &digest, 10, &digest),
+            10
+        );
+        // Offset past the end, wrong size or wrong digest restart at zero.
+        assert_eq!(
+            resume_offset(Some(11), Some(10), &digest, 10, &digest),
+            0
+        );
+        assert_eq!(
+            resume_offset(Some(4), Some(9), &digest, 10, &digest),
+            0
+        );
+        assert_eq!(
+            resume_offset(Some(4), Some(10), "00000000000000000000000000000000", 10, &digest),
+            0
+        );
+        assert_eq!(resume_offset(None, Some(10), &digest, 10, &digest), 0);
+        // An empty digest cannot be verified, so it is never resumed.
+        assert_eq!(resume_offset(Some(4), Some(10), "", 10, ""), 0);
+    }
+
+    #[test]
+    fn sync_resumes_from_the_requested_offset() {
+        let content = b"0123456789".to_vec();
+        let digest = md5_hex(&content);
+        let frames = run_sync(
+            &content,
+            true,
+            Some(resume_message(4, content.len() as u64, &digest)),
+        );
+
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("open frame");
+        assert_eq!(open.get_str("resumeSupported"), Some("1"));
+        let accepted = frames
+            .iter()
+            .find(|frame| frame.func() == Some("dm-OpenFile"))
+            .expect("resume reply");
+        assert_eq!(accepted.get_str("offset"), Some("4"));
+        assert_eq!(accepted.get_str("status"), Some("resume"));
+        assert_eq!(body(&frames), b"456789".to_vec());
+    }
+
+    #[test]
+    fn stale_offset_wrong_size_and_digest_restart_at_zero() {
+        let content = b"0123456789".to_vec();
+        let digest = md5_hex(&content);
+        let size = content.len() as u64;
+        let cases = [
+            resume_message(size + 5, size, &digest),
+            resume_message(4, size - 1, &digest),
+            resume_message(
+                4,
+                size,
+                "00000000000000000000000000000000",
+            ),
+        ];
+        for request in cases {
+            let frames = run_sync(&content, true, Some(request));
+            let accepted = frames
+                .iter()
+                .find(|frame| frame.func() == Some("dm-OpenFile"))
+                .expect("resume reply");
+            assert_eq!(accepted.get_str("offset"), Some("0"));
+            assert_eq!(accepted.get_str("status"), Some("restart"));
+            assert_eq!(body(&frames), content, "the whole body is resent");
+        }
+    }
+
+    #[test]
+    fn a_client_without_the_capability_gets_the_original_stream() {
+        let content = b"0123456789".to_vec();
+        let frames = run_sync(&content, false, None);
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("open frame");
+        assert_eq!(open.get_str("resumeSupported"), None);
+        assert!(
+            !frames.iter().any(|frame| frame.func() == Some("dm-OpenFile")),
+            "no extra reply for a reference client"
+        );
+        assert_eq!(body(&frames), content);
     }
 }
 

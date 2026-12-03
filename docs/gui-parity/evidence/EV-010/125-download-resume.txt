@@ -1,0 +1,63 @@
+fcc-only download resume — 2026-12-03
+
+Protocol shape (smallest safe extension):
+  client protocol greeting: downloadResume=1
+  server protocol reply:    downloadResume=1 (echoed only when requested)
+  sync client-OpenFile:     resumeSupported=1 + exact fileSize + digest
+  client -> server:         client-ResumeFile(handle, offset, fileSize, digest)
+  server -> client:         dm-OpenFile(handle, offset, fileSize, digest,
+                                       status=resume|restart)
+  server -> client:         client-WriteFile from the accepted offset, then the
+                            existing client-CloseFile with whole-file digest.
+
+Reference clients send none of these fields and receive no extra reply. Their
+sync open/stream/close sequence is unchanged, and interruption still restarts
+from zero.
+
+Offset acceptance:
+  resume only when requested size == revision size, requested digest matches,
+  the revision digest is non-empty, and offset <= size.
+  stale offset, wrong size, wrong/missing digest -> offset 0 and full body.
+
+Client part handling:
+  stable part key = target path + advertised size + digest
+  part length is offered as the offset and its prefix is re-hashed for the
+  close-time whole-file check; stale (>24h) or oversized parts are discarded.
+  success renames the part into place; digest/size mismatch deletes it.
+
+Focused tests (all green):
+  cargo test -p forcecraft-client
+    55 lib tests, including
+    download_resume_keeps_a_part_then_finishes_at_the_offset
+    a_rejected_offset_truncates_the_local_part_and_restarts
+    digest_mismatch_removes_the_part_and_the_published_file
+    a_server_without_the_capability_streams_without_a_resume_request
+    a_rejected_open_still_answers_the_resume_negotiation
+    an_oversized_resume_part_is_discarded_before_writing
+  cargo test -p forcecraft --bin forcecraft
+    200 tests, including
+    protocol_reply_advertises_download_resume_only_on_request
+    resume_offset_requires_matching_size_and_digest
+    sync_resumes_from_the_requested_offset
+    stale_offset_wrong_size_and_digest_restart_at_zero
+    a_client_without_the_capability_gets_the_original_stream
+  cargo check -p forcecraft -> ok
+  ./scripts/check-original-prose.sh -> ok
+
+Live transfer scale note:
+  loopback smoke with the debug server and fcc, 1 MiB asset:
+    fcc -v sync -f //depot/big.bin sent client-ResumeFile and received
+    dm-OpenFile; published SHA-256 matched the source and no .part remained.
+  the tests use small assets on loopback and a memory-backed protocol harness.
+  No 1 GiB/100 GiB live transfer was run in this owner session; the streaming
+  path still reads the blob in 64 KiB frames and never buffers a whole asset on
+  the server.
+
+Residual:
+  resume covers sync file opens; print (client-OutputBinary) and the other
+  server-push opens (revert, unshelve, integrate, remote resolve) still restart.
+  A stale part whose length matches but whose bytes are wrong is detected at
+  close and removed, so the following attempt is a full restart.
+  A broker that synthesizes its own protocol reply (because the upstream stayed
+  silent) does not advertise resume, so brokered downloads safely use the
+  original full-stream path.
