@@ -9744,7 +9744,10 @@ fn handle_client<S: ClientIo + Send>(
                                                 stats,
                                                 done.skipped,
                                             ),
-                                            None => format_resolve_result_lines(&done.record),
+                                            None => format_resolve_result_lines(
+                                                &done.record,
+                                                &done.printed_sources,
+                                            ),
                                         };
                                         for line in lines {
                                             send_message_line(
@@ -16462,10 +16465,10 @@ fn format_resolve_preview_at(rec: &ResolveRecord, rev: u32) -> String {
     format!("{} - merging {}#{}", target, source, rev.max(1))
 }
 
-/// One preview line per skipped source revision plus the current source, in
-/// ascending revision order. The record stays a single resolve; only the
-/// displayed lines expand.
-fn format_resolve_preview_lines(rec: &ResolveRecord) -> Vec<String> {
+/// Source revisions represented by one resolve record: older skipped heads plus
+/// the current source, ascending and deduplicated. A normal record with no
+/// repeated head moves yields the current source only.
+fn resolve_source_revisions(rec: &ResolveRecord) -> Vec<u32> {
     let mut revs = rec.pending_sources.clone();
     if rec.source_rev > 0 {
         revs.push(rec.source_rev);
@@ -16473,6 +16476,14 @@ fn format_resolve_preview_lines(rec: &ResolveRecord) -> Vec<String> {
     revs.retain(|rev| *rev > 0);
     revs.sort_unstable();
     revs.dedup();
+    revs
+}
+
+/// One preview line per skipped source revision plus the current source, in
+/// ascending revision order. The record stays a single resolve; only the
+/// displayed lines expand.
+fn format_resolve_preview_lines(rec: &ResolveRecord) -> Vec<String> {
+    let revs = resolve_source_revisions(rec);
     if revs.is_empty() {
         // Preserve the historical single line (and its `#1` floor) for records
         // without a usable revision.
@@ -16538,9 +16549,11 @@ fn format_resolved_line(rec: &ResolveRecord) -> String {
     )
 }
 
-/// Accepted-resolve output, matching the reference's two lines:
-/// `/ws/f.txt - vs //depot/f.txt#2` and `//w/f.txt - copy from //depot/f.txt`.
-fn format_resolve_result_lines(rec: &ResolveRecord) -> Vec<String> {
+/// Accepted-resolve output: one `- vs`/action pair per source revision, so a
+/// record that outlived repeated head moves reports every skipped head plus the
+/// current source. A normal single-revision accept keeps the historical
+/// `<local> - vs <source>#rev` and `<client path> - <action> <source>` pair.
+fn format_resolve_result_lines(rec: &ResolveRecord, revisions: &[u32]) -> Vec<String> {
     let source = if rec.source_depot.is_empty() {
         rec.depot.as_str()
     } else {
@@ -16553,10 +16566,20 @@ fn format_resolve_result_lines(rec: &ResolveRecord) -> Vec<String> {
     };
     let client_path = resolve_client_path(rec);
     let action = resolve_action(&rec.accepted);
-    vec![
-        format!("{} - vs {}#{}", local, source, rec.source_rev.max(1)),
-        format!("{} - {} {}", client_path, action, source),
-    ]
+    let mut revs: Vec<u32> = revisions.iter().copied().filter(|rev| *rev > 0).collect();
+    revs.sort_unstable();
+    revs.dedup();
+    if revs.is_empty() {
+        // Keep the historical `#1` floor for a record without a usable
+        // revision or an explicit history slice.
+        revs.push(rec.source_rev.max(1));
+    }
+    let mut lines = Vec::with_capacity(revs.len() * 2);
+    for rev in revs {
+        lines.push(format!("{} - vs {}#{}", local, source, rev));
+        lines.push(format!("{} - {} {}", client_path, action, source));
+    }
+    lines
 }
 
 /// Reference output for a merge-driven accept (`-as` and local `-am`): the
@@ -16813,19 +16836,24 @@ fn path_confined_to_root(root: &str, local: &str) -> bool {
 /// (`-as` and local `-am`); the reference then prints the merge preview, the
 /// `Diff chunks` line and either the accepted action or `resolve skipped.`.
 /// `skipped` records the reference's deliberate "leave it unresolved" result.
+/// `printed_sources` keeps the skipped head revisions so the accept output can
+/// describe every one even though the persisted record drops the history.
 #[derive(Debug)]
 struct ResolveAcceptance {
     record: ResolveRecord,
     stats: Option<MergeStats>,
     skipped: bool,
+    printed_sources: Vec<u32>,
 }
 
 impl ResolveAcceptance {
     fn applied(record: ResolveRecord) -> Self {
+        let printed_sources = resolve_source_revisions(&record);
         Self {
             record,
             stats: None,
             skipped: false,
+            printed_sources,
         }
     }
 }
@@ -16981,6 +17009,7 @@ fn accept_resolve(
     let Some(rec) = st.resolves.get(&key).cloned() else {
         return Err(format!("{} - no resolve record found.", depot));
     };
+    let printed_sources = resolve_source_revisions(&rec);
     let (accepted, stats, skipped): (&str, Option<MergeStats>, bool) = match choice {
         ResolveChoice::Source => {
             if !allow_local_io && !remote_callback {
@@ -17123,6 +17152,7 @@ fn accept_resolve(
         record,
         stats,
         skipped,
+        printed_sources,
     })
 }
 
@@ -22858,6 +22888,165 @@ mod resolve_tests {
         assert_eq!(st.resolves.len(), 1);
     }
 
+    /// An opened edit whose depot head is at `head_rev`. Repeated syncs against
+    /// this state record the skipped heads without touching the workspace.
+    fn head_move_state(tag: &str, head_content: &str, head_rev: u32) -> (State, String, &'static str) {
+        let mut st = default_state();
+        let depot = "//depot/target.txt";
+        let local = temp_workspace(tag, "local edit");
+        if let Some(parent) = std::path::Path::new(&local).parent() {
+            st.clients.insert(
+                "ws1".to_string(),
+                format!("Client:\tws1\n\nRoot:\t{}\n", parent.display()),
+            );
+        }
+        st.files
+            .insert(depot.to_string(), file_record(head_content.as_bytes(), head_rev));
+        st.opened.insert(
+            local.clone(),
+            OpenedFile {
+                depot_file: depot.to_string(),
+                action: "edit".to_string(),
+                local_file: local.clone(),
+                change: 0,
+                locked: false,
+                client: "ws1".to_string(),
+                file_type: "text".to_string(),
+            },
+        );
+        (st, local, depot)
+    }
+
+    fn opened_files(st: &State) -> Vec<OpenedFile> {
+        st.opened.values().cloned().collect()
+    }
+
+    fn accepted_source_lines(record: &ResolveRecord, revisions: &[u32]) -> Vec<String> {
+        let local = record.local.clone();
+        let mut expected = Vec::new();
+        for rev in revisions {
+            expected.push(format!("{} - vs //depot/target.txt#{rev}", local));
+            expected.push("//ws1/file.txt - copy from //depot/target.txt".to_string());
+        }
+        expected
+    }
+
+    #[test]
+    fn accept_after_one_head_move_keeps_the_current_pair() {
+        let (mut st, local, depot) = head_move_state("headmove1", "head2", 2);
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 2, 1));
+        assert!(!unresolved_for_submit(&st, "ws1", &opened_files(&st)).is_empty());
+
+        let done = accept_resolve(
+            &mut st,
+            "ws1",
+            depot,
+            ResolveChoice::Source,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "head2");
+        assert_eq!(done.printed_sources, vec![2]);
+        assert_eq!(
+            format_resolve_result_lines(&done.record, &done.printed_sources),
+            accepted_source_lines(&done.record, &[2])
+        );
+        assert!(done.record.resolved);
+        assert!(done.record.pending_sources.is_empty());
+    }
+
+    #[test]
+    fn accept_after_two_head_moves_prints_each_source_pair() {
+        let (mut st, local, depot) = head_move_state("headmove2", "head3", 3);
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 2, 1));
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 3, 2));
+        let before = st
+            .resolves
+            .get(&resolve_key("ws1", depot))
+            .cloned()
+            .expect("sync conflict");
+        assert_eq!(before.pending_sources, vec![2]);
+        assert_eq!(before.source_rev, 3);
+        assert!(!unresolved_for_submit(&st, "ws1", &opened_files(&st)).is_empty());
+
+        let done = accept_resolve(
+            &mut st,
+            "ws1",
+            depot,
+            ResolveChoice::Source,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        // The newest source wins even though the output describes every head.
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "head3");
+        assert_eq!(done.printed_sources, vec![2, 3]);
+        assert_eq!(
+            format_resolve_result_lines(&done.record, &done.printed_sources),
+            accepted_source_lines(&done.record, &[2, 3])
+        );
+        assert!(done.record.resolved);
+        assert!(done.record.pending_sources.is_empty());
+
+        // One record, cleared history, and the same submit gate as before.
+        let stored = st.resolves.get(&resolve_key("ws1", depot)).unwrap();
+        assert!(stored.resolved);
+        assert_eq!(stored.accepted, "source");
+        assert!(stored.pending_sources.is_empty());
+        assert_eq!(st.resolves.len(), 1);
+        assert!(unresolved_for_submit(&st, "ws1", &opened_files(&st)).is_empty());
+        assert_eq!(resolve_records_for(&st, "ws1", Some(true), &[], "").len(), 1);
+        assert!(resolve_records_for(&st, "ws1", Some(false), &[], "").is_empty());
+    }
+
+    #[test]
+    fn accept_after_three_head_moves_prints_each_source_pair() {
+        let (mut st, local, depot) = head_move_state("headmove3", "head4", 4);
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 2, 1));
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 3, 2));
+        assert!(sync_keeps_opened_file(&mut st, "ws1", &local, depot, 4, 3));
+        let before = st
+            .resolves
+            .get(&resolve_key("ws1", depot))
+            .cloned()
+            .expect("sync conflict");
+        assert_eq!(before.pending_sources, vec![2, 3]);
+        assert_eq!(before.source_rev, 4);
+        assert!(!unresolved_for_submit(&st, "ws1", &opened_files(&st)).is_empty());
+
+        let done = accept_resolve(
+            &mut st,
+            "ws1",
+            depot,
+            ResolveChoice::Source,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "head4");
+        assert_eq!(done.printed_sources, vec![2, 3, 4]);
+        assert_eq!(
+            format_resolve_result_lines(&done.record, &done.printed_sources),
+            accepted_source_lines(&done.record, &[2, 3, 4])
+        );
+        assert!(done.record.resolved);
+        assert!(done.record.pending_sources.is_empty());
+
+        let stored = st.resolves.get(&resolve_key("ws1", depot)).unwrap();
+        assert!(stored.resolved);
+        assert_eq!(stored.accepted, "source");
+        assert!(stored.pending_sources.is_empty());
+        assert_eq!(st.resolves.len(), 1);
+        assert!(unresolved_for_submit(&st, "ws1", &opened_files(&st)).is_empty());
+    }
+
     #[test]
     fn resolve_pending_sources_round_trip_and_legacy_defaults() {
         let mut st = default_state();
@@ -22967,7 +23156,7 @@ mod resolve_tests {
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "source head");
         assert!(done.record.resolved);
         assert_eq!(done.record.accepted, "source");
-        let lines = format_resolve_result_lines(&done.record);
+        let lines = format_resolve_result_lines(&done.record, &done.printed_sources);
         assert_eq!(
             lines[0],
             format!("{} - vs //depot/source.txt#5", done.record.local)
