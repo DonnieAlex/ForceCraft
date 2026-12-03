@@ -49,6 +49,8 @@ Documentation:
 - [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
 - [Server restore runbook](docs/restore-runbook.md) — verify a bundle, restore,
   roll back and check the result.
+- [Observability reference](docs/observability.md) — metadata, admission,
+  proxy/cache and audit counters with their environment controls.
 - [TLS, DNS and reverse-proxy cookbook](docs/tls-reverse-proxy.md) — local CA,
   TLS termination or SNI passthrough, trust and troubleshooting.
 - [Cross-machine test](docs/CROSS_MACHINE_TEST.md) — install, connect two
