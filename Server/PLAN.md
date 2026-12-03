@@ -97,8 +97,8 @@ used only to confirm understanding — never to copy code.
 
 ## Packaging & CI (DONE)
 
-- [x] `build.yaml`: Rocky 9 → Rocky 8 → Ubuntu 26.04 → Ubuntu 24.04 → agnostic tarball, then Windows (no macOS)
-- [x] CI on every commit to the default branch (`master`)
+- [x] `build.yaml`: Rocky Linux 9 container → one portable tarball; scheduled Tuesday/Thursday and manual dispatch publish a release
+- [x] CI on the Tuesday/Thursday schedule and on manual dispatch (`master`)
 
 ---
 

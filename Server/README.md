@@ -68,7 +68,7 @@ below are implemented and verified against the official `p4` client.
 - [x] On-disk persistence (JSON metadata + depot archives), reload on startup
 - [x] Crash-consistent state snapshots: staged write + `fsync` + atomic rename,
       directory `fsync`, checksum sidecar and a previous-generation fallback
-- [x] CI on every commit (`build.yaml`): Rocky 8/9, Ubuntu 24.04/26.04, portable tarball, Windows
+- [x] CI on a Tuesday/Thursday schedule and manual dispatch (`build.yaml`): Rocky Linux 9 container, portable tarball, published release
 
 See [PLAN.md](PLAN.md) for the full parity roadmap and what remains, and
 [INSTALLATION_INSTRUCTIONS.md](INSTALLATION_INSTRUCTIONS.md) for a complete
