@@ -399,7 +399,7 @@ Methodology: {METHOD.format(repo=repo)}.
             "wrong offset rejected; official p4 still restarts.",
             "—",
             "—",
-            "docs/gui-parity/evidence/EV-010/125-download-resume",
+            "docs/gui-parity/evidence/EV-010/131-download-resume",
         ),
         ["area:protocol", "kind:task", "status:todo", "priority:P2", "needs:gate"],
     )
