@@ -2724,7 +2724,24 @@ fn run_remote(
                     .map_err(|e| format!("upstream -> client: {e}"))?;
             }
             Poll::Idle => {}
-            Poll::Closed => break,
+            Poll::Closed => {
+                // The target went away before it sent `release`. Never fall
+                // through as if the command completed: the client would wait
+                // forever (or keep a truncated reply). Report a failed command
+                // so the client gets a clean release, and leave the client
+                // connection usable. The next command opens a fresh upstream
+                // connection because the primed one has been consumed.
+                closer.close();
+                if service_failed || (service_attempted && !service_authed) {
+                    reject_command(client, "Authentication at broker failed!")?;
+                } else {
+                    reject_command(
+                        client,
+                        "Broker lost the connection to the target before the command completed.",
+                    )?;
+                }
+                return Ok(RemoteOutcome::Rejected);
+            }
         }
         match client.poll().map_err(|e| e.to_string())? {
             Poll::Frame(frame) => {
@@ -3498,5 +3515,442 @@ redirection = selective;
             2
         );
         assert_eq!(parse_debug_level(&["".to_string()]), 0);
+    }
+
+    // ---- upstream drop/reconnect coverage ---------------------------------
+    //
+    // The broker primes one upstream connection for the greeting and then
+    // forwards one command per connection. These tests use a scripted loopback
+    // listener as the target: it can answer the greeting, read a command, then
+    // close, which is what a dropped target looks like to the broker.
+    //
+    // Every read below is bounded so a regression cannot hang the suite.
+
+    #[derive(Debug)]
+    enum WireEvent {
+        Frame(Message),
+        Closed,
+        Timeout,
+    }
+
+    fn next_wire_event(stream: &mut FrameStream, wait: Duration) -> WireEvent {
+        let deadline = Instant::now() + wait;
+        loop {
+            match stream.poll().expect("poll frame stream") {
+                Poll::Frame(frame) => return WireEvent::Frame(frame),
+                Poll::Closed => return WireEvent::Closed,
+                Poll::Idle => {
+                    if Instant::now() >= deadline {
+                        return WireEvent::Timeout;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
+    fn read_frame_within(stream: &mut FrameStream, wait: Duration) -> Message {
+        match next_wire_event(stream, wait) {
+            WireEvent::Frame(frame) => frame,
+            WireEvent::Closed => panic!("stream closed before the expected frame"),
+            WireEvent::Timeout => panic!("timed out before the expected frame"),
+        }
+    }
+
+    /// Read frames until `release`, returning everything seen including it.
+    /// Timeouts and early closes are failures because a command must end with
+    /// an explicit release on the client side.
+    fn read_until_release(stream: &mut FrameStream, wait: Duration) -> Vec<Message> {
+        let deadline = Instant::now() + wait;
+        let mut frames = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match next_wire_event(stream, remaining.max(Duration::from_millis(1))) {
+                WireEvent::Frame(frame) => {
+                    let release = frame.func() == Some("release");
+                    frames.push(frame);
+                    if release {
+                        return frames;
+                    }
+                }
+                WireEvent::Closed => {
+                    panic!("client connection closed before release; frames: {frames:?}")
+                }
+                WireEvent::Timeout => {
+                    panic!("timed out waiting for release; frames: {frames:?}")
+                }
+            }
+        }
+    }
+
+    fn read_command_frame(stream: &mut FrameStream, wait: Duration) -> Message {
+        let deadline = Instant::now() + wait;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let frame = read_frame_within(stream, remaining.max(Duration::from_millis(1)));
+            if frame
+                .func()
+                .map(|func| func.starts_with("user-"))
+                .unwrap_or(false)
+            {
+                return frame;
+            }
+        }
+    }
+
+    fn protocol_hello() -> Message {
+        let mut hello = Message::new();
+        hello
+            .put("prog", "p4")
+            .put("version", "2026.1")
+            .put("client", "ws")
+            .put("api", "99999")
+            .put("port", "127.0.0.1:12345")
+            .put("func", "protocol");
+        hello
+    }
+
+    fn command_frame(name: &str) -> Message {
+        let mut command = Message::new();
+        command
+            .put("", "-m1")
+            .put("user", "alice")
+            .put("client", "ws")
+            .put("prog", "p4")
+            .put("version", "2026.1")
+            .put("func", format!("user-{name}"));
+        command
+    }
+
+    fn client_release2() -> Message {
+        let mut release = Message::new();
+        release.put("func", "release2");
+        release
+    }
+
+    fn upstream_output(text: &str) -> Message {
+        let mut output = Message::new();
+        output
+            .put("fmt0", "%message%")
+            .put("message", text)
+            .put("func", "client-Message");
+        output
+    }
+
+    fn upstream_release() -> Message {
+        let mut release = Message::new();
+        release.put("func", "release");
+        release
+    }
+
+    fn bind_upstream() -> (TcpListener, Endpoint) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake upstream");
+        let address = listener.local_addr().unwrap();
+        (
+            listener,
+            Endpoint {
+                host: address.ip().to_string(),
+                port: address.port(),
+                tls: false,
+            },
+        )
+    }
+
+    fn broker_state_for(target: Endpoint) -> Arc<BrokerState> {
+        Arc::new(BrokerState {
+            config: BrokerConfig::default(),
+            target_raw: target.authority(),
+            target,
+            altservers: HashMap::new(),
+            altserver_raw: HashMap::new(),
+            upstream_tls: UpstreamTls::default(),
+            active: AtomicU64::new(0),
+            connections: AtomicU64::new(0),
+            started: Instant::now(),
+            log: Mutex::new(None),
+            debug_level: 0,
+            quiet: true,
+            listen_port: 0,
+            directory: PathBuf::from("."),
+        })
+    }
+
+    /// One end is handed to `handle_connection`, the other to the test.
+    fn connected_client_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind client pair");
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).expect("connect test client");
+        let (broker, _) = listener.accept().expect("accept test client");
+        client.set_nodelay(true).ok();
+        client
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        (client, broker)
+    }
+
+    fn failing_frame<'a>(frames: &'a [Message], needle: &str) -> Option<&'a Message> {
+        frames.iter().find(|frame| {
+            frame
+                .get_str("reason")
+                .map(|reason| reason.contains(needle))
+                .unwrap_or(false)
+        })
+    }
+
+    #[test]
+    fn upstream_drop_mid_command_fails_and_next_command_reconnects() {
+        const SECOND_OK: &str = "broker test: second command answered";
+        let (upstream, target) = bind_upstream();
+        let state = broker_state_for(target);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let upstream_thread = std::thread::spawn(move || {
+            // First command: answer the greeting, read the forwarded command,
+            // then close without a release.
+            let (stream, _) = upstream.accept().expect("accept primed connection");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let hello = read_frame_within(&mut frames, Duration::from_secs(2));
+            assert_eq!(hello.func(), Some("protocol"));
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert!(command.func().unwrap_or("").starts_with("user-"));
+            drop(frames);
+
+            // Second command: the broker must open a fresh connection.
+            let (stream, _) = upstream.accept().expect("accept reconnected upstream");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            read_command_frame(&mut frames, Duration::from_secs(2));
+            frames.write(&upstream_output(SECOND_OK)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        let greeting = read_frame_within(&mut client, Duration::from_secs(2));
+        assert_eq!(greeting.func(), Some("protocol"));
+
+        client.write(&command_frame("changes")).unwrap();
+        let failure = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            failing_frame(&failure, "lost the connection").is_some(),
+            "a dropped upstream must produce an explicit failure, got {failure:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        client.write(&command_frame("info")).unwrap();
+        let success = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            success
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(SECOND_OK)),
+            "the next command did not reach a fresh upstream connection: {success:?}"
+        );
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        upstream_thread.join().expect("upstream thread panicked");
+    }
+
+    #[test]
+    fn upstream_drop_after_partial_output_reports_failure() {
+        const PARTIAL: &str = "broker test: partial output";
+        let (upstream, target) = bind_upstream();
+        let state = broker_state_for(target);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let upstream_thread = std::thread::spawn(move || {
+            let (stream, _) = upstream.accept().expect("accept primed connection");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            read_frame_within(&mut frames, Duration::from_secs(2));
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            read_command_frame(&mut frames, Duration::from_secs(2));
+            frames.write(&upstream_output(PARTIAL)).unwrap();
+            // Close mid-command: the client saw some output but no release.
+            drop(frames);
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        read_frame_within(&mut client, Duration::from_secs(2));
+        client.write(&command_frame("changes")).unwrap();
+
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        let partial_at = frames
+            .iter()
+            .position(|frame| frame.get_str("message") == Some(PARTIAL))
+            .expect("partial output should be forwarded");
+        let failure_at = frames
+            .iter()
+            .position(|frame| {
+                failing_frame(std::slice::from_ref(frame), "lost the connection").is_some()
+            })
+            .expect("truncated command needs an explicit failure");
+        assert!(
+            failure_at > partial_at,
+            "failure must follow the partial output: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        upstream_thread.join().expect("upstream thread panicked");
+    }
+
+    #[test]
+    fn upstream_connect_refusal_ends_client_with_eof() {
+        // Reserve a loopback port and release it so the next connect is
+        // refused, without starting a listener that could accept it.
+        let port = {
+            let probe = TcpListener::bind(("127.0.0.1", 0)).expect("reserve port");
+            probe.local_addr().unwrap().port()
+        };
+        let state = broker_state_for(Endpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            tls: false,
+        });
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        let started = Instant::now();
+        client.write(&protocol_hello()).unwrap();
+        match next_wire_event(&mut client, Duration::from_secs(2)) {
+            WireEvent::Closed => {}
+            other => panic!("connect refusal must surface as EOF, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "connect refusal took {:?}",
+            started.elapsed()
+        );
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        let error = outcome.expect_err("refused connect should end the session");
+        assert!(
+            error.contains("connect"),
+            "unexpected refused-connect error: {error}"
+        );
+    }
+
+    #[test]
+    fn repeated_upstream_drops_do_not_busy_loop() {
+        use std::sync::atomic::AtomicBool;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind drop listener");
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = Endpoint {
+            host: address.ip().to_string(),
+            port: address.port(),
+            tls: false,
+        };
+        let accepts = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let counter = Arc::clone(&accepts);
+        let flag = Arc::clone(&stop);
+        let upstream_thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        // Drop immediately: every upstream connection fails.
+                        drop(stream);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let state = broker_state_for(target);
+        let (client_stream, broker_stream) = connected_client_pair();
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        let started = Instant::now();
+        client.write(&protocol_hello()).unwrap();
+        client.write(&command_frame("changes")).unwrap();
+
+        // A dropped target may surface as EOF or as an explicit failure plus
+        // release; either is fine. What matters is that it terminates quickly.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut frames = Vec::new();
+        let mut saw_release = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match next_wire_event(&mut client, remaining.max(Duration::from_millis(1))) {
+                WireEvent::Frame(frame) => {
+                    let release = frame.func() == Some("release");
+                    frames.push(frame);
+                    if release {
+                        saw_release = true;
+                        break;
+                    }
+                }
+                WireEvent::Closed => break,
+                WireEvent::Timeout => {
+                    panic!("repeated drops hung the broker; frames: {frames:?}")
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "repeated drops exceeded the bounded wait"
+        );
+        if saw_release {
+            assert!(
+                failing_frame(&frames, "lost the connection").is_some(),
+                "a dropped upstream must report a failure: {frames:?}"
+            );
+            client.write(&client_release2()).unwrap();
+        }
+
+        drop(client);
+        let _ = server.join().expect("broker thread panicked");
+
+        stop.store(true, Ordering::Relaxed);
+        upstream_thread.join().expect("upstream thread panicked");
+        let attempts = accepts.load(Ordering::Relaxed);
+        assert!(
+            attempts <= 2,
+            "one command should make a bounded number of upstream attempts, saw {attempts}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "repeated drops took {:?}",
+            started.elapsed()
+        );
     }
 }
