@@ -339,6 +339,46 @@ before changing code:
   after the infrastructure is fixed; the helper prints failed check
   annotations when checks existed.
 
+## 9b. Flake, rerun, retention and cleanup policy
+
+A red gate is presumed real until evidence shows otherwise.
+
+**Classify the failure before touching it:**
+
+- **Code failure** — deterministic test/check failure, compile error, wire or
+  behavior regression, or a parity diff. Fix the cause; do not rerun for luck.
+- **Infrastructure failure** — zero-step jobs, a billing/spending/runner/Actions
+  annotation, a registry or network outage, or a runner that dies before
+  checkout. Post `BLOCKED` with the exact annotation, open an `[OPS]` issue, and
+  keep branches/PRs open.
+- **Flake candidate** — the same commit and command passed on a clean rerun
+  without a code change, and the failure names timing, a busy port, a leftover
+  process, a foreign temp file or an OOM. A flake claim needs the full log, the
+  failed step and command, the seed/port/timing, whether sibling jobs passed,
+  and a local reproduction attempt. Record it on the round issue.
+
+**Rerun rules:**
+
+- Never rerun a red build merely to see whether it turns green.
+- Rerun only after a fix commit, an explicit infrastructure fix, or a filed
+  `[OPS]`/issue carrying the evidence above and the reason for one retry.
+- Allow one evidence-backed retry per failure. A second red on the same test or
+  job is a real failure or a design review, not another retry.
+- Do not mask a step with `continue-on-error`, `if: always()`, a skipped
+  required check, or an administrative force-merge.
+
+**Retention and cleanup:**
+
+- Keep the current green round run and its artifacts; keep red-run logs until
+  the linked `[OPS]` issue is closed. GitHub's normal run retention applies
+  otherwise.
+- Keep release artifacts for as long as the release is supported; delete a
+  superseded local tarball only after a newer verified one is stored.
+- After a round merge, delete the round and issue branches, remove worktrees,
+  run `git worktree prune`, remove temporary `target/` and log copies, and
+  confirm no ForceCraft, `p4d` or GUI process is left running.
+- Keep committed numbered evidence; do not commit ad-hoc logs or build output.
+
 ## 10. Security and clean-room
 
 - Follow the project’s licensing/branding rules: no vendor code or assets; use

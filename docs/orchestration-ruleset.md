@@ -86,6 +86,14 @@ Before reporting or committing:
 - parity counts in `Server/PARITY.md`, `docs/gui-parity/README.md` and
   `docs/agent-status.md` updated when they change.
 
+A gate failure is real until classified as code, infrastructure or a flake
+candidate. Never rerun red merely to see whether it turns green: a rerun needs
+a fix commit, an explicit infrastructure fix, or filed flake evidence with one
+bounded retry. Keep the current green round run and its artifacts, keep red-run
+logs until the linked `[OPS]` issue closes, and clean branches, worktrees,
+temporary `target/` trees and stray processes after every round. See
+[`parallel-work-methodology.md`](plans/parallel-work-methodology.md) §9b.
+
 ## 6. Status tags and reports
 
 - `[FIXED]` — implemented, committed, pushed and verified at the current HEAD.

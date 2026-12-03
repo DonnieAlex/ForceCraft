@@ -3,6 +3,10 @@ name: Build watch
 # Proposal 5: the twice-weekly scheduled build is the safety net. If it fails,
 # open (or update) one [OPS] issue so the next round owns the fix. This job is
 # intentionally tiny: it only runs after a scheduled Build failure.
+#
+# Do not rerun the failed workflow just to clear this issue. A rerun needs a fix
+# commit, an explicit infrastructure fix, or filed flake evidence; see
+# docs/plans/parallel-work-methodology.md section 9b.
 on:
   workflow_run:
     workflows: ["Build"]
