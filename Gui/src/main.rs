@@ -3426,6 +3426,48 @@ struct SubmitState {
     last_submitted: Option<u32>,
 }
 
+impl SubmitState {
+    /// The files the dialog will actually send. The checkbox state is the only
+    /// source of truth; the table selection is never consulted here so a
+    /// refresh cannot silently change the submitted set.
+    fn included_files(&self) -> impl Iterator<Item = &SubmitFileState> {
+        self.files.iter().filter(|file| file.included)
+    }
+
+    fn included_paths(&self) -> Vec<String> {
+        self.included_files()
+            .map(|file| file.depot.clone())
+            .collect()
+    }
+
+    fn set_all_included(&mut self, included: bool) {
+        for file in &mut self.files {
+            file.included = included;
+        }
+    }
+
+    /// Arguments for `user-submit`, or `None` when the working copy cannot be
+    /// sent (default changelist or no included files). Keeping this beside the
+    /// state lets the dialog count and the server command share one set.
+    fn submit_args(&self) -> Option<Vec<String>> {
+        if self.change == 0 {
+            return None;
+        }
+        let paths = self.included_paths();
+        if paths.is_empty() {
+            return None;
+        }
+        let mut args = vec!["-c".to_string(), self.change.to_string()];
+        if self.unchanged.reopen() {
+            args.push("-r".to_string());
+        }
+        args.push("-d".to_string());
+        args.push(self.description.trim().to_string());
+        args.extend(paths);
+        Some(args)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SubmitStage {
     Idle,
@@ -3497,6 +3539,12 @@ struct SubmitValidation {
     sync_known: usize,
     sync_stale: usize,
     sync_unknown: usize,
+}
+
+/// A job fix is passed as one command argument, so a name that would split on
+/// whitespace cannot be attached.
+fn submit_job_name_is_valid(job: &str) -> bool {
+    job.split_whitespace().count() == 1
 }
 
 #[derive(Clone, Default)]
@@ -3771,7 +3819,7 @@ impl DiffWhitespace {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DiffLineKind {
     Context,
     Add,
@@ -7836,6 +7884,60 @@ fn resolve_result_was_skipped(text: &str) -> bool {
     text.to_ascii_lowercase().contains("resolve skipped")
 }
 
+/// Serializes tests that redirect the process-wide settings file. Production
+/// code never takes this lock.
+#[cfg(test)]
+static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Holds [`SETTINGS_TEST_LOCK`] for the whole test scope, points the settings
+/// file at a private temporary path, and restores the previous environment
+/// value (or removes it) on drop so parallel tests cannot observe the redirect.
+#[cfg(test)]
+struct SettingsTestGuard {
+    previous: Option<std::ffi::OsString>,
+    path: std::path::PathBuf,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl SettingsTestGuard {
+    fn new(tag: &str) -> Self {
+        let lock = SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous = std::env::var_os("FORCECRAFT_GUI_SETTINGS");
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-gui-{tag}-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
+        Self {
+            previous,
+            path,
+            _lock: lock,
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+impl Drop for SettingsTestGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var("FORCECRAFT_GUI_SETTINGS", value),
+            None => std::env::remove_var("FORCECRAFT_GUI_SETTINGS"),
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 fn settings_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("FORCECRAFT_GUI_SETTINGS") {
         return std::path::PathBuf::from(path);
@@ -7847,8 +7949,17 @@ fn settings_path() -> std::path::PathBuf {
 }
 
 fn load_settings() -> std::collections::HashMap<String, String> {
+    load_settings_from(&settings_path())
+}
+
+/// Parses the flat `key=value` store. The last occurrence of a duplicate key
+/// wins; a line without `=` is ignored. A missing or unreadable file is an
+/// empty store, which is the same result as a first launch.
+fn load_settings_from(
+    path: &std::path::Path,
+) -> std::collections::HashMap<String, String> {
     let mut values = std::collections::HashMap::new();
-    if let Ok(text) = std::fs::read_to_string(settings_path()) {
+    if let Ok(text) = std::fs::read_to_string(path) {
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -7863,7 +7974,13 @@ fn load_settings() -> std::collections::HashMap<String, String> {
 }
 
 fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(), String> {
-    let path = settings_path();
+    save_settings_to(&settings_path(), values)
+}
+
+fn save_settings_to(
+    path: &std::path::Path,
+    values: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
     let mut text = String::from("# ForceCraft GUI settings\n");
     let mut keys: Vec<&String> = values.keys().collect();
     keys.sort();
@@ -7873,11 +7990,11 @@ fn save_settings(values: &std::collections::HashMap<String, String>) -> Result<(
             text.push_str(&format!("{key}={value}\n"));
         }
     }
-    std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
 }
@@ -11331,6 +11448,17 @@ fn parse_diff_text(raw: &str) -> DiffParse {
         }
     }
 
+    if parsed.rows.is_empty()
+        && !parsed.binary
+        && !parsed.truncated
+        && parsed.note.is_none()
+        && !raw.trim().is_empty()
+    {
+        parsed.note = Some(
+            "The diff output did not contain any hunks that could be read.".to_string(),
+        );
+    }
+
     parsed
 }
 
@@ -11475,6 +11603,45 @@ fn build_diff_view(
         start = end;
     }
     (rows, chunks, added, removed)
+}
+
+/// Where a chunk step would land. `None` means the button is disabled at the
+/// first or last chunk: navigation stops at the ends instead of wrapping.
+fn diff_chunk_step(current: usize, count: usize, forward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let current = current.min(count - 1);
+    if forward {
+        (current + 1 < count).then_some(current + 1)
+    } else if current > 0 {
+        Some(current - 1)
+    } else {
+        None
+    }
+}
+
+/// Clamp a requested chunk index to the current chunk list. `None` only for an
+/// empty list, so callers can keep the stored index at zero.
+fn diff_chunk_index(index: usize, count: usize) -> Option<usize> {
+    if count == 0 {
+        None
+    } else {
+        Some(index.min(count - 1))
+    }
+}
+
+/// The status shown when the diff command produced no text at all. An empty
+/// result is a note, not a failure; only a failed command is an error.
+fn empty_diff_status(error: bool) -> (Option<&'static str>, Option<&'static str>) {
+    if error {
+        (
+            Some("The diff command failed; see the Log pane."),
+            None,
+        )
+    } else {
+        (None, Some("No differences."))
+    }
 }
 
 fn diff_display_text(row: &DiffRow) -> &str {
@@ -13458,6 +13625,96 @@ fn decode_connection_profiles(raw: &str) -> Vec<ConnectionProfile> {
     profiles
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConnectionProfileList {
+    Recent,
+    Favorite,
+}
+
+/// Loads one additive connection list from the settings map. A missing key is
+/// an empty list, a malformed value is rejected as a whole by the decoder, and
+/// duplicate records are collapsed before the list is bounded. Unrelated
+/// settings keys are never consulted.
+fn load_connection_profiles(
+    settings: &std::collections::HashMap<String, String>,
+    key: &str,
+    limit: usize,
+    list: ConnectionProfileList,
+) -> Vec<ConnectionProfile> {
+    let Some(raw) = settings.get(key) else {
+        return Vec::new();
+    };
+    let mut profiles: Vec<ConnectionProfile> = Vec::new();
+    for profile in decode_connection_profiles(raw) {
+        if profiles.len() >= limit {
+            break;
+        }
+        let duplicate = match list {
+            ConnectionProfileList::Recent => profiles.iter().any(|other| {
+                other.server == profile.server
+                    && other.user == profile.user
+                    && other.client == profile.client
+            }),
+            ConnectionProfileList::Favorite => profiles
+                .iter()
+                .any(|other| other.name.eq_ignore_ascii_case(&profile.name)),
+        };
+        if !duplicate {
+            profiles.push(profile);
+        }
+    }
+    profiles
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConnectionState {
+    NotConfigured,
+    Disconnected,
+    Reconnecting,
+    Connected,
+    LinkLost,
+    ReconnectFailed,
+}
+
+impl ConnectionState {
+    fn label(self) -> &'static str {
+        match self {
+            ConnectionState::NotConfigured => "not configured",
+            ConnectionState::Disconnected => "not connected",
+            ConnectionState::Reconnecting => "reconnecting",
+            ConnectionState::Connected => "connected",
+            ConnectionState::LinkLost => "disconnected (link lost)",
+            ConnectionState::ReconnectFailed => "reconnect failed",
+        }
+    }
+}
+
+/// Single source of truth for the connection banner, the Environment dialog
+/// and the status bar. The precedence is deliberate: an unrecovered link loss
+/// is louder than a pending retry, and a completed connection is never shown
+/// as failed while a newer attempt is running.
+fn connection_state(
+    configured: bool,
+    connected: bool,
+    reconnect_pending: bool,
+    connection_lost: bool,
+    reconnect_failed: bool,
+) -> ConnectionState {
+    if connection_lost {
+        ConnectionState::LinkLost
+    } else if reconnect_pending {
+        ConnectionState::Reconnecting
+    } else if connected {
+        ConnectionState::Connected
+    } else if reconnect_failed {
+        ConnectionState::ReconnectFailed
+    } else if configured {
+        ConnectionState::Disconnected
+    } else {
+        ConnectionState::NotConfigured
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bookmarks and Go To (P1-9)
 //
@@ -14817,6 +15074,10 @@ struct App {
     pending_password_new: Option<String>,
     pending_connection_record: bool,
     reconnect_pending: bool,
+    /// The last reconnect attempt reached the server but failed. Kept separate
+    /// from `connection_lost` so the UI can distinguish a scheduled retry from
+    /// a finished attempt that needs the user's attention.
+    reconnect_failed: bool,
     /// One-shot initial-load chain: `user-info` runs after the workspace list
     /// so the tree can use the reported client root, then the active view
     /// refreshes.
@@ -16910,6 +17171,7 @@ impl App {
             pending_password_new: None,
             pending_connection_record: false,
             reconnect_pending: false,
+            reconnect_failed: false,
             refresh_after_info: false,
             connection_lost: false,
             next_reconnect: None,
@@ -17169,14 +17431,18 @@ impl App {
         }
         // Connection recents/favourites have their own additive schema and are
         // restored even if the general UI snapshot is from an older version.
-        if let Some(raw) = settings.get(RECENT_STORE_KEY) {
-            self.recents = decode_connection_profiles(raw);
-            self.recents.truncate(MAX_RECENT_CONNECTIONS);
-        }
-        if let Some(raw) = settings.get(FAVORITE_STORE_KEY) {
-            self.favorites = decode_connection_profiles(raw);
-            self.favorites.truncate(MAX_FAVORITE_CONNECTIONS);
-        }
+        self.recents = load_connection_profiles(
+            settings,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        );
+        self.favorites = load_connection_profiles(
+            settings,
+            FAVORITE_STORE_KEY,
+            MAX_FAVORITE_CONNECTIONS,
+            ConnectionProfileList::Favorite,
+        );
         // Bookmarks are additive like the connection lists: they survive a UI
         // schema mismatch so a user's saved places are not silently forgotten.
         if let Some(raw) = settings.get(BOOKMARK_STORE_KEY) {
@@ -19790,6 +20056,7 @@ impl App {
         self.live_data = true;
         self.connected = false;
         self.connection_lost = false;
+        self.reconnect_failed = false;
         self.next_reconnect = None;
         self.reconnect_attempts = 0;
         self.reconnect_pending = false;
@@ -20187,6 +20454,7 @@ impl App {
         self.connected = false;
         self.live_data = false;
         self.connection_lost = true;
+        self.reconnect_failed = false;
         self.pending_connection_record = false;
         self.reconnect_pending = false;
         let delay = self.reconnect_delay_secs();
@@ -20245,14 +20513,19 @@ impl App {
         self.reconnect();
     }
 
-    fn reconnect(&mut self) {
+    /// Validates and arms a reconnect to the endpoint the user selected. The
+    /// fields are written to settings before the probe, so a later attempt can
+    /// reuse the same endpoint; recents and favourites are not rewritten here.
+    fn begin_reconnect(&mut self) -> bool {
         if self.busy.is_some() || self.rx.is_some() {
             self.status = "Another operation is running; wait for it to finish.".to_string();
-            return;
+            return false;
         }
         if let Err(error) = self.validate_connection_fields() {
             self.connection_error = Some(error.clone());
             self.connection_lost = false;
+            self.reconnect_pending = false;
+            self.reconnect_failed = true;
             self.next_reconnect = None;
             self.push(format!("fcc: {error}"), true);
             self.add_notification(
@@ -20267,7 +20540,7 @@ impl App {
                 false,
                 false,
             );
-            return;
+            return false;
         }
         self.persist_settings();
         self.connection_error = None;
@@ -20276,6 +20549,7 @@ impl App {
         self.connection_lost = false;
         self.next_reconnect = None;
         self.reconnect_pending = true;
+        self.reconnect_failed = false;
         self.pending_connection_record = true;
         self.status = "Reconnecting…".to_string();
         self.add_notification(
@@ -20295,7 +20569,65 @@ impl App {
             false,
             false,
         );
-        self.start(Job::Info, "user-info", vec![]);
+        true
+    }
+
+    fn reconnect(&mut self) {
+        if self.begin_reconnect() {
+            self.start(Job::Info, "user-info", vec![]);
+        }
+    }
+
+    fn finish_reconnect_attempt(&mut self, error: bool) {
+        if !self.reconnect_pending {
+            return;
+        }
+        self.reconnect_pending = false;
+        if error {
+            self.reconnect_failed = true;
+            self.status = "Reconnect failed".to_string();
+            self.add_notification(
+                Notification::new(
+                    "reconnect-failure",
+                    NotificationSeverity::Warning,
+                    "Reconnect failed",
+                    format!(
+                        "The reconnect probe for {} as {} did not succeed. Use \
+                         Connection > Reconnect or open the Errors window.",
+                        self.server.trim(),
+                        self.user.trim()
+                    ),
+                    NotificationAction::Connection,
+                    NotificationDismiss::Session,
+                ),
+                false,
+                false,
+            );
+        } else {
+            self.reconnect_failed = false;
+            self.connected = true;
+            self.live_data = true;
+            self.status = "Reconnected".to_string();
+            self.mark_notification_read("connection-lost");
+            self.mark_notification_read("reconnect-failure");
+            self.add_notification(
+                Notification::new(
+                    "reconnect-success",
+                    NotificationSeverity::Info,
+                    "Reconnected",
+                    format!(
+                        "The session with {} as {} was re-established.",
+                        self.server.trim(),
+                        self.user.trim()
+                    ),
+                    NotificationAction::Connection,
+                    NotificationDismiss::Session,
+                ),
+                false,
+                false,
+            );
+            self.refresh_active();
+        }
     }
 
     fn close_connection(&mut self) {
@@ -20306,6 +20638,7 @@ impl App {
         self.connected = false;
         self.live_data = false;
         self.connection_lost = false;
+        self.reconnect_failed = false;
         self.next_reconnect = None;
         self.reconnect_pending = false;
         self.pending_connection_record = false;
@@ -20339,6 +20672,7 @@ impl App {
             return;
         }
         self.connection_lost = false;
+        self.reconnect_failed = false;
         self.next_reconnect = None;
         self.reconnect_pending = false;
         self.pending_connection_record = false;
@@ -22535,6 +22869,7 @@ impl App {
                     self.connected = false;
                     self.live_data = false;
                     self.connection_lost = false;
+                    self.reconnect_failed = false;
                     self.next_reconnect = None;
                     self.reconnect_attempts = 0;
                     self.status = "Logged off".to_string();
@@ -22555,6 +22890,7 @@ impl App {
                 } else if job != Job::Trust {
                     self.connected = true;
                     self.connection_lost = false;
+                    self.reconnect_failed = false;
                     self.next_reconnect = None;
                     self.reconnect_attempts = 0;
                 }
@@ -22588,50 +22924,8 @@ impl App {
                     self.record_recent_connection();
                 }
             }
-            if job == Job::Info && self.reconnect_pending {
-                self.reconnect_pending = false;
-                if !error {
-                    self.live_data = true;
-                    self.status = "Reconnected".to_string();
-                    self.mark_notification_read("connection-lost");
-                    self.mark_notification_read("reconnect-failure");
-                    self.add_notification(
-                        Notification::new(
-                            "reconnect-success",
-                            NotificationSeverity::Info,
-                            "Reconnected",
-                            format!(
-                                "The session with {} as {} was re-established.",
-                                self.server.trim(),
-                                self.user.trim()
-                            ),
-                            NotificationAction::Connection,
-                            NotificationDismiss::Session,
-                        ),
-                        false,
-                        false,
-                    );
-                    self.refresh_active();
-                } else {
-                    self.status = "Reconnect failed".to_string();
-                    self.add_notification(
-                        Notification::new(
-                            "reconnect-failure",
-                            NotificationSeverity::Warning,
-                            "Reconnect failed",
-                            format!(
-                                "The reconnect probe for {} as {} did not succeed. Use \
-                                 Connection > Reconnect or open the Errors window.",
-                                self.server.trim(),
-                                self.user.trim()
-                            ),
-                            NotificationAction::Connection,
-                            NotificationDismiss::Session,
-                        ),
-                        false,
-                        false,
-                    );
-                }
+            if job == Job::Info {
+                self.finish_reconnect_attempt(error);
             }
             if job == Job::Info && self.refresh_after_info {
                 self.refresh_after_info = false;
@@ -25071,6 +25365,20 @@ impl App {
             return;
         }
 
+        // The window owns a working copy. Re-invoking Submit while that copy is
+        // still live (for example after a failed attempt, or from a second
+        // shortcut press) must not rebuild it from the table and discard the
+        // user's file selection or description. A different changelist, an
+        // in-flight stage, or a working copy that already submitted still
+        // starts from the current pending rows.
+        if self.submit.as_ref().is_some_and(|state| {
+            state.change == target
+                && state.last_submitted.is_none()
+                && self.submit_stage == SubmitStage::Idle
+        }) {
+            return;
+        }
+
         let mut files = Vec::new();
         let mut seen = BTreeSet::new();
         if !selected_paths.is_empty() {
@@ -25293,7 +25601,7 @@ impl App {
         if let Some(reason) = Self::default_changelist_submit_block(state.change) {
             validation.blockers.push(reason.to_string());
         }
-        validation.included = state.files.iter().filter(|file| file.included).count();
+        validation.included = state.included_paths().len();
         if state.description.trim().is_empty() {
             validation
                 .blockers
@@ -25322,7 +25630,7 @@ impl App {
             ));
         }
         for job in &state.jobs {
-            if job.split_whitespace().count() != 1 {
+            if !submit_job_name_is_valid(job) {
                 validation
                     .blockers
                     .push(format!("Job name '{job}' is not well-formed."));
@@ -25425,7 +25733,7 @@ impl App {
             }
         }
         text.push_str("\nFiles:\n");
-        for file in state.files.iter().filter(|file| file.included) {
+        for file in state.included_files() {
             text.push('\t');
             text.push_str(&file.depot);
             if file.rev > 0 {
@@ -25550,36 +25858,18 @@ impl App {
         let Some(state) = self.submit.as_ref() else {
             return;
         };
-        let change = state.change;
-        if change == 0 {
+        let Some(args) = state.submit_args() else {
+            let message = if state.change == 0 {
+                "The changelist must be saved before the files can be submitted."
+            } else {
+                "Select at least one file to submit."
+            };
             if let Some(state) = self.submit.as_mut() {
-                state.error = Some(
-                    "The changelist must be saved before the files can be submitted.".to_string(),
-                );
+                state.error = Some(message.to_string());
             }
             self.submit_stage = SubmitStage::Idle;
             return;
-        }
-        let paths: Vec<String> = state
-            .files
-            .iter()
-            .filter(|file| file.included)
-            .map(|file| file.depot.clone())
-            .collect();
-        if paths.is_empty() {
-            if let Some(state) = self.submit.as_mut() {
-                state.error = Some("Select at least one file to submit.".to_string());
-            }
-            self.submit_stage = SubmitStage::Idle;
-            return;
-        }
-        let mut args = vec!["-c".to_string(), change.to_string()];
-        if state.unchanged.reopen() {
-            args.push("-r".to_string());
-        }
-        args.push("-d".to_string());
-        args.push(state.description.trim().to_string());
-        args.extend(paths);
+        };
         if self.busy.is_some() {
             if let Some(state) = self.submit.as_mut() {
                 state.error = Some("Another operation is still running.".to_string());
@@ -30254,11 +30544,13 @@ impl App {
         }
         self.diff.loading = false;
         if self.diff.capture.trim().is_empty() {
-            self.diff.error = Some(if error {
-                "The diff command failed; see the Log pane.".to_string()
-            } else {
-                "No differences.".to_string()
-            });
+            let (error, note) = empty_diff_status(error);
+            self.diff.error = error.map(str::to_string);
+            self.diff.note = note.map(str::to_string);
+            self.diff.raw_rows.clear();
+            self.diff.binary = false;
+            self.diff.truncated = false;
+            self.rebuild_diff_view();
             return;
         }
         let parsed = parse_diff_text(&self.diff.capture);
@@ -30287,22 +30579,23 @@ impl App {
         self.diff.chunks = chunks;
         self.diff.added = added;
         self.diff.removed = removed;
-        if self.diff.chunks.is_empty() {
-            self.diff.chunk = 0;
-            self.diff.scroll_to = Some(0);
-        } else {
-            self.diff.chunk = self.diff.chunk.min(self.diff.chunks.len() - 1);
-            self.diff.scroll_to = Some(self.diff.chunks[self.diff.chunk].start);
+        match diff_chunk_index(self.diff.chunk, self.diff.chunks.len()) {
+            Some(index) => {
+                self.diff.chunk = index;
+                self.diff.scroll_to = Some(self.diff.chunks[index].start);
+            }
+            None => {
+                self.diff.chunk = 0;
+                self.diff.scroll_to = Some(0);
+            }
         }
     }
 
     fn jump_to_diff_chunk(&mut self, index: usize) {
-        if self.diff.chunks.is_empty() {
-            return;
+        if let Some(index) = diff_chunk_index(index, self.diff.chunks.len()) {
+            self.diff.chunk = index;
+            self.diff.scroll_to = Some(self.diff.chunks[index].start);
         }
-        let index = index.min(self.diff.chunks.len() - 1);
-        self.diff.chunk = index;
-        self.diff.scroll_to = Some(self.diff.chunks[index].start);
     }
 
     // -----------------------------------------------------------------------
@@ -34204,16 +34497,19 @@ impl App {
 
                 // Connection state is always visible: a lost link is the one
                 // condition that makes every other view stale.
-                let (connection_text, connection_color) = if self.connection_lost {
-                    ("Connection lost", RED)
-                } else if self.reconnect_pending {
-                    ("Reconnecting", TEXT_DIM)
-                } else if self.connected {
-                    ("Connected", TEXT_SOFT)
-                } else if self.configured {
-                    ("Not connected", TEXT_MUTED)
-                } else {
-                    ("No connection", TEXT_MUTED)
+                let (connection_text, connection_color) = match connection_state(
+                    self.configured,
+                    self.connected,
+                    self.reconnect_pending,
+                    self.connection_lost,
+                    self.reconnect_failed,
+                ) {
+                    ConnectionState::LinkLost => ("Connection lost", RED),
+                    ConnectionState::Reconnecting => ("Reconnecting", TEXT_DIM),
+                    ConnectionState::Connected => ("Connected", TEXT_SOFT),
+                    ConnectionState::ReconnectFailed => ("Reconnect failed", RED),
+                    ConnectionState::Disconnected => ("Not connected", TEXT_MUTED),
+                    ConnectionState::NotConfigured => ("No connection", TEXT_MUTED),
                 };
                 painter.text(
                     Pos2::new(rect.right() - 320.0, rect.center().y),
@@ -44953,29 +45249,24 @@ impl App {
         });
 
         let chunk_count = self.diff.chunks.len();
-        let current_chunk = if chunk_count == 0 {
-            0
-        } else {
-            self.diff.chunk.min(chunk_count - 1)
-        };
+        let current_chunk = diff_chunk_index(self.diff.chunk, chunk_count).unwrap_or(0);
+        let prev_chunk = diff_chunk_step(current_chunk, chunk_count, false);
+        let next_chunk = diff_chunk_step(current_chunk, chunk_count, true);
         let mut jump_to: Option<usize> = None;
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(current_chunk > 0, egui::Button::new("◀ Prev"))
+                .add_enabled(prev_chunk.is_some(), egui::Button::new("◀ Prev"))
                 .on_hover_text("Previous difference")
                 .clicked()
             {
-                jump_to = Some(current_chunk.saturating_sub(1));
+                jump_to = prev_chunk;
             }
             if ui
-                .add_enabled(
-                    current_chunk + 1 < chunk_count,
-                    egui::Button::new("Next ▶"),
-                )
+                .add_enabled(next_chunk.is_some(), egui::Button::new("Next ▶"))
                 .on_hover_text("Next difference")
                 .clicked()
             {
-                jump_to = Some(current_chunk + 1);
+                jump_to = next_chunk;
             }
             if chunk_count > 0 {
                 ui.label(format!(
@@ -44995,7 +45286,7 @@ impl App {
                     && ui.input(|input| input.key_pressed(egui::Key::Enter)));
             if go && chunk_count > 0 {
                 if let Ok(number) = self.diff.jump.trim().parse::<usize>() {
-                    jump_to = Some(number.saturating_sub(1).min(chunk_count - 1));
+                    jump_to = diff_chunk_index(number.saturating_sub(1), chunk_count);
                 }
             }
             if ui
@@ -53860,6 +54151,7 @@ impl App {
                     self.connection_error = None;
                     self.connection_open = false;
                     self.connection_lost = false;
+                    self.reconnect_failed = false;
                     self.next_reconnect = None;
                     self.pending_connection_record = true;
                     self.start(Job::Login, "user-login", vec![]);
@@ -59052,14 +59344,10 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         if ui.small_button("Select All").clicked() {
-                            for file in &mut state.files {
-                                file.included = true;
-                            }
+                            state.set_all_included(true);
                         }
                         if ui.small_button("Select None").clicked() {
-                            for file in &mut state.files {
-                                file.included = false;
-                            }
+                            state.set_all_included(false);
                         }
                     });
                     egui::ScrollArea::vertical()
@@ -59146,7 +59434,7 @@ impl App {
                                 .clicked()
                             {
                                 let job = state.job_input.trim().to_string();
-                                if job.split_whitespace().count() != 1 {
+                                if !submit_job_name_is_valid(&job) {
                                     state.error = Some(
                                         "Job names must not contain whitespace.".to_string(),
                                     );
@@ -61252,15 +61540,14 @@ impl App {
     }
 
     fn connection_state_label(&self) -> &'static str {
-        if self.connection_lost {
-            "disconnected (link lost)"
-        } else if self.connected {
-            "connected"
-        } else if self.configured {
-            "not connected"
-        } else {
-            "not configured"
-        }
+        connection_state(
+            self.configured,
+            self.connected,
+            self.reconnect_pending,
+            self.connection_lost,
+            self.reconnect_failed,
+        )
+        .label()
     }
 
     fn tls_trust_label(&self) -> String {
@@ -68830,10 +69117,238 @@ mod help_redaction_tests {
 mod submit_gate_tests {
     use super::*;
 
+    /// Owns the settings redirect for the whole test, not just for `App::new`,
+    /// so a parallel test cannot replace the path between construction and the
+    /// assertions.
+    struct TestApp {
+        app: App,
+        _settings: SettingsTestGuard,
+    }
+
+    impl std::ops::Deref for TestApp {
+        type Target = App;
+
+        fn deref(&self) -> &App {
+            &self.app
+        }
+    }
+
+    impl std::ops::DerefMut for TestApp {
+        fn deref_mut(&mut self) -> &mut App {
+            &mut self.app
+        }
+    }
+
+    fn test_app() -> TestApp {
+        let settings = SettingsTestGuard::new("submit");
+        let app = App::new(egui::Context::default(), None);
+        TestApp {
+            app,
+            _settings: settings,
+        }
+    }
+
+    fn submit_file(depot: &str, change: u32, included: bool) -> SubmitFileState {
+        SubmitFileState {
+            depot: depot.to_string(),
+            rev: 1,
+            action: "edit".to_string(),
+            change,
+            included,
+            checked: false,
+            head_rev: None,
+            have_rev: None,
+            action_owner: None,
+        }
+    }
+
+    fn submit_state(change: u32) -> SubmitState {
+        SubmitState {
+            change,
+            client: "ws".to_string(),
+            user: "alice".to_string(),
+            description: "work".to_string(),
+            files: vec![submit_file("//depot/a.txt", change, true)],
+            jobs: Vec::new(),
+            original_jobs: BTreeSet::new(),
+            removed_jobs: BTreeSet::new(),
+            job_input: String::new(),
+            unchanged: SubmitUnchanged::Submit,
+            keep_open: false,
+            checking: false,
+            loading_jobs: false,
+            jobs_unavailable: false,
+            error: None,
+            last_submitted: None,
+        }
+    }
+
     #[test]
     fn default_changelist_cannot_be_submitted() {
         assert!(App::default_changelist_submit_block(0).is_some());
         assert!(App::default_changelist_submit_block(7).is_none());
+
+        let default = submit_state(0);
+        assert!(default.submit_args().is_none(), "no command for the default changelist");
+        assert!(submit_state(7).submit_args().is_some());
+    }
+
+    #[test]
+    fn validation_rejects_default_change_empty_description_and_bad_jobs() {
+        let app = test_app();
+        let mut state = submit_state(7);
+
+        let validation = app.submit_validation(&state);
+        assert!(
+            validation.blockers.is_empty(),
+            "a numbered change with a description and one file is valid: {:?}",
+            validation.blockers
+        );
+
+        state.change = 0;
+        let validation = app.submit_validation(&state);
+        assert!(validation
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("default changelist")));
+
+        state.change = 7;
+        state.description = "  \n\t ".to_string();
+        let validation = app.submit_validation(&state);
+        assert!(validation
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("Description is empty")));
+
+        state.description = "work".to_string();
+        state.jobs = vec!["release notes".to_string()];
+        let validation = app.submit_validation(&state);
+        assert!(validation
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("not well-formed")));
+        assert!(!submit_job_name_is_valid("release notes"));
+        assert!(submit_job_name_is_valid("release-notes"));
+
+        state.jobs.clear();
+        state.files[0].included = false;
+        let validation = app.submit_validation(&state);
+        assert_eq!(validation.included, 0);
+        assert_eq!(validation.total, 1);
+        assert!(validation
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("No files are included")));
+    }
+
+    #[test]
+    fn unchecked_files_are_excluded_from_count_spec_and_submit_args() {
+        let app = test_app();
+        let mut state = submit_state(7);
+        state.files = vec![
+            submit_file("//depot/a.txt", 7, true),
+            submit_file("//depot/b.txt", 7, false),
+            submit_file("//depot/c.txt", 7, true),
+        ];
+
+        let validation = app.submit_validation(&state);
+        assert_eq!(validation.included, 2, "the dialog count follows the checkboxes");
+        assert_eq!(validation.total, 3);
+        assert_eq!(
+            state.included_paths(),
+            vec!["//depot/a.txt".to_string(), "//depot/c.txt".to_string()]
+        );
+
+        let args = state.submit_args().expect("two included files");
+        assert_eq!(
+            args[args.len() - 2..].to_vec(),
+            vec!["//depot/a.txt".to_string(), "//depot/c.txt".to_string()],
+            "the server command sends exactly the counted files"
+        );
+        let spec = app.build_submit_spec(&state, "7");
+        assert!(spec.contains("//depot/a.txt"));
+        assert!(spec.contains("//depot/c.txt"));
+        assert!(!spec.contains("//depot/b.txt"), "unchecked file stays out of the spec");
+
+        state.set_all_included(false);
+        assert_eq!(state.included_paths().len(), 0);
+        assert!(state.submit_args().is_none(), "an empty selection cannot be sent");
+        state.set_all_included(true);
+        assert_eq!(state.included_paths().len(), 3);
+    }
+
+    #[test]
+    fn submit_options_only_add_reopen_and_trim_the_description() {
+        let mut state = submit_state(7);
+        state.description = "  trimmed description \n".to_string();
+
+        for option in SubmitUnchanged::ALL {
+            state.unchanged = option;
+            let args = state.submit_args().expect("numbered change with files");
+            assert_eq!(args[0], "-c");
+            assert_eq!(args[1], "7");
+            assert_eq!(
+                args.contains(&"-r".to_string()),
+                option.reopen(),
+                "only the reopen variants pass -r: {}",
+                option.label()
+            );
+            assert!(args.contains(&"trimmed description".to_string()));
+            assert!(!args.contains(&state.description));
+        }
+    }
+
+    #[test]
+    fn failed_submit_keeps_the_working_copy_and_error_reviewable() {
+        let mut app = test_app();
+        let mut state = submit_state(7);
+        state.files = vec![
+            submit_file("//depot/a.txt", 7, true),
+            submit_file("//depot/b.txt", 7, false),
+        ];
+        state.description = "keep this text".to_string();
+        app.submit = Some(state);
+        app.submit_stage = SubmitStage::Submitting;
+        app.submit_errors = vec![
+            "//depot/a.txt - no permission".to_string(),
+            "submit failed".to_string(),
+        ];
+
+        app.finish_submit_command(true);
+
+        assert!(matches!(app.submit_stage, SubmitStage::Idle));
+        let kept = app.submit.as_ref().expect("dialog state is retained");
+        assert_eq!(kept.change, 7);
+        assert_eq!(kept.description, "keep this text");
+        assert!(kept.files[0].included);
+        assert!(!kept.files[1].included, "the unchecked file stays unchecked");
+        let error = kept.error.as_ref().expect("error is shown in the dialog");
+        assert!(error.contains("no permission"));
+        assert!(error.contains("submit failed"));
+        assert!(app.submit_errors.is_empty(), "the error moved into the dialog state");
+    }
+
+    #[test]
+    fn reopening_the_same_change_preserves_selection_and_description() {
+        let mut app = test_app();
+        let mut state = submit_state(7);
+        state.description = "edited but not saved".to_string();
+        state.files = vec![
+            submit_file("//depot/a.txt", 7, true),
+            submit_file("//depot/b.txt", 7, false),
+        ];
+        app.submit = Some(state);
+        app.submit_stage = SubmitStage::Idle;
+        app.active_tab = MainTab::Pending;
+        app.selected_change = Some(7);
+
+        app.open_submit_dialog();
+
+        let kept = app.submit.as_ref().expect("working copy still open");
+        assert_eq!(kept.change, 7);
+        assert_eq!(kept.description, "edited but not saved");
+        assert!(kept.files[0].included);
+        assert!(!kept.files[1].included, "the chosen file set survives a reopen");
     }
 }
 
@@ -69815,17 +70330,10 @@ mod export_table_tests {
 mod activity_cancel_tests {
     use super::*;
 
-    fn test_app() -> App {
-        let path = std::env::temp_dir().join(format!(
-            "forcecraft-gui-cancel-{}-{}.conf",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
-        App::new(egui::Context::default(), None)
+    fn test_app() -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new("cancel");
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
     }
 
     fn queued(job: Job, func: &str) -> QueuedCommand {
@@ -69842,7 +70350,7 @@ mod activity_cancel_tests {
 
     #[test]
     fn cancel_clears_queue_and_refresh_keeps_errors_reviewable() {
-        let mut app = test_app();
+        let (mut app, _settings) = test_app();
         app.record_error("fcc: earlier failure", "fcc sync", false);
         app.record_error("fcc: earlier warning", "fcc sync", true);
         app.begin_activity("fcc sync".to_string());
@@ -69914,5 +70422,669 @@ mod activity_cancel_tests {
             .entries
             .iter()
             .any(|error| error.message.contains("Operation cancelled")));
+    }
+}
+
+#[cfg(test)]
+mod diff_parse_tests {
+    use super::{
+        build_diff_view, diff_chunk_index, diff_chunk_step, empty_diff_status,
+        normalize_diff_line, parse_diff_text, parse_unified_hunk_header, DiffLineKind,
+        DiffWhitespace,
+    };
+
+    const UNIFIED: &str = concat!(
+        "==== //depot/f.txt#3 (text) ====\n",
+        "--- //depot/f.txt\n",
+        "+++ //depot/f.txt\n",
+        "@@ -1,3 +1,4 @@\n",
+        " context one\n",
+        "-removed\n",
+        "+added\n",
+        "+added two\n",
+        " context two\n",
+    );
+
+    #[test]
+    fn unified_hunk_ranges_additions_deletions_and_context() {
+        let parsed = parse_diff_text(UNIFIED);
+        assert!(!parsed.binary);
+        assert!(parsed.note.is_none());
+        assert_eq!(parsed.rows.len(), 6);
+
+        assert_eq!(parsed.rows[0].kind, DiffLineKind::Hunk);
+        assert_eq!(parsed.rows[0].text, "@@ -1,3 +1,4 @@");
+
+        let context = &parsed.rows[1];
+        assert_eq!(context.kind, DiffLineKind::Context);
+        assert_eq!((context.left_no, context.right_no), (Some(1), Some(1)));
+        assert_eq!(context.text, "context one");
+
+        let removed = &parsed.rows[2];
+        assert_eq!(removed.kind, DiffLineKind::Remove);
+        assert_eq!((removed.left_no, removed.right_no), (Some(2), None));
+        assert_eq!(removed.text, "removed");
+
+        let first_add = &parsed.rows[3];
+        assert_eq!(first_add.kind, DiffLineKind::Add);
+        assert_eq!((first_add.left_no, first_add.right_no), (None, Some(2)));
+        assert_eq!(first_add.text, "added");
+
+        let second_add = &parsed.rows[4];
+        assert_eq!(second_add.kind, DiffLineKind::Add);
+        assert_eq!(second_add.right_no, Some(3));
+        assert_eq!(second_add.text, "added two");
+
+        let trailing = &parsed.rows[5];
+        assert_eq!(trailing.kind, DiffLineKind::Context);
+        assert_eq!((trailing.left_no, trailing.right_no), (Some(3), Some(4)));
+        assert_eq!(trailing.text, "context two");
+
+        let (rows, chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!(rows.len(), 6);
+        assert_eq!((added, removed), (2, 1));
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].start, 0);
+        assert_eq!(chunks[0].label, "@@ -1,3 +1,4 @@");
+        assert_eq!((chunks[0].added, chunks[0].removed), (2, 1));
+    }
+
+    #[test]
+    fn unified_ranges_accept_omitted_counts_and_empty_sides() {
+        assert_eq!(
+            parse_unified_hunk_header("@@ -10 +20 @@"),
+            Some((10, 1, 20, 1))
+        );
+        assert_eq!(
+            parse_unified_hunk_header("@@ -0,0 +1,2 @@ heading"),
+            Some((0, 0, 1, 2))
+        );
+        assert_eq!(
+            parse_unified_hunk_header("@@ -1,2 +1,2 @@"),
+            Some((1, 2, 1, 2))
+        );
+        assert_eq!(parse_unified_hunk_header("@@ not a range @@"), None);
+
+        let parsed = parse_diff_text("@@ -0,0 +1,2 @@\n+one\n+two\n");
+        assert_eq!(parsed.rows.len(), 3);
+        assert_eq!(parsed.rows[0].kind, DiffLineKind::Hunk);
+        assert_eq!(parsed.rows[1].right_no, Some(1));
+        assert_eq!(parsed.rows[1].text, "one");
+        assert_eq!(parsed.rows[2].right_no, Some(2));
+        assert_eq!(parsed.rows[2].text, "two");
+        assert!(parsed
+            .rows
+            .iter()
+            .all(|row| row.kind != DiffLineKind::Remove));
+
+        let (_, chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!((added, removed), (2, 0));
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn no_newline_markers_are_not_content_rows() {
+        let parsed = parse_diff_text(concat!(
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "\\ No newline at end of file\n",
+            "+new\n",
+            "\\ No newline at end of file\n",
+        ));
+        assert_eq!(parsed.rows.len(), 3);
+        assert_eq!(parsed.rows[0].kind, DiffLineKind::Hunk);
+        assert_eq!(parsed.rows[1].kind, DiffLineKind::Remove);
+        assert_eq!(parsed.rows[1].text, "old");
+        assert_eq!(parsed.rows[2].kind, DiffLineKind::Add);
+        assert_eq!(parsed.rows[2].text, "new");
+        assert!(parsed.rows.iter().all(|row| !row.text.starts_with('\\')));
+
+        let (_, chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!((added, removed), (1, 1));
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn normal_diff_ranges_and_markers_still_parse() {
+        let parsed = parse_diff_text(concat!(
+            "==== //depot/f.txt#1 (text) ====\n",
+            "1c1\n",
+            "< old\n",
+            "---\n",
+            "> new\n",
+        ));
+        assert_eq!(parsed.rows.len(), 3);
+        assert_eq!(parsed.rows[0].text, "1c1");
+        assert_eq!(parsed.rows[1].kind, DiffLineKind::Remove);
+        assert_eq!(parsed.rows[1].left_no, Some(1));
+        assert_eq!(parsed.rows[1].text, "old");
+        assert_eq!(parsed.rows[2].kind, DiffLineKind::Add);
+        assert_eq!(parsed.rows[2].right_no, Some(1));
+        assert_eq!(parsed.rows[2].text, "new");
+    }
+
+    #[test]
+    fn whitespace_and_line_ending_modes_change_the_view_only() {
+        let parsed = parse_diff_text(concat!(
+            "@@ -1,2 +1,2 @@\r\n",
+            "-a b\r\n",
+            "+a  b\r\n",
+            " context\r\n",
+        ));
+        assert_eq!(parsed.rows[1].text, "a b\r");
+        assert_eq!(parsed.rows[2].text, "a  b\r");
+        assert_eq!(parsed.rows[3].text, "context\r");
+
+        let (show_rows, show_chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!((added, removed), (1, 1));
+        assert_eq!(show_chunks.len(), 1);
+        assert_eq!(show_rows[1].text, "a b\r");
+        assert_eq!(show_rows[2].text, "a  b\r");
+
+        // The whitespace-only pair collapses to context, so the hunk has no
+        // remaining change and is dropped from the display.
+        let (ignored_rows, ignored_chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::IgnoreWhitespaceChanges);
+        assert!(ignored_rows.is_empty());
+        assert!(ignored_chunks.is_empty());
+        assert_eq!((added, removed), (0, 0));
+
+        // The raw model is untouched by either view build.
+        assert_eq!(parsed.rows[1].text, "a b\r");
+        assert_eq!(parsed.rows[2].text, "a  b\r");
+        assert_eq!(parsed.rows[3].text, "context\r");
+
+        let (restored, restored_chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!(restored[1].text, "a b\r");
+        assert_eq!(restored[2].text, "a  b\r");
+        assert_eq!(restored_chunks.len(), 1);
+        assert_eq!((added, removed), (1, 1));
+
+        assert_eq!(
+            normalize_diff_line("line\r", DiffWhitespace::IgnoreLineEndings),
+            "line"
+        );
+        assert_eq!(
+            normalize_diff_line("line\r", DiffWhitespace::ShowAll),
+            "line\r"
+        );
+        assert_eq!(
+            normalize_diff_line(" a  b ", DiffWhitespace::IgnoreWhitespaceChanges),
+            "a b"
+        );
+        assert_eq!(
+            normalize_diff_line("a b\tc", DiffWhitespace::IgnoreWhitespace),
+            "abc"
+        );
+
+        // A CRLF/LF-only difference compares equal but the stored text keeps
+        // the original line endings for the Show-all view.
+        let endings = parse_diff_text("@@ -1 +1 @@\n-same\r\n+same\n");
+        assert_eq!(endings.rows[1].text, "same\r");
+        assert_eq!(endings.rows[2].text, "same");
+        let (_, chunks, added, removed) =
+            build_diff_view(&endings.rows, DiffWhitespace::IgnoreLineEndings);
+        assert!(chunks.is_empty());
+        assert_eq!((added, removed), (0, 0));
+        assert_eq!(endings.rows[1].text, "same\r");
+        assert_eq!(endings.rows[2].text, "same");
+    }
+
+    #[test]
+    fn chunk_indices_stay_valid_across_toggles() {
+        let parsed = parse_diff_text(concat!(
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+a\n",
+            "@@ -10 +10 @@\n",
+            "-old\n",
+            "+new\n",
+        ));
+        assert_eq!(parsed.rows.len(), 6);
+
+        let (_, chunks, _, _) = build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].start, 0);
+        assert_eq!(chunks[1].start, 3);
+        assert_eq!(diff_chunk_index(1, chunks.len()), Some(1));
+
+        let (rows, chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::IgnoreWhitespaceChanges);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!((added, removed), (1, 1));
+        let clamped = diff_chunk_index(1, chunks.len()).expect("one chunk remains");
+        assert_eq!(clamped, 0);
+        assert_eq!(chunks[clamped].start, 0);
+        assert!(chunks[clamped].start < rows.len());
+
+        let (_, chunks, _, _) = build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(diff_chunk_index(0, chunks.len()), Some(0));
+        assert_eq!(parsed.rows.len(), 6, "raw rows keep every hunk");
+    }
+
+    #[test]
+    fn empty_and_malformed_inputs_have_no_chunks_or_fake_data() {
+        let empty = parse_diff_text("");
+        assert!(empty.rows.is_empty());
+        assert!(empty.note.is_none(), "the caller names an empty result");
+        let (rows, chunks, added, removed) =
+            build_diff_view(&empty.rows, DiffWhitespace::ShowAll);
+        assert!(rows.is_empty());
+        assert!(chunks.is_empty());
+        assert_eq!((added, removed), (0, 0));
+
+        let malformed = parse_diff_text("not a diff at all\nstill prose\n");
+        assert!(malformed.rows.is_empty());
+        assert!(!malformed.binary);
+        assert!(malformed
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("did not contain"));
+        let (rows, chunks, _, _) = build_diff_view(&malformed.rows, DiffWhitespace::ShowAll);
+        assert!(rows.is_empty());
+        assert!(chunks.is_empty());
+
+        assert_eq!(empty_diff_status(false), (None, Some("No differences.")));
+        assert_eq!(
+            empty_diff_status(true),
+            (Some("The diff command failed; see the Log pane."), None)
+        );
+    }
+
+    #[test]
+    fn chunk_steps_stop_at_the_ends_instead_of_wrapping() {
+        assert_eq!(diff_chunk_step(0, 0, true), None);
+        assert_eq!(diff_chunk_step(0, 0, false), None);
+
+        assert_eq!(diff_chunk_step(0, 3, false), None);
+        assert_eq!(diff_chunk_step(0, 3, true), Some(1));
+        assert_eq!(diff_chunk_step(1, 3, false), Some(0));
+        assert_eq!(diff_chunk_step(1, 3, true), Some(2));
+        assert_eq!(diff_chunk_step(2, 3, true), None);
+        assert_eq!(diff_chunk_step(2, 3, false), Some(1));
+
+        // An index past the end is clamped before a step, then still stops.
+        assert_eq!(diff_chunk_step(99, 3, true), None);
+        assert_eq!(diff_chunk_step(99, 3, false), Some(1));
+
+        assert_eq!(diff_chunk_index(0, 0), None);
+        assert_eq!(diff_chunk_index(0, 2), Some(0));
+        assert_eq!(diff_chunk_index(1, 2), Some(1));
+        assert_eq!(diff_chunk_index(99, 2), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_settings_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "forcecraft-gui-connection-{}-{}-{}.conf",
+            std::process::id(),
+            tag,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn profile(
+        name: &str,
+        server: &str,
+        user: &str,
+        client: &str,
+    ) -> ConnectionProfile {
+        ConnectionProfile {
+            name: name.to_string(),
+            server: server.to_string(),
+            user: user.to_string(),
+            client: client.to_string(),
+            cwd: "/work/tree".to_string(),
+            charset: CLIENT_CORE_CHARSET.to_string(),
+            insecure: false,
+        }
+    }
+
+    fn app_with_settings(tag: &str, run: impl FnOnce(&mut App, &Path)) {
+        let settings = SettingsTestGuard::new(tag);
+        let mut app = App::new(egui::Context::default(), None);
+        run(&mut app, settings.path());
+    }
+
+    #[test]
+    fn profiles_round_trip_every_field_and_separator() {
+        let profiles = vec![
+            ConnectionProfile {
+                name: "Build; east|primary @ %".to_string(),
+                server: "ssl:build.example.com:1666".to_string(),
+                user: "alice smith".to_string(),
+                client: "ws;main|1".to_string(),
+                cwd: "/tmp/work tree/%raw".to_string(),
+                charset: CLIENT_CORE_CHARSET.to_string(),
+                insecure: true,
+            },
+            profile("Plain", "localhost:1666", "bob", ""),
+        ];
+
+        let encoded = encode_connection_profiles(&profiles);
+        assert_eq!(decode_connection_profiles(&encoded), profiles);
+        assert!(decode_connection_profiles("").is_empty());
+        assert!(decode_connection_profiles("   ").is_empty());
+    }
+
+    #[test]
+    fn malformed_profile_values_are_rejected_as_a_whole() {
+        let valid = "name|localhost:1666|alice|ws|/work|UTF-8|0";
+        assert_eq!(decode_connection_profiles(valid).len(), 1);
+
+        for malformed in [
+            "name|localhost:1666|alice|ws|/work|UTF-8",
+            "name|localhost:1666|alice|ws|/work|UTF-8|2",
+            "name|localhost:1666|alice|ws|/work|UTF-8|0|extra",
+            "|localhost:1666|alice|ws|/work|UTF-8|0",
+            "name||alice|ws|/work|UTF-8|0",
+            "name|localhost:1666||ws|/work|UTF-8|0",
+            "name|not a server|alice|ws|/work|UTF-8|0",
+            "name|localhost:1666|alice|ws|/work|%ZZ|0",
+            "name|localhost:1666|alice|ws|/work|UTF-8|0;broken",
+            "%FF|localhost:1666|alice|ws|/work|UTF-8|0",
+        ] {
+            assert!(
+                decode_connection_profiles(malformed).is_empty(),
+                "malformed value must be rejected: {malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_lists_ignore_missing_and_malformed_keys() {
+        let mut settings = std::collections::HashMap::new();
+        assert!(load_connection_profiles(
+            &settings,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        )
+        .is_empty());
+
+        settings.insert(RECENT_STORE_KEY.to_string(), "broken".to_string());
+        settings.insert(FAVORITE_STORE_KEY.to_string(), "a|b".to_string());
+        assert!(load_connection_profiles(
+            &settings,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        )
+        .is_empty());
+        assert!(load_connection_profiles(
+            &settings,
+            FAVORITE_STORE_KEY,
+            MAX_FAVORITE_CONNECTIONS,
+            ConnectionProfileList::Favorite,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn duplicate_profiles_are_collapsed_and_lists_are_bounded() {
+        let mut favorites = vec![
+            profile("Work", "localhost:1666", "alice", "ws"),
+            profile("work", "other:1666", "bob", "other"),
+            profile("Home", "home:1666", "carol", "home"),
+        ];
+        favorites.extend((0..MAX_FAVORITE_CONNECTIONS).map(|index| {
+            profile(
+                &format!("Extra {index}"),
+                &format!("host{index}:1666"),
+                "u",
+                "c",
+            )
+        }));
+        let mut settings = std::collections::HashMap::new();
+        settings.insert(
+            FAVORITE_STORE_KEY.to_string(),
+            encode_connection_profiles(&favorites),
+        );
+        let loaded = load_connection_profiles(
+            &settings,
+            FAVORITE_STORE_KEY,
+            MAX_FAVORITE_CONNECTIONS,
+            ConnectionProfileList::Favorite,
+        );
+        assert_eq!(loaded.len(), MAX_FAVORITE_CONNECTIONS);
+        assert_eq!(loaded[0].name, "Work");
+        assert_eq!(loaded[1].name, "Home");
+        assert!(!loaded.iter().any(|profile| {
+            profile.name.eq_ignore_ascii_case("work") && profile.server == "other:1666"
+        }));
+
+        let mut recents = Vec::new();
+        for index in 0..(MAX_RECENT_CONNECTIONS + 3) {
+            recents.push(profile(
+                &format!("Recent {index}"),
+                &format!("host{index}:1666"),
+                "alice",
+                "ws",
+            ));
+        }
+        // A duplicate endpoint inside the stored list keeps the first record.
+        recents.insert(
+            2,
+            profile("Duplicate", "host0:1666", "alice", "ws"),
+        );
+        let mut settings = std::collections::HashMap::new();
+        settings.insert(
+            RECENT_STORE_KEY.to_string(),
+            encode_connection_profiles(&recents),
+        );
+        let loaded = load_connection_profiles(
+            &settings,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        );
+        assert_eq!(loaded.len(), MAX_RECENT_CONNECTIONS);
+        assert_eq!(loaded[0].name, "Recent 0");
+        assert!(!loaded.iter().any(|profile| {
+            profile.server == "host0:1666" && profile.name != "Recent 0"
+        }));
+    }
+
+    #[test]
+    fn duplicate_settings_keys_keep_the_last_value_and_save_round_trips() {
+        let path = temp_settings_path("keys");
+        let first = encode_connection_profiles(&[profile(
+            "First",
+            "first:1666",
+            "alice",
+            "ws",
+        )]);
+        let second = encode_connection_profiles(&[profile(
+            "Second",
+            "second:1666",
+            "bob",
+            "other",
+        )]);
+        std::fs::write(
+            &path,
+            format!(
+                "conn.recent.v1={first}\nnot a setting\nconn.recent.v1={second}\n"
+            ),
+        )
+        .unwrap();
+
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.get(RECENT_STORE_KEY), Some(&second));
+        assert!(!loaded.contains_key("not a setting"));
+        let profiles = load_connection_profiles(
+            &loaded,
+            RECENT_STORE_KEY,
+            MAX_RECENT_CONNECTIONS,
+            ConnectionProfileList::Recent,
+        );
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Second");
+
+        let mut values = std::collections::HashMap::new();
+        values.insert("server".to_string(), "saved:1666".to_string());
+        values.insert(RECENT_STORE_KEY.to_string(), second.clone());
+        let saved_path = temp_settings_path("save");
+        save_settings_to(&saved_path, &values).unwrap();
+        assert_eq!(load_settings_from(&saved_path), values);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&saved_path);
+    }
+
+    #[test]
+    fn connection_state_mapping_is_explicit() {
+        assert_eq!(
+            connection_state(false, false, false, false, false),
+            ConnectionState::NotConfigured
+        );
+        assert_eq!(
+            connection_state(true, false, false, false, false),
+            ConnectionState::Disconnected
+        );
+        assert_eq!(
+            connection_state(true, false, true, false, false),
+            ConnectionState::Reconnecting
+        );
+        assert_eq!(
+            connection_state(true, true, false, false, true),
+            ConnectionState::Connected
+        );
+        assert_eq!(
+            connection_state(true, true, false, true, false),
+            ConnectionState::LinkLost
+        );
+        assert_eq!(
+            connection_state(true, false, false, false, true),
+            ConnectionState::ReconnectFailed
+        );
+    }
+
+    #[test]
+    fn reconnect_transitions_keep_the_selected_profile_and_saved_endpoint() {
+        app_with_settings("lifecycle", |app, path| {
+            let selected = profile(
+                "Selected",
+                "ssl:saved.example.com:1666",
+                "alice",
+                "ws-selected",
+            );
+            let other = profile("Other", "localhost:1666", "bob", "ws-other");
+            app.server = selected.server.clone();
+            app.user = selected.user.clone();
+            app.client = selected.client.clone();
+            app.cwd = selected.cwd.clone();
+            app.insecure = selected.insecure;
+            app.recents = vec![selected.clone()];
+            app.favorites = vec![other.clone()];
+            app.configured = true;
+            app.connected = true;
+            app.reconnect_failed = false;
+            app.reconnect_pending = false;
+            app.connection_lost = false;
+            app.persist_ui_state();
+
+            assert_eq!(app.connection_state_label(), "connected");
+
+            app.note_connection_lost();
+            assert_eq!(
+                app.connection_state_label(),
+                "disconnected (link lost)"
+            );
+            assert_eq!(app.server, selected.server);
+            assert_eq!(app.user, selected.user);
+            assert_eq!(app.client, selected.client);
+            assert_eq!(app.recents, vec![selected.clone()]);
+            assert_eq!(app.favorites, vec![other.clone()]);
+
+            assert!(app.begin_reconnect());
+            assert_eq!(app.connection_state_label(), "reconnecting");
+            let saved = load_settings_from(path);
+            assert_eq!(saved.get("server"), Some(&selected.server));
+            assert_eq!(saved.get("user"), Some(&selected.user));
+            assert_eq!(saved.get("client"), Some(&selected.client));
+            let saved_recents = load_connection_profiles(
+                &saved,
+                RECENT_STORE_KEY,
+                MAX_RECENT_CONNECTIONS,
+                ConnectionProfileList::Recent,
+            );
+            assert_eq!(saved_recents, vec![selected.clone()]);
+
+            // A finished probe that failed reports its own state instead of
+            // looking like a clean disconnect, and it keeps the same target.
+            app.busy = Some(Job::Info);
+            app.finish_reconnect_attempt(true);
+            app.busy = None;
+            assert_eq!(app.connection_state_label(), "reconnect failed");
+            assert_eq!(app.server, selected.server);
+            assert_eq!(app.recents, vec![selected.clone()]);
+            assert_eq!(app.favorites, vec![other.clone()]);
+
+            assert!(app.begin_reconnect());
+            assert_eq!(app.connection_state_label(), "reconnecting");
+            app.busy = Some(Job::Info);
+            app.finish_reconnect_attempt(false);
+            app.busy = None;
+            assert_eq!(app.connection_state_label(), "connected");
+            assert_eq!(app.server, selected.server);
+            assert_eq!(app.recents, vec![selected.clone()]);
+            assert_eq!(app.favorites, vec![other.clone()]);
+
+            app.close_connection();
+            assert_eq!(app.connection_state_label(), "not connected");
+            assert_eq!(app.server, selected.server);
+            assert_eq!(app.recents, vec![selected]);
+            assert_eq!(app.favorites, vec![other]);
+            let saved = load_settings_from(path);
+            let saved_favorites = load_connection_profiles(
+                &saved,
+                FAVORITE_STORE_KEY,
+                MAX_FAVORITE_CONNECTIONS,
+                ConnectionProfileList::Favorite,
+            );
+            assert_eq!(saved_favorites.len(), 1);
+            assert_eq!(saved_favorites[0].name, "Other");
+        });
+    }
+
+    #[test]
+    fn reconnect_does_not_fall_back_when_the_selected_endpoint_is_invalid() {
+        app_with_settings("invalid-target", |app, path| {
+            let selected = profile("Selected", "saved.example.com:1666", "alice", "ws");
+            app.server = selected.server.clone();
+            app.user = selected.user.clone();
+            app.client = selected.client.clone();
+            app.configured = true;
+            app.connected = true;
+            app.persist_ui_state();
+            app.persist_settings();
+            app.connected = false;
+            app.connection_lost = true;
+            app.next_reconnect = Some(Instant::now());
+
+            app.server = "not a server address".to_string();
+            assert!(!app.begin_reconnect());
+            assert_eq!(app.connection_state_label(), "reconnect failed");
+            assert_eq!(app.server, "not a server address");
+            // The invalid edit is not silently replaced by a saved default.
+            let saved = load_settings_from(path);
+            assert_eq!(saved.get("server"), Some(&selected.server));
+            assert!(!app.reconnect_pending);
+        });
     }
 }

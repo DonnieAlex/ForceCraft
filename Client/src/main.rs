@@ -14,26 +14,39 @@ use std::process::ExitCode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Terminal implementation of the session output sink.
-struct CliUi;
+/// Terminal implementation of the session output sink. The writers are
+/// injected so command-level tests can assert which stream received each kind
+/// of output instead of inspecting the process by eye.
+struct CliUi<O: Write, E: Write> {
+    out: O,
+    err: E,
+}
 
-impl Ui for CliUi {
+impl<O: Write, E: Write> CliUi<O, E> {
+    fn new(out: O, err: E) -> Self {
+        Self { out, err }
+    }
+}
+
+impl<O: Write, E: Write> Ui for CliUi<O, E> {
     fn line(&mut self, text: &str, error: bool) {
-        if error {
-            eprintln!("{text}");
+        let writer: &mut dyn Write = if error {
+            &mut self.err
         } else {
-            println!("{text}");
-        }
+            &mut self.out
+        };
+        let _ = writeln!(writer, "{text}");
+        let _ = writer.flush();
     }
 
     fn text(&mut self, data: &[u8]) {
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(data);
-        let _ = out.flush();
+        let _ = self.out.write_all(data);
+        let _ = self.out.flush();
     }
 
     fn debug(&mut self, text: &str) {
-        eprintln!("{text}");
+        let _ = writeln!(self.err, "{text}");
+        let _ = self.err.flush();
     }
 
     fn password(&mut self, prompt: &str) -> Result<String, String> {
@@ -65,25 +78,38 @@ fn main() -> ExitCode {
         // panicking on a broken stdout.
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    match real_main() {
-        Ok(code) => ExitCode::from(code),
-        Err(e) => {
-            eprintln!("fcc: {e}");
-            ExitCode::from(1)
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut out = std::io::stdout().lock();
+    let mut err = std::io::stderr().lock();
+    ExitCode::from(run_and_report(&argv, &mut out, &mut err))
+}
+
+/// Run one command line, reporting any failure on stderr. Keeping the failure
+/// path here makes stream routing testable without a real terminal.
+fn run_and_report(argv: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match real_main(argv, out, err) {
+        Ok(code) => code,
+        Err(error) => {
+            let _ = writeln!(err, "fcc: {error}");
+            let _ = err.flush();
+            1
         }
     }
 }
 
-fn real_main() -> Result<u8, String> {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    let (opts, command, cmd_args) = parse_args(&argv)?;
+fn real_main(
+    argv: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8, String> {
+    let (opts, command, cmd_args) = parse_args(argv)?;
 
     if opts.help || command.as_deref() == Some("help") {
-        print_help(cmd_args.first().map(String::as_str));
+        print_help(cmd_args.first().map(String::as_str), out);
         return Ok(0);
     }
     if opts.version || command.as_deref() == Some("version") {
-        println!("fcc {VERSION}");
+        write_line(out, &format!("fcc {VERSION}"));
         return Ok(0);
     }
     let cwd = match &opts.cwd {
@@ -124,11 +150,11 @@ fn real_main() -> Result<u8, String> {
         .unwrap_or_else(net::trust_path);
 
     if command.as_deref() == Some("trust") {
-        return cmd_trust(&port, &trust, &cmd_args);
+        return cmd_trust(&port, &trust, &cmd_args, out);
     }
 
     let Some(command) = command else {
-        print_help(None);
+        print_help(None, out);
         return Ok(2);
     };
     let Some(func) = command_func(&command) else {
@@ -204,15 +230,14 @@ fn real_main() -> Result<u8, String> {
         trust,
     };
 
-    let outcome = Session::open(&cfg, &mut CliUi)?.run(func, &server_args)?;
-    if let Some(spec) = outcome.spec {
-        print!("{spec}");
-        if !spec.ends_with('\n') {
-            println!();
-        }
-        // p4 terminates every printed specification form with a blank line.
-        // This applies to spec output only, never to file content.
-        println!();
+    let outcome = {
+        let mut ui = CliUi::new(&mut *out, &mut *err);
+        Session::open(&cfg, &mut ui)?.run(func, &server_args)?
+    };
+    if let Some(data) = outcome.spec {
+        // A specification form ends with one blank line. Raw `client-OutputData`
+        // (graph cat-file content) is file content and keeps its exact bytes.
+        write_output(out, func, &data);
     }
     let mut exit = if outcome.error { 1 } else { 0 };
     if let Some(mv) = &move_command {
@@ -226,12 +251,16 @@ fn real_main() -> Result<u8, String> {
             && !mv.to.starts_with("//")
         {
             if let Err(error) = move_workspace_file(&cfg.cwd, mv) {
-                eprintln!(
-                    "fcc: the depot move succeeded, but the workspace file was not moved: {error}"
+                write_line(
+                    err,
+                    &format!(
+                        "fcc: the depot move succeeded, but the workspace file was not moved: {error}"
+                    ),
                 );
-                eprintln!(
+                write_line(
+                    err,
                     "fcc: the move remains pending on the server and was not rolled back; move the \
-                     file manually or revert the move before submitting."
+                     file manually or revert the move before submitting.",
                 );
                 exit = 1;
             }
@@ -464,22 +493,85 @@ fn default_user() -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
-fn cmd_trust(port: &str, trust: &Path, args: &[String]) -> Result<u8, String> {
+/// One line of normal command output. Wire errors are returned to
+/// `run_and_report`, which writes them to stderr.
+fn write_line(out: &mut impl Write, text: &str) {
+    let _ = writeln!(out, "{text}");
+    let _ = out.flush();
+}
+
+/// Write a specification form with exactly one trailing blank line.
+fn write_spec(out: &mut impl Write, spec: &str) {
+    let body = spec.trim_end_matches('\n');
+    let _ = out.write_all(body.as_bytes());
+    let _ = out.write_all(b"\n\n");
+    let _ = out.flush();
+}
+
+/// Write raw content (file bytes, diffs, blob payloads) unchanged.
+fn write_text(out: &mut impl Write, data: &[u8]) {
+    let _ = out.write_all(data);
+    let _ = out.flush();
+}
+
+/// True when `client-OutputData` carries a specification form for this wire
+/// command. Other output-data commands (graph cat-file) carry file content.
+fn emits_spec(func: &str) -> bool {
+    matches!(
+        func,
+        "user-client"
+            | "user-workspace"
+            | "user-user"
+            | "user-group"
+            | "user-change"
+            | "user-label"
+            | "user-branch"
+            | "user-depot"
+            | "user-stream"
+            | "user-streamspec"
+            | "user-server"
+            | "user-repo"
+            | "user-job"
+            | "user-spec"
+            | "user-protect"
+            | "user-triggers"
+            | "user-typemap"
+            | "user-configure"
+            | "user-attribute"
+    )
+}
+
+/// Render one `client-OutputData` payload with the trailing-blank rule that
+/// belongs to its command.
+fn write_output(out: &mut impl Write, func: &str, data: &str) {
+    if emits_spec(func) {
+        write_spec(out, data);
+    } else {
+        write_text(out, data.as_bytes());
+    }
+}
+
+fn cmd_trust(
+    port: &str,
+    trust: &Path,
+    args: &[String],
+    out: &mut impl Write,
+) -> Result<u8, String> {
     let addr = ServerAddr::parse(port)?;
     let store = TrustStore::load_from(trust);
 
     if args.iter().any(|a| a == "-l" || a == "--list") {
         for (key, fp) in store.entries() {
-            println!("{key} {fp}");
+            write_line(out, &format!("{key} {fp}"));
         }
         return Ok(0);
     }
     if args.iter().any(|a| a == "-d" || a == "--delete") {
         let mut store = store;
         if store.remove(&addr.key()) {
-            println!("Removed trust for {}.", addr.key());
+            write_line(out, &format!("Removed trust for {}.", addr.key()));
         } else {
-            println!("No trust entry for {}.", addr.key());
+            write_line(out, &format!("No trust entry for {}.", addr.key()));
         }
         return Ok(0);
     }
@@ -495,15 +587,15 @@ fn cmd_trust(port: &str, trust: &Path, args: &[String]) -> Result<u8, String> {
         return Err("the server did not present a certificate".to_string());
     };
     let fp = net::fingerprint(&cert);
-    println!("The fingerprint of the server certificate is:");
-    println!("{fp}");
+    write_line(out, "The fingerprint of the server certificate is:");
+    write_line(out, &fp);
     if args.iter().any(|a| a == "-y" || a == "--yes") {
         let mut store = store;
         store.set(&addr.key(), &fp)?;
-        println!("Trusted {}.", addr.key());
+        write_line(out, &format!("Trusted {}.", addr.key()));
     } else {
-        println!();
-        println!("To trust this server, run: fcc trust -y");
+        write_line(out, "");
+        write_line(out, "To trust this server, run: fcc trust -y");
     }
     Ok(0)
 }
@@ -658,76 +750,146 @@ fn command_func(cmd: &str) -> Option<&'static str> {
     Some(func)
 }
 
-fn print_help(topic: Option<&str>) {
+fn help_text(topic: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+
     if let Some(topic) = topic {
         if let Some(func) = command_func(topic) {
-            println!("usage: fcc [global options] {topic} [options] [arguments]");
-            println!();
-            println!("Wire command: {func}");
-            println!("Run `fcc help` for global options and the command list.");
-            return;
+            let _ = writeln!(text, "usage: fcc [global options] {topic} [options] [arguments]");
+            let _ = writeln!(text);
+            let _ = writeln!(text, "Wire command: {func}");
+            let _ = writeln!(text, "Run `fcc help` for global options and the command list.");
+            return text;
         }
         if topic == "trust" {
-            println!("usage: fcc [global options] trust [-y] [-l] [-d]");
-            println!();
-            println!("  -y, --yes      accept and pin the server certificate");
-            println!("  -l, --list     list pinned certificates");
-            println!("  -d, --delete   remove the pin for this server");
-            return;
+            let _ = writeln!(text, "usage: fcc [global options] trust [-y] [-l] [-d]");
+            let _ = writeln!(text);
+            let _ = writeln!(text, "  -y, --yes      accept and pin the server certificate");
+            let _ = writeln!(text, "  -l, --list     list pinned certificates");
+            let _ = writeln!(text, "  -d, --delete   remove the pin for this server");
+            return text;
         }
     }
 
-    println!("fcc {VERSION} — ForceCraft clean-room client");
-    println!();
-    println!("usage: fcc [global options] <command> [command options] [arguments]");
-    println!();
-    println!("global options (before the command):");
-    println!("  -p, --port ADDR       server as host:port or ssl:host:port (env P4PORT/FCCPORT)");
-    println!("  -u, --user NAME       user name (env P4USER/FCCUSER)");
-    println!("  -c, --client NAME     client/workspace name (env P4CLIENT/FCCCLIENT)");
-    println!("  -d, --cwd PATH        working directory sent to the server");
-    println!("  -P, --password PASS   password for login/passwd (env P4PASSWD/FCCPASSWD)");
-    println!("      --insecure        accept any TLS certificate (testing only)");
-    println!("  -v, --verbose         show wire message names on stderr");
-    println!("  -h, --help            this help");
-    println!("  -V, --version         client version");
-    println!();
-    println!("common commands:");
-    println!("  info                  server and client identity");
-    println!("  login [-s]            obtain a ticket; -s shows ticket status");
-    println!("  logout                discard the ticket");
-    println!("  passwd [user]         set a password (super user may set another's)");
-    println!("  trust [-y|-l|-d]      pin, list, or remove TLS certificate pins");
-    println!("  files [path...]       list depot files");
-    println!("  fstat [path...]       stat depot files");
-    println!("  print [-q] [-a] [p]   print depot file content");
-    println!("  sync [-f] [-n] [p]    synchronize the workspace");
-    println!("  add|edit|delete [p]   open files for add/edit/delete");
-    println!("  opened [path...]      list open files");
-    println!("  submit [-d text]      submit open files");
-    println!("  revert [-a] [path...] revert open files");
-    println!("  changes|describe      changelists");
-    println!("  where|have|dirs       workspace mapping information");
-    println!("  unload|reload         archive/restore a workspace, label or stream");
-    println!("  clients|users|depots  server inventory");
-    println!("  protects              protection table");
-    println!();
-    println!("spec commands (use -o to print, -i to read stdin):");
-    println!("  client, user, group, change, label, branch, depot, stream,");
-    println!("  server, repo, job, protect, triggers, typemap, configure");
-    println!();
-    println!("administration:");
-    println!("  admin, key, keys, property, counter, counters, dbstat, verify, monitor");
-    println!();
-    println!("environment: P4PORT|FCCPORT, P4USER|FCCUSER, P4CLIENT|FCCCLIENT,");
-    println!("             P4PASSWD|FCCPASSWD, P4TICKETS|FCCTICKETS, P4CONFIG|FCCCONFIG,");
-    println!("             P4ENVIRO|FCCENVIRO, FORCECRAFT_TRUST (pin store)");
-    println!();
-    println!("Every p4-style variable has an interchangeable FCC spelling (the FCC form");
-    println!("wins when both are set). P4CONFIG selects a per-directory settings file");
-    println!("(default .p4config, .fccconfig also accepted), searched upward from the");
-    println!("working directory. P4ENVIRO names a stored settings file. Explicit options");
-    println!("and environment variables override both.");
+    let _ = writeln!(text, "fcc {VERSION} — ForceCraft clean-room client");
+    let _ = writeln!(text);
+    let _ = writeln!(text, "usage: fcc [global options] <command> [command options] [arguments]");
+    let _ = writeln!(text);
+    let _ = writeln!(text, "global options (before the command):");
+    let _ = writeln!(
+        text,
+        "  -p, --port ADDR       server as host:port or ssl:host:port (env P4PORT/FCCPORT)"
+    );
+    let _ = writeln!(text, "  -u, --user NAME       user name (env P4USER/FCCUSER)");
+    let _ = writeln!(
+        text,
+        "  -c, --client NAME     client/workspace name (env P4CLIENT/FCCCLIENT)"
+    );
+    let _ = writeln!(
+        text,
+        "  -d, --cwd PATH        working directory sent to the server"
+    );
+    let _ = writeln!(
+        text,
+        "  -P, --password PASS   password for login/passwd (env P4PASSWD/FCCPASSWD)"
+    );
+    let _ = writeln!(
+        text,
+        "      --insecure        accept any TLS certificate (testing only)"
+    );
+    let _ = writeln!(text, "  -v, --verbose         show wire message names on stderr");
+    let _ = writeln!(text, "  -h, --help            this help");
+    let _ = writeln!(text, "  -V, --version         client version");
+    let _ = writeln!(text);
+    let _ = writeln!(text, "common commands:");
+    let _ = writeln!(text, "  info                  server and client identity");
+    let _ = writeln!(
+        text,
+        "  login [-s]            obtain a ticket; -s shows ticket status"
+    );
+    let _ = writeln!(text, "  logout                discard the ticket");
+    let _ = writeln!(
+        text,
+        "  passwd [user]         set a password (super user may set another's)"
+    );
+    let _ = writeln!(
+        text,
+        "  trust [-y|-l|-d]      pin, list, or remove TLS certificate pins"
+    );
+    let _ = writeln!(text, "  files [path...]       list depot files");
+    let _ = writeln!(text, "  fstat [path...]       stat depot files");
+    let _ = writeln!(text, "  print [-q] [-a] [p]   print depot file content");
+    let _ = writeln!(text, "  sync [-f] [-n] [p]    synchronize the workspace");
+    let _ = writeln!(
+        text,
+        "  add|edit|delete [p]   open files for add/edit/delete"
+    );
+    let _ = writeln!(text, "  opened [path...]      list open files");
+    let _ = writeln!(text, "  submit [-d text]      submit open files");
+    let _ = writeln!(text, "  revert [-a] [path...] revert open files");
+    let _ = writeln!(text, "  changes|describe      changelists");
+    let _ = writeln!(text, "  where|have|dirs       workspace mapping information");
+    let _ = writeln!(
+        text,
+        "  unload|reload         archive/restore a workspace, label or stream"
+    );
+    let _ = writeln!(text, "  clients|users|depots  server inventory");
+    let _ = writeln!(text, "  protects              protection table");
+    let _ = writeln!(text);
+    let _ = writeln!(text, "spec commands (use -o to print, -i to read stdin):");
+    let _ = writeln!(
+        text,
+        "  client, user, group, change, label, branch, depot, stream,"
+    );
+    let _ = writeln!(
+        text,
+        "  server, repo, job, protect, triggers, typemap, configure"
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(text, "administration:");
+    let _ = writeln!(
+        text,
+        "  admin, key, keys, property, counter, counters, dbstat, verify, monitor"
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "environment: P4PORT|FCCPORT, P4USER|FCCUSER, P4CLIENT|FCCCLIENT,"
+    );
+    let _ = writeln!(
+        text,
+        "             P4PASSWD|FCCPASSWD, P4TICKETS|FCCTICKETS, P4CONFIG|FCCCONFIG,"
+    );
+    let _ = writeln!(
+        text,
+        "             P4ENVIRO|FCCENVIRO, FORCECRAFT_TRUST (pin store)"
+    );
+    let _ = writeln!(text);
+    let _ = writeln!(
+        text,
+        "Every p4-style variable has an interchangeable FCC spelling (the FCC form"
+    );
+    let _ = writeln!(
+        text,
+        "wins when both are set). P4CONFIG selects a per-directory settings file"
+    );
+    let _ = writeln!(
+        text,
+        "(default .p4config, .fccconfig also accepted), searched upward from the"
+    );
+    let _ = writeln!(
+        text,
+        "working directory. P4ENVIRO names a stored settings file. Explicit options"
+    );
+    let _ = writeln!(text, "and environment variables override both.");
+    text
+}
+
+fn print_help(topic: Option<&str>, out: &mut impl Write) {
+    let text = help_text(topic);
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
 }
 
 #[cfg(test)]
@@ -835,6 +997,128 @@ mod tests {
         assert!(missing.contains("source file not found"), "{missing}");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cli_ui_routes_lines_text_and_debug_by_stream() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        {
+            let mut ui = CliUi::new(&mut out, &mut err);
+            ui.line("normal line", false);
+            ui.line("error line", true);
+            ui.text(b"raw content\n");
+            ui.debug("wire trace");
+        }
+        assert_eq!(out, b"normal line\nraw content\n");
+        assert_eq!(err, b"error line\nwire trace\n");
+    }
+
+    #[test]
+    fn help_version_and_no_command_write_only_to_stdout() {
+        for args in [
+            &["--help"][..],
+            &["-h"][..],
+            &["help"][..],
+            &["-V"][..],
+            &["version"][..],
+            &[][..],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&strings(args), &mut out, &mut err);
+            assert!(!out.is_empty(), "{args:?} wrote no stdout");
+            assert!(
+                err.is_empty(),
+                "{args:?} wrote to stderr: {}",
+                String::from_utf8_lossy(&err)
+            );
+            if !args.is_empty() {
+                assert_eq!(code, 0, "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_command_and_bad_option_write_only_to_stderr() {
+        for args in [&["definitely-not-a-command"][..], &["-p"][..]] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&strings(args), &mut out, &mut err);
+            assert_eq!(code, 1, "{args:?}");
+            assert!(out.is_empty(), "{args:?} wrote to stdout");
+            let text = String::from_utf8_lossy(&err);
+            assert!(text.starts_with("fcc: "), "{args:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn trust_list_and_delete_write_to_stdout_and_failures_are_errors() {
+        let dir = unique_dir("trust-output");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trust");
+        let pin = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        std::fs::write(&path, format!("example:1666 {pin}\n")).unwrap();
+
+        let mut out = Vec::new();
+        let code = cmd_trust("ssl:example:1666", &path, &strings(&["-l"]), &mut out).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            format!("example:1666 {}\n", pin.to_ascii_lowercase())
+        );
+
+        let mut out = Vec::new();
+        cmd_trust("ssl:example:1666", &path, &strings(&["-d"]), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "Removed trust for example:1666.\n"
+        );
+
+        let mut out = Vec::new();
+        cmd_trust("ssl:example:1666", &path, &strings(&["-d"]), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "No trust entry for example:1666.\n"
+        );
+
+        let mut out = Vec::new();
+        let error = cmd_trust("127.0.0.1:1666", &path, &strings(&[]), &mut out).unwrap_err();
+        assert!(error.contains("not a TLS address"), "{error}");
+        assert!(out.is_empty(), "an error wrote to stdout");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn specification_output_has_exactly_one_trailing_blank_line() {
+        let mut out = Vec::new();
+        write_spec(&mut out, "Client:\tws\n");
+        assert_eq!(out, b"Client:\tws\n\n");
+
+        // Extra newlines from the server must not turn into extra blank lines.
+        out.clear();
+        write_spec(&mut out, "Client:\tws\n\n\n");
+        assert_eq!(out, b"Client:\tws\n\n");
+
+        out.clear();
+        write_spec(&mut out, "Client:\tws");
+        assert_eq!(out, b"Client:\tws\n\n");
+    }
+
+    #[test]
+    fn file_content_output_keeps_its_exact_bytes() {
+        let mut out = Vec::new();
+        write_output(&mut out, "user-graph", "blob without newline");
+        assert_eq!(out, b"blob without newline");
+
+        out.clear();
+        write_output(&mut out, "user-graph", "blob with newline\n");
+        assert_eq!(out, b"blob with newline\n");
+
+        out.clear();
+        write_output(&mut out, "user-client", "Client:\tws\n");
+        assert_eq!(out, b"Client:\tws\n\n");
     }
 }
 
