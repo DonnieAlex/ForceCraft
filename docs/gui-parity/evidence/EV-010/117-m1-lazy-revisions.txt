@@ -1,0 +1,80 @@
+M1 interim lazy clean revisions (issue #4, 2026-12-03)
+
+Branch: issue/4-m1-lazy
+Flag: FORCECRAFT_METADATA_LAZY_REVISIONS (off by default)
+Scope: Server/src/main.rs, Server/src/metadata.rs. No store interface change,
+no schema migration, no listing change.
+
+What the flag does
+- After a successful metadata load (and after the report-only shadow checks),
+  release the in-memory revision vector of records that have exactly one
+  revision and whose head fields match that revision exactly: revision,
+  action, change, time, content id/size/digest. Dirty records, multi-revision
+  histories and any field mismatch are kept.
+- The released record gets a non-serialized `history_lazy` marker. It is never
+  written to the files body or a JSON snapshot, so the durable shapes are
+  unchanged. A normal save writes only dirty records, so releasing a clean
+  history never deletes a revision row.
+- History consumers call one helper that opens the existing `MetadataStore`
+  once per command and reads the existing `revisions` rows. Only lazy records
+  are touched, and the helper mutates them without marking them dirty.
+
+Hydration sites
+- filelog, print -a / explicit #rev / labels, annotate.
+- diff2 (#rev operands), sync @label, files @label, resolve source and target
+  records (covers merge/resolve accept paths through the shared revision
+  lookup).
+- Write paths that append or rewrite a head hydrate first: submit, resubmit,
+  unsubmit, archive, restore and undo. This prevents a later save from writing
+  an empty history over the durable revision rows.
+- Named checkpoints/journals, the `fc-dumpstate` snapshot and replication
+  hydrate every lazy history before serializing the full state. If that
+  hydration cannot complete, the snapshot or replication attempt fails instead
+  of silently shipping an empty history.
+- A bare head print reconstructs the head revision from the already verified
+  head fields; it does not read the store.
+
+Store-miss behavior
+- Missing database, open error, missing file row or empty revision list leaves
+  the record exactly as it was: the lazy marker stays, the vector stays empty,
+  and the head fields remain authoritative. No revision is fabricated.
+- The focused tests cover this path, including deleting the revision row before
+  hydration.
+
+String interning decision (left out)
+- `FileRecord` and `Revision` expose `String` action/type fields that are
+  serialized directly into the files/revisions bodies. Replacing them with an
+  interned shared type would change constructors, serde shapes and comparison
+  sites across the read and write handlers for a small per-row saving. That is
+  not the low-risk slice requested here, so this change keeps the existing
+  `String` representation and documents the omission rather than refactoring.
+
+Tests run on this branch
+  CARGO_TARGET_DIR=.../target cargo test -p forcecraft metadata
+    result: ok. 24 passed; 0 failed
+  CARGO_TARGET_DIR=.../target cargo test -p forcecraft --bin forcecraft
+    result: ok. 158 passed; 0 failed
+  CARGO_TARGET_DIR=.../target cargo check -p forcecraft
+    result: finished successfully
+  ./scripts/check-original-prose.sh
+    result: original-prose: ok
+
+Focused tests
+- lazy_flag_off_keeps_full_histories: flag off leaves the loaded history and
+  does not set the lazy marker.
+- lazy_flag_on_drops_only_clean_single_revision_histories: drops the clean
+  single revision, keeps a two-revision record, keeps a head/action mismatch
+  and keeps a dirty record; a following save leaves the revision row present.
+- lazy_hydration_returns_the_same_revision_data: hydration restores one
+  revision whose fields equal the saved head/revision data.
+- lazy_store_miss_leaves_the_record_safe: with the revision row removed,
+  hydration returns zero and leaves the head safe with no invented revision.
+
+Known residual
+- Startup RSS and the 1,000,000-row measurement were not run in this worktree.
+  The expected benefit is the plan's interim 20-30% range for repositories
+  dominated by clean single-revision files; the orchestrator owns the full
+  measurement and parity gate.
+- Flag-off output and handler semantics are unchanged: the drop helper returns
+  immediately and every hydration helper exits before opening the store when no
+  record is lazy.
