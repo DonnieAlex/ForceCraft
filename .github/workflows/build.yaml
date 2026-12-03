@@ -1,22 +1,13 @@
 name: Build
 
 on:
-  # Twice-weekly free-allowance build (Tuesday and Thursday). Do not build
-  # every commit or every PR; the orchestrator dispatches a round build on the
-  # integration branch. A red run is fixed forward; reruns need a fix or filed
-  # flake/infrastructure evidence (docs/plans/parallel-work-methodology.md 9b).
+  # 08:27 UTC every Tuesday and Thursday. Every scheduled run goes all the way
+  # through packaging and publishing the release.
   schedule:
-    - cron: '17 3 * * 2,4'
+    - cron: '27 8 * * 2,4'
+  # Manual runs are available at any time and use the same full path: tests,
+  # packaging and release. No packaging/release opt-in is required.
   workflow_dispatch:
-    inputs:
-      packaging:
-        description: 'Build the release packages'
-        type: boolean
-        default: false
-      release:
-        description: 'Publish the packaged artifacts as a release'
-        type: boolean
-        default: false
 
 # A build in progress finishes rather than being cancelled; one newer run waits.
 concurrency:
@@ -26,13 +17,24 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
 
+# Option A: the GitHub-hosted runner label is only the container supervisor.
+# Every build, test, package and release step executes inside Rocky Linux 9.
 jobs:
-  # A monotonic version: 0.1.<commits on master>, so every build is newer than the last.
+  # A monotonic version: 0.1.<commits on master>, so every build is newer than
+  # the last. Manual dispatch publishes for the selected ref; use master unless
+  # a branch release is intentional.
   gate:
     runs-on: ubuntu-24.04
+    container:
+      image: rockylinux:9
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     outputs:
       version: ${{ steps.check.outputs.version }}
     steps:
+      - name: Install Rocky 9 prerequisites
+        run: dnf install -y --setopt=install_weak_deps=False --nobest \
+          ca-certificates git tar gzip xz
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -44,8 +46,17 @@ jobs:
   # comparison against p4 runs locally or anywhere P4BIN is available.
   parity:
     runs-on: ubuntu-24.04
+    container:
+      image: rockylinux:9
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     timeout-minutes: 30
     steps:
+      - name: Install Rocky 9 prerequisites
+        run: dnf install -y --setopt=install_weak_deps=False --nobest \
+          ca-certificates git tar gzip xz \
+          gcc gcc-c++ make pkgconf-pkg-config \
+          openssl-devel perl python3 findutils procps-ng
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Validate Linux installer syntax
@@ -65,15 +76,22 @@ jobs:
 
   gui:
     runs-on: ubuntu-24.04
+    container:
+      image: rockylinux:9
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     timeout-minutes: 30
     steps:
+      - name: Install Rocky 9 prerequisites and GUI build dependencies
+        run: dnf install -y --setopt=install_weak_deps=False --nobest \
+          ca-certificates git tar gzip xz \
+          gcc gcc-c++ make pkgconf-pkg-config perl python3 \
+          libX11-devel libXcursor-devel libXrandr-devel libXi-devel \
+          libXinerama-devel libXext-devel libXrender-devel libxcb-devel \
+          libxkbcommon-devel wayland-devel \
+          mesa-libGL-devel mesa-libEGL-devel fontconfig-devel
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: GUI build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libxkbcommon-dev libx11-dev libgl1-mesa-dev libegl1-mesa-dev
       - name: Test desktop client
         run: cargo test -p forcecraft-gui
       - name: Build desktop client
@@ -89,20 +107,21 @@ jobs:
           path: gui-bin.tar.gz
 
   # One portable tarball: server, proxy, broker, fcc and the desktop client.
-  # The non-GUI binaries are built on Rocky 8 (oldest glibc here); the GUI is
-  # built on ubuntu-24.04 and combined in.
+  # The non-GUI binaries are built here; the GUI binary is built in the gui job,
+  # also on Rocky Linux 9, and combined in.
   portable:
     needs: [gate, gui]
-    if: github.event_name == 'workflow_dispatch' && inputs.packaging
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
     container:
-      image: rockylinux:8
+      image: rockylinux:9
       env:
         PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    timeout-minutes: 30
     steps:
-      - name: Install prerequisites
-        run: dnf install -y --setopt=install_weak_deps=False --nobest gcc git tar
+      - name: Install Rocky 9 prerequisites
+        run: dnf install -y --setopt=install_weak_deps=False --nobest \
+          ca-certificates git tar gzip xz \
+          gcc gcc-c++ make pkgconf-pkg-config perl
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
@@ -128,42 +147,41 @@ jobs:
           name: forcecraft-linux-x86_64
           path: forcecraft-linux-x86_64.tar.gz
 
-  # Packaging/release is manual opt-in only: it is the expensive part of the
-  # workflow and must not consume the free allowance on every round.
+  # Scheduled and manual runs both publish. A rerun on the same version updates
+  # the release and overwrites its assets instead of failing on an existing tag.
   release:
     needs: [gate, gui, portable]
     if: >-
       always() && needs.gate.result == 'success'
       && needs.portable.result == 'success'
-      && github.event_name == 'workflow_dispatch'
-      && inputs.packaging && inputs.release
+      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
+    container:
+      image: rockylinux:9
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      VERSION: ${{ needs.gate.outputs.version }}
     steps:
+      - name: Install Rocky 9 prerequisites
+        run: dnf install -y --setopt=install_weak_deps=False --nobest ca-certificates
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
-      - name: Create release
-        run: |
-          shopt -s nullglob
-          files=(forcecraft-*)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No artifacts to release." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
-              --title "ForceCraft $GITHUB_REF_NAME" --notes "Release $GITHUB_REF_NAME"
-          else
-            tag="v$VERSION"
-            if ! gh release view "$tag" >/dev/null 2>&1; then
-              gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" \
-                --title "ForceCraft $VERSION" --notes "Rolling build $VERSION"
-            fi
-          fi
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.gate.outputs.version }}
+          name: ForceCraft ${{ needs.gate.outputs.version }}
+          body: |
+            Rolling ForceCraft build ${{ needs.gate.outputs.version }}
+            from commit ${{ github.sha }}.
+
+            Built and tested in Rocky Linux 9. The tarball contains the server,
+            proxy, broker, fcc and the desktop client.
+          files: forcecraft-*.tar.gz
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          make_latest: true

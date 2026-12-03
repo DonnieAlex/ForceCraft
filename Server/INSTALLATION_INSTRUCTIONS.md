@@ -65,7 +65,7 @@ where you prefer to install the unit/service by hand.
 
 | Component | Notes |
 |---|---|
-| Linux | x86_64. CI covers Rocky 8/9 and Ubuntu 24.04/26.04. |
+| Linux | x86_64. CI builds and tests in a Rocky Linux 9 container; the released tarball targets Rocky 9 / glibc 2.34 or newer. |
 | Windows | Windows 10/Server 2016 or newer, PowerShell 5.1, x86_64. |
 | Rust toolchain | Only when building from source (`cargo`, `rustc`). |
 | Official `p4` client | Needed on the admin workstation for every administrative command. |
