@@ -9482,10 +9482,10 @@ fn spec_value(spec: &str, key: &str) -> Option<String> {
             continue;
         };
         let first = rest.trim();
-        if !first.is_empty() {
-            return Some(first.to_string());
-        }
         let mut parts = Vec::new();
+        if !first.is_empty() {
+            parts.push(first.to_string());
+        }
         for next in lines.by_ref() {
             if next.starts_with('\t') || next.starts_with("    ") {
                 parts.push(next.trim().to_string());
@@ -10342,6 +10342,11 @@ fn render_client_spec(form: &ClientSpecForm) -> String {
     }
     for key in CLIENT_SPEC_FIELDS {
         if !seen.contains(key) {
+            // A field the server omitted stays omitted when it is still empty;
+            // an explicit empty Description in the raw text is emitted above.
+            if key == "Description" && form.description.trim().is_empty() {
+                continue;
+            }
             emit_client_spec_field(key, form, &mut out);
         }
     }
@@ -72778,5 +72783,209 @@ mod saved_filter_tests {
             stored.get(&format!("{prefix}last")).map(String::as_str),
             Some("Keep")
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_mapping_tests {
+    use super::*;
+
+    /// A server-style client spec with every field the workspace editor owns,
+    /// plus unknown fields and a user comment that a save must not drop.
+    fn client_spec_fixture() -> String {
+        concat!(
+            "Client:\tws\n\n",
+            "Owner:\talice\n\n",
+            "Host:\tbuild-host\n\n",
+            "Root:\t/home/alice/ws\n\n",
+            "AltRoots:\n",
+            "\t/home/alice/ws-alt\n",
+            "\t/mnt/shared/ws\n\n",
+            "Options:\tnoallwrite noclobber unlocked\n\n",
+            "SubmitOptions:\tsubmitunchanged+reopen\n\n",
+            "LineEnd:\tlocal\n\n",
+            "Description:\n",
+            "\tPrimary workspace\n",
+            "\tSecond line\n\n",
+            "View:\n",
+            "\t//depot/main/... //ws/main/...\n",
+            "\t-//depot/main/private/... //ws/main/private/...\n\n",
+            "Backup:\ttrue\n\n",
+            "ChangeView:\n",
+            "\t//depot/main/...@100\n\n",
+            "# keep this user comment\n",
+        )
+        .to_string()
+    }
+
+    fn workspace_editor(raw: &str) -> WorkspaceEditor {
+        WorkspaceEditor {
+            form: parse_client_spec(raw),
+            original_raw: raw.to_string(),
+            editing_name: "ws".to_string(),
+            is_new: false,
+            switch_after: false,
+            loading: false,
+            saving: false,
+            load_error: None,
+            confirm_stream_save: false,
+            advanced: false,
+        }
+    }
+
+    #[test]
+    fn client_spec_mapping_round_trip_preserves_unknown_fields() {
+        let raw = client_spec_fixture();
+        let form = parse_client_spec(&raw);
+
+        assert_eq!(form.client, "ws");
+        assert_eq!(form.alt_roots, "/home/alice/ws-alt\n/mnt/shared/ws");
+        assert_eq!(form.options, "noallwrite noclobber unlocked");
+        assert_eq!(form.submit_options, "submitunchanged+reopen");
+        assert_eq!(form.description, "Primary workspace\nSecond line");
+        assert_eq!(form.view.len(), 2);
+        assert_eq!(form.view[0].depot, "//depot/main/...");
+        assert_eq!(form.view[0].client, "//ws/main/...");
+        assert!(!form.view[0].exclude);
+        assert!(form.view[1].exclude);
+        assert_eq!(form.view[1].depot, "//depot/main/private/...");
+
+        // Rendering the parsed spec leaves every owned field in place and
+        // copies the unknown fields and comment through unchanged.
+        assert_eq!(render_client_spec(&form), raw);
+    }
+
+    #[test]
+    fn client_spec_mapping_edits_keep_unknown_fields() {
+        let raw = client_spec_fixture();
+        let mut form = parse_client_spec(&raw);
+        form.options = "noallwrite unlocked".to_string();
+        form.view.push(ClientViewLine {
+            depot: "//depot/tools/...".to_string(),
+            client: "//ws/tools/...".to_string(),
+            exclude: false,
+        });
+        form.view.push(ClientViewLine {
+            depot: "//depot/tools/secret/...".to_string(),
+            client: "//ws/tools/secret/...".to_string(),
+            exclude: true,
+        });
+
+        let rendered = render_client_spec(&form);
+        assert!(rendered.contains("Options:\tnoallwrite unlocked\n"));
+        assert!(!rendered.contains("noallwrite noclobber unlocked"));
+        assert!(rendered.contains("\t//depot/tools/... //ws/tools/...\n"));
+        assert!(rendered.contains("\t-//depot/tools/secret/... //ws/tools/secret/...\n"));
+        assert!(rendered.contains("Backup:\ttrue\n"));
+        assert!(rendered.contains("ChangeView:\n\t//depot/main/...@100\n"));
+        assert!(rendered.contains("# keep this user comment\n"));
+    }
+
+    #[test]
+    fn stream_association_mapping_round_trips_with_generated_view() {
+        let raw = concat!(
+            "Client:\tstream-ws\n\n",
+            "Owner:\talice\n\n",
+            "Host:\tbuild-host\n\n",
+            "Root:\t/home/alice/stream-ws\n\n",
+            "Options:\tnoallwrite noclobber\n\n",
+            "SubmitOptions:\tsubmitunchanged\n\n",
+            "LineEnd:\tlocal\n\n",
+            "Stream:\t//depot/main\n\n",
+            "StreamAtChange:\t42\n\n",
+            "ServerID:\tserver-1\n\n",
+            "Type:\twriteable\n\n",
+            "View:\n",
+            "\t//depot/main/... //stream-ws/...\n\n",
+            "LimitView:\n",
+            "\t//depot/main/src/...\n",
+        );
+
+        let form = parse_client_spec(raw);
+        assert_eq!(form.stream, "//depot/main");
+        assert_eq!(form.stream_at_change, "42");
+        assert_eq!(form.server_id, "server-1");
+        assert_eq!(form.type_field, "writeable");
+        assert_eq!(form.view.len(), 1);
+        assert!(form.needs_stream_confirmation());
+
+        // The generated view and the stream association both survive a
+        // round-trip; the unknown LimitView is copied through.
+        assert_eq!(render_client_spec(&form), raw);
+    }
+
+    #[test]
+    fn alt_roots_inline_continuations_are_parsed() {
+        let raw = concat!(
+            "Client:\tws\n\n",
+            "Owner:\talice\n\n",
+            "Root:\t/home/alice/ws\n\n",
+            "AltRoots:\t/home/alice/ws-alt\n",
+            "\t/mnt/shared/ws\n\n",
+            "Options:\tnoallwrite\n\n",
+            "View:\n",
+            "\t//depot/... //ws/...\n",
+        );
+
+        let form = parse_client_spec(raw);
+        assert_eq!(form.alt_roots, "/home/alice/ws-alt\n/mnt/shared/ws");
+
+        // A continuation line after an inline value is a list entry, not
+        // trailing prose that can be dropped.
+        assert_eq!(
+            render_client_spec(&form),
+            concat!(
+                "Client:\tws\n\n",
+                "Owner:\talice\n\n",
+                "Root:\t/home/alice/ws\n\n",
+                "AltRoots:\n",
+                "\t/home/alice/ws-alt\n",
+                "\t/mnt/shared/ws\n\n",
+                "Options:\tnoallwrite\n\n",
+                "View:\n",
+                "\t//depot/... //ws/...\n",
+            )
+        );
+    }
+
+    #[test]
+    fn unchanged_client_spec_mapping_renders_byte_identical() {
+        let raw = client_spec_fixture();
+        let original = parse_client_spec(&raw);
+        let loaded = parse_client_spec(&raw);
+
+        // The save path uses the original server text when no owned field
+        // changed; the structured renderer must still agree byte-for-byte.
+        assert!(loaded.same_editable_fields(&original));
+        assert_eq!(render_client_spec(&loaded), raw);
+    }
+
+    #[test]
+    fn invalid_mapping_keeps_stored_spec_and_reports_reason() {
+        let _settings = SettingsTestGuard::new("workspace-mapping-invalid");
+        let mut app = App::new(egui::Context::default(), None);
+        let raw = client_spec_fixture();
+        let mut editor = workspace_editor(&raw);
+        editor.form.view[0].depot = "depot/main/...".to_string();
+        app.workspace_editor = Some(editor);
+
+        app.save_workspace_editor();
+
+        let editor = app
+            .workspace_editor
+            .as_ref()
+            .expect("invalid mapping keeps the editor open");
+        assert!(
+            editor
+                .form
+                .errors
+                .iter()
+                .any(|error| error.contains("Mapping 1") && error.contains("must start with //")),
+            "inline reason missing: {:?}",
+            editor.form.errors
+        );
+        assert_eq!(editor.original_raw, raw, "stored server spec was replaced");
+        assert_eq!(editor.form.raw, raw, "editor spec was replaced");
+        assert!(app.busy.is_none(), "invalid mapping must not start a save");
     }
 }
