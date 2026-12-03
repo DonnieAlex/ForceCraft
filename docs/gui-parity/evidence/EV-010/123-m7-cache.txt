@@ -1,0 +1,90 @@
+Metadata whole-map reduction and bounded cache (2026-12-03)
+
+Issue #11 (M7) changes the startup shape behind the existing
+`FORCECRAFT_METADATA_STORE` flag and adds a bounded read cache. The flag stays
+off by default and the flag-off load is the unchanged full snapshot.
+
+Load behaviour:
+- `metadata::load` is still the historical full load. It is used by admin
+  verification and by tests that need the whole map, and it no longer depends on
+  the process environment.
+- `load_state` calls `metadata::load_with` with the parsed flags. Flag-off
+  loads every file and revision row exactly as before. Flag-on retains specs,
+  scalars and the remaining entity maps, but leaves `State.files` empty and
+  marks the map as deferred (`State.files_loaded = false`).
+- A pre-cutover meta row that still embeds files keeps those rows as migration
+  input, so a first flag-on start cannot drop them.
+
+Store-backed reads:
+- `MetadataStore::file` and `MetadataStore::revisions` now consult a
+  process-wide bounded cache before SQLite. `files_in` is unchanged.
+- The cache keeps whole file records and ordered revision lists in one
+  oldest-first pool. Both entry and byte limits are enforced; an entry larger
+  than the byte budget is skipped instead of evicting the pool for one record.
+- Every committed save and every whole-state replacement clears the resident
+  records while keeping the counters monotonic. A load clears the records too.
+  A store miss is never cached and still returns `None`.
+
+Safe fallback:
+- Read paths that the depot-path index can answer (exact paths and `...`
+  prefixes) stay on the store and do not materialize the map.
+- Queries the index cannot express (wildcards, bare basenames, `//...`, a
+  plain `print`/`grep`/`sizes` with no filespec) call one explicit fallback that
+  loads the file map from `metadata.db` once. This is the documented residual:
+  it is gated by `FORCECRAFT_METADATA_STORE` and never runs on the flag-off
+  path.
+- A mutation can inspect or iterate the whole map (add-over-existing, archive,
+  sync, depot delete, changelist rewrite), so the first mutating command
+  materializes the map once before dispatch. That is the second documented
+  residual. Removing it needs per-path store lookups in the write handlers,
+  which are owned by M3-M6 and were not rewritten here.
+- Replication, named snapshots/journals and `admin verifymeta` materialize the
+  map before serializing; `admin sysinfo` reports the store row count instead
+  of a misleading zero.
+
+Cache configuration (environment, read at first use):
+- `FORCECRAFT_METADATA_CACHE_ENTRIES` (default 10,000 entries). `0` means
+  unlimited.
+- `FORCECRAFT_METADATA_CACHE_BYTES` (default 64 MiB, estimated record bytes).
+  `0` means unlimited.
+- The startup flags line prints both configured limits. The periodic metadata
+  stats line now ends with:
+  `cache_entries`, `cache_bytes`, `cache_hits`, `cache_misses`,
+  `cache_evictions`.
+
+Removed vs retained:
+- Removed from the flag-on startup snapshot: the whole `State.files` map and
+  its revision histories.
+- Retained: specs, scalars, changes/opened/have and the other named maps, the
+  migrated store read paths, and the safe whole-map fallback described above.
+- Not changed: the store schema, the existing `MetadataStore` method
+  signatures, wire messages and M3-M6 handler selection logic.
+
+Tests:
+- Cache eviction and byte accounting, oversized-entry skipping, hit/miss
+  counters, cache fields in the stats line.
+- Flag-on load defers files; exact store reads answer without the map; a
+  `//...` query materializes once and still matches; a missing path stays a
+  miss.
+- Flag-off `load` still returns the full map.
+- A save invalidates cached head and revision rows and the next read sees the
+  new value.
+- Cold restart and a checkpoint copy loaded into a fresh root both answer
+  on demand and still expose the full map through `load_files`.
+
+Checks run in the issue worktree:
+- `cargo test -p forcecraft --bin forcecraft` - 188 passed.
+- `cargo test -p forcecraft metadata` - 44 passed (plus the lib filter match).
+- `cargo check -p forcecraft` - clean.
+- `./scripts/check-original-prose.sh` - ok.
+
+Residual and 1M status:
+- No 1M/10M, parity, GUI or load run in this issue by instruction. The
+  orchestrator owns those targets.
+- Startup with the store flag on retains no file map, so retained metadata is
+  proportional to specs/scalars plus the bounded cache. A targeted store read
+  caches at most the configured entries/bytes.
+- A query or mutation that genuinely needs every file still materializes the
+  map once and keeps it for the process lifetime. That is the remaining
+  whole-map memory, and it is the next piece of M7/M8 follow-up rather than a
+  silent empty state.

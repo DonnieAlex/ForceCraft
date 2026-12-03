@@ -15,11 +15,11 @@
 
 use crate::{ChangeRecord, DirtyMap, DirtySet, FileRecord, OpenedFile, Revision, State};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "
@@ -477,14 +477,16 @@ impl Flags {
 
     pub fn log(&self) {
         println!(
-            "forcecraft: metadata flags lazy_revisions={} store={} shadow={} shadow_sample={} shadow_store={} shadow_store_sample={} stats_secs={}",
+            "forcecraft: metadata flags lazy_revisions={} store={} shadow={} shadow_sample={} shadow_store={} shadow_store_sample={} stats_secs={} cache_entries={} cache_bytes={}",
             self.lazy_revisions,
             self.store,
             self.shadow,
             self.shadow_sample,
             self.shadow_store,
             self.shadow_store_sample,
-            self.stats_secs
+            self.stats_secs,
+            cache_limit("FORCECRAFT_METADATA_CACHE_ENTRIES", DEFAULT_CACHE_ENTRIES),
+            cache_limit("FORCECRAFT_METADATA_CACHE_BYTES", DEFAULT_CACHE_BYTES),
         );
     }
 }
@@ -527,8 +529,9 @@ impl Metrics {
     }
 
     pub fn snapshot(&self) -> String {
+        let cache = cache_snapshot();
         format!(
-            "load_rows={} load_revisions={} load_ms={} listings={} listing_rows={} listing_ms={} shadow_checked={} shadow_mismatches={}",
+            "load_rows={} load_revisions={} load_ms={} listings={} listing_rows={} listing_ms={} shadow_checked={} shadow_mismatches={} cache_entries={} cache_bytes={} cache_hits={} cache_misses={} cache_evictions={}",
             self.load_rows.load(Ordering::Relaxed),
             self.load_revisions.load(Ordering::Relaxed),
             self.load_us.load(Ordering::Relaxed) / 1000,
@@ -537,6 +540,11 @@ impl Metrics {
             self.listing_us.load(Ordering::Relaxed) / 1000,
             self.shadow_checked.load(Ordering::Relaxed),
             self.shadow_mismatches.load(Ordering::Relaxed),
+            cache.entries,
+            cache.bytes,
+            cache.hits,
+            cache.misses,
+            cache.evictions,
         )
     }
 }
@@ -545,6 +553,255 @@ static METRICS: OnceLock<Metrics> = OnceLock::new();
 
 pub fn metrics() -> &'static Metrics {
     METRICS.get_or_init(Metrics::default)
+}
+
+/// Default metadata cache limits. Both are read from the environment at first
+/// use so an operator can size them for the deployment:
+///
+/// - `FORCECRAFT_METADATA_CACHE_ENTRIES` (default 10,000): maximum cached file
+///   or revision-list entries. `0` means unlimited.
+/// - `FORCECRAFT_METADATA_CACHE_BYTES` (default 64 MiB): estimated maximum
+///   bytes held by cached records. `0` means unlimited.
+///
+/// An entry larger than the byte limit is not cached; the read itself still
+/// succeeds. A smaller cache is never persisted or replicated: it is rebuilt
+/// from `metadata.db` on demand and cleared after every committed mutation.
+pub const DEFAULT_CACHE_ENTRIES: usize = 10_000;
+pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+fn cache_limit(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+#[derive(Clone)]
+enum CacheValue {
+    File(FileRecord),
+    Revisions(Vec<Revision>),
+}
+
+struct CacheEntry {
+    value: CacheValue,
+    bytes: usize,
+    seq: u64,
+}
+
+/// A bounded, oldest-first cache of whole file records and revision lists.
+///
+/// The cache is an optimization only. Every miss falls through to SQLite, and
+/// the accounting counters are process-wide diagnostics rather than a
+/// consistency mechanism.
+struct MetadataCache {
+    entries: HashMap<String, CacheEntry>,
+    order: VecDeque<(String, u64)>,
+    bytes: usize,
+    seq: u64,
+    max_entries: usize,
+    max_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheSnapshot {
+    pub entries: u64,
+    pub bytes: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+impl MetadataCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            seq: 0,
+            max_entries,
+            max_bytes,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn over_limit(&self) -> bool {
+        (self.max_entries > 0 && self.entries.len() > self.max_entries)
+            || (self.max_bytes > 0 && self.bytes > self.max_bytes)
+    }
+
+    fn evict(&mut self) {
+        while self.over_limit() {
+            let Some((key, seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&key).map(|entry| entry.seq) != Some(seq) {
+                continue;
+            }
+            if let Some(entry) = self.entries.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+                self.evictions += 1;
+            }
+        }
+        // A hot key is re-queued on every hit; drop stale order entries once
+        // they dominate so the queue cannot grow without bound.
+        if self.order.len() > self.entries.len().saturating_mul(4).max(64) {
+            self.order.retain(|(key, seq)| {
+                self.entries
+                    .get(key)
+                    .map(|entry| entry.seq == *seq)
+                    .unwrap_or(false)
+            });
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<CacheValue> {
+        let Some(entry) = self.entries.get_mut(key) else {
+            self.misses += 1;
+            return None;
+        };
+        self.seq += 1;
+        let seq = self.seq;
+        entry.seq = seq;
+        let value = entry.value.clone();
+        self.order.push_back((key.to_string(), seq));
+        self.hits += 1;
+        Some(value)
+    }
+
+    fn insert(&mut self, key: String, value: CacheValue, bytes: usize) {
+        let bytes = bytes.saturating_add(key.len());
+        if self.max_bytes > 0 && bytes > self.max_bytes {
+            return;
+        }
+        if let Some(previous) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(previous.bytes);
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        self.entries.insert(
+            key.clone(),
+            CacheEntry {
+                value,
+                bytes,
+                seq,
+            },
+        );
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.order.push_back((key, seq));
+        self.evict();
+    }
+
+    fn snapshot(&self) -> CacheSnapshot {
+        CacheSnapshot {
+            entries: self.entries.len() as u64,
+            bytes: self.bytes as u64,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        }
+    }
+}
+
+static CACHE: OnceLock<Mutex<MetadataCache>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<MetadataCache> {
+    CACHE.get_or_init(|| {
+        Mutex::new(MetadataCache::new(
+            cache_limit("FORCECRAFT_METADATA_CACHE_ENTRIES", DEFAULT_CACHE_ENTRIES),
+            cache_limit("FORCECRAFT_METADATA_CACHE_BYTES", DEFAULT_CACHE_BYTES),
+        ))
+    })
+}
+
+fn cache_lock() -> MutexGuard<'static, MetadataCache> {
+    match cache().lock() {
+        Ok(guard) => guard,
+        Err(error) => error.into_inner(),
+    }
+}
+
+fn file_cache_key(root: &str, depot: &str) -> String {
+    format!("{root}\u{1}file\u{1}{depot}")
+}
+
+fn revision_cache_key(root: &str, depot: &str) -> String {
+    format!("{root}\u{1}rev\u{1}{depot}")
+}
+
+fn record_bytes(record: &FileRecord) -> usize {
+    serde_json::to_vec(record).map(|body| body.len()).unwrap_or(512)
+}
+
+fn revisions_bytes(revisions: &[Revision]) -> usize {
+    serde_json::to_vec(revisions)
+        .map(|body| body.len())
+        .unwrap_or(revisions.len().saturating_mul(64))
+}
+
+fn cache_file(root: &str, depot: &str, record: &FileRecord) {
+    cache_lock().insert(
+        file_cache_key(root, depot),
+        CacheValue::File(record.clone()),
+        record_bytes(record),
+    );
+}
+
+fn cache_revisions(root: &str, depot: &str, revisions: &[Revision]) {
+    cache_lock().insert(
+        revision_cache_key(root, depot),
+        CacheValue::Revisions(revisions.to_vec()),
+        revisions_bytes(revisions),
+    );
+}
+
+fn cached_file(root: &str, depot: &str) -> Option<FileRecord> {
+    match cache_lock().get(&file_cache_key(root, depot)) {
+        Some(CacheValue::File(record)) => Some(record),
+        _ => None,
+    }
+}
+
+fn cached_revisions(root: &str, depot: &str) -> Option<Vec<Revision>> {
+    match cache_lock().get(&revision_cache_key(root, depot)) {
+        Some(CacheValue::Revisions(revisions)) => Some(revisions),
+        _ => None,
+    }
+}
+
+/// Drop every cached record. Called after a committed save and before a state
+/// load, so an in-memory store view is never served from an older snapshot.
+pub fn invalidate_cache() {
+    if let Some(cache) = CACHE.get() {
+        let mut cache = match cache.lock() {
+            Ok(guard) => guard,
+            Err(error) => error.into_inner(),
+        };
+        // Keep the gauges comparable and the counters monotonic across a
+        // mutation; only the resident records are stale.
+        cache.entries.clear();
+        cache.order.clear();
+        cache.bytes = 0;
+        cache.seq = 0;
+    }
+}
+
+/// Current cache gauges and counters for the metadata stats line.
+pub fn cache_snapshot() -> CacheSnapshot {
+    CACHE
+        .get()
+        .map(|cache| {
+            let cache = match cache.lock() {
+                Ok(guard) => guard,
+                Err(error) => error.into_inner(),
+            };
+            cache.snapshot()
+        })
+        .unwrap_or_default()
 }
 
 /// Sample the legacy in-memory map against the rows in `metadata.db`. M0 uses
@@ -772,14 +1029,32 @@ pub fn hydrate_all_histories(state: &mut State, root: &str) -> io::Result<usize>
     Ok(hydrated)
 }
 
+/// Load the historical full snapshot. Callers that want the flag-on deferred
+/// shape use [`load_with`]; keeping this entry point independent of the
+/// process environment makes tests and admin reads deterministic.
 pub fn load(root: &str) -> Option<State> {
+    load_impl(root, true)
+}
+
+/// Load the snapshot with explicit flags. Flag-off keeps the historical
+/// whole-map load. Flag-on defers the file/revision map: only specs, scalars
+/// and any pre-cutover embedded maps are retained, and the migrated read paths
+/// answer from [`MetadataStore`] instead. A query the store cannot express
+/// materializes the map through [`load_files`] (the safe fallback), so no
+/// command silently sees an empty repository.
+pub fn load_with(root: &str, flags: &Flags) -> Option<State> {
+    load_impl(root, !flags.store)
+}
+
+fn load_impl(root: &str, load_files: bool) -> Option<State> {
     let path = db_path(root);
     if !path.is_file() {
         return None;
     }
     secure_db_files(root);
+    invalidate_cache();
     let started = Instant::now();
-    match load_from(&path) {
+    match load_from(&path, load_files) {
         Ok(Some(state)) => {
             let rows = state.files.len();
             let revisions = state
@@ -789,7 +1064,8 @@ pub fn load(root: &str) -> Option<State> {
                 .sum();
             metrics().record_load(rows, revisions, started.elapsed());
             println!(
-                "forcecraft: metadata loaded rows={rows} revisions={revisions} in {} ms",
+                "forcecraft: metadata loaded rows={rows} revisions={revisions} deferred={} in {} ms",
+                !state.files_loaded,
                 started.elapsed().as_millis()
             );
             Some(state)
@@ -811,133 +1087,25 @@ pub fn load(root: &str) -> Option<State> {
     }
 }
 
-/// Load one `specs` kind as a map. Each row's body is the JSON value for that
-/// id (for nested maps the body is the inner map object).
-fn load_spec_map<V: serde::de::DeserializeOwned>(
-    conn: &Connection,
-    kind: &str,
-) -> io::Result<HashMap<String, V>> {
-    let mut stmt = conn
-        .prepare("SELECT id, body FROM specs WHERE kind = ?1")
-        .map_err(io_err)?;
-    let rows = stmt
-        .query_map(params![kind], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(io_err)?;
-    let mut values = HashMap::new();
-    for row in rows {
-        let (id, body) = row.map_err(io_err)?;
-        let value: V = serde_json::from_str(&body).map_err(io_err)?;
-        values.insert(id, value);
+/// Load only the file/revision map from an existing store. This is the safe
+/// whole-map fallback for queries the depot-path index cannot express; it is
+/// never called on the normal flag-on read path.
+pub fn load_files(root: &str) -> io::Result<HashMap<String, FileRecord>> {
+    let path = db_path(root);
+    if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is missing", path.display()),
+        ));
     }
-    Ok(values)
-}
-
-/// Load one `specs` kind as a set of row ids.
-fn load_spec_set(conn: &Connection, kind: &str) -> io::Result<HashSet<String>> {
-    let mut stmt = conn
-        .prepare("SELECT id FROM specs WHERE kind = ?1")
-        .map_err(io_err)?;
-    let rows = stmt
-        .query_map(params![kind], |row| row.get::<_, String>(0))
-        .map_err(io_err)?;
-    let mut values = HashSet::new();
-    for row in rows {
-        values.insert(row.map_err(io_err)?);
-    }
-    Ok(values)
-}
-
-fn load_from(path: &Path) -> io::Result<Option<State>> {
     let conn = Connection::open(path).map_err(io_err)?;
-    // Repair/upgrade the schema before reading: a pre-cutover database has no
-    // `changes`/`opened`/`have` tables yet, and those maps are recovered from
-    // the JSON meta row below.
     conn.execute_batch(SCHEMA).map_err(io_err)?;
-    let meta: Option<String> = conn
-        .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| {
-            row.get(0)
-        })
-        .optional()
-        .map_err(io_err)?;
-    let Some(meta) = meta else {
-        return Ok(None);
-    };
-    // The JSON row intentionally omits the normalized entity maps (files,
-    // changes, opened, have, specs, ...); their `State` fields default empty.
-    // A pre-cutover database may still carry those maps inside this same JSON
-    // row, so keep them as migration input when the normalized tables are empty.
-    let mut state: State = serde_json::from_str(&meta).map_err(io_err)?;
-    let legacy_files = state.files.clone_inner();
-    let legacy_changes = state.changes.clone_inner();
-    let legacy_opened = state.opened.clone_inner();
-    let legacy_have = state.have.clone_inner();
-    let legacy_have_rev = state.have_rev.clone_inner();
+    load_file_map(&conn)
+}
 
-    // Restore generic spec maps/sets from `specs`. A kind with no rows is
-    // either genuinely empty or still embedded in the legacy meta row; when the
-    // legacy value is non-empty it becomes migration input and is queued for
-    // the next save.
-    macro_rules! restore_map {
-        ($field:ident, $kind:literal) => {{
-            let mut loaded = load_spec_map(&conn, $kind)?;
-            let legacy = state.$field.clone_inner();
-            let migrated = loaded.is_empty() && !legacy.is_empty();
-            if migrated {
-                loaded = legacy;
-            }
-            state.$field = DirtyMap::from_inner(loaded);
-            if migrated {
-                state.$field.mark_all_dirty();
-            }
-        }};
-    }
-    macro_rules! restore_set {
-        ($field:ident, $kind:literal) => {{
-            let mut loaded = load_spec_set(&conn, $kind)?;
-            let legacy: HashSet<String> = state.$field.clone_inner();
-            let migrated = loaded.is_empty() && !legacy.is_empty();
-            if migrated {
-                loaded = legacy;
-            }
-            state.$field = DirtySet::from_inner(loaded);
-            if migrated {
-                state.$field.mark_all_dirty();
-            }
-        }};
-    }
-
-    restore_map!(clients, "clients");
-    restore_map!(users, "users");
-    restore_set!(provisioned_users, "provisioned_users");
-    restore_map!(counters, "counters");
-    restore_map!(passwords, "passwords");
-    restore_map!(labels, "labels");
-    restore_map!(jobs, "jobs");
-    restore_map!(fixes, "fixes");
-    restore_map!(branches, "branches");
-    restore_map!(label_specs, "label_specs");
-    restore_map!(user_specs, "user_specs");
-    restore_map!(groups, "groups");
-    restore_map!(config, "config");
-    restore_map!(tickets, "tickets");
-    restore_map!(ticket_checks, "ticket_checks");
-    restore_map!(ticket_expiry, "ticket_expiry");
-    restore_map!(depots, "depots");
-    restore_map!(streams, "streams");
-    restore_map!(servers, "servers");
-    restore_map!(repos, "repos");
-    restore_map!(keys, "keys");
-    restore_map!(label_revs, "label_revs");
-    restore_map!(archived_clients, "archived_clients");
-    restore_map!(archived_labels, "archived_labels");
-    restore_map!(archived_streams, "archived_streams");
-    restore_map!(resolves, "resolves");
-    restore_map!(attributes, "attributes");
-    restore_map!(undo_blobs, "undo_blobs");
-    restore_set!(undo_delete, "undo_delete");
-
+/// Read every `files` row and attach its ordered `revisions` rows. Shared by
+/// the flag-off snapshot load, the flag-on fallback and [`MetadataStore`].
+fn load_file_map(conn: &Connection) -> io::Result<HashMap<String, FileRecord>> {
     let mut files: HashMap<String, FileRecord> = HashMap::new();
     {
         let mut stmt = conn
@@ -1043,14 +1211,157 @@ fn load_from(path: &Path) -> io::Result<Option<State>> {
                 .push(revision);
         }
     }
+    Ok(files)
+}
 
-    let migrated_files = files.is_empty() && !legacy_files.is_empty();
-    if migrated_files {
-        files = legacy_files;
+/// Load one `specs` kind as a map. Each row's body is the JSON value for that
+/// id (for nested maps the body is the inner map object).
+fn load_spec_map<V: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    kind: &str,
+) -> io::Result<HashMap<String, V>> {
+    let mut stmt = conn
+        .prepare("SELECT id, body FROM specs WHERE kind = ?1")
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map(params![kind], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(io_err)?;
+    let mut values = HashMap::new();
+    for row in rows {
+        let (id, body) = row.map_err(io_err)?;
+        let value: V = serde_json::from_str(&body).map_err(io_err)?;
+        values.insert(id, value);
     }
-    state.files = DirtyMap::from_inner(files);
-    if migrated_files {
+    Ok(values)
+}
+
+/// Load one `specs` kind as a set of row ids.
+fn load_spec_set(conn: &Connection, kind: &str) -> io::Result<HashSet<String>> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM specs WHERE kind = ?1")
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map(params![kind], |row| row.get::<_, String>(0))
+        .map_err(io_err)?;
+    let mut values = HashSet::new();
+    for row in rows {
+        values.insert(row.map_err(io_err)?);
+    }
+    Ok(values)
+}
+
+fn load_from(path: &Path, load_files: bool) -> io::Result<Option<State>> {
+    let conn = Connection::open(path).map_err(io_err)?;
+    // Repair/upgrade the schema before reading: a pre-cutover database has no
+    // `changes`/`opened`/`have` tables yet, and those maps are recovered from
+    // the JSON meta row below.
+    conn.execute_batch(SCHEMA).map_err(io_err)?;
+    let meta: Option<String> = conn
+        .query_row("SELECT body FROM meta WHERE key = 'state'", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(io_err)?;
+    let Some(meta) = meta else {
+        return Ok(None);
+    };
+    // The JSON row intentionally omits the normalized entity maps (files,
+    // changes, opened, have, specs, ...); their `State` fields default empty.
+    // A pre-cutover database may still carry those maps inside this same JSON
+    // row, so keep them as migration input when the normalized tables are empty.
+    let mut state: State = serde_json::from_str(&meta).map_err(io_err)?;
+    let legacy_files = state.files.clone_inner();
+    let legacy_changes = state.changes.clone_inner();
+    let legacy_opened = state.opened.clone_inner();
+    let legacy_have = state.have.clone_inner();
+    let legacy_have_rev = state.have_rev.clone_inner();
+
+    // Restore generic spec maps/sets from `specs`. A kind with no rows is
+    // either genuinely empty or still embedded in the legacy meta row; when the
+    // legacy value is non-empty it becomes migration input and is queued for
+    // the next save.
+    macro_rules! restore_map {
+        ($field:ident, $kind:literal) => {{
+            let mut loaded = load_spec_map(&conn, $kind)?;
+            let legacy = state.$field.clone_inner();
+            let migrated = loaded.is_empty() && !legacy.is_empty();
+            if migrated {
+                loaded = legacy;
+            }
+            state.$field = DirtyMap::from_inner(loaded);
+            if migrated {
+                state.$field.mark_all_dirty();
+            }
+        }};
+    }
+    macro_rules! restore_set {
+        ($field:ident, $kind:literal) => {{
+            let mut loaded = load_spec_set(&conn, $kind)?;
+            let legacy: HashSet<String> = state.$field.clone_inner();
+            let migrated = loaded.is_empty() && !legacy.is_empty();
+            if migrated {
+                loaded = legacy;
+            }
+            state.$field = DirtySet::from_inner(loaded);
+            if migrated {
+                state.$field.mark_all_dirty();
+            }
+        }};
+    }
+
+    restore_map!(clients, "clients");
+    restore_map!(users, "users");
+    restore_set!(provisioned_users, "provisioned_users");
+    restore_map!(counters, "counters");
+    restore_map!(passwords, "passwords");
+    restore_map!(labels, "labels");
+    restore_map!(jobs, "jobs");
+    restore_map!(fixes, "fixes");
+    restore_map!(branches, "branches");
+    restore_map!(label_specs, "label_specs");
+    restore_map!(user_specs, "user_specs");
+    restore_map!(groups, "groups");
+    restore_map!(config, "config");
+    restore_map!(tickets, "tickets");
+    restore_map!(ticket_checks, "ticket_checks");
+    restore_map!(ticket_expiry, "ticket_expiry");
+    restore_map!(depots, "depots");
+    restore_map!(streams, "streams");
+    restore_map!(servers, "servers");
+    restore_map!(repos, "repos");
+    restore_map!(keys, "keys");
+    restore_map!(label_revs, "label_revs");
+    restore_map!(archived_clients, "archived_clients");
+    restore_map!(archived_labels, "archived_labels");
+    restore_map!(archived_streams, "archived_streams");
+    restore_map!(resolves, "resolves");
+    restore_map!(attributes, "attributes");
+    restore_map!(undo_blobs, "undo_blobs");
+    restore_set!(undo_delete, "undo_delete");
+
+    if load_files {
+        let mut files = load_file_map(&conn)?;
+        let migrated_files = files.is_empty() && !legacy_files.is_empty();
+        if migrated_files {
+            files = legacy_files;
+        }
+        state.files = DirtyMap::from_inner(files);
+        state.files_loaded = true;
+        if migrated_files {
+            state.files.mark_all_dirty();
+        }
+    } else if !legacy_files.is_empty() {
+        // A pre-cutover snapshot still carries files inside the meta row. Keep
+        // them as migration input so a flag-on first start cannot drop them;
+        // the next save rewrites the normalized rows.
+        state.files = DirtyMap::from_inner(legacy_files);
+        state.files_loaded = true;
         state.files.mark_all_dirty();
+    } else {
+        state.files = DirtyMap::new();
+        state.files_loaded = false;
     }
 
     let mut changes: HashMap<u32, ChangeRecord> = HashMap::new();
@@ -1395,6 +1706,7 @@ const COMPARISON_EXAMPLES: usize = 20;
 
 pub struct MetadataStore {
     conn: Connection,
+    root: String,
 }
 
 #[allow(dead_code)]
@@ -1403,12 +1715,18 @@ impl MetadataStore {
     /// and index batch.
     pub fn open(root: &str) -> io::Result<Self> {
         let conn = open(root)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            root: root.to_string(),
+        })
     }
 
     /// One file head with its full revision history, or `None` when the depot
-    /// path has no row.
+    /// path has no row. A resident record is answered from the bounded cache.
     pub fn file(&self, depot: &str) -> io::Result<Option<FileRecord>> {
+        if let Some(record) = cached_file(&self.root, depot) {
+            return Ok(Some(record));
+        }
         let row = self
             .conn
             .query_row(
@@ -1424,6 +1742,7 @@ impl MetadataStore {
         };
         let mut record = row.into_record()?;
         record.revisions = self.revisions(depot)?;
+        cache_file(&self.root, depot, &record);
         Ok(Some(record))
     }
 
@@ -1501,6 +1820,9 @@ impl MetadataStore {
     /// Compare a deterministic sample of the loaded state with the store.
     /// Used by the M2/M3 shadow verification before read paths are switched.
     pub fn compare_with_state(&self, state: &State, sample: usize) -> io::Result<Comparison> {
+        // Shadow comparison is a diagnostic over the current database, including
+        // rows another writer changed outside this process.
+        invalidate_cache();
         let sample = sample.max(1);
         let total = state.files.len();
         let step = (total / sample).max(1);
@@ -1548,7 +1870,11 @@ impl MetadataStore {
     }
 
     /// One file's revisions, oldest first. A missing file yields an empty list.
+    /// The ordered history is cached under the same bounded budget as records.
     pub fn revisions(&self, depot: &str) -> io::Result<Vec<Revision>> {
+        if let Some(revisions) = cached_revisions(&self.root, depot) {
+            return Ok(revisions);
+        }
         let mut stmt = self
             .conn
             .prepare(
@@ -1563,6 +1889,7 @@ impl MetadataStore {
         for row in rows {
             revisions.push(row.map_err(io_err)?.into_revision()?);
         }
+        cache_revisions(&self.root, depot, &revisions);
         Ok(revisions)
     }
 
@@ -1969,6 +2296,10 @@ pub fn save_reporting(root: &str, state: &mut State) -> io::Result<SaveReport> {
 
     tx.commit().map_err(io_err)?;
     report.sql_changes = conn.total_changes() as usize;
+    // Every committed mutation can change a file head or history row. Clear
+    // the read cache as part of the same commit boundary; the next read rebuilds
+    // only what it needs.
+    invalidate_cache();
     secure_db_files(root);
     state.files.clear_tracking();
     state.changes.clear_tracking();
@@ -3646,6 +3977,190 @@ mod tests {
         assert_eq!(rev.content_size, rec.content_size);
         assert_eq!(rev.content_digest, rec.content_digest);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn store_flags() -> Flags {
+        let mut flags = flags(false);
+        flags.store = true;
+        flags
+    }
+
+    #[test]
+    fn cache_eviction_evicts_oldest_and_tracks_bytes() {
+        let mut cache = MetadataCache::new(2, 0);
+        cache.insert(
+            "a".to_string(),
+            CacheValue::File(record(1, "", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")),
+            10,
+        );
+        cache.insert(
+            "b".to_string(),
+            CacheValue::File(record(2, "", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")),
+            20,
+        );
+        cache.insert(
+            "c".to_string(),
+            CacheValue::File(record(3, "", "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC")),
+            30,
+        );
+
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.entries, 2);
+        assert_eq!(snapshot.evictions, 1);
+        // Each stored byte count includes the key. `a` was evicted first.
+        assert_eq!(snapshot.bytes, 21 + 31);
+        assert!(cache.get("a").is_none());
+        assert!(cache.get("b").is_some());
+        let after = cache.snapshot();
+        assert_eq!(after.entries, 2);
+        assert_eq!(after.misses, 1);
+        assert_eq!(after.hits, 1);
+        assert_eq!(after.evictions, 1);
+    }
+
+    #[test]
+    fn cache_byte_limit_skips_oversized_entries() {
+        let mut cache = MetadataCache::new(0, 25);
+        cache.insert(
+            "a".to_string(),
+            CacheValue::File(record(1, "", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")),
+            20,
+        );
+        cache.insert(
+            "b".to_string(),
+            CacheValue::File(record(2, "", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")),
+            20,
+        );
+        assert_eq!(cache.snapshot().entries, 1);
+        assert_eq!(cache.snapshot().evictions, 1);
+
+        cache.insert(
+            "huge".to_string(),
+            CacheValue::File(record(3, "", "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC")),
+            100,
+        );
+        // The oversized entry is skipped rather than evicting everything for
+        // one record that cannot fit in the configured budget.
+        assert_eq!(cache.snapshot().entries, 1);
+        assert!(cache.get("huge").is_none());
+    }
+
+    #[test]
+    fn cache_hit_returns_the_cached_value() {
+        let mut cache = MetadataCache::new(4, 0);
+        cache.insert(
+            "file".to_string(),
+            CacheValue::File(record(4, "", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")),
+            10,
+        );
+        let hit = cache.get("file");
+        match hit {
+            Some(CacheValue::File(record)) => assert_eq!(record.head_rev, 4),
+            _ => panic!("expected a cached file"),
+        }
+        assert!(cache.get("absent").is_none());
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.hits, 1);
+        assert_eq!(snapshot.misses, 1);
+        assert_eq!(snapshot.entries, 1);
+    }
+
+    #[test]
+    fn flag_on_load_defers_files_and_store_reads_answer() {
+        let root = scratch("deferred-load");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.txt".to_string(),
+            record(1, &"a".repeat(64), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        );
+        save(&root_s, &mut state).unwrap();
+
+        let deferred = load_with(&root_s, &store_flags()).expect("deferred state");
+        assert!(!deferred.files_loaded);
+        assert!(deferred.files.is_empty(), "flag-on load retains no file map");
+
+        let store = MetadataStore::open(&root_s).unwrap();
+        let record = store.file("//depot/a.txt").unwrap().expect("store row");
+        assert_eq!(record.head_rev, 1);
+        assert_eq!(record.revisions.len(), 1);
+        assert!(store.file("//depot/missing.txt").unwrap().is_none());
+
+        // The historical entry point still returns the whole map.
+        let full = load(&root_s).expect("full state");
+        assert!(full.files_loaded);
+        assert!(full.files.contains_key("//depot/a.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_invalidates_cached_records_and_revisions() {
+        let root = scratch("cache-invalidate");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.txt".to_string(),
+            record(1, &"a".repeat(64), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        );
+        save(&root_s, &mut state).unwrap();
+        let store = MetadataStore::open(&root_s).unwrap();
+        assert_eq!(store.file("//depot/a.txt").unwrap().unwrap().head_rev, 1);
+
+        let mut loaded = load(&root_s).expect("full state");
+        loaded.files.get_mut(&"//depot/a.txt".to_string()).unwrap().head_rev = 2;
+        save(&root_s, &mut loaded).unwrap();
+
+        let refreshed = store.file("//depot/a.txt").unwrap().unwrap();
+        assert_eq!(refreshed.head_rev, 2);
+        assert_eq!(store.revisions("//depot/a.txt").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restarted_and_checkpointed_stores_load_on_demand() {
+        let root = scratch("restart");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.txt".to_string(),
+            record(1, &"a".repeat(64), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        );
+        save(&root_s, &mut state).unwrap();
+
+        // Cold restart on the same root keeps the flag-on shape.
+        let restarted = load_with(&root_s, &store_flags()).expect("restart state");
+        assert!(!restarted.files_loaded);
+        assert!(restarted.files.is_empty());
+
+        // Checkpoint into a fresh root and load that copy the same way.
+        let backup = scratch("backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        let backup_s = backup.to_string_lossy().into_owned();
+        let destination = db_path(&backup_s);
+        checkpoint(&root_s, &destination).unwrap();
+        let restored = load_with(&backup_s, &store_flags()).expect("backup state");
+        assert!(!restored.files_loaded);
+        assert!(restored.files.is_empty());
+        let store = MetadataStore::open(&backup_s).unwrap();
+        assert_eq!(store.file("//depot/a.txt").unwrap().unwrap().head_rev, 1);
+        assert_eq!(load_files(&backup_s).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
+    #[test]
+    fn metadata_stats_line_reports_cache_gauges_and_counters() {
+        let line = metrics().snapshot();
+        for key in [
+            "cache_entries=",
+            "cache_bytes=",
+            "cache_hits=",
+            "cache_misses=",
+            "cache_evictions=",
+        ] {
+            assert!(line.contains(key), "missing {key} in {line}");
+        }
     }
 
     #[test]

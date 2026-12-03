@@ -366,6 +366,37 @@ fn store_prefix_files(root: &str, prefix: &str) -> Option<Vec<(String, FileRecor
     Some(records)
 }
 
+/// Materialize the full file map once when a flag-on load deferred it and a
+/// query genuinely needs the whole map. Store-backed read paths never call
+/// this, so the normal startup and targeted-read memory stays bounded. The
+/// fallback is deliberately behind `FORCECRAFT_METADATA_STORE`: with the flag
+/// off the map is already loaded and this is a no-op.
+fn ensure_snapshot_files(state: &Arc<RwLock<State>>, root: &str) {
+    let needed = {
+        let st = state.read_ok();
+        !st.files_loaded && st.files.is_empty()
+    };
+    if !needed || !metadata_store_reads() {
+        return;
+    }
+    match metadata::load_files(root) {
+        Ok(files) => {
+            let mut st = state.write_ok();
+            if !st.files_loaded {
+                st.files = DirtyMap::from_inner(files);
+                st.files_loaded = true;
+                println!(
+                    "forcecraft: metadata snapshot fallback loaded files={}",
+                    st.files.len()
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!("forcecraft: metadata snapshot fallback could not load files: {error}")
+        }
+    }
+}
+
 /// Records for a list of exact depot paths from the store when `use_store` is
 /// set, otherwise from the loaded snapshot. Missing paths are omitted either
 /// way; a pattern the store cannot answer also falls back to the snapshot.
@@ -380,6 +411,7 @@ fn records_for_paths(
             return files;
         }
     }
+    ensure_snapshot_files(state, root);
     let st = state.read_ok();
     depots
         .iter()
@@ -404,6 +436,7 @@ fn record_for_path(
             return record;
         }
     }
+    ensure_snapshot_files(state, root);
     hydrate_histories(state, root, &[depot.to_string()]);
     state
         .read_ok()
@@ -454,6 +487,7 @@ fn grep_paths(
             return records;
         }
     }
+    ensure_snapshot_files(state, root);
     let st = state.read_ok();
     let mut paths: Vec<(String, FileRecord)> = st
         .files
@@ -492,6 +526,7 @@ fn directory_children(
             return dirs;
         }
     }
+    ensure_snapshot_files(state, root);
     let st = state.read_ok();
     for depot in st.files.keys() {
         if !has_list_access(&st, user, depot) {
@@ -522,6 +557,7 @@ fn read_selected(
             return records;
         }
     }
+    ensure_snapshot_files(state, root);
     let st = state.read_ok();
     let mut selected: Vec<(String, FileRecord)> = st
         .files
@@ -569,7 +605,15 @@ fn label_store_files(
     if depots.is_empty() {
         return Some(HashMap::new());
     }
-    let records = store_files(root, &depots)?;
+    let records = match store_files(root, &depots) {
+        Some(records) => records,
+        None => {
+            // The caller falls back to the snapshot; make sure a deferred
+            // flag-on map is present before it does.
+            ensure_snapshot_files(state, root);
+            return None;
+        }
+    };
     let mut files: HashMap<String, FileRecord> = records
         .into_iter()
         .map(|(depot, record)| (depot, record.without_content()))
@@ -641,6 +685,27 @@ fn hydrate_histories(state: &Arc<RwLock<State>>, root: &str, depots: &[String]) 
 fn ensure_history_for_write(state: &mut State, root: &str, depot: &str) -> bool {
     let depot = depot.to_string();
     metadata::hydrate_histories(state, root, std::slice::from_ref(&depot));
+    if state.files.get(&depot).is_none() && !state.files_loaded {
+        // A flag-on load deferred the map. Read through the store for this one
+        // path and keep it as an untracked cache entry; a genuinely new path
+        // still has no row.
+        match metadata::MetadataStore::open(root) {
+            Ok(store) => match store.file(&depot) {
+                Ok(Some(record)) => {
+                    state.files.insert_untracked(depot.clone(), record);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    eprintln!("forcecraft: cannot load history for {depot}: {error}");
+                    return false;
+                }
+            },
+            Err(error) => {
+                eprintln!("forcecraft: cannot open metadata store for {depot}: {error}");
+                return false;
+            }
+        }
+    }
     let Some(record) = state.files.get(&depot) else {
         return true;
     };
@@ -1724,6 +1789,14 @@ where
         self.inner.get_mut(key)
     }
 
+    /// Insert a record fetched from the store as a read-through cache entry.
+    /// The row did not change, so it must not be queued for a write.
+    fn insert_untracked(&mut self, key: K, value: V) -> Option<V> {
+        self.dirty.remove(&key);
+        self.removed.remove(&key);
+        self.inner.insert(key, value)
+    }
+
     #[allow(dead_code)]
     fn iter_mut(&mut self) -> std::collections::hash_map::IterMut<'_, K, V> {
         if !self.inner.is_empty() {
@@ -2019,6 +2092,11 @@ struct TypemapAudit {
     next: String,
 }
 
+/// A deserialized `State` from a full JSON snapshot already carries its files.
+fn files_loaded_default() -> bool {
+    true
+}
+
 /// Shared server state. File/revision, change, opened-file, per-client have and
 /// every named entity map/set live in normalized `metadata.db` tables; only
 /// scalars and the remaining lists are persisted as one JSON row inside that
@@ -2029,6 +2107,11 @@ struct State {
     clients: DirtyMap<String, String>,
     #[serde(default)]
     files: DirtyMap<String, FileRecord>,
+    /// False when the flag-on load deferred the file/revision map to the store.
+    /// A fallback query materializes it from `metadata.db` exactly once. Never
+    /// serialized, so snapshots and the meta row keep their existing shape.
+    #[serde(skip, default = "files_loaded_default")]
+    files_loaded: bool,
     #[serde(default)]
     changes: DirtyMap<u32, ChangeRecord>,
     #[serde(default)]
@@ -3855,6 +3938,7 @@ fn default_state() -> State {
     State {
         clients: DirtyMap::new(),
         files: DirtyMap::new(),
+        files_loaded: true,
         changes: DirtyMap::new(),
         opened: DirtyMap::new(),
         have: DirtyMap::new(),
@@ -4896,7 +4980,8 @@ fn load_state(root: &str) -> State {
         }
     }
     if metadata_present {
-        if let Some(mut state) = metadata::load(root) {
+        let load_flags = metadata::Flags::from_env();
+        if let Some(mut state) = metadata::load_with(root, &load_flags) {
             hydrate_blobs(root, &mut state);
             // Migrate any legacy inline bodies to the blob store and release
             // large ones before the server starts serving requests.
@@ -4937,6 +5022,7 @@ fn load_state(root: &str) -> State {
     let has_json_snapshot = std::path::Path::new(root).join("state.json").exists()
         || std::path::Path::new(root).join("state.json.prev").exists();
     if let Some(mut state) = store::load::<State>(std::path::Path::new(root)) {
+        state.files_loaded = true;
         hydrate_blobs(root, &mut state);
         if let Err(error) = store_blobs(root, &mut state) {
             eprintln!("forcecraft: failed to migrate startup state to blobs: {error}");
@@ -4984,8 +5070,12 @@ fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<
         Ok(())
     } else {
         // Named snapshots serialize the full record, including `revisions`.
-        // Lazy heads must come back from metadata.db first or the snapshot
-        // would silently drop their history.
+        // A deferred flag-on map and lazy heads must come back from metadata.db
+        // first or the snapshot would silently drop files or their history.
+        if !state.files_loaded {
+            state.files = DirtyMap::from_inner(metadata::load_files(root)?);
+            state.files_loaded = true;
+        }
         metadata::hydrate_all_histories(state, root)?;
         store::save_named(dir, name, state)
     }
@@ -5859,8 +5949,10 @@ fn push_remote_state(
     state: &Arc<RwLock<State>>,
     master_addr: &str,
 ) -> Result<(), String> {
-    // Replication carries the complete state; restore lazy histories first so
-    // the replica receives every revision row instead of empty histories.
+    // Replication carries the complete state; materialize a deferred flag-on
+    // map and restore lazy histories first so the replica receives every file
+    // and revision row instead of empty ones.
+    ensure_snapshot_files(state, root);
     let json = {
         let mut guard = state.write_ok();
         metadata::hydrate_all_histories(&mut guard, root).map_err(|e| e.to_string())?;
@@ -6311,6 +6403,21 @@ fn handle_client<S: ClientIo + Send>(
         };
         let fname = msg.func().unwrap_or("").to_string();
         let read_only = message_is_read_only(&msg);
+        // A flag-on load defers the file/revision map. Read-only commands use
+        // the store, and their unmatched patterns call the explicit fallback.
+        // A mutation can inspect or iterate the whole map (add-over-existing,
+        // archive, sync, depot delete), so materialize it once before the
+        // first mutating command. That is the documented residual; the flag-off
+        // path already holds the full map and this is a no-op.
+        if !read_only
+            && metadata_store_reads()
+            && !matches!(
+                fname.as_str(),
+                "user-login" | "user-logout" | "dm-Login" | "user-passwd"
+            )
+        {
+            ensure_snapshot_files(state, root);
+        }
         // Authentication handshakes are local to the replica and do not change
         // depot content or locks, so they remain available in replica mode.
         let replica_allowed = read_only
@@ -6568,6 +6675,10 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                 }
+                // Replication carries the complete file map. A deferred flag-on
+                // state must materialize it first or the receiver would lose
+                // every file row.
+                ensure_snapshot_files(state, root);
                 let json = {
                     let mut st = state.write_ok();
                     // A state dump is a full snapshot: hydrate lazy histories
@@ -6669,6 +6780,9 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     let snapshot = new_state.files.clone_inner();
                     *state.write_ok() = new_state;
+                    // The replacement came from another server; any cached
+                    // store rows for this root describe the old snapshot.
+                    metadata::invalidate_cache();
                     for (depot, rec) in snapshot {
                         let _ = write_archive_record(
                             root,
@@ -10217,7 +10331,10 @@ fn handle_client<S: ClientIo + Send>(
                 };
                 let rec = match stored {
                     Some(rec) => rec,
-                    None => state.read_ok().files.get(&depot).cloned(),
+                    None => {
+                        ensure_snapshot_files(state, root);
+                        state.read_ok().files.get(&depot).cloned()
+                    }
                 };
                 let Some(rec) = rec else {
                     send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
@@ -10316,6 +10433,7 @@ fn handle_client<S: ClientIo + Send>(
                 let (rec1, rec2) = match stored {
                     Some((rec1, rec2)) => (rec1, rec2),
                     None => {
+                        ensure_snapshot_files(state, root);
                         if want1.is_some() || want2.is_some() {
                             hydrate_histories(state, root, &[p1.to_string(), p2.to_string()]);
                         }
@@ -12245,6 +12363,7 @@ fn handle_client<S: ClientIo + Send>(
                                     .cloned()
                                     .unwrap_or_else(|| "0".to_string());
                                 *state.write_ok() = new_state;
+                                metadata::invalidate_cache();
                                 note_state_mutation();
                                 save_state(root, state);
                                 send_message_line(&mut stream, "285219968", "Pulled change %change%.", &[("change", &change)])?;
@@ -12865,6 +12984,10 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     Some("verifymeta") => {
                         save_state(root, state);
+                        // Compare like with like: `load` below returns the full
+                        // snapshot, so a deferred flag-on map is materialized
+                        // once for this admin check.
+                        ensure_snapshot_files(state, root);
                         let current = {
                             let st = state.read_ok();
                             serde_json::to_value(&*st)
@@ -13034,8 +13157,18 @@ fn handle_client<S: ClientIo + Send>(
                         }
                         let (files, changes, clients, users) = {
                             let st = state.read_ok();
+                            // A deferred flag-on map is empty; report the store
+                            // row count instead of a misleading zero.
+                            let files = if metadata_store_reads() {
+                                metadata::MetadataStore::open(root)
+                                    .ok()
+                                    .and_then(|store| store.count_files().ok())
+                                    .unwrap_or(st.files.len())
+                            } else {
+                                st.files.len()
+                            };
                             (
-                                st.files.len(),
+                                files,
                                 st.changes.len(),
                                 st.clients.len(),
                                 st.users.len() + st.user_specs.len(),
@@ -17769,6 +17902,7 @@ fn for_each_listing_row(
             }
         }
     }
+    ensure_snapshot_files(state, root);
     for_each_snapshot_listing_row(state, user, patterns, max, visit)
 }
 
@@ -18137,6 +18271,9 @@ fn send_fstat(
     } else {
         None
     };
+    if store_selected.is_none() {
+        ensure_snapshot_files(state, root);
+    }
     let (files, opened, attributes, have, have_rev, clients) = {
         let st = state.read_ok();
         let files: HashMap<String, FileRecord> = match store_selected {
@@ -19274,6 +19411,9 @@ fn send_print(
     // The store already carries full histories, so a store-backed request does
     // not need to hydrate lazy in-memory records first.
     let store_map = print_store_files(state, root, &patterns, labels_only, metadata_store_reads());
+    if store_map.is_none() {
+        ensure_snapshot_files(state, root);
+    }
     if needs_history && store_map.is_none() {
         let mut targets: Vec<String> = Vec::new();
         {
@@ -19540,6 +19680,7 @@ fn send_filelog(
     let (mut selected, changes) = match selected {
         Some(records) => (records, state.read_ok().changes.clone()),
         None => {
+            ensure_snapshot_files(state, root);
             let depots: Vec<String> = {
                 let st = state.read_ok();
                 st.files
@@ -19897,6 +20038,7 @@ fn send_where(
     let files = match stored {
         Some(records) => records.into_iter().collect::<HashMap<String, FileRecord>>(),
         None => {
+            ensure_snapshot_files(state, root);
             let st = state.read_ok();
             files_metadata(&st)
         }
@@ -20889,6 +21031,7 @@ fn send_sizes(
     let mut list: Vec<(String, FileRecord)> = match stored {
         Some(records) => records,
         None => {
+            ensure_snapshot_files(state, root);
             let st = state.read_ok();
             st.files
                 .iter()
@@ -24662,6 +24805,68 @@ mod metadata_read_tests {
             .files
             .values()
             .all(|record| record.revisions.is_empty()));
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flag_on_load_defers_files_and_falls_back_safely() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+        let mut state = populated_state();
+        let (root, root_s) = persisted("deferred-integration", &mut state);
+        let flags = metadata::Flags {
+            lazy_revisions: false,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let loaded = metadata::load_with(&root_s, &flags).expect("deferred state");
+        assert!(loaded.files.is_empty(), "flag-on load must not retain files");
+        let state = Arc::new(RwLock::new(loaded));
+
+        // An indexed lookup is answered by the store without materializing the
+        // whole map.
+        let store = read_selected(
+            &state,
+            &root_s,
+            "alice",
+            &["//depot/dir/...".to_string()],
+            true,
+        );
+        assert_eq!(
+            paths(&store),
+            vec![
+                "//depot/dir/b.txt".to_string(),
+                "//depot/dir/c.bin".to_string(),
+            ]
+        );
+        assert!(state.read_ok().files.is_empty());
+
+        // An unbounded `//...` cannot be expressed by the depot-path index;
+        // the safe fallback loads the map once and still matches.
+        let wildcard = read_selected(
+            &state,
+            &root_s,
+            "alice",
+            &["//...".to_string()],
+            true,
+        );
+        assert!(paths(&wildcard).contains(&"//depot/a.txt".to_string()));
+        assert!(state.read_ok().files_loaded);
+        assert!(!state.read_ok().files.is_empty());
+
+        // A missing path stays a miss instead of panicking or falling back to
+        // an invented record.
+        assert!(record_for_path(&state, &root_s, "//depot/missing.txt", true).is_none());
+
         match previous {
             Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
             None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
