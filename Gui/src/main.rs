@@ -3426,6 +3426,48 @@ struct SubmitState {
     last_submitted: Option<u32>,
 }
 
+impl SubmitState {
+    /// The files the dialog will actually send. The checkbox state is the only
+    /// source of truth; the table selection is never consulted here so a
+    /// refresh cannot silently change the submitted set.
+    fn included_files(&self) -> impl Iterator<Item = &SubmitFileState> {
+        self.files.iter().filter(|file| file.included)
+    }
+
+    fn included_paths(&self) -> Vec<String> {
+        self.included_files()
+            .map(|file| file.depot.clone())
+            .collect()
+    }
+
+    fn set_all_included(&mut self, included: bool) {
+        for file in &mut self.files {
+            file.included = included;
+        }
+    }
+
+    /// Arguments for `user-submit`, or `None` when the working copy cannot be
+    /// sent (default changelist or no included files). Keeping this beside the
+    /// state lets the dialog count and the server command share one set.
+    fn submit_args(&self) -> Option<Vec<String>> {
+        if self.change == 0 {
+            return None;
+        }
+        let paths = self.included_paths();
+        if paths.is_empty() {
+            return None;
+        }
+        let mut args = vec!["-c".to_string(), self.change.to_string()];
+        if self.unchanged.reopen() {
+            args.push("-r".to_string());
+        }
+        args.push("-d".to_string());
+        args.push(self.description.trim().to_string());
+        args.extend(paths);
+        Some(args)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SubmitStage {
     Idle,
@@ -3497,6 +3539,12 @@ struct SubmitValidation {
     sync_known: usize,
     sync_stale: usize,
     sync_unknown: usize,
+}
+
+/// A job fix is passed as one command argument, so a name that would split on
+/// whitespace cannot be attached.
+fn submit_job_name_is_valid(job: &str) -> bool {
+    job.split_whitespace().count() == 1
 }
 
 #[derive(Clone, Default)]
@@ -7840,6 +7888,55 @@ fn resolve_result_was_skipped(text: &str) -> bool {
 /// code never takes this lock.
 #[cfg(test)]
 static SETTINGS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Holds [`SETTINGS_TEST_LOCK`] for the whole test scope, points the settings
+/// file at a private temporary path, and restores the previous environment
+/// value (or removes it) on drop so parallel tests cannot observe the redirect.
+#[cfg(test)]
+struct SettingsTestGuard {
+    previous: Option<std::ffi::OsString>,
+    path: std::path::PathBuf,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl SettingsTestGuard {
+    fn new(tag: &str) -> Self {
+        let lock = SETTINGS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let previous = std::env::var_os("FORCECRAFT_GUI_SETTINGS");
+        let path = std::env::temp_dir().join(format!(
+            "forcecraft-gui-{tag}-{}-{}.conf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
+        Self {
+            previous,
+            path,
+            _lock: lock,
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+impl Drop for SettingsTestGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var("FORCECRAFT_GUI_SETTINGS", value),
+            None => std::env::remove_var("FORCECRAFT_GUI_SETTINGS"),
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 fn settings_path() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("FORCECRAFT_GUI_SETTINGS") {
@@ -25218,6 +25315,20 @@ impl App {
             return;
         }
 
+        // The window owns a working copy. Re-invoking Submit while that copy is
+        // still live (for example after a failed attempt, or from a second
+        // shortcut press) must not rebuild it from the table and discard the
+        // user's file selection or description. A different changelist, an
+        // in-flight stage, or a working copy that already submitted still
+        // starts from the current pending rows.
+        if self.submit.as_ref().is_some_and(|state| {
+            state.change == target
+                && state.last_submitted.is_none()
+                && self.submit_stage == SubmitStage::Idle
+        }) {
+            return;
+        }
+
         let mut files = Vec::new();
         let mut seen = BTreeSet::new();
         if !selected_paths.is_empty() {
@@ -25440,7 +25551,7 @@ impl App {
         if let Some(reason) = Self::default_changelist_submit_block(state.change) {
             validation.blockers.push(reason.to_string());
         }
-        validation.included = state.files.iter().filter(|file| file.included).count();
+        validation.included = state.included_paths().len();
         if state.description.trim().is_empty() {
             validation
                 .blockers
@@ -25469,7 +25580,7 @@ impl App {
             ));
         }
         for job in &state.jobs {
-            if job.split_whitespace().count() != 1 {
+            if !submit_job_name_is_valid(job) {
                 validation
                     .blockers
                     .push(format!("Job name '{job}' is not well-formed."));
@@ -25572,7 +25683,7 @@ impl App {
             }
         }
         text.push_str("\nFiles:\n");
-        for file in state.files.iter().filter(|file| file.included) {
+        for file in state.included_files() {
             text.push('\t');
             text.push_str(&file.depot);
             if file.rev > 0 {
@@ -25697,36 +25808,18 @@ impl App {
         let Some(state) = self.submit.as_ref() else {
             return;
         };
-        let change = state.change;
-        if change == 0 {
+        let Some(args) = state.submit_args() else {
+            let message = if state.change == 0 {
+                "The changelist must be saved before the files can be submitted."
+            } else {
+                "Select at least one file to submit."
+            };
             if let Some(state) = self.submit.as_mut() {
-                state.error = Some(
-                    "The changelist must be saved before the files can be submitted.".to_string(),
-                );
+                state.error = Some(message.to_string());
             }
             self.submit_stage = SubmitStage::Idle;
             return;
-        }
-        let paths: Vec<String> = state
-            .files
-            .iter()
-            .filter(|file| file.included)
-            .map(|file| file.depot.clone())
-            .collect();
-        if paths.is_empty() {
-            if let Some(state) = self.submit.as_mut() {
-                state.error = Some("Select at least one file to submit.".to_string());
-            }
-            self.submit_stage = SubmitStage::Idle;
-            return;
-        }
-        let mut args = vec!["-c".to_string(), change.to_string()];
-        if state.unchanged.reopen() {
-            args.push("-r".to_string());
-        }
-        args.push("-d".to_string());
-        args.push(state.description.trim().to_string());
-        args.extend(paths);
+        };
         if self.busy.is_some() {
             if let Some(state) = self.submit.as_mut() {
                 state.error = Some("Another operation is still running.".to_string());
@@ -59203,14 +59296,10 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         if ui.small_button("Select All").clicked() {
-                            for file in &mut state.files {
-                                file.included = true;
-                            }
+                            state.set_all_included(true);
                         }
                         if ui.small_button("Select None").clicked() {
-                            for file in &mut state.files {
-                                file.included = false;
-                            }
+                            state.set_all_included(false);
                         }
                     });
                     egui::ScrollArea::vertical()
@@ -59297,7 +59386,7 @@ impl App {
                                 .clicked()
                             {
                                 let job = state.job_input.trim().to_string();
-                                if job.split_whitespace().count() != 1 {
+                                if !submit_job_name_is_valid(&job) {
                                     state.error = Some(
                                         "Job names must not contain whitespace.".to_string(),
                                     );
@@ -68980,10 +69069,238 @@ mod help_redaction_tests {
 mod submit_gate_tests {
     use super::*;
 
+    /// Owns the settings redirect for the whole test, not just for `App::new`,
+    /// so a parallel test cannot replace the path between construction and the
+    /// assertions.
+    struct TestApp {
+        app: App,
+        _settings: SettingsTestGuard,
+    }
+
+    impl std::ops::Deref for TestApp {
+        type Target = App;
+
+        fn deref(&self) -> &App {
+            &self.app
+        }
+    }
+
+    impl std::ops::DerefMut for TestApp {
+        fn deref_mut(&mut self) -> &mut App {
+            &mut self.app
+        }
+    }
+
+    fn test_app() -> TestApp {
+        let settings = SettingsTestGuard::new("submit");
+        let app = App::new(egui::Context::default(), None);
+        TestApp {
+            app,
+            _settings: settings,
+        }
+    }
+
+    fn submit_file(depot: &str, change: u32, included: bool) -> SubmitFileState {
+        SubmitFileState {
+            depot: depot.to_string(),
+            rev: 1,
+            action: "edit".to_string(),
+            change,
+            included,
+            checked: false,
+            head_rev: None,
+            have_rev: None,
+            action_owner: None,
+        }
+    }
+
+    fn submit_state(change: u32) -> SubmitState {
+        SubmitState {
+            change,
+            client: "ws".to_string(),
+            user: "alice".to_string(),
+            description: "work".to_string(),
+            files: vec![submit_file("//depot/a.txt", change, true)],
+            jobs: Vec::new(),
+            original_jobs: BTreeSet::new(),
+            removed_jobs: BTreeSet::new(),
+            job_input: String::new(),
+            unchanged: SubmitUnchanged::Submit,
+            keep_open: false,
+            checking: false,
+            loading_jobs: false,
+            jobs_unavailable: false,
+            error: None,
+            last_submitted: None,
+        }
+    }
+
     #[test]
     fn default_changelist_cannot_be_submitted() {
         assert!(App::default_changelist_submit_block(0).is_some());
         assert!(App::default_changelist_submit_block(7).is_none());
+
+        let default = submit_state(0);
+        assert!(default.submit_args().is_none(), "no command for the default changelist");
+        assert!(submit_state(7).submit_args().is_some());
+    }
+
+    #[test]
+    fn validation_rejects_default_change_empty_description_and_bad_jobs() {
+        let app = test_app();
+        let mut state = submit_state(7);
+
+        let validation = app.submit_validation(&state);
+        assert!(
+            validation.blockers.is_empty(),
+            "a numbered change with a description and one file is valid: {:?}",
+            validation.blockers
+        );
+
+        state.change = 0;
+        let validation = app.submit_validation(&state);
+        assert!(validation
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("default changelist")));
+
+        state.change = 7;
+        state.description = "  \n\t ".to_string();
+        let validation = app.submit_validation(&state);
+        assert!(validation
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("Description is empty")));
+
+        state.description = "work".to_string();
+        state.jobs = vec!["release notes".to_string()];
+        let validation = app.submit_validation(&state);
+        assert!(validation
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("not well-formed")));
+        assert!(!submit_job_name_is_valid("release notes"));
+        assert!(submit_job_name_is_valid("release-notes"));
+
+        state.jobs.clear();
+        state.files[0].included = false;
+        let validation = app.submit_validation(&state);
+        assert_eq!(validation.included, 0);
+        assert_eq!(validation.total, 1);
+        assert!(validation
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("No files are included")));
+    }
+
+    #[test]
+    fn unchecked_files_are_excluded_from_count_spec_and_submit_args() {
+        let app = test_app();
+        let mut state = submit_state(7);
+        state.files = vec![
+            submit_file("//depot/a.txt", 7, true),
+            submit_file("//depot/b.txt", 7, false),
+            submit_file("//depot/c.txt", 7, true),
+        ];
+
+        let validation = app.submit_validation(&state);
+        assert_eq!(validation.included, 2, "the dialog count follows the checkboxes");
+        assert_eq!(validation.total, 3);
+        assert_eq!(
+            state.included_paths(),
+            vec!["//depot/a.txt".to_string(), "//depot/c.txt".to_string()]
+        );
+
+        let args = state.submit_args().expect("two included files");
+        assert_eq!(
+            args[args.len() - 2..].to_vec(),
+            vec!["//depot/a.txt".to_string(), "//depot/c.txt".to_string()],
+            "the server command sends exactly the counted files"
+        );
+        let spec = app.build_submit_spec(&state, "7");
+        assert!(spec.contains("//depot/a.txt"));
+        assert!(spec.contains("//depot/c.txt"));
+        assert!(!spec.contains("//depot/b.txt"), "unchecked file stays out of the spec");
+
+        state.set_all_included(false);
+        assert_eq!(state.included_paths().len(), 0);
+        assert!(state.submit_args().is_none(), "an empty selection cannot be sent");
+        state.set_all_included(true);
+        assert_eq!(state.included_paths().len(), 3);
+    }
+
+    #[test]
+    fn submit_options_only_add_reopen_and_trim_the_description() {
+        let mut state = submit_state(7);
+        state.description = "  trimmed description \n".to_string();
+
+        for option in SubmitUnchanged::ALL {
+            state.unchanged = option;
+            let args = state.submit_args().expect("numbered change with files");
+            assert_eq!(args[0], "-c");
+            assert_eq!(args[1], "7");
+            assert_eq!(
+                args.contains(&"-r".to_string()),
+                option.reopen(),
+                "only the reopen variants pass -r: {}",
+                option.label()
+            );
+            assert!(args.contains(&"trimmed description".to_string()));
+            assert!(!args.contains(&state.description));
+        }
+    }
+
+    #[test]
+    fn failed_submit_keeps_the_working_copy_and_error_reviewable() {
+        let mut app = test_app();
+        let mut state = submit_state(7);
+        state.files = vec![
+            submit_file("//depot/a.txt", 7, true),
+            submit_file("//depot/b.txt", 7, false),
+        ];
+        state.description = "keep this text".to_string();
+        app.submit = Some(state);
+        app.submit_stage = SubmitStage::Submitting;
+        app.submit_errors = vec![
+            "//depot/a.txt - no permission".to_string(),
+            "submit failed".to_string(),
+        ];
+
+        app.finish_submit_command(true);
+
+        assert!(matches!(app.submit_stage, SubmitStage::Idle));
+        let kept = app.submit.as_ref().expect("dialog state is retained");
+        assert_eq!(kept.change, 7);
+        assert_eq!(kept.description, "keep this text");
+        assert!(kept.files[0].included);
+        assert!(!kept.files[1].included, "the unchecked file stays unchecked");
+        let error = kept.error.as_ref().expect("error is shown in the dialog");
+        assert!(error.contains("no permission"));
+        assert!(error.contains("submit failed"));
+        assert!(app.submit_errors.is_empty(), "the error moved into the dialog state");
+    }
+
+    #[test]
+    fn reopening_the_same_change_preserves_selection_and_description() {
+        let mut app = test_app();
+        let mut state = submit_state(7);
+        state.description = "edited but not saved".to_string();
+        state.files = vec![
+            submit_file("//depot/a.txt", 7, true),
+            submit_file("//depot/b.txt", 7, false),
+        ];
+        app.submit = Some(state);
+        app.submit_stage = SubmitStage::Idle;
+        app.active_tab = MainTab::Pending;
+        app.selected_change = Some(7);
+
+        app.open_submit_dialog();
+
+        let kept = app.submit.as_ref().expect("working copy still open");
+        assert_eq!(kept.change, 7);
+        assert_eq!(kept.description, "edited but not saved");
+        assert!(kept.files[0].included);
+        assert!(!kept.files[1].included, "the chosen file set survives a reopen");
     }
 }
 
@@ -69965,17 +70282,10 @@ mod export_table_tests {
 mod activity_cancel_tests {
     use super::*;
 
-    fn test_app() -> App {
-        let path = std::env::temp_dir().join(format!(
-            "forcecraft-gui-cancel-{}-{}.conf",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
-        App::new(egui::Context::default(), None)
+    fn test_app() -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new("cancel");
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
     }
 
     fn queued(job: Job, func: &str) -> QueuedCommand {
@@ -69992,10 +70302,7 @@ mod activity_cancel_tests {
 
     #[test]
     fn cancel_clears_queue_and_refresh_keeps_errors_reviewable() {
-        let _guard = SETTINGS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let mut app = test_app();
+        let (mut app, _settings) = test_app();
         app.record_error("fcc: earlier failure", "fcc sync", false);
         app.record_error("fcc: earlier warning", "fcc sync", true);
         app.begin_activity("fcc sync".to_string());
@@ -70106,14 +70413,9 @@ mod connection_tests {
     }
 
     fn app_with_settings(tag: &str, run: impl FnOnce(&mut App, &Path)) {
-        let _guard = SETTINGS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let path = temp_settings_path(tag);
-        std::env::set_var("FORCECRAFT_GUI_SETTINGS", &path);
+        let settings = SettingsTestGuard::new(tag);
         let mut app = App::new(egui::Context::default(), None);
-        run(&mut app, &path);
-        let _ = std::fs::remove_file(&path);
+        run(&mut app, settings.path());
     }
 
     #[test]
