@@ -202,3 +202,4 @@ without updating its references.
 | `128-m8-acceptance.txt` | M8 large-metadata acceptance harness smoke. |
 | `129-evidence-index-check.txt` | Read-only evidence-index gate; before/after output for issue #130. |
 | `130-crl-revocation.txt` | Local CRL revocation checks for client certificates and proxy/broker upstream TLS; OCSP remains unimplemented. |
+| `131-download-resume.txt` | fcc-only download resume capability, offset request and whole-file verification. |
