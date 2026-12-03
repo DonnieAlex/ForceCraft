@@ -3529,6 +3529,52 @@ struct DeleteShelfConfirm {
     error: Option<String>,
 }
 
+/// Why the Shelve dialog cannot submit, or `None` when it can. The client core
+/// replaces a shelf wholesale and shelves every open file in a changelist, so
+/// the draw and apply paths share one rule.
+fn shelf_apply_error(
+    included: &BTreeSet<String>,
+    all: &BTreeSet<String>,
+    shelf_exists: bool,
+    overwrite: bool,
+) -> Option<&'static str> {
+    if all.is_empty() {
+        return Some("No open files remain in this changelist.");
+    }
+    if included != all {
+        return Some(
+            "The client core shelves every open file in a changelist. Include all files or move the others first.",
+        );
+    }
+    if shelf_exists && !overwrite {
+        return Some(
+            "An existing shelf can only be replaced; the client core has no keep-existing option.",
+        );
+    }
+    None
+}
+
+/// Why the Unshelve dialog cannot submit, or `None` when it can.
+fn unshelve_apply_error(
+    shelf_loaded: bool,
+    included: &BTreeSet<String>,
+    all: &BTreeSet<String>,
+) -> Option<&'static str> {
+    if !shelf_loaded {
+        return Some("The shelf is no longer loaded; refresh Pending and retry.");
+    }
+    if !all.is_empty() && included != all {
+        return Some(
+            "The client core unshelves every file in a shelf. Include all files or split the shelf first.",
+        );
+    }
+    None
+}
+
+/// Shelves cannot be promoted or shared globally through the client core.
+const GLOBAL_SHELF_LIMITATION: &str =
+    "Global shelf promotion is not supported by the client core.";
+
 #[derive(Default)]
 struct SubmitValidation {
     blockers: Vec<String>,
@@ -15098,6 +15144,9 @@ struct App {
     shelves: BTreeMap<u32, ShelfInfo>,
     shelf_scan: BTreeSet<u32>,
     shelf_errors: Vec<String>,
+    /// Previous shelf contents before a replacement shelve clears the row, so
+    /// a failed attempt can restore the state the user last saw.
+    shelf_files_before_replace: Option<(u32, Option<Vec<String>>)>,
     shelf_stage: ShelfStage,
     shelve: Option<ShelveDialog>,
     unshelve: Option<UnshelveDialog>,
@@ -17199,6 +17248,7 @@ impl App {
             shelves: BTreeMap::new(),
             shelf_scan: BTreeSet::new(),
             shelf_errors: Vec::new(),
+            shelf_files_before_replace: None,
             shelf_stage: ShelfStage::Idle,
             shelve: None,
             unshelve: None,
@@ -26209,27 +26259,15 @@ impl App {
             .filter(|file| file.change == target)
             .map(|file| file.depot.clone())
             .collect();
-        if all.is_empty() {
+        let shelf_exists = self.shelves.contains_key(&target);
+        if let Some(message) = shelf_apply_error(
+            &dialog.included,
+            &all,
+            shelf_exists,
+            dialog.overwrite,
+        ) {
             if let Some(dialog) = self.shelve.as_mut() {
-                dialog.error = Some("No open files remain in this changelist.".to_string());
-            }
-            return;
-        }
-        if dialog.included != all {
-            if let Some(dialog) = self.shelve.as_mut() {
-                dialog.error = Some(
-                    "The client core shelves every open file in a changelist. Include all files or move the others first."
-                        .to_string(),
-                );
-            }
-            return;
-        }
-        if self.shelves.contains_key(&target) && !dialog.overwrite {
-            if let Some(dialog) = self.shelve.as_mut() {
-                dialog.error = Some(
-                    "An existing shelf can only be replaced; the client core has no keep-existing option."
-                        .to_string(),
-                );
+                dialog.error = Some(message.to_string());
             }
             return;
         }
@@ -26258,6 +26296,40 @@ impl App {
         }
     }
 
+    /// Remember the previous shelf row before a replacement shelve clears it.
+    /// A new shelf has no previous row; a failed attempt must remove any
+    /// partial entry the streaming reply created instead of leaving it blank.
+    fn begin_shelf_replacement(&mut self, change: u32) {
+        let previous = self.shelves.get(&change).map(|shelf| shelf.files.clone());
+        self.shelf_files_before_replace = Some((change, previous.clone()));
+        if previous.is_some() {
+            if let Some(shelf) = self.shelves.get_mut(&change) {
+                // A successful shelve replaces the shelf; collect the new file
+                // report rather than appending it to the previous contents.
+                shelf.files.clear();
+            }
+        }
+    }
+
+    fn restore_shelf_after_failed_shelve(&mut self, change: u32) {
+        let Some((previous_change, previous)) = self.shelf_files_before_replace.take() else {
+            return;
+        };
+        if previous_change != change {
+            return;
+        }
+        match previous {
+            Some(files) => {
+                let shelf = self.shelves.entry(change).or_default();
+                shelf.change = change;
+                shelf.files = files;
+            }
+            None => {
+                self.shelves.remove(&change);
+            }
+        }
+    }
+
     fn start_shelve_command(&mut self, change: u32) {
         if self.busy.is_some() {
             if let Some(dialog) = self.shelve.as_mut() {
@@ -26266,11 +26338,7 @@ impl App {
             return;
         }
         self.shelf_errors.clear();
-        if let Some(shelf) = self.shelves.get_mut(&change) {
-            // A successful shelve replaces the shelf; collect the new file
-            // report rather than appending it to the previous contents.
-            shelf.files.clear();
-        }
+        self.begin_shelf_replacement(change);
         self.shelf_stage = ShelfStage::Shelving;
         self.start(
             Job::Shelve,
@@ -26279,6 +26347,7 @@ impl App {
         );
         if self.busy.is_none() {
             self.shelf_stage = ShelfStage::Idle;
+            self.restore_shelf_after_failed_shelve(change);
             if let Some(dialog) = self.shelve.as_mut() {
                 dialog.error = Some("Could not start the shelve.".to_string());
             }
@@ -26346,7 +26415,11 @@ impl App {
     fn finish_shelve(&mut self, error: bool) {
         self.shelf_stage = ShelfStage::Idle;
         if error {
+            let change = self.shelve.as_ref().map(|dialog| dialog.target);
             let message = self.take_shelf_errors("The server rejected the shelve.");
+            if let Some(change) = change {
+                self.restore_shelf_after_failed_shelve(change);
+            }
             if let Some(dialog) = self.shelve.as_mut() {
                 dialog.error = Some(message);
             }
@@ -26372,6 +26445,7 @@ impl App {
             shelf.files = paths.clone();
             self.shelves.insert(target, shelf);
         }
+        self.shelf_files_before_replace = None;
         self.shelf_errors.clear();
         if revert_after && !paths.is_empty() {
             self.shelf_stage = ShelfStage::Reverting;
@@ -26442,21 +26516,15 @@ impl App {
         if dialog.completed {
             return;
         }
-        if !self.shelves.contains_key(&dialog.source) {
-            if let Some(dialog) = self.unshelve.as_mut() {
-                dialog.error =
-                    Some("The shelf is no longer loaded; refresh Pending and retry.".to_string());
-            }
-            return;
-        }
         let files = self.shelf_files(dialog.source);
         let all: BTreeSet<String> = files.iter().cloned().collect();
-        if !all.is_empty() && dialog.included != all {
+        if let Some(message) = unshelve_apply_error(
+            self.shelves.contains_key(&dialog.source),
+            &dialog.included,
+            &all,
+        ) {
             if let Some(dialog) = self.unshelve.as_mut() {
-                dialog.error = Some(
-                    "The client core unshelves every file in a shelf. Include all files or split the shelf first."
-                        .to_string(),
-                );
+                dialog.error = Some(message.to_string());
             }
             return;
         }
@@ -32548,8 +32616,7 @@ impl App {
             Action::Unshelve => self.open_unshelve_dialog(None),
             Action::DeleteShelved => self.open_delete_shelf_dialog(None),
             Action::MakeShelfGlobal => {
-                self.status =
-                    "Global shelf promotion is not supported by the client core".to_string();
+                self.status = GLOBAL_SHELF_LIMITATION.to_string();
             }
             Action::ResolveDialog => {
                 let paths = self.selection_paths(self.active_tab);
@@ -33620,10 +33687,7 @@ impl App {
                         "Make Shelf Global",
                         "",
                         Action::MakeShelfGlobal,
-                        Some(
-                            "Global/promoted shelves are not supported by this client core."
-                                .to_string(),
-                        ),
+                        Some(GLOBAL_SHELF_LIMITATION.to_string()),
                     ),
                 ],
             ),
@@ -52606,8 +52670,7 @@ impl App {
                 self.open_delete_shelf_dialog(menu.change);
             }
             Action::MakeShelfGlobal => {
-                self.status =
-                    "Global shelf promotion is not supported by the client core".to_string();
+                self.status = GLOBAL_SHELF_LIMITATION.to_string();
             }
             Action::ShowIn(tab) => {
                 let target = if tab == LeftTab::Depot {
@@ -58747,9 +58810,13 @@ impl App {
                 }
                 let can_shelve = idle
                     && !dialog.completed
-                    && !all.is_empty()
-                    && dialog.included == all
-                    && (!shelf_exists || dialog.overwrite);
+                    && shelf_apply_error(
+                        &dialog.included,
+                        &all,
+                        shelf_exists,
+                        dialog.overwrite,
+                    )
+                    .is_none();
                 ui.horizontal(|ui| {
                     if dialog.completed {
                         if ui.button("Close").clicked() {
@@ -59075,8 +59142,7 @@ impl App {
                 }
                 let can_unshelve = idle
                     && !dialog.completed
-                    && shelf_exists
-                    && (all.is_empty() || dialog.included == all);
+                    && unshelve_apply_error(shelf_exists, &dialog.included, &all).is_none();
                 ui.horizontal(|ui| {
                     if dialog.completed {
                         if ui.button("Close").clicked() {
@@ -69681,6 +69747,437 @@ mod pending_changelist_tests {
         assert!(!rows.iter().any(|row| row.change == Some(5)));
         app.prune_selection(MainTab::Pending, rows.len());
         assert!(app.selected_rows[selected].iter().all(|row| *row < rows.len()));
+    }
+}
+
+#[cfg(test)]
+mod shelf_workflow_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    fn file_entry(depot: &str, change: u32) -> FileEntry {
+        FileEntry {
+            depot: depot.to_string(),
+            rev: 1,
+            change,
+            action: "edit".to_string(),
+            kind: "text".to_string(),
+            locked: false,
+        }
+    }
+
+    fn strings(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| (*path).to_string()).collect()
+    }
+
+    fn path_set(paths: &[&str]) -> BTreeSet<String> {
+        paths.iter().map(|path| (*path).to_string()).collect()
+    }
+
+    fn shelf(change: u32, paths: &[&str]) -> ShelfInfo {
+        ShelfInfo {
+            change,
+            files: strings(paths),
+            ..ShelfInfo::default()
+        }
+    }
+
+    fn shelve_dialog(target: u32, paths: &[&str], revert_after: bool) -> ShelveDialog {
+        ShelveDialog {
+            target,
+            included: path_set(paths),
+            revert_after,
+            overwrite: true,
+            completed: false,
+            error: None,
+        }
+    }
+
+    fn unshelve_dialog(
+        source: u32,
+        paths: &[&str],
+        delete_after: bool,
+    ) -> UnshelveDialog {
+        UnshelveDialog {
+            source,
+            target: 0,
+            included: path_set(paths),
+            delete_after,
+            completed: false,
+            error: None,
+        }
+    }
+
+    fn row_text(row: &TableRow) -> &str {
+        row.cells.first().map(|cell| cell.text.as_str()).unwrap_or("")
+    }
+
+    #[test]
+    fn shelve_rule_requires_the_whole_changelist_and_an_overwrite_choice() {
+        let all = path_set(&["//depot/a.txt", "//depot/b.txt"]);
+        let subset = path_set(&["//depot/a.txt"]);
+
+        assert_eq!(shelf_apply_error(&all, &all, false, true), None);
+        assert_eq!(
+            shelf_apply_error(&BTreeSet::new(), &BTreeSet::new(), false, true),
+            Some("No open files remain in this changelist.")
+        );
+        assert!(shelf_apply_error(&subset, &all, false, true)
+            .unwrap()
+            .contains("every open file"));
+        assert!(shelf_apply_error(&all, &all, true, false)
+            .unwrap()
+            .contains("keep-existing"));
+        assert_eq!(shelf_apply_error(&all, &all, true, true), None);
+    }
+
+    #[test]
+    fn shelve_records_the_reported_files_as_a_shelf_row() {
+        let (mut app, _settings) = test_app("shelf-row");
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.pending = vec![
+            file_entry("//depot/a.txt", 7),
+            file_entry("//depot/b.txt", 7),
+            file_entry("//depot/c.txt", 9),
+        ];
+        app.expanded_changes.insert(7);
+
+        app.open_shelve_dialog(vec!["//depot/a.txt".to_string()], Some(7));
+        let dialog = app.shelve.as_ref().expect("shelve dialog is open");
+        assert_eq!(dialog.target, 7);
+        assert_eq!(dialog.included, path_set(&["//depot/a.txt"]));
+
+        // The core cannot shelve a subset of an open changelist.
+        app.apply_shelve();
+        assert!(app.shelve.as_ref().unwrap().error.as_deref().unwrap().contains(
+            "every open file"
+        ));
+        assert!(app.shelves.is_empty());
+
+        // Simulate the worker accepting the whole changelist.
+        app.shelve.as_mut().unwrap().included =
+            path_set(&["//depot/a.txt", "//depot/b.txt"]);
+        app.busy = Some(Job::Sync);
+        app.shelf_stage = ShelfStage::Shelving;
+        app.finish_shelve(false);
+
+        assert!(app.shelve.is_none());
+        assert_eq!(
+            app.shelves.get(&7).unwrap().files,
+            strings(&["//depot/a.txt", "//depot/b.txt"])
+        );
+        assert_eq!(app.status, "Shelved files in change 7");
+
+        // A shelf-only changelist still gets a row without open files.
+        app.shelves.insert(12, shelf(12, &["//depot/z.txt"]));
+        let rows = app.pending_rows();
+        assert!(rows.iter().any(|row| row_text(row) == "12"));
+        assert!(rows.iter().any(|row| row_text(row) == "Shelved Items (2)"));
+        assert!(rows.iter().any(|row| {
+            row_text(row) == "//depot/a.txt  (shelved)" && row.depth == 2
+        }));
+        assert!(rows.iter().any(|row| {
+            row_text(row) == "//depot/b.txt  (shelved)" && row.depth == 2
+        }));
+    }
+
+    #[test]
+    fn revert_after_shelve_keeps_the_shelf_when_the_revert_fails() {
+        let (mut app, _settings) = test_app("shelf-revert");
+        app.shelves.insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+        app.shelve = Some(shelve_dialog(
+            7,
+            &["//depot/a.txt", "//depot/b.txt"],
+            true,
+        ));
+        app.busy = Some(Job::Sync);
+        app.shelf_stage = ShelfStage::Shelving;
+
+        app.finish_shelve(false);
+        assert!(matches!(app.shelf_stage, ShelfStage::Reverting));
+        assert_eq!(
+            app.shelves.get(&7).unwrap().files,
+            strings(&["//depot/a.txt", "//depot/b.txt"]),
+            "the shelf stays intact while the revert runs"
+        );
+
+        // A failed revert leaves the created shelf and a reviewable error.
+        app.shelf_errors = vec!["revert denied".to_string()];
+        app.finish_shelve_revert(true);
+        let dialog = app.shelve.as_ref().expect("dialog stays open");
+        assert!(dialog.completed);
+        let error = dialog.error.as_deref().unwrap();
+        assert!(error.contains("Shelf created for change 7"));
+        assert!(error.contains("revert denied"));
+        assert_eq!(
+            app.shelves.get(&7).unwrap().files,
+            strings(&["//depot/a.txt", "//depot/b.txt"])
+        );
+
+        // A successful revert closes the dialog without touching the shelf.
+        app.shelve = Some(shelve_dialog(
+            7,
+            &["//depot/a.txt", "//depot/b.txt"],
+            true,
+        ));
+        app.shelf_stage = ShelfStage::Reverting;
+        app.finish_shelve_revert(false);
+        assert!(app.shelve.is_none());
+        assert_eq!(
+            app.status,
+            "Shelved change 7 and reverted the included files"
+        );
+        assert_eq!(
+            app.shelves.get(&7).unwrap().files,
+            strings(&["//depot/a.txt", "//depot/b.txt"])
+        );
+    }
+
+    #[test]
+    fn failed_replacement_shelve_restores_the_previous_row_and_dialog() {
+        let (mut app, _settings) = test_app("shelf-failure");
+        app.shelves
+            .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+        app.shelve = Some(shelve_dialog(
+            7,
+            &["//depot/a.txt", "//depot/b.txt"],
+            false,
+        ));
+
+        app.begin_shelf_replacement(7);
+        assert!(app.shelves.get(&7).unwrap().files.is_empty());
+        app.shelf_errors = vec![
+            "//depot/a.txt - no permission".to_string(),
+            "shelve failed".to_string(),
+        ];
+        app.shelf_stage = ShelfStage::Shelving;
+        app.finish_shelve(true);
+
+        assert_eq!(
+            app.shelves.get(&7).unwrap().files,
+            strings(&["//depot/a.txt", "//depot/b.txt"]),
+            "the previous shelf row is restored"
+        );
+        let dialog = app.shelve.as_ref().expect("dialog stays open");
+        assert_eq!(dialog.target, 7);
+        assert_eq!(dialog.included.len(), 2);
+        let error = dialog.error.as_deref().unwrap();
+        assert!(error.contains("no permission"));
+        assert!(error.contains("shelve failed"));
+        assert!(app.shelf_errors.is_empty(), "errors moved into the dialog");
+        assert!(matches!(app.shelf_stage, ShelfStage::Idle));
+        assert!(app.shelf_files_before_replace.is_none());
+
+        // A partial streaming reply for a brand-new shelf must not survive a
+        // failure as an empty row.
+        app.shelves.remove(&7);
+        app.shelve = Some(shelve_dialog(8, &["//depot/c.txt"], false));
+        app.begin_shelf_replacement(8);
+        app.shelves.insert(
+            8,
+            ShelfInfo {
+                change: 8,
+                files: vec!["//depot/c.txt".to_string()],
+                ..ShelfInfo::default()
+            },
+        );
+        app.shelf_errors = vec!["shelve failed".to_string()];
+        app.shelf_stage = ShelfStage::Shelving;
+        app.finish_shelve(true);
+        assert!(
+            !app.shelves.contains_key(&8),
+            "a failed new shelf is removed entirely"
+        );
+
+        // An immediate start failure runs the same restore path after the row
+        // was cleared for the replacement.
+        app.server.clear();
+        app.shelves
+            .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+        app.shelve = Some(shelve_dialog(
+            7,
+            &["//depot/a.txt", "//depot/b.txt"],
+            false,
+        ));
+        app.start_shelve_command(7);
+        assert_eq!(
+            app.shelves.get(&7).unwrap().files,
+            strings(&["//depot/a.txt", "//depot/b.txt"])
+        );
+        assert!(app
+            .shelve
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Could not start the shelve"));
+    }
+
+    #[test]
+    fn failed_default_changelist_save_keeps_the_shelve_form() {
+        let (mut app, _settings) = test_app("shelf-save-failure");
+        app.pending = vec![file_entry("//depot/a.txt", 0)];
+        app.shelve = Some(shelve_dialog(0, &["//depot/a.txt"], false));
+        app.shelf_errors = vec!["change create failed".to_string()];
+        app.shelf_stage = ShelfStage::Saving;
+
+        app.finish_shelve_save(true);
+
+        let dialog = app.shelve.as_ref().expect("dialog stays open");
+        assert_eq!(dialog.target, 0);
+        assert_eq!(dialog.included, path_set(&["//depot/a.txt"]));
+        assert!(dialog.error.as_deref().unwrap().contains("change create failed"));
+        assert!(app.shelves.is_empty());
+        assert!(matches!(app.shelf_stage, ShelfStage::Idle));
+    }
+
+    #[test]
+    fn unshelve_rule_and_failure_keep_the_shelf_contents() {
+        let all = path_set(&["//depot/a.txt", "//depot/b.txt"]);
+        let subset = path_set(&["//depot/a.txt"]);
+        assert_eq!(unshelve_apply_error(true, &all, &all), None);
+        assert_eq!(
+            unshelve_apply_error(false, &all, &all),
+            Some("The shelf is no longer loaded; refresh Pending and retry.")
+        );
+        assert!(unshelve_apply_error(true, &subset, &all)
+            .unwrap()
+            .contains("every file"));
+
+        let (mut app, _settings) = test_app("shelf-unshelve");
+        app.shelves
+            .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+        app.busy = Some(Job::Sync);
+        app.open_unshelve_dialog(Some(7));
+
+        let dialog = app.unshelve.as_ref().expect("unshelve dialog is open");
+        assert_eq!(dialog.source, 7);
+        assert_eq!(dialog.target, 0);
+        assert_eq!(dialog.included, all);
+        assert!(!dialog.delete_after);
+
+        // Per-file subsets are rejected before anything is sent.
+        app.unshelve.as_mut().unwrap().included = subset;
+        app.apply_unshelve();
+        assert!(app
+            .unshelve
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("every file"));
+        assert_eq!(
+            app.shelves.get(&7).unwrap().files,
+            strings(&["//depot/a.txt", "//depot/b.txt"])
+        );
+
+        // A failed unshelve keeps the source shelf, the target and the error.
+        app.unshelve.as_mut().unwrap().included = all.clone();
+        app.unshelve.as_mut().unwrap().error = None;
+        app.shelf_errors = vec!["target is locked".to_string()];
+        app.shelf_stage = ShelfStage::Unshelving;
+        app.finish_unshelve(true);
+        let dialog = app.unshelve.as_ref().expect("dialog stays open");
+        assert_eq!(dialog.source, 7);
+        assert_eq!(dialog.target, 0);
+        assert!(dialog.error.as_deref().unwrap().contains("target is locked"));
+        assert_eq!(
+            app.shelves.get(&7).unwrap().files,
+            strings(&["//depot/a.txt", "//depot/b.txt"])
+        );
+
+        // A successful unshelve does not change the shelf content.
+        app.unshelve.as_mut().unwrap().error = None;
+        app.shelf_stage = ShelfStage::Unshelving;
+        app.finish_unshelve(false);
+        assert!(app.unshelve.is_none());
+        assert_eq!(
+            app.status,
+            "Unshelved change 7 into changelist 0"
+        );
+        assert_eq!(
+            app.shelves.get(&7).unwrap().files,
+            strings(&["//depot/a.txt", "//depot/b.txt"])
+        );
+    }
+
+    #[test]
+    fn failed_unshelve_with_delete_after_does_not_delete_the_shelf() {
+        let (mut app, _settings) = test_app("shelf-delete-after-failure");
+        app.shelves
+            .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+        app.busy = Some(Job::Sync);
+        app.unshelve = Some(unshelve_dialog(
+            7,
+            &["//depot/a.txt", "//depot/b.txt"],
+            true,
+        ));
+        app.shelf_errors = vec!["unshelve failed".to_string()];
+        app.shelf_stage = ShelfStage::Unshelving;
+
+        app.finish_unshelve(true);
+
+        assert!(app.shelves.contains_key(&7));
+        assert!(app.delete_shelf_confirm.is_none());
+        let dialog = app.unshelve.as_ref().unwrap();
+        assert!(dialog.delete_after, "the checkbox choice is retained");
+        assert!(dialog.error.as_deref().unwrap().contains("unshelve failed"));
+    }
+
+    #[test]
+    fn deleting_a_shelf_needs_confirmation_and_failure_keeps_the_row() {
+        let (mut app, _settings) = test_app("shelf-delete");
+        app.shelves
+            .insert(7, shelf(7, &["//depot/a.txt", "//depot/b.txt"]));
+        app.busy = Some(Job::Sync);
+
+        app.open_delete_shelf_dialog(Some(7));
+        let confirm = app
+            .delete_shelf_confirm
+            .as_ref()
+            .expect("confirmation dialog is open");
+        assert_eq!(confirm.change, 7);
+        assert!(confirm.error.is_none());
+        assert!(
+            app.shelves.contains_key(&7),
+            "opening the confirmation never deletes"
+        );
+
+        app.shelf_errors = vec!["shelf is locked".to_string()];
+        app.shelf_stage = ShelfStage::DeletingShelf;
+        app.finish_delete_shelf(true);
+        let confirm = app.delete_shelf_confirm.as_ref().unwrap();
+        assert!(confirm.error.as_deref().unwrap().contains("shelf is locked"));
+        assert!(app.shelves.contains_key(&7));
+
+        app.shelf_stage = ShelfStage::DeletingShelf;
+        app.finish_delete_shelf(false);
+        assert!(app.delete_shelf_confirm.is_none());
+        assert!(!app.shelves.contains_key(&7));
+        assert_eq!(app.status, "Deleted the shelved files in change 7");
+
+        // With nothing loaded the dialog is refused, not opened.
+        app.shelves.clear();
+        app.open_delete_shelf_dialog(Some(7));
+        assert!(app.delete_shelf_confirm.is_none());
+        assert_eq!(app.status, "Select a changelist with shelved files first");
+    }
+
+    #[test]
+    fn global_shelf_promotion_is_reported_as_unsupported() {
+        assert!(GLOBAL_SHELF_LIMITATION.contains("not supported"));
+        let (mut app, _settings) = test_app("shelf-global");
+        app.handle_action(Action::MakeShelfGlobal);
+        assert_eq!(app.status, GLOBAL_SHELF_LIMITATION);
     }
 }
 
