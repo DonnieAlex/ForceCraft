@@ -21775,6 +21775,177 @@ mod storage_blob_tests {
     }
 
     #[test]
+    fn upload_resume_discards_a_part_longer_than_the_advertised_size() {
+        let root = scratch("upload-resume-long-size");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x01resume-long-size\x01//depot/a.bin";
+        let digest = md5_hex(b"abcdef");
+        {
+            // The client advertises four bytes but stores six, so the next
+            // reconnect must reject the over-long part instead of resuming it.
+            let (mut spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 4, 0, false).unwrap();
+            assert_eq!(offset, 0);
+            spool.append(b"abcdef").unwrap();
+        }
+        {
+            let (spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 4, 0, true).unwrap();
+            assert_eq!(offset, 0);
+            assert_eq!(spool.size, 0);
+            assert_eq!(std::fs::read(&spool.path).unwrap(), b"");
+            spool.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_resume_restarts_when_only_the_advertised_size_changes() {
+        let root = scratch("upload-resume-size-change");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x01resume-size-change\x01//depot/a.bin";
+        let digest = md5_hex(b"abcdef");
+        {
+            let (mut spool, _) =
+                Spool::open_upload(&root_s, key, &digest, 6, 0, false).unwrap();
+            spool.append(b"abc").unwrap();
+        }
+        {
+            let (spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 7, 0, true).unwrap();
+            assert_eq!(offset, 0);
+            assert_eq!(spool.size, 0);
+            assert_eq!(std::fs::read(&spool.path).unwrap(), b"");
+            // The sidecar is replaced with the newly advertised size, so a
+            // later reconnect cannot resume against the old key.
+            let info: UploadInfo =
+                serde_json::from_slice(&std::fs::read(spool.info.as_ref().unwrap()).unwrap())
+                    .unwrap();
+            assert_eq!(info.digest, digest);
+            assert_eq!(info.file_size, 7);
+            spool.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_resume_reference_client_starts_from_zero_without_a_reply() {
+        let root = scratch("upload-resume-reference");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/resume-reference.bin";
+        let digest = md5_hex(b"abcdef");
+        {
+            let mut spools = HashMap::new();
+            let mut msg = Message::new();
+            msg.put("func", "dm-LbrOpen")
+                .put("path", "/ws/a.bin")
+                .put("resume", "1")
+                .put("fileSize", "6")
+                .put("digest", digest.as_str());
+            let (offset, resume) =
+                open_spool_for_upload(&mut spools, &root_s, "alice", "ws", depot, &msg)
+                    .unwrap();
+            assert_eq!(offset, 0);
+            assert!(resume, "a capability client expects the resume reply");
+            spools.get_mut(depot).unwrap().append(b"abc").unwrap();
+        }
+        {
+            // A reference client sends no `resume` field. Even with a matching
+            // stored part it must restart at zero and receive no extra reply.
+            let mut spools = HashMap::new();
+            let mut msg = Message::new();
+            msg.put("func", "dm-LbrOpen")
+                .put("path", "/ws/a.bin")
+                .put("fileSize", "6")
+                .put("digest", digest.as_str());
+            let (offset, resume) =
+                open_spool_for_upload(&mut spools, &root_s, "alice", "ws", depot, &msg)
+                    .unwrap();
+            assert_eq!(offset, 0);
+            assert!(!resume, "no capability means no resume reply");
+            let spool = spools.get(depot).unwrap();
+            assert_eq!(spool.size, 0);
+            assert_eq!(std::fs::read(&spool.path).unwrap(), b"");
+            spools.remove(depot).unwrap().abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_resume_ignores_a_missing_sidecar() {
+        let root = scratch("upload-resume-no-sidecar");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x01resume-no-sidecar\x01//depot/a.bin";
+        let digest = md5_hex(b"abc");
+        let info_path = {
+            let (mut spool, _) =
+                Spool::open_upload(&root_s, key, &digest, 3, 0, false).unwrap();
+            spool.append(b"abc").unwrap();
+            spool.info.clone().unwrap()
+        };
+        std::fs::remove_file(&info_path).unwrap();
+        {
+            let (spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 3, 0, true).unwrap();
+            assert_eq!(offset, 0);
+            assert_eq!(spool.size, 0);
+            assert_eq!(std::fs::read(&spool.path).unwrap(), b"");
+            assert!(info_path.is_file(), "the sidecar is rewritten");
+            spool.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_resume_ignores_a_corrupt_sidecar() {
+        let root = scratch("upload-resume-corrupt-sidecar");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x01resume-corrupt-sidecar\x01//depot/a.bin";
+        let digest = md5_hex(b"abc");
+        let info_path = {
+            let (mut spool, _) =
+                Spool::open_upload(&root_s, key, &digest, 3, 0, false).unwrap();
+            spool.append(b"abc").unwrap();
+            spool.info.clone().unwrap()
+        };
+        std::fs::write(&info_path, b"not upload metadata").unwrap();
+        {
+            let (spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 3, 0, true).unwrap();
+            assert_eq!(offset, 0);
+            assert_eq!(spool.size, 0);
+            assert_eq!(std::fs::read(&spool.path).unwrap(), b"");
+            spool.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_resume_recreates_a_missing_part_from_a_matching_sidecar() {
+        let root = scratch("upload-resume-no-part");
+        let root_s = root.to_string_lossy().into_owned();
+        let key = "alice\x01ws\x01resume-no-part\x01//depot/a.bin";
+        let digest = md5_hex(b"abc");
+        let part_path = {
+            let (mut spool, _) =
+                Spool::open_upload(&root_s, key, &digest, 3, 0, false).unwrap();
+            spool.append(b"abc").unwrap();
+            spool.path.clone()
+        };
+        std::fs::remove_file(&part_path).unwrap();
+        {
+            let (spool, offset) =
+                Spool::open_upload(&root_s, key, &digest, 3, 0, true).unwrap();
+            assert_eq!(offset, 0);
+            assert_eq!(spool.size, 0);
+            assert_eq!(std::fs::read(&spool.path).unwrap(), b"");
+            assert!(spool.info.as_ref().unwrap().is_file());
+            spool.abort();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn hydration_keeps_all_blobs_lazy() {
         let root = scratch("hydrate-limit");
         let root_s = root.to_string_lossy().into_owned();
