@@ -3771,7 +3771,7 @@ impl DiffWhitespace {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DiffLineKind {
     Context,
     Add,
@@ -11331,6 +11331,17 @@ fn parse_diff_text(raw: &str) -> DiffParse {
         }
     }
 
+    if parsed.rows.is_empty()
+        && !parsed.binary
+        && !parsed.truncated
+        && parsed.note.is_none()
+        && !raw.trim().is_empty()
+    {
+        parsed.note = Some(
+            "The diff output did not contain any hunks that could be read.".to_string(),
+        );
+    }
+
     parsed
 }
 
@@ -11475,6 +11486,45 @@ fn build_diff_view(
         start = end;
     }
     (rows, chunks, added, removed)
+}
+
+/// Where a chunk step would land. `None` means the button is disabled at the
+/// first or last chunk: navigation stops at the ends instead of wrapping.
+fn diff_chunk_step(current: usize, count: usize, forward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let current = current.min(count - 1);
+    if forward {
+        (current + 1 < count).then_some(current + 1)
+    } else if current > 0 {
+        Some(current - 1)
+    } else {
+        None
+    }
+}
+
+/// Clamp a requested chunk index to the current chunk list. `None` only for an
+/// empty list, so callers can keep the stored index at zero.
+fn diff_chunk_index(index: usize, count: usize) -> Option<usize> {
+    if count == 0 {
+        None
+    } else {
+        Some(index.min(count - 1))
+    }
+}
+
+/// The status shown when the diff command produced no text at all. An empty
+/// result is a note, not a failure; only a failed command is an error.
+fn empty_diff_status(error: bool) -> (Option<&'static str>, Option<&'static str>) {
+    if error {
+        (
+            Some("The diff command failed; see the Log pane."),
+            None,
+        )
+    } else {
+        (None, Some("No differences."))
+    }
 }
 
 fn diff_display_text(row: &DiffRow) -> &str {
@@ -30254,11 +30304,13 @@ impl App {
         }
         self.diff.loading = false;
         if self.diff.capture.trim().is_empty() {
-            self.diff.error = Some(if error {
-                "The diff command failed; see the Log pane.".to_string()
-            } else {
-                "No differences.".to_string()
-            });
+            let (error, note) = empty_diff_status(error);
+            self.diff.error = error.map(str::to_string);
+            self.diff.note = note.map(str::to_string);
+            self.diff.raw_rows.clear();
+            self.diff.binary = false;
+            self.diff.truncated = false;
+            self.rebuild_diff_view();
             return;
         }
         let parsed = parse_diff_text(&self.diff.capture);
@@ -30287,22 +30339,23 @@ impl App {
         self.diff.chunks = chunks;
         self.diff.added = added;
         self.diff.removed = removed;
-        if self.diff.chunks.is_empty() {
-            self.diff.chunk = 0;
-            self.diff.scroll_to = Some(0);
-        } else {
-            self.diff.chunk = self.diff.chunk.min(self.diff.chunks.len() - 1);
-            self.diff.scroll_to = Some(self.diff.chunks[self.diff.chunk].start);
+        match diff_chunk_index(self.diff.chunk, self.diff.chunks.len()) {
+            Some(index) => {
+                self.diff.chunk = index;
+                self.diff.scroll_to = Some(self.diff.chunks[index].start);
+            }
+            None => {
+                self.diff.chunk = 0;
+                self.diff.scroll_to = Some(0);
+            }
         }
     }
 
     fn jump_to_diff_chunk(&mut self, index: usize) {
-        if self.diff.chunks.is_empty() {
-            return;
+        if let Some(index) = diff_chunk_index(index, self.diff.chunks.len()) {
+            self.diff.chunk = index;
+            self.diff.scroll_to = Some(self.diff.chunks[index].start);
         }
-        let index = index.min(self.diff.chunks.len() - 1);
-        self.diff.chunk = index;
-        self.diff.scroll_to = Some(self.diff.chunks[index].start);
     }
 
     // -----------------------------------------------------------------------
@@ -44953,29 +45006,24 @@ impl App {
         });
 
         let chunk_count = self.diff.chunks.len();
-        let current_chunk = if chunk_count == 0 {
-            0
-        } else {
-            self.diff.chunk.min(chunk_count - 1)
-        };
+        let current_chunk = diff_chunk_index(self.diff.chunk, chunk_count).unwrap_or(0);
+        let prev_chunk = diff_chunk_step(current_chunk, chunk_count, false);
+        let next_chunk = diff_chunk_step(current_chunk, chunk_count, true);
         let mut jump_to: Option<usize> = None;
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(current_chunk > 0, egui::Button::new("◀ Prev"))
+                .add_enabled(prev_chunk.is_some(), egui::Button::new("◀ Prev"))
                 .on_hover_text("Previous difference")
                 .clicked()
             {
-                jump_to = Some(current_chunk.saturating_sub(1));
+                jump_to = prev_chunk;
             }
             if ui
-                .add_enabled(
-                    current_chunk + 1 < chunk_count,
-                    egui::Button::new("Next ▶"),
-                )
+                .add_enabled(next_chunk.is_some(), egui::Button::new("Next ▶"))
                 .on_hover_text("Next difference")
                 .clicked()
             {
-                jump_to = Some(current_chunk + 1);
+                jump_to = next_chunk;
             }
             if chunk_count > 0 {
                 ui.label(format!(
@@ -44995,7 +45043,7 @@ impl App {
                     && ui.input(|input| input.key_pressed(egui::Key::Enter)));
             if go && chunk_count > 0 {
                 if let Ok(number) = self.diff.jump.trim().parse::<usize>() {
-                    jump_to = Some(number.saturating_sub(1).min(chunk_count - 1));
+                    jump_to = diff_chunk_index(number.saturating_sub(1), chunk_count);
                 }
             }
             if ui
@@ -69914,5 +69962,301 @@ mod activity_cancel_tests {
             .entries
             .iter()
             .any(|error| error.message.contains("Operation cancelled")));
+    }
+}
+
+#[cfg(test)]
+mod diff_parse_tests {
+    use super::{
+        build_diff_view, diff_chunk_index, diff_chunk_step, empty_diff_status,
+        normalize_diff_line, parse_diff_text, parse_unified_hunk_header, DiffLineKind,
+        DiffWhitespace,
+    };
+
+    const UNIFIED: &str = concat!(
+        "==== //depot/f.txt#3 (text) ====\n",
+        "--- //depot/f.txt\n",
+        "+++ //depot/f.txt\n",
+        "@@ -1,3 +1,4 @@\n",
+        " context one\n",
+        "-removed\n",
+        "+added\n",
+        "+added two\n",
+        " context two\n",
+    );
+
+    #[test]
+    fn unified_hunk_ranges_additions_deletions_and_context() {
+        let parsed = parse_diff_text(UNIFIED);
+        assert!(!parsed.binary);
+        assert!(parsed.note.is_none());
+        assert_eq!(parsed.rows.len(), 6);
+
+        assert_eq!(parsed.rows[0].kind, DiffLineKind::Hunk);
+        assert_eq!(parsed.rows[0].text, "@@ -1,3 +1,4 @@");
+
+        let context = &parsed.rows[1];
+        assert_eq!(context.kind, DiffLineKind::Context);
+        assert_eq!((context.left_no, context.right_no), (Some(1), Some(1)));
+        assert_eq!(context.text, "context one");
+
+        let removed = &parsed.rows[2];
+        assert_eq!(removed.kind, DiffLineKind::Remove);
+        assert_eq!((removed.left_no, removed.right_no), (Some(2), None));
+        assert_eq!(removed.text, "removed");
+
+        let first_add = &parsed.rows[3];
+        assert_eq!(first_add.kind, DiffLineKind::Add);
+        assert_eq!((first_add.left_no, first_add.right_no), (None, Some(2)));
+        assert_eq!(first_add.text, "added");
+
+        let second_add = &parsed.rows[4];
+        assert_eq!(second_add.kind, DiffLineKind::Add);
+        assert_eq!(second_add.right_no, Some(3));
+        assert_eq!(second_add.text, "added two");
+
+        let trailing = &parsed.rows[5];
+        assert_eq!(trailing.kind, DiffLineKind::Context);
+        assert_eq!((trailing.left_no, trailing.right_no), (Some(3), Some(4)));
+        assert_eq!(trailing.text, "context two");
+
+        let (rows, chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!(rows.len(), 6);
+        assert_eq!((added, removed), (2, 1));
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].start, 0);
+        assert_eq!(chunks[0].label, "@@ -1,3 +1,4 @@");
+        assert_eq!((chunks[0].added, chunks[0].removed), (2, 1));
+    }
+
+    #[test]
+    fn unified_ranges_accept_omitted_counts_and_empty_sides() {
+        assert_eq!(
+            parse_unified_hunk_header("@@ -10 +20 @@"),
+            Some((10, 1, 20, 1))
+        );
+        assert_eq!(
+            parse_unified_hunk_header("@@ -0,0 +1,2 @@ heading"),
+            Some((0, 0, 1, 2))
+        );
+        assert_eq!(
+            parse_unified_hunk_header("@@ -1,2 +1,2 @@"),
+            Some((1, 2, 1, 2))
+        );
+        assert_eq!(parse_unified_hunk_header("@@ not a range @@"), None);
+
+        let parsed = parse_diff_text("@@ -0,0 +1,2 @@\n+one\n+two\n");
+        assert_eq!(parsed.rows.len(), 3);
+        assert_eq!(parsed.rows[0].kind, DiffLineKind::Hunk);
+        assert_eq!(parsed.rows[1].right_no, Some(1));
+        assert_eq!(parsed.rows[1].text, "one");
+        assert_eq!(parsed.rows[2].right_no, Some(2));
+        assert_eq!(parsed.rows[2].text, "two");
+        assert!(parsed
+            .rows
+            .iter()
+            .all(|row| row.kind != DiffLineKind::Remove));
+
+        let (_, chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!((added, removed), (2, 0));
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn no_newline_markers_are_not_content_rows() {
+        let parsed = parse_diff_text(concat!(
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "\\ No newline at end of file\n",
+            "+new\n",
+            "\\ No newline at end of file\n",
+        ));
+        assert_eq!(parsed.rows.len(), 3);
+        assert_eq!(parsed.rows[0].kind, DiffLineKind::Hunk);
+        assert_eq!(parsed.rows[1].kind, DiffLineKind::Remove);
+        assert_eq!(parsed.rows[1].text, "old");
+        assert_eq!(parsed.rows[2].kind, DiffLineKind::Add);
+        assert_eq!(parsed.rows[2].text, "new");
+        assert!(parsed.rows.iter().all(|row| !row.text.starts_with('\\')));
+
+        let (_, chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!((added, removed), (1, 1));
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn normal_diff_ranges_and_markers_still_parse() {
+        let parsed = parse_diff_text(concat!(
+            "==== //depot/f.txt#1 (text) ====\n",
+            "1c1\n",
+            "< old\n",
+            "---\n",
+            "> new\n",
+        ));
+        assert_eq!(parsed.rows.len(), 3);
+        assert_eq!(parsed.rows[0].text, "1c1");
+        assert_eq!(parsed.rows[1].kind, DiffLineKind::Remove);
+        assert_eq!(parsed.rows[1].left_no, Some(1));
+        assert_eq!(parsed.rows[1].text, "old");
+        assert_eq!(parsed.rows[2].kind, DiffLineKind::Add);
+        assert_eq!(parsed.rows[2].right_no, Some(1));
+        assert_eq!(parsed.rows[2].text, "new");
+    }
+
+    #[test]
+    fn whitespace_and_line_ending_modes_change_the_view_only() {
+        let parsed = parse_diff_text(concat!(
+            "@@ -1,2 +1,2 @@\r\n",
+            "-a b\r\n",
+            "+a  b\r\n",
+            " context\r\n",
+        ));
+        assert_eq!(parsed.rows[1].text, "a b\r");
+        assert_eq!(parsed.rows[2].text, "a  b\r");
+        assert_eq!(parsed.rows[3].text, "context\r");
+
+        let (show_rows, show_chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!((added, removed), (1, 1));
+        assert_eq!(show_chunks.len(), 1);
+        assert_eq!(show_rows[1].text, "a b\r");
+        assert_eq!(show_rows[2].text, "a  b\r");
+
+        // The whitespace-only pair collapses to context, so the hunk has no
+        // remaining change and is dropped from the display.
+        let (ignored_rows, ignored_chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::IgnoreWhitespaceChanges);
+        assert!(ignored_rows.is_empty());
+        assert!(ignored_chunks.is_empty());
+        assert_eq!((added, removed), (0, 0));
+
+        // The raw model is untouched by either view build.
+        assert_eq!(parsed.rows[1].text, "a b\r");
+        assert_eq!(parsed.rows[2].text, "a  b\r");
+        assert_eq!(parsed.rows[3].text, "context\r");
+
+        let (restored, restored_chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!(restored[1].text, "a b\r");
+        assert_eq!(restored[2].text, "a  b\r");
+        assert_eq!(restored_chunks.len(), 1);
+        assert_eq!((added, removed), (1, 1));
+
+        assert_eq!(
+            normalize_diff_line("line\r", DiffWhitespace::IgnoreLineEndings),
+            "line"
+        );
+        assert_eq!(
+            normalize_diff_line("line\r", DiffWhitespace::ShowAll),
+            "line\r"
+        );
+        assert_eq!(
+            normalize_diff_line(" a  b ", DiffWhitespace::IgnoreWhitespaceChanges),
+            "a b"
+        );
+        assert_eq!(
+            normalize_diff_line("a b\tc", DiffWhitespace::IgnoreWhitespace),
+            "abc"
+        );
+
+        // A CRLF/LF-only difference compares equal but the stored text keeps
+        // the original line endings for the Show-all view.
+        let endings = parse_diff_text("@@ -1 +1 @@\n-same\r\n+same\n");
+        assert_eq!(endings.rows[1].text, "same\r");
+        assert_eq!(endings.rows[2].text, "same");
+        let (_, chunks, added, removed) =
+            build_diff_view(&endings.rows, DiffWhitespace::IgnoreLineEndings);
+        assert!(chunks.is_empty());
+        assert_eq!((added, removed), (0, 0));
+        assert_eq!(endings.rows[1].text, "same\r");
+        assert_eq!(endings.rows[2].text, "same");
+    }
+
+    #[test]
+    fn chunk_indices_stay_valid_across_toggles() {
+        let parsed = parse_diff_text(concat!(
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+a\n",
+            "@@ -10 +10 @@\n",
+            "-old\n",
+            "+new\n",
+        ));
+        assert_eq!(parsed.rows.len(), 6);
+
+        let (_, chunks, _, _) = build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].start, 0);
+        assert_eq!(chunks[1].start, 3);
+        assert_eq!(diff_chunk_index(1, chunks.len()), Some(1));
+
+        let (rows, chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::IgnoreWhitespaceChanges);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!((added, removed), (1, 1));
+        let clamped = diff_chunk_index(1, chunks.len()).expect("one chunk remains");
+        assert_eq!(clamped, 0);
+        assert_eq!(chunks[clamped].start, 0);
+        assert!(chunks[clamped].start < rows.len());
+
+        let (_, chunks, _, _) = build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(diff_chunk_index(0, chunks.len()), Some(0));
+        assert_eq!(parsed.rows.len(), 6, "raw rows keep every hunk");
+    }
+
+    #[test]
+    fn empty_and_malformed_inputs_have_no_chunks_or_fake_data() {
+        let empty = parse_diff_text("");
+        assert!(empty.rows.is_empty());
+        assert!(empty.note.is_none(), "the caller names an empty result");
+        let (rows, chunks, added, removed) =
+            build_diff_view(&empty.rows, DiffWhitespace::ShowAll);
+        assert!(rows.is_empty());
+        assert!(chunks.is_empty());
+        assert_eq!((added, removed), (0, 0));
+
+        let malformed = parse_diff_text("not a diff at all\nstill prose\n");
+        assert!(malformed.rows.is_empty());
+        assert!(!malformed.binary);
+        assert!(malformed
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("did not contain"));
+        let (rows, chunks, _, _) = build_diff_view(&malformed.rows, DiffWhitespace::ShowAll);
+        assert!(rows.is_empty());
+        assert!(chunks.is_empty());
+
+        assert_eq!(empty_diff_status(false), (None, Some("No differences.")));
+        assert_eq!(
+            empty_diff_status(true),
+            (Some("The diff command failed; see the Log pane."), None)
+        );
+    }
+
+    #[test]
+    fn chunk_steps_stop_at_the_ends_instead_of_wrapping() {
+        assert_eq!(diff_chunk_step(0, 0, true), None);
+        assert_eq!(diff_chunk_step(0, 0, false), None);
+
+        assert_eq!(diff_chunk_step(0, 3, false), None);
+        assert_eq!(diff_chunk_step(0, 3, true), Some(1));
+        assert_eq!(diff_chunk_step(1, 3, false), Some(0));
+        assert_eq!(diff_chunk_step(1, 3, true), Some(2));
+        assert_eq!(diff_chunk_step(2, 3, true), None);
+        assert_eq!(diff_chunk_step(2, 3, false), Some(1));
+
+        // An index past the end is clamped before a step, then still stops.
+        assert_eq!(diff_chunk_step(99, 3, true), None);
+        assert_eq!(diff_chunk_step(99, 3, false), Some(1));
+
+        assert_eq!(diff_chunk_index(0, 0), None);
+        assert_eq!(diff_chunk_index(0, 2), Some(0));
+        assert_eq!(diff_chunk_index(1, 2), Some(1));
+        assert_eq!(diff_chunk_index(99, 2), Some(1));
     }
 }
