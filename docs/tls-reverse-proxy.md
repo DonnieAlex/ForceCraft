@@ -7,7 +7,8 @@ TLS-protected endpoint reachable over the network. It covers two layouts:
 2. **TLS passes through the proxy with SNI routing** (several servers behind
    one address).
 
-CRL and OCSP validation are not implemented yet; see issue #14.
+Certificate revocation uses a configured local CRL file (see section 4.1).
+OCSP is not implemented: ForceCraft never contacts an OCSP responder.
 
 ## 1. Prerequisites
 
@@ -130,6 +131,60 @@ trust store or use `p4 trust` with the fingerprint. For `fcc` and the GUI, use
 the same trust file or connect with `--insecure` only for a disposable test.
 The GUI exposes the TLS/trust state in the connection dialog and System Info.
 
+## 4.1 Certificate revocation with a CRL
+
+ForceCraft can check a local certificate revocation list (CRL) for incoming
+client certificates and for upstream certificates used by the proxy and broker.
+The file is read from the host; nothing is fetched over the network. OCSP is
+not implemented, so do not configure or claim OCSP.
+
+Create the CRL with the same CA that signs the peer certificates:
+
+```sh
+# With an OpenSSL CA database: publish the current list.
+openssl ca -batch -config ca.cnf -gencrl -out revocations.crl.pem
+```
+
+Server-side client certificates:
+
+```sh
+FORCECRAFT_TLS_CLIENT_CA=/etc/forcecraft/client-ca.pem
+FORCECRAFT_TLS_CLIENT_CRL=/etc/forcecraft/client-revocations.crl.pem
+```
+
+Proxy or broker upstream certificates:
+
+```sh
+--ssl-ca /etc/forcecraft/upstream-ca.pem \
+--ssl-crl /etc/forcecraft/upstream-revocations.crl.pem
+```
+
+The same paths can come from `FORCECRAFT_SSL_CRL` for the proxy and broker. The
+CRL must name the same issuer as the peer certificate, must have a current
+`thisUpdate` and a `nextUpdate` in the future, and must parse as an RFC 5280 v2
+list. A serial listed in the CRL is rejected even when the optional override is
+active.
+
+Fail-closed is the default: an absent, unreadable, malformed, wrong-issuer or
+stale CRL rejects the connection. For an offline host or a recovery window, set
+the explicit override:
+
+```sh
+FORCECRAFT_TLS_CLIENT_CRL_OPTIONAL=1   # client-certificate map
+FORCECRAFT_SSL_CRL_OPTIONAL=1          # proxy/broker upstream
+# or --ssl-crl-optional on the proxy/broker command line
+```
+
+The override logs a warning at startup and repeats a deduplicated warning when
+a check is skipped. It only permits a peer whose certificate is not listed by a
+usable CRL; it does not turn a listed serial into an accepted one. Remove the
+override once a fresh CRL is installed.
+
+The CRL file is re-read at most every five seconds when its mtime or size
+changes. A malformed replacement keeps the previous list, which remains
+enforced until it expires. A deleted file is not a way to disable checks: the
+last list stays in force until `nextUpdate`, then the connection fails closed.
+
 ## 5. Rotate the certificate and key
 
 ForceCraft reads the certificate and key once at startup. There is no live
@@ -199,6 +254,7 @@ Confirm:
 | proxy works locally, not remotely | DNS, host firewall, only loopback bound |
 | multiple servers route to one | passthrough + `ssl_preread`, not TLS termination |
 | certificate rotated, old tickets fail | restart/reload the proxy and re-trust if the key changed |
+| client certificate rejected after issuance | check the CRL issuer, `thisUpdate`/`nextUpdate`, and whether the serial is listed |
 
 ## 8. Hardening notes
 
@@ -208,6 +264,7 @@ Confirm:
 - Protect private keys (`chmod 600`, root ownership); the installer warns on
   group/world-readable keys.
 - Set `FORCECRAFT_SUPERUSER` before exposing the service at security 0.
-- CRL/OCSP is not implemented (#14); do not claim revocation checking.
+- Revocation checks use a local CRL only. OCSP is not implemented; do not claim
+  OCSP. Keep the CRL file fresh and readable by the service account.
 - The scheduled parity/build jobs do not test a real proxy; run this cookbook
   on the target network as part of the round-2 bare-metal test.

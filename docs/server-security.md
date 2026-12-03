@@ -215,6 +215,18 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   to that user and satisfies the ticket challenge. An unmapped certificate falls
   back to tickets. Clients send a certificate with
   `FORCECRAFT_TLS_CLIENT_CERT` and `FORCECRAFT_TLS_CLIENT_KEY`.
+- `FORCECRAFT_TLS_CLIENT_CRL=<crl.pem>` adds a local CRL check after the client
+  CA chain is accepted. The CRL issuer must match the leaf issuer and its
+  `thisUpdate`/`nextUpdate` window must cover the handshake time; a listed serial
+  is rejected. Absent, malformed, wrong-issuer or stale material fails closed.
+  `FORCECRAFT_TLS_CLIENT_CRL_OPTIONAL=1` is the explicit offline override: it
+  logs a warning and allows an unlisted peer when the CRL cannot be used, but it
+  never accepts a serial named by a usable list. The file is re-read when its
+  mtime/size changes (rate limited), and a malformed replacement keeps the last
+  good list. OCSP is not implemented.
+- The proxy and broker accept the same policy for upstream peers through
+  `--ssl-crl`/`FORCECRAFT_SSL_CRL`; `--ssl-crl-optional` or
+  `FORCECRAFT_SSL_CRL_OPTIONAL=1` is the matching explicit override.
 - `FORCECRAFT_AUDIT_LOG=<path>` appends one JSON line per mutating-classified
   request (time, user, client, func, peer IP, positional args truncated to
   4 KiB, and `result` = `state-changed` or `no-state-change`). The file is
@@ -275,8 +287,10 @@ or shared snapshot; it never decides locks locally.
 
 ## Known limitations
 
-- TLS uses server certificates only; there is no client-certificate
-  authentication. Use tickets/security levels for user authentication.
+- TLS client certificates are optional and depend on
+  `FORCECRAFT_TLS_CLIENT_CA`; without that CA the server uses tickets/security
+  levels for user authentication. Revocation is local-CRL only. There is no OCSP
+  request, no CRL distribution-point fetch and no certificate-transparency check.
 - Trust-on-first-use pins a certificate, but the first connection is trust on
   first use by definition. Distribute the expected fingerprint out of band.
 - Remote clients lose server-side resolve/fstat convenience (see above) because

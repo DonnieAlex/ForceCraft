@@ -77,6 +77,10 @@ pub struct ProxyConfig {
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
     pub tls_ca: Option<String>,
+    /// Local CRL enforced against the upstream certificate.
+    pub tls_crl: Option<String>,
+    /// Log and allow an absent, stale or unusable upstream CRL.
+    pub tls_crl_optional: bool,
     pub tls_insecure: bool,
     pub help: bool,
     pub version: bool,
@@ -133,6 +137,10 @@ impl Default for ProxyConfig {
                 .ok()
                 .or_else(|| relay::env_p4("P4P_SSL_KEY")),
             tls_ca: std::env::var("FORCECRAFT_SSL_CA").ok(),
+            tls_crl: std::env::var("FORCECRAFT_SSL_CRL").ok(),
+            tls_crl_optional: crate::tls_revocation::env_flag(
+                crate::tls_revocation::UPSTREAM_CRL_OPTIONAL_ENV,
+            ),
             tls_insecure: false,
             help: false,
             version: false,
@@ -241,6 +249,14 @@ impl ProxyConfig {
                 self.tls_ca = Some(value.to_string());
                 continue;
             }
+            if arg == "--ssl-crl-optional" {
+                self.tls_crl_optional = true;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--ssl-crl=") {
+                self.tls_crl = Some(value.to_string());
+                continue;
+            }
             if let Some(value) = arg.strip_prefix("--monitor-interval=") {
                 self.monitor_interval = value
                     .parse()
@@ -297,6 +313,8 @@ impl ProxyConfig {
                 "--ssl-cert" => self.tls_cert = Some(value()?),
                 "--ssl-key" => self.tls_key = Some(value()?),
                 "--ssl-ca" => self.tls_ca = Some(value()?),
+                "--ssl-crl" => self.tls_crl = Some(value()?),
+                "--ssl-crl-optional" => self.tls_crl_optional = true,
                 other => return Err(format!("unknown proxy option '{other}' (try -h)")),
             }
         }
@@ -1113,6 +1131,10 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     let upstream_tls = UpstreamTls {
         ca: config.tls_ca.clone(),
         insecure: config.tls_insecure,
+        crl: crate::tls_revocation::load_upstream_crl(
+            config.tls_crl.as_deref(),
+            config.tls_crl_optional,
+        )?,
     };
 
     let inbound_tls = match (&config.tls_cert, &config.tls_key) {
@@ -2221,6 +2243,8 @@ Usage: forcecraft-proxy [options]\n\n\
     TLS options:\n\
 \t--ssl-cert FILE / --ssl-key FILE  serve and use TLS\n\
 \t--ssl-ca FILE                     CA for an ssl: upstream\n\
+\t--ssl-crl FILE                    CRL for an ssl: upstream (fail closed)\n\
+\t--ssl-crl-optional                allow an absent/stale CRL with a warning\n\
 \t--ssl-insecure                    accept any upstream certificate (test only)\n\
 \t-Gc             generate a self-signed cert/key with openssl\n\
 \t-Gf             print the configured certificate fingerprint\n\n\
@@ -2255,6 +2279,25 @@ mod tests {
         assert_eq!(config.target, "localhost:1666");
         assert_eq!(config.monitor_detail, Some(2));
         assert_eq!(config.min_size, 1024 * 1024);
+    }
+
+    #[test]
+    fn parses_upstream_crl_options() {
+        let attached = ProxyConfig::parse(&[
+            "--ssl-crl=/tmp/upstream.crl".to_string(),
+            "--ssl-crl-optional".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(attached.tls_crl.as_deref(), Some("/tmp/upstream.crl"));
+        assert!(attached.tls_crl_optional);
+
+        let separated = ProxyConfig::parse(&[
+            "--ssl-crl".to_string(),
+            "/tmp/other.crl".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(separated.tls_crl.as_deref(), Some("/tmp/other.crl"));
+        assert!(!separated.tls_crl_optional);
     }
 
     #[test]

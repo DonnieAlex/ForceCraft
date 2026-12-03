@@ -207,11 +207,19 @@ behavior:
 
 ### E3 — Certificate revocation (CRL/OCSP)
 
-- CRL distribution fetch/cache/refresh with a fail-closed policy and explicit
-  offline override; leaf serial/issuer checks.
-- Alternative: short-lived client certificates with a reloadable trust map.
-- Tests with a local CA/CRL; no external service in CI.
-- Estimate: 1–2 weeks plus PKI/operations ownership; external dependency.
+- Implemented: a configured local CRL for client certificates and for
+  proxy/broker upstream peers. The loader validates structure, issuer and
+  `thisUpdate`/`nextUpdate`, rejects a listed leaf serial, and fails closed by
+  default. `FORCECRAFT_TLS_CLIENT_CRL_OPTIONAL` and the proxy/broker
+  `--ssl-crl-optional` flag are the explicit offline overrides.
+- Not implemented: OCSP. No responder request or cached OCSP response exists;
+  do not claim OCSP.
+- Not implemented: fetching a CRL distribution point over the network. The
+  operator supplies and refreshes the file; no external service is used in CI.
+- Tests use a local CA/CRL generated at test time with `openssl`; the tests skip
+  with a clear message when `openssl` is unavailable.
+- Alternative short-lived client certificates with a reloadable trust map remain
+  a future option.
 
 ## 10. Issue breakdown for the board
 

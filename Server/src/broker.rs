@@ -945,6 +945,10 @@ pub struct BrokerCli {
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
     pub tls_ca: Option<String>,
+    /// Local CRL enforced against the upstream certificate.
+    pub tls_crl: Option<String>,
+    /// Log and allow an absent, stale or unusable upstream CRL.
+    pub tls_crl_optional: bool,
     pub tls_insecure: bool,
 }
 
@@ -970,6 +974,18 @@ impl BrokerCli {
                 "-Gc" => cli.generate_cert = true,
                 "-Gf" => cli.fingerprint = true,
                 "--ssl-insecure" => cli.tls_insecure = true,
+                "--ssl-crl-optional" => cli.tls_crl_optional = true,
+                arg if arg.starts_with("--ssl-crl=") => {
+                    cli.tls_crl = Some(arg["--ssl-crl=".len()..].to_string())
+                }
+                "--ssl-crl" => {
+                    cli.tls_crl = Some(
+                        all.get(index)
+                            .ok_or("--ssl-crl requires a file")?
+                            .clone(),
+                    );
+                    index += 1;
+                }
                 "-v" => {
                     let value = all
                         .get(index)
@@ -1226,6 +1242,15 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         .clone()
         .or_else(|| std::env::var("FORCECRAFT_SSL_CA").ok())
         .map(|path| resolve_path(&directory, &path));
+    let tls_crl = cli
+        .tls_crl
+        .clone()
+        .or_else(|| std::env::var("FORCECRAFT_SSL_CRL").ok())
+        .map(|path| resolve_path(&directory, &path));
+    let tls_crl_optional = cli.tls_crl_optional
+        || crate::tls_revocation::env_flag(
+            crate::tls_revocation::UPSTREAM_CRL_OPTIONAL_ENV,
+        );
 
     if cli.daemon && !daemonized() {
         let child_args: Vec<String> = args.iter().filter(|arg| *arg != "-d").cloned().collect();
@@ -1272,6 +1297,10 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     let upstream_tls = UpstreamTls {
         ca: tls_ca,
         insecure: cli.tls_insecure,
+        crl: crate::tls_revocation::load_upstream_crl(
+            tls_crl.as_deref(),
+            tls_crl_optional,
+        )?,
     };
     let debug_level = parse_debug_level(
         &cli.debug
@@ -3007,6 +3036,8 @@ Usage: forcecraft-broker [options]\n\n\
 TLS:\n\
 \t--ssl-cert FILE / --ssl-key FILE  serve TLS (and use TLS to the target)\n\
 \t--ssl-ca FILE                     CA for ssl: targets/altservers\n\
+\t--ssl-crl FILE                    CRL for ssl: targets/altservers (fail closed)\n\
+\t--ssl-crl-optional                allow an absent/stale CRL with a warning\n\
 \t--ssl-insecure                    accept any upstream certificate (test only)\n\
 \t-Gc             generate a self-signed cert/key with openssl\n\
 \t-Gf             print the configured certificate fingerprint\n"
@@ -3131,6 +3162,25 @@ command: opened
     message = "no";
 }
 "#;
+
+    #[test]
+    fn parses_upstream_crl_options() {
+        let cli = BrokerCli::parse(&[
+            "--ssl-crl=/tmp/upstream.crl".to_string(),
+            "--ssl-crl-optional".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(cli.tls_crl.as_deref(), Some("/tmp/upstream.crl"));
+        assert!(cli.tls_crl_optional);
+
+        let separated = BrokerCli::parse(&[
+            "--ssl-crl".to_string(),
+            "/tmp/other.crl".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(separated.tls_crl.as_deref(), Some("/tmp/other.crl"));
+        assert!(!separated.tls_crl_optional);
+    }
 
     #[test]
     fn parses_a_sample_config() {

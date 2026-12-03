@@ -1,0 +1,63 @@
+Certificate revocation with a local CRL — 2026-12-03
+
+Scope and status
+- [FIXED] CRL checking for the server's client-certificate path
+  (`FORCECRAFT_TLS_CLIENT_CA` + `FORCECRAFT_TLS_CLIENT_CERT_MAP`) and for the
+  proxy/broker upstream TLS path (`--ssl-ca`, `--ssl-crl`).
+- [PENDING] OCSP. No responder request, cached response, staple handling or
+  network CRL-distribution-point fetch exists. The documentation says so and
+  does not claim OCSP.
+- [PENDING] Independent CRL signature verification is not performed. The CRL is
+  an operator-supplied local trust input, like the CA PEM; structure, issuer and
+  freshness are validated, and the chain itself is still validated by rustls.
+
+Behaviour
+- The CRL is parsed with `rustls-webpki`'s `BorrowedCertRevocationList`, which
+  enforces an RFC 5280 v2 list and rejects delta/indirect/unsupported forms.
+- The leaf serial and issuer are read from the DER certificate; the CRL issuer
+  must equal the leaf issuer. The `thisUpdate`/`nextUpdate` window must cover the
+  handshake time (300 s clock skew allowed for `thisUpdate` only).
+- A serial named by a usable list is rejected, including in optional mode.
+- Fail closed by default: missing, unreadable, malformed, wrong-issuer and stale
+  material rejects the connection or stops startup.
+- Optional/offline overrides are explicit:
+  `FORCECRAFT_TLS_CLIENT_CRL_OPTIONAL=1`, `FORCECRAFT_SSL_CRL_OPTIONAL=1`, or
+  proxy/broker `--ssl-crl-optional`. Each logs a startup warning and a
+  deduplicated warning when a check is skipped.
+- The file is reloaded when mtime/size changes, at most every five seconds. A
+  malformed replacement keeps the previous list, which remains enforced until
+  expiry. A deleted file keeps the last list until expiry, then fails closed.
+- Existing CA and certificate-pin verification is unchanged; the CRL check runs
+  after the chain or pin is accepted and can only add a rejection.
+
+Tests
+- `cargo test -p forcecraft tls` — 9 passed (7 CRL/verifier tests, the ASN.1
+  time parser and the existing endpoint parser). The CRL tests generate a local
+  CA, leaf certificates and CRLs with `openssl` in a temporary directory. They
+  skip with a clear message when `openssl` is unavailable; no network is used.
+- Revoked leaf rejected and good leaf accepted.
+- Stale CRL fails at load in strict mode; optional mode permits an unlisted
+  leaf; a list that expires after load fails on the next check.
+- Optional mode still rejects a listed serial.
+- Malformed and missing CRL fail closed in strict mode and are explicit in
+  optional mode.
+- A CRL issued by a different CA is rejected by the issuer check, and optional
+  mode permits the unlisted peer with a warning.
+- The rustls client-certificate verifier wrapper rejects a revoked leaf and
+  accepts a good leaf after chain validation.
+- Proxy and broker command-line parsers recognise `--ssl-crl` and
+  `--ssl-crl-optional`.
+
+Dependency and licence
+- `rustls-webpki` 0.103.17 is declared directly as `webpki` so the CRL types are
+  available. It was already a transitive dependency of `rustls`; no new crate
+  family or version was added. Licence: ISC (permissive), recorded in
+  `docs/third-party.md`. `Cargo.lock` only gains the direct-edge entry.
+
+Residual
+- No OCSP and no CRL distribution-point fetching; the operator refreshes the
+  file.
+- No CRL signature verification, as noted above. A future slice could verify it
+  with the issuing CA key if the dependency exposes a public signed-data API.
+- The optional override is a deliberate availability trade-off for offline and
+  recovery operation; it never suppresses a positive serial match.
