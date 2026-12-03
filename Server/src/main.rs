@@ -631,6 +631,33 @@ fn hydrate_histories(state: &Arc<RwLock<State>>, root: &str, depots: &[String]) 
     let _ = metadata::hydrate_histories(&mut st, root, depots);
 }
 
+/// Make a record's revision history complete before a write path rewrites it.
+///
+/// The store is tried first. If its row cannot be read, a lazy single-revision
+/// head is rebuilt from the head fields, which the startup pass proved equal
+/// to the dropped revision; this is a reconstruction, not a new revision.
+/// Returns false only when neither source can guarantee a complete history, so
+/// a caller can leave the record untouched instead of saving a truncated one.
+fn ensure_history_for_write(state: &mut State, root: &str, depot: &str) -> bool {
+    let depot = depot.to_string();
+    metadata::hydrate_histories(state, root, std::slice::from_ref(&depot));
+    let Some(record) = state.files.get(&depot) else {
+        return true;
+    };
+    if !record.history_lazy || !record.revisions.is_empty() {
+        return true;
+    }
+    if record.head_rev == 0 {
+        return false;
+    }
+    let revision = record.head_revision();
+    if let Some(record) = state.files.get_mut_untracked(&depot) {
+        record.revisions = vec![revision];
+        record.history_lazy = false;
+    }
+    true
+}
+
 /// A submitted changelist (what `changes`/`describe` report).
 #[derive(Clone, Serialize, Deserialize)]
 struct ChangeRecord {
@@ -8918,15 +8945,7 @@ fn handle_client<S: ClientIo + Send>(
                 let mut touched = false;
                 for target in targets {
                     let local = local_for(&cwd, &target);
-                    let (opened_entry, rec) = {
-                        let st = state.read_ok();
-                        let opened_entry = st.opened.get(&local).cloned();
-                        let depot = opened_entry
-                            .as_ref()
-                            .map(|o| o.depot_file.clone())
-                            .unwrap_or_else(|| depot_for(&cwd, &target));
-                        (opened_entry, st.files.get(&depot).cloned())
-                    };
+                    let opened_entry = { state.read_ok().opened.get(&local).cloned() };
                     let Some(opened_entry) = opened_entry else {
                         send_message_line(
                             &mut stream,
@@ -8950,6 +8969,11 @@ fn handle_client<S: ClientIo + Send>(
                         send_message_line(&mut stream, "805705769", "You don't have permission for this operation.", &[])?;
                         continue;
                     }
+                    {
+                        let mut st = state.write_ok();
+                        ensure_history_for_write(&mut st, root, &depot);
+                    }
+                    let rec = { state.read_ok().files.get(&depot).cloned() };
                     let action = opened_entry.action.clone();
                     let rev = rec.as_ref().map(|r| format!("#{}", r.head_rev)).unwrap_or_else(|| "#none".to_string());
                     if unchanged_only {
@@ -9426,7 +9450,12 @@ fn handle_client<S: ClientIo + Send>(
                             .flat_map(|rec| [rec.depot.clone(), rec.source_depot.clone()])
                             .filter(|depot| !depot.is_empty())
                             .collect();
-                        hydrate_histories(state, root, &depots);
+                        {
+                            let mut st = state.write_ok();
+                            for depot in &depots {
+                                ensure_history_for_write(&mut st, root, depot);
+                            }
+                        }
                         for rec in records {
                             let remote_source = if matches!(choice, Some(ResolveChoice::Source))
                                 && !allow_local_io
@@ -10472,6 +10501,13 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue 'session;
                 }
+                {
+                    let mut st = state.write_ok();
+                    ensure_history_for_write(&mut st, root, &from_depot);
+                    if !to_depot.is_empty() {
+                        ensure_history_for_write(&mut st, root, &to_depot);
+                    }
+                }
                 let source = { state.write_ok().files.get(&from_depot).cloned() };
                 match source {
                     Some(source) => {
@@ -11148,20 +11184,15 @@ fn handle_client<S: ClientIo + Send>(
                 let mut any = false;
                 let mut st = state.write_ok();
                 let depots: Vec<String> = st.files.keys().cloned().collect();
-                let matched: Vec<String> = depots
-                    .iter()
-                    .filter(|depot| {
-                        patterns
-                            .iter()
-                            .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
-                    })
-                    .cloned()
-                    .collect();
-                // Archive rewrites the head row, so a lazy single revision must
-                // be present before the record is saved again.
-                metadata::hydrate_histories(&mut st, root, &matched);
                 for depot in depots {
                     if !patterns.iter().any(|p| depot_matches(p, &depot) || basename(p) == basename(&depot)) {
+                        continue;
+                    }
+                    // Archiving rewrites the head row, so a lazy single
+                    // revision must be present before the record is saved
+                    // again. A missing history skips the file instead of
+                    // writing back an empty revision list.
+                    if !ensure_history_for_write(&mut st, root, &depot) {
                         continue;
                     }
                     let Some(rec) = st.files.get(&depot).cloned() else { continue };
@@ -11234,16 +11265,6 @@ fn handle_client<S: ClientIo + Send>(
                 let mut st = state.write_ok();
                 let mut any = false;
                 let depots: Vec<String> = st.files.keys().cloned().collect();
-                let matched: Vec<String> = depots
-                    .iter()
-                    .filter(|depot| {
-                        patterns
-                            .iter()
-                            .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
-                    })
-                    .cloned()
-                    .collect();
-                metadata::hydrate_histories(&mut st, root, &matched);
                 for depot in depots {
                     if !patterns.iter().any(|p| depot_matches(p, &depot) || basename(p) == basename(&depot)) {
                         continue;
@@ -11253,6 +11274,11 @@ fn handle_client<S: ClientIo + Send>(
                     }) else {
                         continue;
                     };
+                    // Restore rewrites the head action, so the history must be
+                    // complete before the record is marked dirty.
+                    if !ensure_history_for_write(&mut st, root, &depot) {
+                        continue;
+                    }
                     let entry = st.archives.remove(idx);
                     note_state_mutation();
                     if let Some(f) = st.files.get_mut(&depot) {
@@ -11411,7 +11437,10 @@ fn handle_client<S: ClientIo + Send>(
                     let (path, want) = split_rev(&spec);
                     let depot = depot_for(&cwd, path);
                     let local = local_for(&cwd, path);
-                    hydrate_histories(state, root, &[depot.clone()]);
+                    {
+                        let mut st = state.write_ok();
+                        ensure_history_for_write(&mut st, root, &depot);
+                    }
                     let rec = { state.write_ok().files.get(&depot).cloned() };
                     let Some(rec) = rec else {
                         send_message_line(&mut stream, "554768782", "[%argc% - no|No] file(s) at that revision.", &[("argc", &spec)])?;
@@ -12323,12 +12352,28 @@ fn handle_client<S: ClientIo + Send>(
                         send_release(&mut stream)?;
                         continue 'session;
                     }
+                    let mut history_ready = true;
                     for sf in &c.shelved {
-                        metadata::hydrate_histories(
-                            &mut st,
-                            root,
-                            std::slice::from_ref(&sf.depot_file),
-                        );
+                        if st.files.contains_key(&sf.depot_file)
+                            && !ensure_history_for_write(&mut st, root, &sf.depot_file)
+                        {
+                            history_ready = false;
+                            break;
+                        }
+                    }
+                    if !history_ready {
+                        send_message_line(
+                            &mut stream,
+                            "819997120",
+                            "%message%",
+                            &[("message", &format!(
+                                "Change {} was not resubmitted: its file history is unavailable.",
+                                c.number
+                            ))],
+                        )?;
+                        continue;
+                    }
+                    for sf in &c.shelved {
                         if sf.action == "add" || !st.files.contains_key(&sf.depot_file) {
                             st.files.insert(
                                 sf.depot_file.clone(),
@@ -12452,15 +12497,34 @@ fn handle_client<S: ClientIo + Send>(
                     if preview {
                         continue;
                     }
+                    let mut history_ready = true;
+                    {
+                        let mut st = state.write_ok();
+                        for depot in &rec.files {
+                            if st.files.contains_key(depot)
+                                && !ensure_history_for_write(&mut st, root, depot)
+                            {
+                                history_ready = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !history_ready {
+                        send_message_line(
+                            &mut stream,
+                            "819997120",
+                            "%message%",
+                            &[("message", &format!(
+                                "Change {} was not unsubmitted: its file history is unavailable.",
+                                change
+                            ))],
+                        )?;
+                        continue;
+                    }
                     let mut shelved: Vec<ShelvedFile> = Vec::new();
                     {
                         let mut st = state.write_ok();
                         for depot in &rec.files {
-                            metadata::hydrate_histories(
-                                &mut st,
-                                root,
-                                std::slice::from_ref(depot),
-                            );
                             let Some(file) = st.files.get(depot).cloned() else { continue };
                             let Some(rv) = file.revisions.iter().find(|r| r.change == change).cloned() else { continue };
                             // Only head revisions can be unsubmitted.
@@ -14913,6 +14977,27 @@ fn handle_client<S: ClientIo + Send>(
                             send_release(&mut stream)?;
                             continue 'session;
                         }
+                        let mut missing_history = None;
+                        for (depot, _) in &files {
+                            if !ensure_history_for_write(&mut st, root, depot) {
+                                missing_history = Some(depot.clone());
+                                break;
+                            }
+                        }
+                        if let Some(depot) = missing_history {
+                            drop(st);
+                            abort_spools(&mut spools);
+                            send_message_line(
+                                &mut stream,
+                                "819997120",
+                                "%message%",
+                                &[("message", &format!(
+                                    "Submit failed: the history for {depot} is unavailable; no change was committed."
+                                ))],
+                            )?;
+                            send_release(&mut stream)?;
+                            continue 'session;
+                        }
                         for (depot, local) in &files {
                             let opened = st.opened.get(local).cloned();
                             let mut action = opened
@@ -14948,13 +15033,6 @@ fn handle_client<S: ClientIo + Send>(
                                 .as_ref()
                                 .map(|o| o.file_type.clone())
                                 .unwrap_or_default();
-                            // Appending a revision must never write back an empty
-                            // lazy history and delete the previous rows.
-                            metadata::hydrate_histories(
-                                &mut st,
-                                root,
-                                std::slice::from_ref(depot),
-                            );
                             if let Some(rec) = st.files.get_mut(depot) {
                                 // A later edit/delete: append a new revision.
                                 let rev = rec.head_rev + 1;
@@ -24589,6 +24667,631 @@ mod metadata_read_tests {
             None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod lazy_write_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-lazy-write-{name}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn flags(lazy: bool) -> metadata::Flags {
+        metadata::Flags {
+            lazy_revisions: lazy,
+            store: false,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        }
+    }
+
+    fn file_with_blob(root: &str, text: &str, action: &str, change: u32) -> FileRecord {
+        let content_id = write_blob(root, text.as_bytes()).unwrap();
+        let content_size = text.len() as u64;
+        let content_digest = md5_hex(text.as_bytes());
+        FileRecord {
+            head_rev: 1,
+            head_action: action.to_string(),
+            head_type: "text".to_string(),
+            head_time: 1,
+            head_change: change,
+            head_mod_time: 1,
+            client_file: String::new(),
+            content: Vec::new(),
+            content_id: content_id.clone(),
+            content_size,
+            content_digest: content_digest.clone(),
+            revisions: vec![Revision {
+                rev: 1,
+                action: action.to_string(),
+                change,
+                time: 1,
+                content: Vec::new(),
+                content_id,
+                content_size,
+                content_digest,
+            }],
+            history_lazy: false,
+        }
+    }
+
+    fn loaded_for_write(
+        root: &str,
+        lazy: bool,
+        prepare: impl FnOnce(&mut State),
+    ) -> Arc<RwLock<State>> {
+        let mut state = default_state();
+        prepare(&mut state);
+        metadata::save(root, &mut state).unwrap();
+        let mut loaded = metadata::load(root).expect("persisted state");
+        let dropped = metadata::apply_lazy_revisions(&mut loaded, &flags(lazy));
+        if lazy {
+            assert!(dropped >= 1, "the fixture must produce a lazy history");
+        } else {
+            assert_eq!(dropped, 0);
+        }
+        Arc::new(RwLock::new(loaded))
+    }
+
+    fn revs(record: &FileRecord) -> Vec<u32> {
+        record.revisions.iter().map(|revision| revision.rev).collect()
+    }
+
+    fn message(func: &str, user: &str, client: &str, cwd: &str) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", func)
+            .put("user", user)
+            .put("client", client)
+            .put("cwd", cwd);
+        message
+    }
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run(root: &str, state: &Arc<RwLock<State>>, messages: &[Message]) -> Vec<u8> {
+        // The audit tests install a process-wide log; keep protocol runs from
+        // interleaving with the request that inspects that log.
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) =
+            spawn_persist_writer(root.to_string(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream, None, None, root, state, &monitors, 1, &persist, false, None,
+            &admission,
+        )
+        .unwrap();
+        drop(persist);
+        let bytes = output.lock().unwrap().clone();
+        bytes
+    }
+
+    fn client_spec(client: &str, owner: &str, root: &str) -> String {
+        format!(
+            "# A ForceCraft Client Specification.\n\nClient:\t{client}\n\nOwner:\t{owner}\n\nRoot:\t{root}\n\nView:\n\t//depot/... //{client}/...\n"
+        )
+    }
+
+    #[test]
+    fn submit_appends_one_revision_with_lazy_flag_on_and_off() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("submit-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let depot = "//depot/a.txt";
+            let local = "/ws/a.txt";
+            let cwd = "/ws";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "add", 1),
+                );
+                state.opened.insert(
+                    local.to_string(),
+                    OpenedFile {
+                        depot_file: depot.to_string(),
+                        action: "edit".to_string(),
+                        local_file: local.to_string(),
+                        change: 0,
+                        locked: false,
+                        client: "ws1".to_string(),
+                        file_type: "text".to_string(),
+                    },
+                );
+                state.next_change = 5;
+            });
+            let mut submit = message("user-submit", "alice", "ws1", cwd);
+            submit.put("", "-d").put("", "edit a");
+            let mut open = Message::new();
+            open.put("func", "dm-LbrOpen")
+                .put("path", local)
+                .put("user", "alice")
+                .put("client", "ws1");
+            let mut write = Message::new();
+            write
+                .put("func", "lbr-WriteFile")
+                .put("handle", "submit")
+                .put("data", "two");
+            let mut submitted = Message::new();
+            submitted
+                .put("func", "dm-SubmitFile")
+                .put("handle", "submit");
+            let commit = message("dm-CommitSubmit", "alice", "ws1", cwd);
+
+            run(
+                &root_s,
+                &state,
+                &[submit, open, write, submitted, commit],
+            );
+
+            let mut loaded = metadata::load(&root_s).expect("submit persisted");
+            let record = loaded.files.get(depot).expect("submitted file");
+            assert_eq!(record.head_rev, 2, "lazy={lazy}");
+            assert_eq!(record.head_action, "edit");
+            assert_eq!(record.head_change, 5);
+            assert_eq!(record.head_time, record.revisions[1].time);
+            assert_eq!(record.head_mod_time, record.revisions[1].time);
+            assert_eq!(record.head_type, "text");
+            assert_eq!(revs(record), vec![1, 2], "lazy={lazy}");
+            assert_eq!(record.revisions[0].content_digest, md5_hex(b"one"));
+            assert_eq!(record.revisions[1].content_digest, md5_hex(b"two"));
+            assert_eq!(record.revisions[1].content_size, 3);
+            assert_eq!(record.content_id, record.revisions[1].content_id);
+            assert_ne!(
+                record.revisions[0].content_id,
+                record.revisions[1].content_id
+            );
+
+            // Saving the restarted snapshot again must not duplicate rows.
+            metadata::save(&root_s, &mut loaded).unwrap();
+            let again = metadata::load(&root_s).expect("second restart");
+            assert_eq!(revs(again.files.get(depot).unwrap()), vec![1, 2]);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn missing_store_row_reconstructs_one_head_revision_before_a_write() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("missing-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let depot = "//depot/a.txt";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "add", 1),
+                );
+            });
+            if lazy {
+                // A store miss must not turn a lazy head into an empty history.
+                std::fs::remove_file(root.join("metadata.db")).unwrap();
+            }
+            {
+                let mut st = state.write_ok();
+                assert!(ensure_history_for_write(&mut st, &root_s, depot));
+                let record = st.files.get(depot).unwrap();
+                assert_eq!(revs(record), vec![1], "lazy={lazy}");
+                assert!(!record.history_lazy);
+                assert_eq!(record.revisions[0].content_digest, md5_hex(b"one"));
+                // A real write path marks the head dirty; force the same here
+                // so the save must write the reconstructed revision row.
+                let _ = st.files.get_mut(&depot.to_string());
+                metadata::save(&root_s, &mut st).unwrap();
+            }
+            let loaded = metadata::load(&root_s).expect("reconstructed history saved");
+            assert_eq!(revs(loaded.files.get(depot).unwrap()), vec![1]);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn shelve_preserves_the_head_history_with_lazy_flag_on_and_off() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("shelve-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let depot = "//depot/a.txt";
+            let local = "/ws/a.txt";
+            let cwd = "/ws";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "add", 1),
+                );
+                state.opened.insert(
+                    local.to_string(),
+                    OpenedFile {
+                        depot_file: depot.to_string(),
+                        action: "edit".to_string(),
+                        local_file: local.to_string(),
+                        change: 7,
+                        locked: false,
+                        client: "ws1".to_string(),
+                        file_type: "text".to_string(),
+                    },
+                );
+                state.changes.insert(
+                    7,
+                    ChangeRecord {
+                        number: 7,
+                        user: "alice".to_string(),
+                        client: "ws1".to_string(),
+                        time: 1,
+                        description: "shelf".to_string(),
+                        files: vec![depot.to_string()],
+                        status: "pending".to_string(),
+                        shelved: Vec::new(),
+                        unsubmitted: false,
+                    },
+                );
+            });
+            let mut shelve = message("user-shelve", "alice", "ws1", cwd);
+            shelve.put("", "-c").put("", "7");
+            let mut open = Message::new();
+            open.put("func", "dm-ShelveOpen")
+                .put("path", local)
+                .put("user", "alice")
+                .put("client", "ws1");
+            let mut write = Message::new();
+            write
+                .put("func", "lbr-WriteFile")
+                .put("handle", "shelve")
+                .put("data", "two");
+            let mut submitted = Message::new();
+            submitted
+                .put("func", "dm-SubmitFile")
+                .put("handle", "shelve");
+
+            run(&root_s, &state, &[shelve, open, write, submitted]);
+
+            let loaded = metadata::load(&root_s).expect("shelve persisted");
+            let record = loaded.files.get(depot).unwrap();
+            assert_eq!(revs(record), vec![1], "lazy={lazy}");
+            assert_eq!(record.head_rev, 1);
+            assert_eq!(record.revisions[0].content_digest, md5_hex(b"one"));
+            let change = loaded.changes.get(&7).expect("shelf change");
+            assert_eq!(change.status, "shelved");
+            assert_eq!(change.shelved.len(), 1);
+            assert_eq!(change.shelved[0].content_digest, md5_hex(b"two"));
+            assert_eq!(change.shelved[0].content_size, 3);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn resubmit_appends_without_duplicates_with_lazy_flag_on_and_off() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("resubmit-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let depot = "//depot/a.txt";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "add", 1),
+                );
+                let content_id = write_blob(&root_s, b"two").unwrap();
+                state.changes.insert(
+                    7,
+                    ChangeRecord {
+                        number: 7,
+                        user: "alice".to_string(),
+                        client: "ws1".to_string(),
+                        time: 1,
+                        description: "shelf".to_string(),
+                        files: vec![depot.to_string()],
+                        status: "shelved".to_string(),
+                        shelved: vec![ShelvedFile {
+                            depot_file: depot.to_string(),
+                            action: "edit".to_string(),
+                            content: Vec::new(),
+                            content_id,
+                            content_size: 3,
+                            content_digest: md5_hex(b"two"),
+                        }],
+                        unsubmitted: true,
+                    },
+                );
+            });
+            let first = message("user-resubmit", "alice", "ws1", "/ws");
+            let second = message("user-resubmit", "alice", "ws1", "/ws");
+
+            run(&root_s, &state, &[first, second]);
+
+            let loaded = metadata::load(&root_s).expect("resubmit persisted");
+            let record = loaded.files.get(depot).unwrap();
+            assert_eq!(revs(record), vec![1, 2], "lazy={lazy}");
+            assert_eq!(record.head_rev, 2);
+            assert_eq!(record.head_action, "edit");
+            assert_eq!(record.head_change, 7);
+            assert_eq!(record.revisions[1].content_digest, md5_hex(b"two"));
+            assert_eq!(record.head_change, record.revisions[1].change);
+            let change = loaded.changes.get(&7).unwrap();
+            assert_eq!(change.status, "submitted");
+            assert!(!change.unsubmitted);
+            assert!(change.shelved.is_empty());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn unsubmit_removes_only_the_head_with_lazy_flag_on_and_off() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("unsubmit-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let depot = "//depot/a.txt";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "add", 8),
+                );
+                state.changes.insert(
+                    8,
+                    ChangeRecord {
+                        number: 8,
+                        user: "alice".to_string(),
+                        client: "ws1".to_string(),
+                        time: 1,
+                        description: "submitted".to_string(),
+                        files: vec![depot.to_string()],
+                        status: "submitted".to_string(),
+                        shelved: Vec::new(),
+                        unsubmitted: false,
+                    },
+                );
+                state.config
+                    .insert("server.allowrewrite".to_string(), "1".to_string());
+                state.protects = "super user alice * //...\n".to_string();
+            });
+            let mut unsubmit = message("user-unsubmit", "alice", "ws1", "/ws");
+            unsubmit.put("", "@8");
+
+            run(&root_s, &state, &[unsubmit]);
+
+            let loaded = metadata::load(&root_s).expect("unsubmit persisted");
+            assert!(!loaded.files.contains_key(depot), "lazy={lazy}");
+            let change = loaded.changes.get(&8).unwrap();
+            assert_eq!(change.status, "shelved");
+            assert!(change.unsubmitted);
+            assert_eq!(change.shelved.len(), 1);
+            assert_eq!(change.shelved[0].action, "add");
+            assert_eq!(change.shelved[0].content_digest, md5_hex(b"one"));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn resolve_keeps_the_head_history_with_lazy_flag_on_and_off() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("resolve-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let depot = "//depot/a.txt";
+            let local = "/ws/a.txt";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "add", 1),
+                );
+                state.resolves.insert(
+                    resolve_key("ws1", depot),
+                    ResolveRecord {
+                        depot: depot.to_string(),
+                        client: "ws1".to_string(),
+                        local: local.to_string(),
+                        action: "branch".to_string(),
+                        source_depot: depot.to_string(),
+                        source_rev: 1,
+                        target_rev: 1,
+                        base_rev: 1,
+                        resolved: false,
+                        ..ResolveRecord::default()
+                    },
+                );
+            });
+            let mut resolve = message("user-resolve", "alice", "ws1", "/ws");
+            resolve.put("", "-ay").put("", depot);
+
+            run(&root_s, &state, &[resolve]);
+
+            let loaded = metadata::load(&root_s).expect("resolve persisted");
+            let record = loaded.files.get(depot).unwrap();
+            assert_eq!(revs(record), vec![1], "lazy={lazy}");
+            assert_eq!(record.head_rev, 1);
+            assert_eq!(record.revisions[0].content_digest, md5_hex(b"one"));
+            let resolve = loaded
+                .resolves
+                .get(&resolve_key("ws1", depot))
+                .expect("resolve record");
+            assert!(resolve.resolved);
+            assert_eq!(resolve.accepted, "target");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn revert_keeps_the_head_history_with_lazy_flag_on_and_off() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("revert-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let depot = "//depot/a.txt";
+            let local = "/ws/a.txt";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "add", 1),
+                );
+                state.opened.insert(
+                    local.to_string(),
+                    OpenedFile {
+                        depot_file: depot.to_string(),
+                        action: "edit".to_string(),
+                        local_file: local.to_string(),
+                        change: 0,
+                        locked: false,
+                        client: "ws1".to_string(),
+                        file_type: "text".to_string(),
+                    },
+                );
+            });
+            let mut revert = message("user-revert", "alice", "ws1", "/ws");
+            revert.put("", depot);
+
+            run(&root_s, &state, &[revert]);
+
+            let loaded = metadata::load(&root_s).expect("revert persisted");
+            let record = loaded.files.get(depot).unwrap();
+            assert_eq!(revs(record), vec![1], "lazy={lazy}");
+            assert_eq!(record.head_rev, 1);
+            assert_eq!(record.revisions[0].content_digest, md5_hex(b"one"));
+            assert!(loaded.opened.is_empty());
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn integrate_does_not_rewrite_the_source_history_with_lazy_flag_on_and_off() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("integrate-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let workspace = root.join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let workspace_s = workspace.to_string_lossy().into_owned();
+            let source = "//depot/src.txt";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                state.files.insert(
+                    source.to_string(),
+                    file_with_blob(&root_s, "one", "add", 1),
+                );
+                state.clients.insert(
+                    "ws1".to_string(),
+                    client_spec("ws1", "alice", &workspace_s),
+                );
+            });
+            let mut integrate = message("user-integrate", "alice", "ws1", &workspace_s);
+            integrate.put("", source).put("", "dst.txt");
+
+            run(&root_s, &state, &[integrate]);
+
+            let loaded = metadata::load(&root_s).expect("integrate persisted");
+            let record = loaded.files.get(source).unwrap();
+            assert_eq!(revs(record), vec![1], "lazy={lazy}");
+            assert_eq!(record.revisions[0].content_digest, md5_hex(b"one"));
+            assert!(!loaded.files.contains_key("//depot/dst.txt"));
+            let opened = loaded.opened.values().find(|o| o.depot_file == "//depot/dst.txt");
+            assert!(opened.is_some(), "integrate should open the target");
+            assert_eq!(opened.unwrap().action, "branch");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn undo_keeps_one_revision_with_lazy_flag_on_and_off() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("undo-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let depot = "//depot/a.txt";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                state.files.insert(
+                    depot.to_string(),
+                    file_with_blob(&root_s, "one", "add", 1),
+                );
+            });
+            let mut undo = message("user-undo", "alice", "ws1", "/ws");
+            undo.put("", "//depot/a.txt#1");
+
+            run(&root_s, &state, &[undo]);
+
+            let loaded = metadata::load(&root_s).expect("undo persisted");
+            let record = loaded.files.get(depot).unwrap();
+            assert_eq!(revs(record), vec![1], "lazy={lazy}");
+            assert_eq!(record.revisions[0].content_digest, md5_hex(b"one"));
+            assert!(loaded.undo_delete.contains(depot));
+            let opened = loaded
+                .opened
+                .values()
+                .find(|o| o.depot_file == depot)
+                .expect("undo opens the file");
+            assert_eq!(opened.action, "integrate");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn archive_rewrites_the_head_without_dropping_the_history() {
+        for lazy in [false, true] {
+            let root = scratch(&format!("archive-{lazy}"));
+            let root_s = root.to_string_lossy().into_owned();
+            let depot = "//depot/a.bin";
+            let state = loaded_for_write(&root_s, lazy, |state| {
+                let mut record = file_with_blob(&root_s, "bin", "add", 1);
+                record.head_type = "binary".to_string();
+                state.files.insert(depot.to_string(), record);
+                state.protects = "super user alice * //...\n".to_string();
+            });
+            let mut archive = message("user-archive", "alice", "ws1", "/ws");
+            archive.put("", "-D").put("", "depot").put("", depot);
+
+            run(&root_s, &state, &[archive]);
+
+            let loaded = metadata::load(&root_s).expect("archive persisted");
+            let record = loaded.files.get(depot).unwrap();
+            assert_eq!(revs(record), vec![1], "lazy={lazy}");
+            assert_eq!(record.head_rev, 1);
+            assert_eq!(record.head_action, "archive");
+            assert_eq!(record.revisions[0].content_digest, md5_hex(b"bin"));
+            assert_eq!(loaded.archives.len(), 1);
+            assert_eq!(loaded.archives[0].depot, depot);
+            assert_eq!(loaded.archives[0].rev, 1);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 
