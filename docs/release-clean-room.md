@@ -40,6 +40,16 @@ later.
       visual asset is present.
 - [ ] Generated images have their editable source next to them where practical.
 - [ ] Third-party dependency licences are compatible with the project licence.
+      Run the repeatable audit against the locked graph:
+
+      scripts/audit-third-party.sh
+
+      It prints the direct dependencies and fails on a copyleft-only or
+      undeclared licence. MPL-2.0 and embedded-font licences are review items;
+      `docs/third-party.md` records why they are compatible and what notice the
+      release must carry.
+- [ ] The release material includes the MPL-2.0 and font notices described in
+      `docs/third-party.md` when the GUI binary ships.
 
 ## 4. Build and package contents
 
@@ -114,5 +124,7 @@ Record the release version, commit, reviewer, date and any accepted exception:
 - `docs/agents/original-prose.md` — the prose rules and review notes.
 - `NOTICE` — trademark and clean-room notice.
 - `ASSETS.md` — asset provenance.
+- `docs/third-party.md` — dependency licences, notices and release actions.
 - `scripts/check-original-prose.sh` — source prose gate.
+- `scripts/audit-third-party.sh` — locked dependency licence audit.
 - `scripts/scan-release-strings.sh` — shipped-binary marker scan.

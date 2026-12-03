@@ -1,0 +1,114 @@
+# Third-party dependency licences
+
+Status: release input. This page records the licences that the Rust dependency
+graph declares for the crates ForceCraft builds. It is an inventory, not legal
+advice; a distribution or commercial decision still needs counsel.
+
+ForceCraft itself is licensed under Apache-2.0 (`LICENSE`). All registry
+dependencies below are consumed unmodified from crates.io. Their source and
+licence metadata remain available from the crate registry, so this project does
+not duplicate their licence texts. The notes record the obligation that applies
+when a binary is redistributed.
+
+## 1. How this inventory is produced
+
+The audit uses the resolved dependency graph and the licences declared in each
+crate's `Cargo.toml`, as reported by Cargo. Versions come from `Cargo.lock`; the
+workspace manifests pin the direct requirements.
+
+```sh
+cargo metadata --format-version 1 --locked
+scripts/audit-third-party.sh
+```
+
+`scripts/audit-third-party.sh` prints the direct dependencies and fails when a
+resolved crate offers no licence that can be satisfied by an Apache-2.0
+distribution. It uses the local Cargo cache; if a target-specific crate has not
+been downloaded yet, Cargo may fetch it. Run the audit again whenever
+`Cargo.lock` changes.
+
+## 2. Direct dependencies
+
+### Server (`forcecraft`)
+
+| Crate | Version | Declared licence | Notes |
+|---|---|---|---|
+| `getrandom` | 0.2.17 | MIT OR Apache-2.0 | OS entropy for salts and tickets |
+| `libc` | 0.2.191 | MIT OR Apache-2.0 | Platform calls |
+| `md5` | 0.7.0 | Apache-2.0/MIT | Legacy slash form means either licence |
+| `regex` | 1.13.2 | MIT OR Apache-2.0 | |
+| `rusqlite` | 0.43.0 | MIT | `bundled` feature compiles SQLite, which is public domain |
+| `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | TLS; Apache-2.0 selected |
+| `rustls-pemfile` | 2.2.0 | Apache-2.0 OR ISC OR MIT | |
+| `serde` | 1.0.229 | MIT OR Apache-2.0 | |
+| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | |
+| `sha2` | 0.11.1 | MIT OR Apache-2.0 | |
+| `windows-service` | 0.7.0 | MIT OR Apache-2.0 | Windows target only (`cfg(windows)`) |
+
+### Client (`forcecraft-client`)
+
+| Crate | Version | Declared licence | Notes |
+|---|---|---|---|
+| `libc` | 0.2.191 | MIT OR Apache-2.0 | Platform calls |
+| `md5` | 0.7.0 | Apache-2.0/MIT | Legacy slash form means either licence |
+| `rpassword` | 7.5.5 | Apache-2.0 | Password prompt |
+| `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | TLS; Apache-2.0 selected |
+| `rustls-pemfile` | 2.2.0 | Apache-2.0 OR ISC OR MIT | |
+| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | |
+| `sha2` | 0.10.9 | MIT OR Apache-2.0 | Pinned to 0.10 in this crate |
+
+### GUI (`forcecraft-gui`)
+
+| Crate | Version | Declared licence | Notes |
+|---|---|---|---|
+| `eframe` | 0.29.1 | MIT OR Apache-2.0 | Windowing and renderer |
+| `egui_extras` | 0.29.1 | MIT OR Apache-2.0 | `svg` and `image` features pull the transitive crates below |
+| `forcecraft-client` | 0.1.0 | Apache-2.0 | Workspace path dependency, same project licence |
+
+## 3. Transitive licences that need review
+
+The direct dependencies above are all MIT/Apache-2.0/ISC-style. The resolved
+graph adds the following families. None is copyleft over ForceCraft's own code;
+the first two carry a redistribution notice.
+
+| Crates | Licence | Where | Obligation |
+|---|---|---|---|
+| `resvg`, `usvg`, `usvg-parser`, `usvg-tree` 0.37.0 | MPL-2.0 | GUI, through `egui_extras`' `svg` feature | File-level copyleft. The crates are unmodified crates.io releases; if a release ships them, keep the MPL-2.0 notice and point recipients at the corresponding source. Do not relicense the crate files. |
+| `epaint_default_fonts` 0.29.1 | (MIT OR Apache-2.0) AND OFL-1.1 AND LicenseRef-UFL-1.0 | GUI, embedded default fonts | The font licences apply to the embedded font data in the GUI binary. A binary distribution must carry the OFL/UFL notice and the font copyright statement. Reference this crate's licence files rather than copying them into this repository. |
+| `clipboard-win`, `error-code` | BSL-1.0 | GUI on Windows | Permissive; no notice required for a binary distribution. |
+| `ring`, `rustls-webpki`, `untrusted`, `libloading` | ISC (ring also Apache-2.0) | Server and client TLS, GUI | Permissive. ISC asks that the copyright and permission notice accompany copies; the `NOTICE` pointer to this page and the crate metadata cover the review record. |
+| `subtle`, `tiny-skia`, `tiny-skia-path`, `moxcms`, `pxfm`, `num_enum` | BSD-3-Clause (some also MIT/Apache-2.0) | Client TLS, GUI | Permissive; retain the copyright notice where the licence requires it. |
+| `foldhash`, `slotmap`, `zlib-rs`, `bytemuck` | Zlib (some also Apache/MIT) | GUI | Permissive. |
+| `icu_*`, `tinystr`, `writeable`, `yoke`, `zerovec`, `zerofrom`, `zerotrie`, `potential_utf` | Unicode-3.0 | GUI, through URL/IDNA handling | Permissive. |
+| `memchr`, `aho-corasick`, `walkdir`, `same-file`, `termcolor`, `byteorder-lite` | Unlicense OR MIT (some slash form) | Server regex, GUI | Permissive. |
+| `r-efi` | MIT OR Apache-2.0 OR LGPL-2.1-or-later | GUI, through `getrandom` | Triple-licensed; ForceCraft uses the MIT/Apache option, so the LGPL alternative does not apply. |
+| `hexf-parse` | CC0-1.0 | GUI, through `naga` | Public-domain dedication. |
+
+Remaining transitive crates are MIT, Apache-2.0, dual MIT/Apache-2.0, BSD-2/3,
+0BSD, Zlib or ISC. The audit script recomputes the set from the lockfile and
+would fail on an incompatible addition.
+
+## 4. Compatibility decision
+
+- Apache-2.0, MIT, ISC, BSD-2/3-Clause, Zlib, BSL-1.0, Unicode-3.0, CC0-1.0,
+  0BSD and Unlicense are compatible with distributing ForceCraft under
+  Apache-2.0. Attribution is preserved through the crate metadata and upstream
+  licence files.
+- MPL-2.0 is compatible with an Apache-2.0 work when the MPL-covered files stay
+  under MPL-2.0. ForceCraft does not modify them. A release that includes the
+  GUI must include an MPL-2.0 notice with the source location.
+- OFL-1.1/UFL-1.0 apply to embedded font data, not to the ForceCraft code. The
+  release notice must identify the fonts and their licence.
+- No GPL, AGPL, SSPL or other copyleft-only dependency is present. The only
+  LGPL mention is an unused alternative in `r-efi`'s triple licence.
+
+## 5. Release actions
+
+Before publishing a binary or source snapshot:
+
+1. Run `scripts/audit-third-party.sh` and confirm it reports no incompatible
+   licence.
+2. Include `NOTICE`, `LICENSE` and this page in the release material.
+3. Add the MPL-2.0 and font notices to the release notes when the GUI binary
+   ships, with links to the corresponding crate sources.
+4. Re-run the audit after any `Cargo.lock` or manifest change.

@@ -19,4 +19,10 @@ messages are retained only so existing clients and scripts continue to work.
 All descriptive prose, help text, documentation, UI text and visual assets are
 original to ForceCraft.
 
-See `docs/clean-room.md`, `docs/agents/original-prose.md` and `ASSETS.md`.
+Third-party Rust dependencies are unmodified crates.io releases and are not
+vendor code. `docs/third-party.md` lists them with the licences they declare and
+the notice obligations that apply when a binary ships; ForceCraft's own code
+remains Apache-2.0.
+
+See `docs/clean-room.md`, `docs/agents/original-prose.md`, `ASSETS.md` and
+`docs/third-party.md`.
