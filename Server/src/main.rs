@@ -197,9 +197,29 @@ struct FileRecord {
     content_digest: String,
     #[serde(default)]
     revisions: Vec<Revision>,
+    /// True when a clean single-revision history was released at startup. The
+    /// revision row still lives in `metadata.db`; history consumers hydrate it
+    /// before reading. Never serialized, so the on-disk shape is unchanged.
+    #[serde(skip)]
+    history_lazy: bool,
 }
 
 impl FileRecord {
+    /// Rebuild the sole head revision from the head fields. Only valid for a
+    /// lazy record, whose history was proven to match these fields exactly.
+    fn head_revision(&self) -> Revision {
+        Revision {
+            rev: self.head_rev,
+            action: self.head_action.clone(),
+            change: self.head_change,
+            time: self.head_time,
+            content: self.content.clone(),
+            content_id: self.content_id.clone(),
+            content_size: self.content_size,
+            content_digest: self.content_digest.clone(),
+        }
+    }
+
     /// Clone the record without its body. Read-only commands that only need
     /// revision metadata must use this: cloning a full map with inline bodies
     /// scales memory with repository size times concurrency.
@@ -219,6 +239,17 @@ fn files_metadata(state: &State) -> HashMap<String, FileRecord> {
         .iter()
         .map(|(depot, record)| (depot.clone(), record.without_content()))
         .collect()
+}
+
+/// Attach lazy single-revision histories before a handler inspects
+/// `record.revisions`. Safe to call unconditionally: it takes the write lock
+/// briefly and the store is only opened when at least one record is lazy.
+fn hydrate_histories(state: &Arc<RwLock<State>>, root: &str, depots: &[String]) {
+    if depots.is_empty() {
+        return;
+    }
+    let mut st = state.write_ok();
+    let _ = metadata::hydrate_histories(&mut st, root, depots);
 }
 
 /// A submitted changelist (what `changes`/`describe` report).
@@ -1275,6 +1306,16 @@ where
     /// entity identity, so it must not force a full metadata rewrite.
     fn values_mut_untracked(&mut self) -> std::collections::hash_map::ValuesMut<'_, K, V> {
         self.inner.values_mut()
+    }
+
+    /// Lazy history hydration and body bookkeeping must not mark a record dirty:
+    /// the row itself did not change.
+    fn iter_mut_untracked(&mut self) -> std::collections::hash_map::IterMut<'_, K, V> {
+        self.inner.iter_mut()
+    }
+
+    fn get_mut_untracked(&mut self, key: &K) -> Option<&mut V> {
+        self.inner.get_mut(key)
     }
 
     #[allow(dead_code)]
@@ -4469,6 +4510,9 @@ fn load_state(root: &str) -> State {
             if flags.shadow_store {
                 metadata::shadow_compare_store(&state, root, flags.shadow_store_sample);
             }
+            // Run after the optional shadow comparisons so those diagnostics
+            // still see the full loaded history. The flag-off path is a no-op.
+            metadata::apply_lazy_revisions(&mut state, &flags);
             return state;
         }
         if metadata::is_pristine(root) {
@@ -4533,6 +4577,10 @@ fn persist_locked(root: &str, name: &str, state: &mut State) -> std::io::Result<
         // save: scanning a million revisions per command is not viable.
         Ok(())
     } else {
+        // Named snapshots serialize the full record, including `revisions`.
+        // Lazy heads must come back from metadata.db first or the snapshot
+        // would silently drop their history.
+        metadata::hydrate_all_histories(state, root)?;
         store::save_named(dir, name, state)
     }
 }
@@ -5405,8 +5453,13 @@ fn push_remote_state(
     state: &Arc<RwLock<State>>,
     master_addr: &str,
 ) -> Result<(), String> {
-    let _ = root;
-    let json = serde_json::to_string(&*state.read_ok()).map_err(|e| e.to_string())?;
+    // Replication carries the complete state; restore lazy histories first so
+    // the replica receives every revision row instead of empty histories.
+    let json = {
+        let mut guard = state.write_ok();
+        metadata::hydrate_all_histories(&mut guard, root).map_err(|e| e.to_string())?;
+        serde_json::to_string(&*guard).map_err(|e| e.to_string())?
+    };
     let mut stream = peer_stream(addr)?;
     let mut hello = Message::new();
     hello.put("func", "protocol");
@@ -6407,7 +6460,7 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-files" => {
-                send_files(&mut stream, state, &client, &user, &msg)?;
+                send_files(&mut stream, state, root, &client, &user, &msg)?;
             }
 
             "user-fstat" => {
@@ -7480,7 +7533,7 @@ fn handle_client<S: ClientIo + Send>(
                     }
                     index += 1;
                 }
-                send_filelog(&mut stream, state, &pattern, &msg, &user)?;
+                send_filelog(&mut stream, state, root, &pattern, &msg, &user)?;
             }
 
             "user-annotate" => {
@@ -7614,6 +7667,15 @@ fn handle_client<S: ClientIo + Send>(
                 // `sync @label` checks out the revisions recorded in a label.
                 if let Some(lbl) = patterns.iter().find(|p| p.starts_with('@')).cloned() {
                     let name = lbl[1..].to_string();
+                    let label_depots: Vec<String> = {
+                        let st = state.read_ok();
+                        if let Some(revs) = st.label_revs.get(&name) {
+                            revs.keys().cloned().collect()
+                        } else {
+                            st.labels.get(&name).cloned().unwrap_or_default()
+                        }
+                    };
+                    hydrate_histories(state, root, &label_depots);
                     let (label_revs, labels, files, have, have_rev): (
                         HashMap<String, HashMap<String, u32>>,
                         HashMap<String, Vec<String>>,
@@ -8969,6 +9031,12 @@ fn handle_client<S: ClientIo + Send>(
                             }
                         }
                     } else {
+                        let depots: Vec<String> = records
+                            .iter()
+                            .flat_map(|rec| [rec.depot.clone(), rec.source_depot.clone()])
+                            .filter(|depot| !depot.is_empty())
+                            .collect();
+                        hydrate_histories(state, root, &depots);
                         for rec in records {
                             let remote_source = if matches!(choice, Some(ResolveChoice::Source))
                                 && !allow_local_io
@@ -9803,9 +9871,12 @@ fn handle_client<S: ClientIo + Send>(
                 let args = msg.args();
                 let f1 = args.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let f2 = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
-                let files = { state.read_ok().files.clone_inner() };
                 let (p1, want1) = split_rev(&f1);
                 let (p2, want2) = split_rev(&f2);
+                if want1.is_some() || want2.is_some() {
+                    hydrate_histories(state, root, &[p1.to_string(), p2.to_string()]);
+                }
+                let files = { state.read_ok().files.clone_inner() };
                 let allowed = {
                     let st = state.read_ok();
                     has_read_access(&st, &user, p1) && has_read_access(&st, &user, p2)
@@ -10707,6 +10778,18 @@ fn handle_client<S: ClientIo + Send>(
                 let mut any = false;
                 let mut st = state.write_ok();
                 let depots: Vec<String> = st.files.keys().cloned().collect();
+                let matched: Vec<String> = depots
+                    .iter()
+                    .filter(|depot| {
+                        patterns
+                            .iter()
+                            .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+                    })
+                    .cloned()
+                    .collect();
+                // Archive rewrites the head row, so a lazy single revision must
+                // be present before the record is saved again.
+                metadata::hydrate_histories(&mut st, root, &matched);
                 for depot in depots {
                     if !patterns.iter().any(|p| depot_matches(p, &depot) || basename(p) == basename(&depot)) {
                         continue;
@@ -10781,6 +10864,16 @@ fn handle_client<S: ClientIo + Send>(
                 let mut st = state.write_ok();
                 let mut any = false;
                 let depots: Vec<String> = st.files.keys().cloned().collect();
+                let matched: Vec<String> = depots
+                    .iter()
+                    .filter(|depot| {
+                        patterns
+                            .iter()
+                            .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+                    })
+                    .cloned()
+                    .collect();
+                metadata::hydrate_histories(&mut st, root, &matched);
                 for depot in depots {
                     if !patterns.iter().any(|p| depot_matches(p, &depot) || basename(p) == basename(&depot)) {
                         continue;
@@ -10948,6 +11041,7 @@ fn handle_client<S: ClientIo + Send>(
                     let (path, want) = split_rev(&spec);
                     let depot = depot_for(&cwd, path);
                     let local = local_for(&cwd, path);
+                    hydrate_histories(state, root, &[depot.clone()]);
                     let rec = { state.write_ok().files.get(&depot).cloned() };
                     let Some(rec) = rec else {
                         send_message_line(&mut stream, "554768782", "[%argc% - no|No] file(s) at that revision.", &[("argc", &spec)])?;
@@ -11241,6 +11335,7 @@ fn handle_client<S: ClientIo + Send>(
                                     content_size: data.content_size,
                                     content_digest: data.content_digest.clone(),
                                 }],
+                                history_lazy: false,
                             },
                         );
                         let _ = write_archive_snapshot(root, to, data);
@@ -11859,6 +11954,11 @@ fn handle_client<S: ClientIo + Send>(
                         continue 'session;
                     }
                     for sf in &c.shelved {
+                        metadata::hydrate_histories(
+                            &mut st,
+                            root,
+                            std::slice::from_ref(&sf.depot_file),
+                        );
                         if sf.action == "add" || !st.files.contains_key(&sf.depot_file) {
                             st.files.insert(
                                 sf.depot_file.clone(),
@@ -11884,6 +11984,7 @@ fn handle_client<S: ClientIo + Send>(
                                         content_size: sf.content_size,
                                         content_digest: sf.content_digest.clone(),
                                     }],
+                                    history_lazy: false,
                                 },
                             );
                         } else if let Some(f) = st.files.get_mut(&sf.depot_file) {
@@ -11985,6 +12086,11 @@ fn handle_client<S: ClientIo + Send>(
                     {
                         let mut st = state.write_ok();
                         for depot in &rec.files {
+                            metadata::hydrate_histories(
+                                &mut st,
+                                root,
+                                std::slice::from_ref(depot),
+                            );
                             let Some(file) = st.files.get(depot).cloned() else { continue };
                             let Some(rv) = file.revisions.iter().find(|r| r.change == change).cloned() else { continue };
                             // Only head revisions can be unsubmitted.
@@ -14472,6 +14578,13 @@ fn handle_client<S: ClientIo + Send>(
                                 .as_ref()
                                 .map(|o| o.file_type.clone())
                                 .unwrap_or_default();
+                            // Appending a revision must never write back an empty
+                            // lazy history and delete the previous rows.
+                            metadata::hydrate_histories(
+                                &mut st,
+                                root,
+                                std::slice::from_ref(depot),
+                            );
                             if let Some(rec) = st.files.get_mut(depot) {
                                 // A later edit/delete: append a new revision.
                                 let rev = rec.head_rev + 1;
@@ -14523,6 +14636,7 @@ fn handle_client<S: ClientIo + Send>(
                                             content_size: snapshot.content_size,
                                             content_digest: snapshot.content_digest.clone(),
                                         }],
+                                        history_lazy: false,
                                     },
                                 );
                             }
@@ -16848,6 +16962,7 @@ fn valid_depot_pattern(p: &str) -> bool {
 fn send_files(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    root: &str,
     client: &str,
     user: &str,
     msg: &Message,
@@ -16880,6 +16995,22 @@ fn send_files(
     }
     // `@label` selects the revisions recorded in a label.
     if !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@')) {
+        let label_depots: Vec<String> = {
+            let st = state.read_ok();
+            let mut depots = Vec::new();
+            for p in &patterns {
+                let name = &p[1..];
+                if let Some(revs) = st.label_revs.get(name) {
+                    depots.extend(revs.keys().cloned());
+                } else if let Some(list) = st.labels.get(name) {
+                    depots.extend(list.iter().cloned());
+                }
+            }
+            depots.sort();
+            depots.dedup();
+            depots
+        };
+        hydrate_histories(state, root, &label_depots);
         let (label_revs, labels, files): (
             HashMap<String, HashMap<String, u32>>,
             HashMap<String, Vec<String>>,
@@ -18280,6 +18411,46 @@ fn send_print(
     let all_revs = args.iter().any(|a| a == "-a");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
     let labels_only = !patterns.is_empty() && patterns.iter().all(|p| p.starts_with('@'));
+    // All revisions, an explicit `#rev` or a label need the history rows. A
+    // bare head print reconstructs the head from the record fields instead.
+    let needs_history = all_revs
+        || labels_only
+        || patterns
+            .iter()
+            .any(|p| !p.starts_with('@') && split_rev(p).1.is_some());
+    if needs_history {
+        let mut targets: Vec<String> = Vec::new();
+        {
+            let st = state.read_ok();
+            if patterns.is_empty() && all_revs {
+                targets.extend(st.files.keys().cloned());
+            }
+            for p in &patterns {
+                if let Some(name) = p.strip_prefix('@') {
+                    if let Some(map) = st.label_revs.get(name) {
+                        targets.extend(map.keys().cloned());
+                    } else if let Some(list) = st.labels.get(name) {
+                        targets.extend(list.iter().cloned());
+                    }
+                } else if all_revs || split_rev(p).1.is_some() {
+                    let (path, _) = split_rev(p);
+                    targets.extend(
+                        st.files
+                            .keys()
+                            .filter(|depot| {
+                                depot_matches(path, depot)
+                                    || basename(path) == basename(depot)
+                                    || path == depot.as_str()
+                            })
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        targets.sort();
+        targets.dedup();
+        hydrate_histories(state, root, &targets);
+    }
     let (files, archives, attributes) = {
         let st = state.read_ok();
         let files: HashMap<String, FileRecord> = st
@@ -18374,8 +18545,20 @@ fn send_print(
             rec.revisions.clone()
         } else {
             let revision = match want_rev {
-                Some(r) => rec.revisions.iter().find(|rv| rv.rev == r).cloned(),
-                None => rec.revisions.iter().find(|rv| rv.rev == rec.head_rev).cloned(),
+                Some(r) => rec
+                    .revisions
+                    .iter()
+                    .find(|rv| rv.rev == r)
+                    .cloned()
+                    .or_else(|| {
+                        (rec.history_lazy && r == rec.head_rev).then(|| rec.head_revision())
+                    }),
+                None => rec
+                    .revisions
+                    .iter()
+                    .find(|rv| rv.rev == rec.head_rev)
+                    .cloned()
+                    .or_else(|| rec.history_lazy.then(|| rec.head_revision())),
             };
             match revision {
                 Some(r) => vec![r],
@@ -18482,6 +18665,7 @@ fn send_print(
 fn send_filelog(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    root: &str,
     pattern: &str,
     msg: &Message,
     user: &str,
@@ -18489,6 +18673,18 @@ fn send_filelog(
     let limit = flag_value(&msg.args(), "-m")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(usize::MAX);
+    let depots: Vec<String> = {
+        let st = state.read_ok();
+        st.files
+            .keys()
+            .filter(|depot| {
+                depot_matches(pattern, depot) || basename(pattern) == basename(depot)
+            })
+            .filter(|depot| has_list_access(&st, user, depot))
+            .cloned()
+            .collect()
+    };
+    hydrate_histories(state, root, &depots);
     let (mut selected, changes) = {
         let st = state.read_ok();
         let selected: Vec<(String, FileRecord)> = st
@@ -18544,6 +18740,7 @@ fn send_annotate(
     pattern: &str,
     user: &str,
 ) -> std::io::Result<()> {
+    hydrate_histories(state, root, &[pattern.to_string()]);
     let rec = {
         let st = state.read_ok();
         st.files
@@ -20084,6 +20281,7 @@ mod storage_blob_tests {
                 content_size: 0,
                 content_digest: String::new(),
                 revisions: Vec::new(),
+                history_lazy: false,
             },
         );
         let removed = gc_unreferenced_blobs(&root_s, &st, 0).unwrap();
@@ -20125,6 +20323,7 @@ mod storage_blob_tests {
                     content_size: 0,
                     content_digest: String::new(),
                 }],
+                history_lazy: false,
             },
         );
         store_blobs(&root_s, &mut st).unwrap();
@@ -20344,6 +20543,7 @@ mod storage_blob_tests {
                 content_size: 0,
                 content_digest: String::new(),
                 revisions: Vec::new(),
+                history_lazy: false,
             },
         );
         st.files.insert(
@@ -20361,6 +20561,7 @@ mod storage_blob_tests {
                 content_size: 0,
                 content_digest: String::new(),
                 revisions: Vec::new(),
+                history_lazy: false,
             },
         );
         hydrate_blobs(&root_s, &mut st);
@@ -20413,6 +20614,7 @@ mod storage_blob_tests {
                     content_size: 0,
                     content_digest: String::new(),
                 }],
+                history_lazy: false,
             },
         );
         store_blobs(&root_s, &mut st).unwrap();
@@ -20440,6 +20642,7 @@ mod storage_blob_tests {
             content_size: 12345,
             content_digest: "ABCDEF0123456789".to_string(),
             revisions: Vec::new(),
+            history_lazy: false,
         };
         assert_eq!(
             fstat_size_and_digest(&lazy),
@@ -20480,6 +20683,7 @@ mod storage_blob_tests {
                 content_size: large.len() as u64,
                 content_digest: md5_hex(&large),
                 revisions: Vec::new(),
+                history_lazy: false,
             },
         );
         trim_large_content(&mut st);
@@ -20985,6 +21189,7 @@ mod resolve_tests {
                 content_size: 0,
                 content_digest: String::new(),
             }],
+            history_lazy: false,
         }
     }
 
@@ -22697,6 +22902,7 @@ mod parity_tests {
             content_size: 0,
             content_digest: String::new(),
             revisions: Vec::new(),
+            history_lazy: false,
         }
     }
 

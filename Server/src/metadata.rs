@@ -623,6 +623,155 @@ pub fn shadow_compare(state: &State, root: &str, sample: usize) {
     );
 }
 
+/// True when a record has exactly one revision and every head field carries
+/// that revision's data. Such a history is fully reconstructible from the
+/// `FileRecord` head, so it can be dropped and fetched again on demand.
+fn head_reconstructs_single_revision(record: &FileRecord) -> bool {
+    if record.head_rev == 0 {
+        return false;
+    }
+    let [revision] = record.revisions.as_slice() else {
+        return false;
+    };
+    if revision.rev != record.head_rev
+        || revision.action != record.head_action
+        || revision.change != record.head_change
+        || revision.time != record.head_time
+        || revision.content_size != record.content_size
+        || revision.content_digest != record.content_digest
+    {
+        return false;
+    }
+    if !record.content_id.is_empty() || !revision.content_id.is_empty() {
+        record.content_id == revision.content_id
+    } else {
+        record.content == revision.content
+    }
+}
+
+/// Interim M1 step: release the history vector of clean single-revision files
+/// whose head fields can rebuild the revision exactly.
+///
+/// The `revisions` table still owns the durable row and the record is not
+/// marked dirty, so the next save leaves the database untouched. Consumers of
+/// history call [`hydrate_histories`] before looking at `record.revisions`.
+pub fn apply_lazy_revisions(state: &mut State, flags: &Flags) -> usize {
+    if !flags.lazy_revisions {
+        return 0;
+    }
+    let dirty = state.files.dirty_keys().clone();
+    let mut dropped = 0usize;
+    for (depot, record) in state.files.iter_mut_untracked() {
+        if dirty.contains(depot) || record.history_lazy {
+            continue;
+        }
+        if head_reconstructs_single_revision(record) {
+            record.revisions.clear();
+            record.history_lazy = true;
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        println!("forcecraft: metadata lazy histories dropped={dropped}");
+    }
+    dropped
+}
+
+/// Attach full revision histories to lazy records from `metadata.db`.
+///
+/// Only records flagged [`FileRecord::history_lazy`] are touched. A missing
+/// file, an empty history or an open/query error leaves the record exactly as
+/// it was: no revision is invented and the head fields stay authoritative.
+pub fn hydrate_histories(state: &mut State, root: &str, depots: &[String]) -> usize {
+    let wanted: Vec<String> = depots
+        .iter()
+        .filter(|depot| {
+            state
+                .files
+                .get(*depot)
+                .map(|record| record.history_lazy && record.revisions.is_empty())
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if wanted.is_empty() {
+        return 0;
+    }
+    let path = db_path(root);
+    if !path.is_file() {
+        eprintln!(
+            "forcecraft: cannot hydrate lazy histories: {} is missing",
+            path.display()
+        );
+        return 0;
+    }
+    let store = match MetadataStore::open(root) {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("forcecraft: cannot open metadata store to hydrate histories: {error}");
+            return 0;
+        }
+    };
+    let mut hydrated = 0usize;
+    for depot in wanted {
+        match store.revisions(&depot) {
+            Ok(revisions) if !revisions.is_empty() => {
+                if let Some(record) = state.files.get_mut_untracked(&depot) {
+                    if record.history_lazy && record.revisions.is_empty() {
+                        record.revisions = revisions;
+                        record.history_lazy = false;
+                        hydrated += 1;
+                    }
+                }
+            }
+            Ok(_) => {
+                // The row vanished or has no revisions. Keep the lazy marker so
+                // a later retry can succeed, and never fabricate a revision.
+            }
+            Err(error) => {
+                eprintln!("forcecraft: cannot hydrate history for {depot}: {error}");
+            }
+        }
+    }
+    hydrated
+}
+
+/// Hydrate every lazy history. Used before producing a full serialized
+/// snapshot (named checkpoint/journal and replication), which must carry the
+/// complete revision lists.
+pub fn hydrate_all_histories(state: &mut State, root: &str) -> io::Result<usize> {
+    let depots: Vec<String> = state
+        .files
+        .iter()
+        .filter(|(_, record)| record.history_lazy)
+        .map(|(depot, _)| depot.clone())
+        .collect();
+    if depots.is_empty() {
+        return Ok(0);
+    }
+    let path = db_path(root);
+    if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is missing", path.display()),
+        ));
+    }
+    let before = depots.len();
+    let hydrated = hydrate_histories(state, root, &depots);
+    if hydrated != before {
+        let remaining = state
+            .files
+            .iter()
+            .filter(|(_, record)| record.history_lazy)
+            .count();
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("{remaining} lazy histories could not be hydrated"),
+        ));
+    }
+    Ok(hydrated)
+}
+
 pub fn load(root: &str) -> Option<State> {
     let path = db_path(root);
     if !path.is_file() {
@@ -2004,6 +2153,7 @@ mod tests {
             head_rev: rev,
             head_action: "add".to_string(),
             head_type: "text".to_string(),
+            head_change: rev,
             content_id: content_id.to_string(),
             content_size: 7,
             content_digest: digest.to_string(),
@@ -3352,6 +3502,185 @@ mod tests {
 
         drop(conn);
         drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn flags(lazy_revisions: bool) -> Flags {
+        Flags {
+            lazy_revisions,
+            store: false,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        }
+    }
+
+    fn revision(rev: u32, content_id: &str, digest: &str) -> Revision {
+        Revision {
+            rev,
+            action: "add".to_string(),
+            change: rev,
+            content_id: content_id.to_string(),
+            content_size: 7,
+            content_digest: digest.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lazy_flag_off_keeps_full_histories() {
+        let root = scratch("lazy-off");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.txt".to_string(),
+            record(1, &"a".repeat(64), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        );
+        save(&root_s, &mut state).unwrap();
+
+        let mut loaded = load(&root_s).expect("metadata db");
+        assert_eq!(loaded.files.get("//depot/a.txt").unwrap().revisions.len(), 1);
+        assert_eq!(apply_lazy_revisions(&mut loaded, &flags(false)), 0);
+        let rec = loaded.files.get("//depot/a.txt").unwrap();
+        assert_eq!(rec.revisions.len(), 1);
+        assert!(!rec.history_lazy);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_flag_on_drops_only_clean_single_revision_histories() {
+        let root = scratch("lazy-on");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.txt".to_string(),
+            record(1, &"a".repeat(64), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        );
+        let mut multi = record(2, &"b".repeat(64), "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+        multi.revisions.insert(
+            0,
+            revision(1, &"c".repeat(64), "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"),
+        );
+        state.files.insert("//depot/b.txt".to_string(), multi);
+        let mut mismatched = record(1, &"d".repeat(64), "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD");
+        mismatched.head_action = "edit".to_string();
+        state
+            .files
+            .insert("//depot/c.txt".to_string(), mismatched);
+        state.files.insert(
+            "//depot/d.txt".to_string(),
+            record(1, &"e".repeat(64), "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"),
+        );
+        save(&root_s, &mut state).unwrap();
+
+        let mut loaded = load(&root_s).expect("metadata db");
+        // Mark one otherwise-clean record dirty; a dirty head must keep its
+        // history because the next save rewrites its revision rows.
+        loaded
+            .files
+            .get_mut(&"//depot/d.txt".to_string())
+            .unwrap();
+
+        assert_eq!(apply_lazy_revisions(&mut loaded, &flags(true)), 1);
+        let a = loaded.files.get("//depot/a.txt").unwrap();
+        assert!(a.revisions.is_empty());
+        assert!(a.history_lazy);
+        assert_eq!(a.head_rev, 1);
+        let b = loaded.files.get("//depot/b.txt").unwrap();
+        assert_eq!(b.revisions.len(), 2);
+        assert!(!b.history_lazy);
+        let c = loaded.files.get("//depot/c.txt").unwrap();
+        assert_eq!(c.revisions.len(), 1);
+        assert!(!c.history_lazy);
+        let d = loaded.files.get("//depot/d.txt").unwrap();
+        assert_eq!(d.revisions.len(), 1);
+        assert!(!d.history_lazy);
+
+        // A save after dropping must leave the durable revision rows alone.
+        save(&root_s, &mut loaded).unwrap();
+        let conn = Connection::open(db_path(&root_s)).unwrap();
+        let a_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM revisions WHERE depot = ?1",
+                params!["//depot/a.txt"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(a_rows, 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_hydration_returns_the_same_revision_data() {
+        let root = scratch("lazy-hydrate");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.txt".to_string(),
+            record(1, &"a".repeat(64), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        );
+        save(&root_s, &mut state).unwrap();
+
+        let mut loaded = load(&root_s).expect("metadata db");
+        assert_eq!(apply_lazy_revisions(&mut loaded, &flags(true)), 1);
+        assert!(loaded.files.get("//depot/a.txt").unwrap().revisions.is_empty());
+
+        let hydrated = hydrate_histories(
+            &mut loaded,
+            &root_s,
+            &["//depot/a.txt".to_string()],
+        );
+        assert_eq!(hydrated, 1);
+        let rec = loaded.files.get("//depot/a.txt").unwrap();
+        assert!(!rec.history_lazy);
+        assert_eq!(rec.revisions.len(), 1);
+        let rev = &rec.revisions[0];
+        assert_eq!(rev.rev, rec.head_rev);
+        assert_eq!(rev.action, rec.head_action);
+        assert_eq!(rev.change, rec.head_change);
+        assert_eq!(rev.time, rec.head_time);
+        assert_eq!(rev.content_id, rec.content_id);
+        assert_eq!(rev.content_size, rec.content_size);
+        assert_eq!(rev.content_digest, rec.content_digest);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lazy_store_miss_leaves_the_record_safe() {
+        let root = scratch("lazy-miss");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.txt".to_string(),
+            record(1, &"a".repeat(64), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        );
+        save(&root_s, &mut state).unwrap();
+        let mut loaded = load(&root_s).expect("metadata db");
+        assert_eq!(apply_lazy_revisions(&mut loaded, &flags(true)), 1);
+
+        {
+            let conn = Connection::open(db_path(&root_s)).unwrap();
+            conn.execute(
+                "DELETE FROM revisions WHERE depot = ?1",
+                params!["//depot/a.txt"],
+            )
+            .unwrap();
+        }
+        let hydrated = hydrate_histories(
+            &mut loaded,
+            &root_s,
+            &["//depot/a.txt".to_string()],
+        );
+        assert_eq!(hydrated, 0);
+        let rec = loaded.files.get("//depot/a.txt").unwrap();
+        assert!(rec.revisions.is_empty());
+        assert!(rec.history_lazy);
+        assert_eq!(rec.head_rev, 1);
+        assert_eq!(rec.head_action, "add");
+        assert_eq!(rec.content_id, "a".repeat(64));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
