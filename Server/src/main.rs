@@ -9,7 +9,7 @@ use forcecraft::protocol::{decode, encode, Message};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -309,6 +309,109 @@ fn store_files(root: &str, patterns: &[String]) -> Option<Vec<(String, FileRecor
     Some(records)
 }
 
+/// Exact depot paths from the store, without bodies. `None` when any path is
+/// not something the depot-path index can answer or the store is unavailable;
+/// a row that does not exist is simply absent from the returned map.
+fn store_exact_files(root: &str, depots: &[String]) -> Option<HashMap<String, FileRecord>> {
+    if !metadata::exists(root) {
+        return None;
+    }
+    for depot in depots {
+        if !matches!(store_lookup(depot), Some(StoreLookup::Exact(_))) {
+            return None;
+        }
+    }
+    let store = metadata::MetadataStore::open(root).ok()?;
+    let mut files = HashMap::new();
+    for depot in depots {
+        if let Some(record) = store.file(depot).ok()? {
+            files.insert(depot.clone(), record.without_content());
+        }
+    }
+    Some(files)
+}
+
+/// One exact depot path from the store, without its body. The outer `None`
+/// means the store cannot answer (unavailable or not an exact path); the inner
+/// `None` means the row itself does not exist.
+fn store_exact_file(root: &str, depot: &str) -> Option<Option<FileRecord>> {
+    if !metadata::exists(root) || !matches!(store_lookup(depot), Some(StoreLookup::Exact(_))) {
+        return None;
+    }
+    let store = metadata::MetadataStore::open(root).ok()?;
+    match store.file(depot) {
+        Ok(record) => Some(record.map(|record| record.without_content())),
+        Err(_) => None,
+    }
+}
+
+/// A bounded directory/prefix range from the store. `None` when the prefix is
+/// not an index-friendly depot path or the store is unavailable.
+fn store_prefix_files(root: &str, prefix: &str) -> Option<Vec<(String, FileRecord)>> {
+    if !metadata::exists(root)
+        || !prefix.starts_with("//")
+        || prefix == "//"
+        || prefix.contains('*')
+    {
+        return None;
+    }
+    let store = metadata::MetadataStore::open(root).ok()?;
+    let mut records: Vec<(String, FileRecord)> = store
+        .files_in(prefix)
+        .ok()?
+        .into_iter()
+        .map(|(depot, record)| (depot, record.without_content()))
+        .collect();
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(records)
+}
+
+/// Records for a list of exact depot paths from the store when `use_store` is
+/// set, otherwise from the loaded snapshot. Missing paths are omitted either
+/// way; a pattern the store cannot answer also falls back to the snapshot.
+fn records_for_paths(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    depots: &[String],
+    use_store: bool,
+) -> HashMap<String, FileRecord> {
+    if use_store {
+        if let Some(files) = store_exact_files(root, depots) {
+            return files;
+        }
+    }
+    let st = state.read_ok();
+    depots
+        .iter()
+        .filter_map(|depot| {
+            st.files
+                .get(depot)
+                .map(|record| (depot.clone(), record.without_content()))
+        })
+        .collect()
+}
+
+/// One record for an exact depot path, hydrating a lazy snapshot history only
+/// when the store cannot answer. `None` means the path is absent.
+fn record_for_path(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    depot: &str,
+    use_store: bool,
+) -> Option<FileRecord> {
+    if use_store {
+        if let Some(record) = store_exact_file(root, depot) {
+            return record;
+        }
+    }
+    hydrate_histories(state, root, &[depot.to_string()]);
+    state
+        .read_ok()
+        .files
+        .get(depot)
+        .map(|record| record.without_content())
+}
+
 /// Store records for `patterns`, filtered by `user`'s list or read access.
 /// Returns `None` when the store cannot answer; callers fall back to the
 /// in-memory snapshot.
@@ -334,6 +437,73 @@ fn store_access_filtered(
         .collect();
     selected.sort_by(|a, b| a.0.cmp(&b.0));
     Some(selected)
+}
+
+/// Files selected by `grep`, in depot order, with read access applied. The
+/// store answers exact paths and `...` prefixes; wildcard or bare-basename
+/// patterns keep the snapshot matcher.
+fn grep_paths(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    patterns: &[String],
+    use_store: bool,
+) -> Vec<(String, FileRecord)> {
+    if use_store {
+        if let Some(records) = store_access_filtered(state, root, user, patterns, true) {
+            return records;
+        }
+    }
+    let st = state.read_ok();
+    let mut paths: Vec<(String, FileRecord)> = st
+        .files
+        .iter()
+        .filter(|(depot, _)| patterns.iter().any(|p| depot_matches(p, depot)))
+        .filter(|(depot, _)| has_read_access(&st, user, depot))
+        .map(|(depot, record)| (depot.clone(), record.without_content()))
+        .collect();
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    paths
+}
+
+/// Immediate child directories of `prefix`, filtered by list access. The store
+/// answers an index-friendly prefix; anything else uses the snapshot keys.
+fn directory_children(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    prefix: &str,
+    use_store: bool,
+) -> BTreeSet<String> {
+    let mut dirs = BTreeSet::new();
+    if use_store {
+        if let Some(records) = store_prefix_files(root, prefix) {
+            let st = state.read_ok();
+            for (depot, _) in &records {
+                if !has_list_access(&st, user, depot) {
+                    continue;
+                }
+                if let Some(rest) = depot.strip_prefix(prefix) {
+                    if let Some(pos) = rest.find('/') {
+                        dirs.insert(format!("{}{}", prefix, &rest[..pos]));
+                    }
+                }
+            }
+            return dirs;
+        }
+    }
+    let st = state.read_ok();
+    for depot in st.files.keys() {
+        if !has_list_access(&st, user, depot) {
+            continue;
+        }
+        if let Some(rest) = depot.strip_prefix(prefix) {
+            if let Some(pos) = rest.find('/') {
+                dirs.insert(format!("{}{}", prefix, &rest[..pos]));
+            }
+        }
+    }
+    dirs
 }
 
 /// Resolve a command family's filespecs either from the store (`use_store`)
@@ -6859,26 +7029,16 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let prefix = pattern.trim_end_matches('*');
-                let st = state.read_ok();
-                let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-                for depot in st.files.keys() {
-                    if !has_list_access(&st, &user, depot) {
-                        continue;
-                    }
-                    if let Some(rest) = depot.strip_prefix(prefix) {
-                        if let Some(pos) = rest.find('/') {
-                            dirs.insert(format!("{}{}", prefix, &rest[..pos]));
-                        }
-                    }
-                }
-                drop(st);
+                let dirs = directory_children(state, root, &user, prefix, metadata_store_reads());
                 for d in dirs {
                     send_message_line(&mut stream, "285219025", "%dirName%", &[("dirName", &d)])?;
                 }
                 send_release(&mut stream)?;
             }
 
-            "user-sizes" => send_sizes(&mut stream, state, &msg, &user)?,
+            "user-sizes" => {
+                send_sizes(&mut stream, state, root, &msg, &user, metadata_store_reads())?
+            }
 
             "user-label" => {
                 let args = msg.args();
@@ -7630,7 +7790,15 @@ fn handle_client<S: ClientIo + Send>(
                     .filter(|a| !a.starts_with('-'))
                     .last()
                     .and_then(|a| a.parse::<u32>().ok());
-                send_describe(&mut stream, state, root, num, &msg, &user)?;
+                send_describe(
+                    &mut stream,
+                    state,
+                    root,
+                    num,
+                    &msg,
+                    &user,
+                    metadata_store_reads(),
+                )?;
             }
 
             "user-grep" => {
@@ -7674,16 +7842,7 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 let needle = if ignore_case { pattern.to_lowercase() } else { pattern.clone() };
-                let mut paths: Vec<(String, FileRecord)> = {
-                    let st = state.read_ok();
-                    st.files
-                        .iter()
-                        .filter(|(depot, _)| files.iter().any(|p| depot_matches(p, depot)))
-                        .filter(|(depot, _)| has_read_access(&st, &user, depot))
-                        .map(|(depot, record)| (depot.clone(), record.without_content()))
-                        .collect()
-                };
-                paths.sort_by(|a, b| a.0.cmp(&b.0));
+                let paths = grep_paths(state, root, &user, &files, metadata_store_reads());
                 for (depot, rec) in paths {
                     let Some(text) = load_text_content(
                         root,
@@ -7754,7 +7913,14 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-annotate" => {
                 let pattern = first_arg(&msg);
-                send_annotate(&mut stream, state, root, &pattern, &user)?;
+                send_annotate(
+                    &mut stream,
+                    state,
+                    root,
+                    &pattern,
+                    &user,
+                    metadata_store_reads(),
+                )?;
             }
 
             "user-opened" => send_opened(&mut stream, state, &client, &user, &msg)?,
@@ -7763,7 +7929,15 @@ fn handle_client<S: ClientIo + Send>(
 
             "user-where" => {
                 let pattern = first_arg(&msg);
-                send_where(&mut stream, state, &client, &cwd, &pattern)?;
+                send_where(
+                    &mut stream,
+                    state,
+                    root,
+                    &client,
+                    &cwd,
+                    &pattern,
+                    metadata_store_reads(),
+                )?;
             }
 
             "user-change" | "user-changelist" => {
@@ -9932,10 +10106,7 @@ fn handle_client<S: ClientIo + Send>(
                     .collect();
                 let unified = args.iter().any(|a| a == "-du" || a == "-u");
                 let patterns: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
-                let (files, opened) = {
-                    let st = state.read_ok();
-                    (st.files.clone_inner(), st.opened.clone())
-                };
+                let opened = { state.read_ok().opened.clone() };
                 // Default to this client's opened files; only super users may
                 // inspect every workspace.
                 let show_all = { let st = state.read_ok(); is_super_user(&st, &user) };
@@ -9968,6 +10139,8 @@ fn handle_client<S: ClientIo + Send>(
                     let st = state.read_ok();
                     has_read_access(&st, &user, depot)
                 });
+                let depots: Vec<String> = selected.iter().map(|(depot, _)| depot.clone()).collect();
+                let files = records_for_paths(state, root, &depots, metadata_store_reads());
                 for (depot, local) in selected {
                     let Some(rec) = files.get(&depot) else { continue };
                     let token = new_token();
@@ -10008,7 +10181,15 @@ fn handle_client<S: ClientIo + Send>(
                     .find(|o| o.local_file == path)
                     .map(|o| o.depot_file.clone())
                     .unwrap_or_else(|| depot_for(&cwd, &path));
-                let rec = { state.read_ok().files.get(&depot).cloned() };
+                let stored = if metadata_store_reads() {
+                    store_exact_file(root, &depot)
+                } else {
+                    None
+                };
+                let rec = match stored {
+                    Some(rec) => rec,
+                    None => state.read_ok().files.get(&depot).cloned(),
+                };
                 let Some(rec) = rec else {
                     send_message_line(&mut stream, "822220069", "%path% - no such file(s).", &[("path", &depot)])?;
                     send_release(&mut stream)?;
@@ -10089,10 +10270,6 @@ fn handle_client<S: ClientIo + Send>(
                 let f2 = args.get(1).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
                 let (p1, want1) = split_rev(&f1);
                 let (p2, want2) = split_rev(&f2);
-                if want1.is_some() || want2.is_some() {
-                    hydrate_histories(state, root, &[p1.to_string(), p2.to_string()]);
-                }
-                let files = { state.read_ok().files.clone_inner() };
                 let allowed = {
                     let st = state.read_ok();
                     has_read_access(&st, &user, p1) && has_read_access(&st, &user, p2)
@@ -10102,46 +10279,23 @@ fn handle_client<S: ClientIo + Send>(
                     send_release(&mut stream)?;
                     continue;
                 }
-                let (c1, r1) = match files.get(p1) {
-                    Some(r) => {
-                        let (content, size, id, rev) =
-                            match want1.and_then(|w| r.revisions.iter().find(|x| x.rev == w)) {
-                                Some(x) => (&x.content, x.content_size, &x.content_id, x.rev),
-                                None => (&r.content, r.content_size, &r.content_id, r.head_rev),
-                            };
-                        (
-                            load_text_content(
-                                root,
-                                content,
-                                size,
-                                id,
-                                r.head_type.starts_with("binary"),
-                            ),
-                            rev,
-                        )
-                    }
-                    None => (Some(String::new()), 0),
+                let stored = if metadata_store_reads() {
+                    store_exact_file(root, p1).zip(store_exact_file(root, p2))
+                } else {
+                    None
                 };
-                let (c2, r2) = match files.get(p2) {
-                    Some(r) => {
-                        let (content, size, id, rev) =
-                            match want2.and_then(|w| r.revisions.iter().find(|x| x.rev == w)) {
-                                Some(x) => (&x.content, x.content_size, &x.content_id, x.rev),
-                                None => (&r.content, r.content_size, &r.content_id, r.head_rev),
-                            };
-                        (
-                            load_text_content(
-                                root,
-                                content,
-                                size,
-                                id,
-                                r.head_type.starts_with("binary"),
-                            ),
-                            rev,
-                        )
+                let (rec1, rec2) = match stored {
+                    Some((rec1, rec2)) => (rec1, rec2),
+                    None => {
+                        if want1.is_some() || want2.is_some() {
+                            hydrate_histories(state, root, &[p1.to_string(), p2.to_string()]);
+                        }
+                        let files = { state.read_ok().files.clone_inner() };
+                        (files.get(p1).cloned(), files.get(p2).cloned())
                     }
-                    None => (Some(String::new()), 0),
                 };
+                let (c1, r1) = revision_content(rec1.as_ref(), want1, root);
+                let (c2, r2) = revision_content(rec2.as_ref(), want2, root);
                 let (Some(c1), Some(c2)) = (c1, c2) else {
                     send_output_text(&mut stream, "Binary file - no diff.\n")?;
                     send_release(&mut stream)?;
@@ -18267,6 +18421,7 @@ fn send_describe(
     num: Option<u32>,
     msg: &Message,
     user: &str,
+    use_store: bool,
 ) -> std::io::Result<()> {
     let Some(num) = num else {
         return send_release(stream);
@@ -18322,19 +18477,9 @@ fn send_describe(
         }
     }
     send_output_text(stream, "Affected files ...\n\n")?;
-    let files = {
-        let st = state.read_ok();
-        rec.files
-            .iter()
-            .filter_map(|depot| {
-                st.files
-                    .get(depot)
-                    .map(|record| (depot.clone(), record.without_content()))
-            })
-            .collect::<HashMap<String, FileRecord>>()
-    };
     let mut affected = rec.files.clone();
     affected.sort();
+    let files = records_for_paths(state, root, &affected, use_store);
     for depot in &affected {
         let listed = {
             let st = state.read_ok();
@@ -18370,17 +18515,6 @@ fn send_describe(
     if !short {
         send_output_text(stream, "\nDifferences ...\n")?;
     }
-    let files = {
-        let st = state.read_ok();
-        affected
-            .iter()
-            .filter_map(|depot| {
-                st.files
-                    .get(depot)
-                    .map(|record| (depot.clone(), record.without_content()))
-            })
-            .collect::<HashMap<String, FileRecord>>()
-    };
     for depot in &affected {
         if short {
             break;
@@ -18445,6 +18579,44 @@ fn split_rev(p: &str) -> (&str, Option<u32>) {
         }
     }
     (p, None)
+}
+
+/// Text and revision number for one `diff2` operand. A requested revision that
+/// is absent from the history keeps the existing head-revision fallback; a
+/// missing file contributes an empty side and revision zero.
+fn revision_content(
+    record: Option<&FileRecord>,
+    want: Option<u32>,
+    root: &str,
+) -> (Option<String>, u32) {
+    let Some(record) = record else {
+        return (Some(String::new()), 0);
+    };
+    let (content, size, id, rev) =
+        match want.and_then(|w| record.revisions.iter().find(|revision| revision.rev == w)) {
+            Some(revision) => (
+                &revision.content,
+                revision.content_size,
+                &revision.content_id,
+                revision.rev,
+            ),
+            None => (
+                &record.content,
+                record.content_size,
+                &record.content_id,
+                record.head_rev,
+            ),
+        };
+    (
+        load_text_content(
+            root,
+            content,
+            size,
+            id,
+            record.head_type.starts_with("binary"),
+        ),
+        rev,
+    )
 }
 
 /// Numeric wire filetype used by client-OpenFile: reference p4d sends 001 for
@@ -19004,14 +19176,9 @@ fn send_annotate(
     root: &str,
     pattern: &str,
     user: &str,
+    use_store: bool,
 ) -> std::io::Result<()> {
-    hydrate_histories(state, root, &[pattern.to_string()]);
-    let rec = {
-        let st = state.read_ok();
-        st.files
-            .get(pattern)
-            .map(|record| record.without_content())
-    };
+    let rec = record_for_path(state, root, pattern, use_store);
     let Some(rec) = rec else {
         send_message_line(stream, "822220069", "%path% - no such file(s).", &[("path", pattern)])?;
         return send_release(stream);
@@ -19285,14 +19452,24 @@ fn send_have(
 fn send_where(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    root: &str,
     client: &str,
     cwd: &str,
     pattern: &str,
+    use_store: bool,
 ) -> std::io::Result<()> {
     let depot_pat = depot_for(cwd, pattern);
-    let files = {
-        let st = state.read_ok();
-        files_metadata(&st)
+    let stored = if use_store {
+        store_files(root, std::slice::from_ref(&depot_pat))
+    } else {
+        None
+    };
+    let files = match stored {
+        Some(records) => records.into_iter().collect::<HashMap<String, FileRecord>>(),
+        None => {
+            let st = state.read_ok();
+            files_metadata(&st)
+        }
     };
     let mut selected: Vec<String> = files
         .keys()
@@ -20262,8 +20439,10 @@ fn send_counter(
 fn send_sizes(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
+    root: &str,
     msg: &Message,
     user: &str,
+    use_store: bool,
 ) -> std::io::Result<()> {
     let args: Vec<String> = msg
         .args()
@@ -20272,19 +20451,27 @@ fn send_sizes(
         .collect();
     let summary = args.iter().any(|a| a == "-s");
     let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
-    let mut list: Vec<(String, FileRecord)> = {
-        let st = state.read_ok();
-        st.files
-            .iter()
-            .filter(|(depot, _)| {
-                patterns.is_empty()
-                    || patterns
-                        .iter()
-                        .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
-            })
-            .filter(|(depot, _)| has_list_access(&st, user, depot))
-            .map(|(depot, record)| (depot.clone(), record.without_content()))
-            .collect()
+    let stored = if use_store {
+        store_access_filtered(state, root, user, &patterns, false)
+    } else {
+        None
+    };
+    let mut list: Vec<(String, FileRecord)> = match stored {
+        Some(records) => records,
+        None => {
+            let st = state.read_ok();
+            st.files
+                .iter()
+                .filter(|(depot, _)| {
+                    patterns.is_empty()
+                        || patterns
+                            .iter()
+                            .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+                })
+                .filter(|(depot, _)| has_list_access(&st, user, depot))
+                .map(|(depot, record)| (depot.clone(), record.without_content()))
+                .collect()
+        }
     };
     list.sort_by(|a, b| a.0.cmp(&b.0));
     if summary {
@@ -23316,6 +23503,9 @@ mod parity_tests {
 mod metadata_read_tests {
     use super::*;
 
+    /// Serialize tests that flip the process-wide metadata flag.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -23506,6 +23696,7 @@ mod metadata_read_tests {
             }
         }
 
+        let _env = ENV_LOCK.lock().unwrap();
         let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
         let _guard = FlagGuard(previous);
 
@@ -23562,6 +23753,265 @@ mod metadata_read_tests {
         assert!(print_files.contains_key("//depot/dir/b.txt"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file with one revision row per `(rev, change, action, text)` entry.
+    /// Bodies are real blobs so the diff/annotate text paths exercise the same
+    /// lazy materialization as production.
+    fn versioned_record(root: &str, versions: &[(u32, u32, &str, &str)]) -> FileRecord {
+        let mut revisions = Vec::new();
+        for (rev, change, action, text) in versions {
+            let content_id = write_blob(root, text.as_bytes()).unwrap();
+            revisions.push(Revision {
+                rev: *rev,
+                action: action.to_string(),
+                change: *change,
+                time: 1_700_000_000 + *rev as i64,
+                content: Vec::new(),
+                content_id,
+                content_size: text.len() as u64,
+                content_digest: format!("{rev:032X}"),
+            });
+        }
+        let head = revisions.last().cloned().expect("at least one version");
+        FileRecord {
+            head_rev: head.rev,
+            head_action: head.action.clone(),
+            head_type: "text".to_string(),
+            head_time: head.time,
+            head_change: head.change,
+            head_mod_time: head.time,
+            content_id: head.content_id.clone(),
+            content_size: head.content_size,
+            content_digest: head.content_digest.clone(),
+            revisions,
+            ..Default::default()
+        }
+    }
+
+    fn versioned_state(name: &str) -> (std::path::PathBuf, String, State) {
+        let root = scratch(name);
+        let root_s = root.to_string_lossy().into_owned();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.txt".to_string(),
+            versioned_record(&root_s, &[(1, 1, "add", "one\n"), (2, 2, "edit", "two\n")]),
+        );
+        state.files.insert(
+            "//depot/dir/b.txt".to_string(),
+            versioned_record(&root_s, &[(1, 3, "add", "bee\n")]),
+        );
+        state.files.insert(
+            "//depot/other/c.txt".to_string(),
+            versioned_record(&root_s, &[(1, 4, "add", "sea\n")]),
+        );
+        state.changes.insert(
+            2,
+            ChangeRecord {
+                number: 2,
+                user: "alice".to_string(),
+                client: "ws".to_string(),
+                time: 1_700_000_002,
+                description: "second".to_string(),
+                files: vec!["//depot/a.txt".to_string()],
+                status: String::new(),
+                shelved: Vec::new(),
+                unsubmitted: false,
+            },
+        );
+        metadata::save(&root_s, &mut state).unwrap();
+        (root, root_s, state)
+    }
+
+    #[test]
+    fn describe_annotate_and_diff_operands_match_between_store_and_snapshot() {
+        let (root, root_s, state) = versioned_state("read-parity");
+        let state = Arc::new(RwLock::new(state));
+
+        let mut msg = Message::new();
+        msg.put("", "-d");
+        let mut snapshot = Vec::new();
+        send_describe(&mut snapshot, &state, &root_s, Some(2), &msg, "alice", false).unwrap();
+        let mut stored = Vec::new();
+        send_describe(&mut stored, &state, &root_s, Some(2), &msg, "alice", true).unwrap();
+        assert_eq!(snapshot, stored);
+        let describe_text = String::from_utf8_lossy(&stored);
+        assert!(describe_text.contains("//depot/a.txt#2"));
+        assert!(describe_text.contains("two"));
+
+        let mut snapshot = Vec::new();
+        send_annotate(&mut snapshot, &state, &root_s, "//depot/a.txt", "alice", false).unwrap();
+        let mut stored = Vec::new();
+        send_annotate(&mut stored, &state, &root_s, "//depot/a.txt", "alice", true).unwrap();
+        assert_eq!(snapshot, stored);
+        let annotate_text = String::from_utf8_lossy(&stored);
+        assert!(annotate_text.contains("2: two"));
+        assert!(!annotate_text.contains("1: one"), "changed line keeps its last revision");
+
+        // `diff2` revision operands: the store history selects the same body
+        // and revision number as the snapshot, and a missing revision keeps the
+        // head fallback.
+        let snapshot_record = {
+            let st = state.read_ok();
+            st.files.get("//depot/a.txt").cloned().unwrap()
+        };
+        let stored_record = store_exact_file(&root_s, "//depot/a.txt")
+            .expect("store answers an exact path")
+            .expect("row exists");
+        for want in [Some(1), Some(2), Some(99), None] {
+            let (snapshot_text, snapshot_rev) =
+                revision_content(Some(&snapshot_record), want, &root_s);
+            let (stored_text, stored_rev) = revision_content(Some(&stored_record), want, &root_s);
+            assert_eq!(snapshot_rev, stored_rev);
+            assert_eq!(snapshot_text, stored_text);
+        }
+        let (text, rev) = revision_content(Some(&stored_record), Some(1), &root_s);
+        assert_eq!(rev, 1);
+        assert_eq!(text.as_deref(), Some("one\n"));
+        let (text, rev) = revision_content(Some(&stored_record), None, &root_s);
+        assert_eq!(rev, 2);
+        assert_eq!(text.as_deref(), Some("two\n"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grep_store_results_match_snapshot_and_apply_read_access() {
+        let (root, root_s, mut state) = versioned_state("grep-access");
+        state.protects = "read alice * * //...\nread alice * * -//depot/dir/b.txt\n".to_string();
+        let state = Arc::new(RwLock::new(state));
+        let patterns = vec!["//depot/...".to_string()];
+
+        let snapshot = grep_paths(&state, &root_s, "alice", &patterns, false);
+        let stored = grep_paths(&state, &root_s, "alice", &patterns, true);
+        assert_eq!(paths(&stored), paths(&snapshot));
+        assert_eq!(
+            paths(&stored),
+            vec!["//depot/a.txt".to_string(), "//depot/other/c.txt".to_string()]
+        );
+        assert!(!paths(&stored).contains(&"//depot/dir/b.txt".to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sizes_dirs_and_where_match_between_store_and_snapshot() {
+        let (root, root_s, state) = versioned_state("size-dir-where");
+        let state = Arc::new(RwLock::new(state));
+
+        let mut msg = Message::new();
+        msg.put("", "-s").put("", "//depot/dir/...");
+        let mut snapshot = Vec::new();
+        send_sizes(&mut snapshot, &state, &root_s, &msg, "alice", false).unwrap();
+        let mut stored = Vec::new();
+        send_sizes(&mut stored, &state, &root_s, &msg, "alice", true).unwrap();
+        assert_eq!(snapshot, stored);
+        let sizes_text = String::from_utf8_lossy(&stored);
+        assert!(sizes_text.contains("335550910"), "summary frame");
+        assert!(sizes_text.contains("//depot/dir/..."));
+
+        let mut snapshot = Vec::new();
+        send_where(&mut snapshot, &state, &root_s, "ws", "/ws", "//depot/...", false).unwrap();
+        let mut stored = Vec::new();
+        send_where(&mut stored, &state, &root_s, "ws", "/ws", "//depot/...", true).unwrap();
+        assert_eq!(snapshot, stored);
+        let where_text = String::from_utf8_lossy(&stored);
+        assert!(where_text.contains("//depot/a.txt"));
+        assert!(where_text.contains("//depot/dir/b.txt"));
+
+        // Exact depot paths are index-friendly for both commands too.
+        let mut msg = Message::new();
+        msg.put("", "//depot/a.txt");
+        let mut snapshot = Vec::new();
+        send_sizes(&mut snapshot, &state, &root_s, &msg, "alice", false).unwrap();
+        let mut stored = Vec::new();
+        send_sizes(&mut stored, &state, &root_s, &msg, "alice", true).unwrap();
+        assert_eq!(snapshot, stored);
+        assert!(String::from_utf8_lossy(&stored).contains("335550918"));
+
+        let mut snapshot = Vec::new();
+        send_where(&mut snapshot, &state, &root_s, "ws", "/ws", "//depot/a.txt", false).unwrap();
+        let mut stored = Vec::new();
+        send_where(&mut stored, &state, &root_s, "ws", "/ws", "//depot/a.txt", true).unwrap();
+        assert_eq!(snapshot, stored);
+
+        let snapshot_dirs = directory_children(&state, &root_s, "alice", "//depot/", false);
+        let stored_dirs = directory_children(&state, &root_s, "alice", "//depot/", true);
+        assert_eq!(snapshot_dirs, stored_dirs);
+        assert_eq!(
+            stored_dirs.into_iter().collect::<Vec<_>>(),
+            vec![
+                "//depot/dir".to_string(),
+                "//depot/other".to_string()
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_store_and_flag_off_keep_using_the_snapshot() {
+        // An in-memory snapshot with no database on disk: the store cannot
+        // answer, so every migrated handler must use the snapshot unchanged.
+        let mut state = default_state();
+        state
+            .files
+            .insert("//depot/a.txt".to_string(), record(2, 2, "edit", 1_700_000_002));
+        state.files.insert(
+            "//depot/dir/b.txt".to_string(),
+            record(1, 3, "add", 1_700_000_003),
+        );
+        state.changes.insert(
+            2,
+            ChangeRecord {
+                number: 2,
+                user: "alice".to_string(),
+                client: "ws".to_string(),
+                time: 1_700_000_002,
+                description: "second".to_string(),
+                files: vec!["//depot/a.txt".to_string()],
+                status: String::new(),
+                shelved: Vec::new(),
+                unsubmitted: false,
+            },
+        );
+        let missing_root = scratch("missing-store-empty");
+        let missing_s = missing_root.to_string_lossy().into_owned();
+        let state = Arc::new(RwLock::new(state));
+
+        let mut msg = Message::new();
+        msg.put("", "-d");
+        let mut snapshot = Vec::new();
+        send_describe(&mut snapshot, &state, &missing_s, Some(2), &msg, "alice", false).unwrap();
+        let mut fallback = Vec::new();
+        send_describe(&mut fallback, &state, &missing_s, Some(2), &msg, "alice", true).unwrap();
+        assert_eq!(snapshot, fallback);
+        assert!(String::from_utf8_lossy(&fallback).contains("//depot/a.txt#2"));
+
+        let mut msg = Message::new();
+        msg.put("", "//depot/dir/...");
+        let mut snapshot = Vec::new();
+        send_sizes(&mut snapshot, &state, &missing_s, &msg, "alice", false).unwrap();
+        let mut fallback = Vec::new();
+        send_sizes(&mut fallback, &state, &missing_s, &msg, "alice", true).unwrap();
+        assert_eq!(snapshot, fallback);
+
+        // The flag defaults to off and only its explicit truthy values enable
+        // the store read paths.
+        let _env = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        std::env::remove_var("FORCECRAFT_METADATA_STORE");
+        assert!(!metadata_store_reads());
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "0");
+        assert!(!metadata_store_reads());
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+        assert!(metadata_store_reads());
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+
+        let _ = std::fs::remove_dir_all(&missing_root);
     }
 }
 
