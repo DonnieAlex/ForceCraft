@@ -7752,6 +7752,9 @@ struct ResolveRecord {
     /// From-file reported by the preview, when the core provides one.
     source: String,
     reason: String,
+    /// Raw preview lines for this file. A repeated head move while the file
+    /// stays open yields one line per skipped source revision.
+    preview_lines: Vec<String>,
     /// True when the core returned no record and this row was inferred from
     /// the pending changelist (a clearly labelled fallback).
     synthetic: bool,
@@ -7953,9 +7956,51 @@ fn parse_resolve_record_line(line: &str) -> Option<ResolveRecord> {
         action: action.to_string(),
         source,
         reason: rest.to_string(),
+        preview_lines: vec![raw.to_string()],
         selected: true,
         ..ResolveRecord::default()
     })
+}
+
+/// Merge one preview record into the row for the same file. The server emits
+/// one `- merging` line per skipped source revision for the same resolve
+/// record, so keep every line and take the newest source/reason for the file
+/// content actions.
+fn merge_resolve_preview_record(existing: &mut ResolveRecord, record: ResolveRecord) {
+    if existing.action.is_empty() {
+        existing.action = record.action;
+    }
+    if !record.source.is_empty() {
+        existing.source = record.source;
+    }
+    if !record.reason.is_empty() {
+        existing.reason = record.reason;
+    }
+    for line in record.preview_lines {
+        if !existing.preview_lines.contains(&line) {
+            existing.preview_lines.push(line);
+        }
+    }
+}
+
+/// Parse a `resolve -n` capture into one row per file, preserving every
+/// preview line for files that moved through several source revisions.
+fn parse_resolve_preview(capture: &str) -> Vec<ResolveRecord> {
+    let mut records: Vec<ResolveRecord> = Vec::new();
+    for line in capture.lines() {
+        let Some(record) = parse_resolve_record_line(line) else {
+            continue;
+        };
+        if let Some(existing) = records
+            .iter_mut()
+            .find(|existing| existing.depot == record.depot)
+        {
+            merge_resolve_preview_record(existing, record);
+        } else {
+            records.push(record);
+        }
+    }
+    records
 }
 
 fn parse_resolve_result_line(line: &str) -> Option<(String, String)> {
@@ -8012,6 +8057,64 @@ fn resolve_result_key_matches(result_key: &str, target: &str) -> bool {
 
 fn resolve_result_was_skipped(text: &str) -> bool {
     text.to_ascii_lowercase().contains("resolve skipped")
+}
+
+fn resolve_result_matches_target(result_key: &str, target: &str) -> bool {
+    result_key == target
+        || target.starts_with(&format!("{result_key}#"))
+        || result_key == target.split('#').next().unwrap_or(target)
+        || resolve_result_key_matches(result_key, target)
+}
+
+/// Pick the action line for a requested file. A record accepted after several
+/// head moves prints one action line per skipped revision; the last line
+/// describes the newest source and is the one that must update the row.
+fn resolve_result_for_target<'a>(
+    results: &'a [(String, String)],
+    target: &str,
+) -> Option<&'a (String, String)> {
+    results
+        .iter()
+        .rev()
+        .find(|(depot, _)| resolve_result_matches_target(depot, target))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResolveOutcome {
+    Resolved,
+    Skipped,
+}
+
+impl ResolveOutcome {
+    fn resolved(self) -> bool {
+        matches!(self, ResolveOutcome::Resolved)
+    }
+
+    fn skipped(self) -> bool {
+        matches!(self, ResolveOutcome::Skipped)
+    }
+}
+
+/// Apply one accepted (or skipped) result to its row. A skipped merge leaves
+/// the file unresolved and selected so the user can choose a side.
+fn apply_resolve_outcome(
+    record: &mut ResolveRecord,
+    text: String,
+    skipped: bool,
+    label: &str,
+) -> ResolveOutcome {
+    record.result = Some(text);
+    if skipped {
+        record.resolved = false;
+        record.selected = true;
+        record.resolved_by.clear();
+        ResolveOutcome::Skipped
+    } else {
+        record.resolved = true;
+        record.selected = false;
+        record.resolved_by = label.to_string();
+        ResolveOutcome::Resolved
+    }
 }
 
 /// Serializes tests that redirect the process-wide settings file. Production
@@ -30949,28 +31052,9 @@ impl App {
 
     fn finish_resolve_preview(&mut self, error: bool) {
         self.resolve.previewing = false;
-        let mut parsed: Vec<ResolveRecord> = Vec::new();
-        for line in self.resolve.capture.lines() {
-            let Some(mut record) = parse_resolve_record_line(line) else {
-                continue;
-            };
+        let mut parsed = parse_resolve_preview(&self.resolve.capture);
+        for record in &mut parsed {
             record.local = self.resolve_local_for(&record.depot);
-            if let Some(existing) = parsed
-                .iter_mut()
-                .find(|existing| existing.depot == record.depot)
-            {
-                if existing.action.is_empty() {
-                    existing.action = record.action;
-                }
-                if existing.source.is_empty() {
-                    existing.source = record.source;
-                }
-                if existing.reason.is_empty() {
-                    existing.reason = record.reason;
-                }
-            } else {
-                parsed.push(record);
-            }
         }
         if self.resolve.preview_is_resolved {
             if !parsed.is_empty() {
@@ -31618,14 +31702,7 @@ impl App {
         let mut resolved_count = 0;
         let mut skipped_count = 0;
         for path in &targets {
-            let (matched, skipped) = results
-                .iter()
-                .find(|(depot, _)| {
-                    depot.as_str() == path.as_str()
-                        || path.starts_with(&format!("{depot}#"))
-                        || depot.as_str() == path.split('#').next().unwrap_or(path.as_str())
-                        || resolve_result_key_matches(depot, path)
-                })
+            let (matched, skipped) = resolve_result_for_target(&results, path)
                 .map(|(_, text)| (text.clone(), resolve_result_was_skipped(text)))
                 .unwrap_or_else(|| (fallback.clone(), false));
             if let Some(record) = self
@@ -31634,18 +31711,11 @@ impl App {
                 .iter_mut()
                 .find(|record| record.depot == *path)
             {
-                record.result = Some(matched);
-                if skipped {
-                    // "resolve skipped." leaves the workspace and the resolve
-                    // record unresolved; the user must choose a side.
-                    record.resolved = false;
-                    record.selected = true;
-                    skipped_count += 1;
-                } else {
-                    record.resolved = true;
-                    record.selected = false;
-                    record.resolved_by = label.clone();
+                let outcome = apply_resolve_outcome(record, matched, skipped, &label);
+                if outcome.resolved() {
                     resolved_count += 1;
+                } else if outcome.skipped() {
+                    skipped_count += 1;
                 }
             }
         }
@@ -31654,11 +31724,13 @@ impl App {
                 .resolve
                 .records
                 .iter()
-                .find(|record| record.depot == *path && record.resolved)
+                .find(|record| record.depot == *path)
                 .cloned();
             if let Some(record) = found {
                 self.resolve.resolved.retain(|done| done.depot != record.depot);
-                self.resolve.resolved.push(record);
+                if record.resolved {
+                    self.resolve.resolved.push(record);
+                }
             }
         }
         if resolved_count == 0 && skipped_count == 0 {
@@ -48792,12 +48864,24 @@ impl App {
                                                     TEXT_DIM
                                                 }),
                                         );
-                                    } else if !record.reason.is_empty() {
-                                        ui.label(
-                                            RichText::new(format!("    {}", record.reason))
-                                                .size(10.0)
-                                                .color(TEXT_DIM),
-                                        );
+                                    }
+                                    if record.preview_lines.is_empty() {
+                                        if !record.reason.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("    {}", record.reason))
+                                                    .size(10.0)
+                                                    .color(TEXT_DIM),
+                                            );
+                                        }
+                                    } else {
+                                        for line in &record.preview_lines {
+                                            ui.label(
+                                                RichText::new(format!("    {line}"))
+                                                    .monospace()
+                                                    .size(9.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
                                     }
                                 }
                             });
@@ -49161,6 +49245,21 @@ impl App {
                                             .size(10.0)
                                             .color(TEXT_DIM),
                                         );
+                                    }
+                                    if record.preview_lines.len() > 1 {
+                                        ui.label(
+                                            RichText::new("Skipped source revisions:")
+                                                .size(10.0)
+                                                .color(TEXT_DIM),
+                                        );
+                                        for line in &record.preview_lines {
+                                            ui.label(
+                                                RichText::new(line)
+                                                    .monospace()
+                                                    .size(9.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
                                     }
                                     ui.horizontal(|ui| {
                                         ui.add_enabled(
@@ -69194,6 +69293,216 @@ mod resolve_parse_tests {
         assert!(resolve_result_key_matches("//w/f.txt", "/ws/f.txt"));
         assert!(!resolve_result_key_matches("//w/other/f.txt", "/ws/sub/f.txt"));
         assert!(!resolve_result_was_skipped("//w/f.txt - copy from //depot/f.txt"));
+    }
+}
+
+#[cfg(test)]
+mod resolve_state_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let app = App::new(egui::Context::default(), None);
+        (app, settings)
+    }
+
+    fn record(depot: &str, selected: bool) -> ResolveRecord {
+        ResolveRecord {
+            depot: depot.to_string(),
+            selected,
+            ..ResolveRecord::default()
+        }
+    }
+
+    fn finish_accept(app: &mut App, side: ResolveAccept, capture: &str, path: &str) {
+        app.busy = Some(Job::ResolveApply);
+        app.resolve.page = ResolvePage::Interactive;
+        app.resolve.capture = capture.to_string();
+        app.resolve.apply_paths = vec![path.to_string()];
+        app.resolve.apply_accept = Some((path.to_string(), side));
+        app.resolve.apply_strategy = None;
+        app.finish_resolve_apply(false);
+    }
+
+    #[test]
+    fn preview_lines_map_to_records_and_keep_every_skipped_revision() {
+        let (mut app, _settings) = test_app("resolve-preview");
+        app.resolve.capture = concat!(
+            "/ws/a.txt - merging //depot/a.txt#2\n",
+            "/ws/b.txt - merging //depot/b.txt#1\n",
+            "/ws/a.txt - merging //depot/a.txt#3\n",
+            "No file(s) to resolve.\n",
+        )
+        .to_string();
+        app.resolve.preview_is_resolved = false;
+
+        app.finish_resolve_preview(false);
+
+        assert_eq!(app.resolve.records.len(), 2);
+        assert_eq!(app.resolve.selected, Some(0));
+        let a = app
+            .resolve
+            .records
+            .iter()
+            .find(|record| record.depot == "/ws/a.txt")
+            .expect("first file is reported");
+        assert_eq!(a.action, "merge");
+        assert_eq!(
+            a.preview_lines,
+            vec![
+                "/ws/a.txt - merging //depot/a.txt#2".to_string(),
+                "/ws/a.txt - merging //depot/a.txt#3".to_string(),
+            ],
+            "the preview keeps one line per skipped source revision"
+        );
+        assert_eq!(a.source, "//depot/a.txt#3", "content uses the newest source");
+        assert_eq!(a.reason, "merging //depot/a.txt#3");
+        assert!(a.selected);
+        assert!(!a.resolved);
+
+        let b = app
+            .resolve
+            .records
+            .iter()
+            .find(|record| record.depot == "/ws/b.txt")
+            .expect("second file is reported");
+        assert_eq!(b.preview_lines.len(), 1);
+        assert_eq!(b.source, "//depot/b.txt#1");
+        assert_eq!(
+            app.resolve.preview_note.as_deref(),
+            Some("2 unresolved file(s) reported by the client core.")
+        );
+    }
+
+    #[test]
+    fn accept_source_target_and_merged_update_the_record_set() {
+        for (side, action, label) in [
+            (ResolveAccept::Source, "copy from", "Source"),
+            (ResolveAccept::Target, "ignored", "Target"),
+            (ResolveAccept::Merged, "merge from", "Merged"),
+        ] {
+            let (mut app, _settings) = test_app(&format!("resolve-accept-{label}"));
+            let path = "/ws/f.txt";
+            app.resolve.records = vec![record(path, true)];
+            app.resolve.resolved.clear();
+
+            finish_accept(
+                &mut app,
+                side,
+                &format!("/ws/f.txt - {action} //depot/f.txt"),
+                path,
+            );
+
+            let accepted = &app.resolve.records[0];
+            assert!(accepted.resolved, "{label} accept resolves the row");
+            assert!(!accepted.selected, "{label} leaves the auto-resolve set");
+            assert_eq!(accepted.resolved_by, label);
+            assert_eq!(
+                accepted.result.as_deref(),
+                Some(format!("/ws/f.txt - {action} //depot/f.txt").as_str())
+            );
+            assert_eq!(app.resolve.resolved.len(), 1);
+            assert_eq!(app.resolve.resolved[0].depot, path);
+            assert_eq!(app.status, "Resolved 1 file(s)");
+            assert!(app.refresh_workspace_after_resolve);
+            assert!(app.resolve.error.is_none(), "{label} accept is not an error");
+        }
+    }
+
+    #[test]
+    fn skipped_result_stays_unresolved_and_leaves_the_resolved_set() {
+        let (mut app, _settings) = test_app("resolve-skipped");
+        app.busy = Some(Job::ResolveApply);
+        app.resolve.page = ResolvePage::Interactive;
+        app.resolve.records = vec![record("/ws/a.txt", true), record("/ws/b.txt", false)];
+        // A previous re-resolve accepted b; the skipped attempt must remove it.
+        app.resolve.resolved = vec![record("/ws/b.txt", false)];
+        app.resolve.apply_paths = vec!["/ws/a.txt".to_string(), "/ws/b.txt".to_string()];
+        app.resolve.apply_strategy = Some(ResolveStrategy::Safe);
+        app.resolve.apply_accept = None;
+        app.resolve.capture = concat!(
+            "/ws/a.txt - copy from //depot/a.txt\n",
+            "//w/b.txt - resolve skipped.\n",
+        )
+        .to_string();
+
+        app.finish_resolve_apply(false);
+
+        let a = &app.resolve.records[0];
+        assert!(a.resolved);
+        assert!(a.result.as_deref().unwrap().contains("copy from"));
+        let b = &app.resolve.records[1];
+        assert!(!b.resolved, "a skipped merge keeps the record unresolved");
+        assert!(b.selected, "the skipped file stays selected for another choice");
+        assert_eq!(b.resolved_by, "");
+        assert!(b.result.as_deref().unwrap().contains("resolve skipped"));
+        assert_eq!(
+            app.resolve.resolved.len(),
+            1,
+            "the skipped file leaves the resolved set"
+        );
+        assert_eq!(app.resolve.resolved[0].depot, "/ws/a.txt");
+        assert_eq!(app.status, "Resolved 1 file(s); skipped 1");
+        assert_eq!(app.resolve.selected, Some(1));
+        assert!(app.resolve.error.is_none());
+        assert!(app.refresh_workspace_after_resolve);
+    }
+
+    #[test]
+    fn repeated_accept_lines_use_the_newest_source_result() {
+        let (mut app, _settings) = test_app("resolve-newest");
+        let path = "/ws/f.txt";
+        let mut preview = record(path, true);
+        preview.source = "//depot/f.txt#3".to_string();
+        preview.preview_lines = vec![
+            "/ws/f.txt - merging //depot/f.txt#2".to_string(),
+            "/ws/f.txt - merging //depot/f.txt#3".to_string(),
+        ];
+        app.resolve.records = vec![preview];
+        app.resolve.resolved.clear();
+
+        finish_accept(
+            &mut app,
+            ResolveAccept::Source,
+            concat!(
+                "/ws/f.txt - vs //depot/f.txt#2\n",
+                "//w/f.txt - copy from //depot/f.txt#2\n",
+                "/ws/f.txt - vs //depot/f.txt#3\n",
+                "//w/f.txt - copy from //depot/f.txt#3\n",
+            ),
+            path,
+        );
+
+        let accepted = &app.resolve.records[0];
+        assert_eq!(
+            accepted.source, "//depot/f.txt#3",
+            "the row keeps the newest preview source"
+        );
+        assert_eq!(
+            accepted.result.as_deref(),
+            Some("//w/f.txt - copy from //depot/f.txt#3"),
+            "the last action line describes the newest source"
+        );
+        assert!(accepted.resolved);
+        assert!(!accepted.selected);
+    }
+
+    #[test]
+    fn result_matching_prefers_the_newest_and_handles_client_paths() {
+        let results = vec![
+            (
+                "/ws/sub/f.txt".to_string(),
+                "/ws/sub/f.txt - copy from //depot/f.txt#2".to_string(),
+            ),
+            (
+                "//w/sub/f.txt".to_string(),
+                "//w/sub/f.txt - copy from //depot/f.txt#3".to_string(),
+            ),
+        ];
+        let newest = resolve_result_for_target(&results, "/ws/sub/f.txt").unwrap();
+        assert!(newest.1.ends_with("#3"));
+        assert!(resolve_result_for_target(&results, "/ws/sub/f.txt#2").is_some());
+        assert!(resolve_result_for_target(&results, "/ws/other.txt").is_none());
     }
 }
 
