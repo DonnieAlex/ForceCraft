@@ -9,7 +9,7 @@ use forcecraft::protocol::{decode, encode, Message};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -17329,6 +17329,371 @@ fn valid_depot_pattern(p: &str) -> bool {
     p == "//..." || p == "//depot" || p.starts_with("//depot/")
 }
 
+/// The head fields a `files` listing prints. Keeping only these means the
+/// response path never clones a body or a revision history per row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileListRow {
+    depot: String,
+    head_rev: u32,
+    head_action: String,
+    head_change: u32,
+    head_type: String,
+}
+
+impl FileListRow {
+    fn from_record(depot: &str, record: &FileRecord) -> Self {
+        Self {
+            depot: depot.to_string(),
+            head_rev: record.head_rev,
+            head_action: record.head_action.clone(),
+            head_change: record.head_change,
+            head_type: record.head_type.clone(),
+        }
+    }
+}
+
+/// A `FileListRow` ordered only by depot path. The bounded `-m` heap uses this
+/// so it retains the first `max` rows in sorted order, not every match.
+struct DepotOrdered(FileListRow);
+
+impl PartialEq for DepotOrdered {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.depot == other.0.depot
+    }
+}
+
+impl Eq for DepotOrdered {}
+
+impl PartialOrd for DepotOrdered {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DepotOrdered {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.depot.cmp(&other.0.depot)
+    }
+}
+
+/// Counters for one listing selection. `selected` is the number of rows after
+/// `-m` (what the reference reports and metrics record); `matched` says whether
+/// any row passed the pattern and access filters, and `scanned` counts source
+/// rows examined so tests can prove `-m` stops the store query early.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ListingStats {
+    matched: bool,
+    selected: usize,
+    scanned: usize,
+}
+
+/// The `files` row body without its revision list. Only the head fields are
+/// decoded; revision rows are never read on this path.
+#[derive(Deserialize, Default)]
+struct StoredFileHead {
+    #[serde(default)]
+    head_rev: u32,
+    #[serde(default)]
+    head_action: String,
+    #[serde(default)]
+    head_change: u32,
+    #[serde(default)]
+    head_type: String,
+}
+
+/// A listing-specific store lookup. Bare `//...` covers every depot path, so
+/// it can stream from the same ordered query as a narrower prefix instead of
+/// falling back to the whole loaded map.
+fn listing_store_lookup(pattern: &str) -> Option<StoreLookup<'_>> {
+    if pattern == "//..." {
+        return Some(StoreLookup::Prefix("//"));
+    }
+    store_lookup(pattern)
+}
+
+/// Smallest string greater than every string starting with `prefix`, or `None`
+/// when the prefix has no successor. Mirrors the store's range helper so the
+/// streaming query walks the `files(depot)` index.
+fn listing_prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        if let Some(next) = char::from_u32(last as u32 + 1) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// One ordered, deduplicated `files` query for the requested lookups. Overlap
+/// between an exact path and a prefix (or repeated prefixes) is resolved by the
+/// caller skipping a depot equal to the previous one.
+fn store_listing_query(lookups: &[StoreLookup<'_>]) -> (String, Vec<String>) {
+    let mut clauses = Vec::new();
+    let mut params = Vec::new();
+    for lookup in lookups {
+        match lookup {
+            StoreLookup::Exact(depot) => {
+                params.push((*depot).to_string());
+                clauses.push(format!("depot = ?{}", params.len()));
+            }
+            StoreLookup::Prefix(raw) => {
+                let prefix = raw.strip_suffix("...").unwrap_or(raw);
+                // `//` is the root of every depot path and has no usable
+                // successor (`//0` sorts below `//depot/...`), so leave the
+                // upper bound open.
+                if prefix == "//" {
+                    params.push(prefix.to_string());
+                    clauses.push(format!("depot >= ?{}", params.len()));
+                } else if let Some(upper) = listing_prefix_upper_bound(prefix) {
+                    let low = params.len() + 1;
+                    params.push(prefix.to_string());
+                    params.push(upper);
+                    clauses.push(format!("(depot >= ?{low} AND depot < ?{})", low + 1));
+                } else {
+                    params.push(prefix.to_string());
+                    clauses.push(format!("depot >= ?{}", params.len()));
+                }
+            }
+        }
+    }
+    let sql = format!(
+        "SELECT depot, body, head_rev, head_type FROM files WHERE {} ORDER BY depot",
+        clauses.join(" OR ")
+    );
+    (sql, params)
+}
+
+/// Stream head rows from the metadata store in depot order.
+///
+/// `None` means the store cannot answer (missing database, unreadable schema,
+/// or a malformed first row), so the caller keeps the snapshot fallback. Once a
+/// row has been visited a later query error is returned rather than silently
+/// restarting the response. `-m` is applied here: the query stops after `max`
+/// selected rows and never materializes the full match set.
+fn for_each_store_listing_row(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    lookups: &[StoreLookup<'_>],
+    max: usize,
+    mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
+) -> Option<std::io::Result<ListingStats>> {
+    if lookups.is_empty() || !metadata::exists(root) {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        metadata::db_path(root),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(30));
+    let (sql, params) = store_listing_query(lookups);
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(stmt) => stmt,
+        Err(_) => return None,
+    };
+    let mut rows = match stmt.query(rusqlite::params_from_iter(params.iter())) {
+        Ok(rows) => rows,
+        Err(_) => return None,
+    };
+
+    let mut stats = ListingStats::default();
+    let mut previous: Option<String> = None;
+    loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                if stats.scanned == 0 {
+                    return None;
+                }
+                return Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("metadata store listing failed: {error}"),
+                )));
+            }
+        };
+        stats.scanned += 1;
+        let (depot, body, head_rev, head_type) = match (
+            row.get::<_, String>(0),
+            row.get::<_, String>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, String>(3),
+        ) {
+            (Ok(depot), Ok(body), Ok(head_rev), Ok(head_type)) => {
+                (depot, body, head_rev, head_type)
+            }
+            (Err(error), ..)
+            | (_, Err(error), ..)
+            | (_, _, Err(error), _)
+            | (_, _, _, Err(error)) => {
+                if stats.scanned == 1 {
+                    return None;
+                }
+                return Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("metadata store listing row failed: {error}"),
+                )));
+            }
+        };
+        if previous.as_deref() == Some(depot.as_str()) {
+            continue;
+        }
+        previous = Some(depot.clone());
+
+        let mut head: StoredFileHead = if body.trim().is_empty() {
+            StoredFileHead::default()
+        } else {
+            match serde_json::from_str(&body) {
+                Ok(head) => head,
+                Err(error) => {
+                    if stats.scanned == 1 {
+                        return None;
+                    }
+                    return Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("metadata store listing body failed: {error}"),
+                    )));
+                }
+            }
+        };
+        if head.head_rev == 0 {
+            head.head_rev = head_rev.max(0) as u32;
+        }
+        if head.head_type.is_empty() {
+            head.head_type = head_type;
+        }
+
+        let visible = {
+            let st = state.read_ok();
+            has_list_access(&st, user, &depot)
+        };
+        if !visible {
+            continue;
+        }
+        stats.matched = true;
+        if stats.selected < max {
+            if let Err(error) = visit(FileListRow {
+                depot,
+                head_rev: head.head_rev,
+                head_action: head.head_action,
+                head_change: head.head_change,
+                head_type: head.head_type,
+            }) {
+                return Some(Err(error));
+            }
+            stats.selected += 1;
+        }
+        if (max == 0 && stats.matched) || (max != usize::MAX && stats.selected >= max) {
+            break;
+        }
+    }
+    Some(Ok(stats))
+}
+
+/// Stream matching rows from the loaded snapshot. Used when the store is off,
+/// unavailable, or a pattern has no depot-path index (wildcards, basenames).
+///
+/// `-m` uses a bounded heap so only `max` rows are retained. An unbounded
+/// listing sorts depot keys and holds the read guard while it visits rows; the
+/// rows themselves stay in the existing snapshot and are never cloned.
+fn for_each_snapshot_listing_row(
+    state: &Arc<RwLock<State>>,
+    user: &str,
+    patterns: &[String],
+    max: usize,
+    mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
+) -> std::io::Result<ListingStats> {
+    let st = state.read_ok();
+    let matches = |depot: &str| {
+        patterns.is_empty()
+            || patterns
+                .iter()
+                .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
+    };
+    let mut stats = ListingStats::default();
+    if max == 0 {
+        for depot in st.files.keys() {
+            stats.scanned += 1;
+            if matches(depot) && has_list_access(&st, user, depot) {
+                stats.matched = true;
+                break;
+            }
+        }
+        return Ok(stats);
+    }
+    if max == usize::MAX {
+        let mut depots: Vec<&String> = st
+            .files
+            .keys()
+            .filter(|depot| matches(depot) && has_list_access(&st, user, depot))
+            .collect();
+        depots.sort();
+        stats.matched = !depots.is_empty();
+        stats.selected = depots.len();
+        for depot in depots {
+            if let Some(record) = st.files.get(depot.as_str()) {
+                visit(FileListRow::from_record(depot, record))?;
+            }
+        }
+        return Ok(stats);
+    }
+    let mut heap: BinaryHeap<DepotOrdered> = BinaryHeap::new();
+    for (depot, record) in st.files.iter() {
+        stats.scanned += 1;
+        if !matches(depot) || !has_list_access(&st, user, depot) {
+            continue;
+        }
+        stats.matched = true;
+        let row = FileListRow::from_record(depot, record);
+        if heap.len() < max {
+            heap.push(DepotOrdered(row));
+        } else if depot < &heap.peek().expect("non-empty heap").0.depot {
+            heap.pop();
+            heap.push(DepotOrdered(row));
+        }
+    }
+    let rows = heap.into_sorted_vec();
+    stats.selected = rows.len();
+    for row in rows {
+        visit(row.0)?;
+    }
+    Ok(stats)
+}
+
+/// Select and stream `files` rows in depot order. The store answers exact
+/// paths and `...` prefixes; everything else keeps the snapshot matcher. `-m`
+/// is applied while rows are produced, before anything is buffered.
+fn for_each_listing_row(
+    state: &Arc<RwLock<State>>,
+    root: &str,
+    user: &str,
+    patterns: &[String],
+    max: usize,
+    use_store: bool,
+    mut visit: impl FnMut(FileListRow) -> std::io::Result<()>,
+) -> std::io::Result<ListingStats> {
+    if use_store {
+        let lookups: Option<Vec<StoreLookup<'_>>> = if patterns.is_empty() {
+            Some(vec![StoreLookup::Prefix("//")])
+        } else {
+            patterns
+                .iter()
+                .map(|pattern| listing_store_lookup(pattern))
+                .collect()
+        };
+        if let Some(lookups) = lookups {
+            if let Some(result) =
+                for_each_store_listing_row(state, root, user, &lookups, max, &mut visit)
+            {
+                return result;
+            }
+        }
+    }
+    for_each_snapshot_listing_row(state, user, patterns, max, visit)
+}
+
 fn send_files(
     stream: &mut impl Write,
     state: &Arc<RwLock<State>>,
@@ -17337,16 +17702,33 @@ fn send_files(
     user: &str,
     msg: &Message,
 ) -> std::io::Result<()> {
-    let args: Vec<String> = msg
-        .args()
-        .iter()
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
-    let exclude_deleted = args.iter().any(|a| a == "-e");
-    let max = flag_value(&msg.args(), "-m")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(usize::MAX);
-    let patterns: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
+    let args = msg.args();
+    let mut exclude_deleted = false;
+    let mut max = usize::MAX;
+    let mut patterns: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = String::from_utf8_lossy(args[index]).into_owned();
+        match arg.as_str() {
+            "-e" => {
+                exclude_deleted = true;
+                index += 1;
+            }
+            "-m" => {
+                if let Some(value) = args.get(index + 1) {
+                    if let Ok(parsed) = String::from_utf8_lossy(value).parse::<usize>() {
+                        max = parsed;
+                    }
+                }
+                index += 2;
+            }
+            _ if arg.starts_with('-') => index += 1,
+            _ => {
+                patterns.push(arg);
+                index += 1;
+            }
+        }
+    }
     if let Some(p) = patterns.first() {
         if let Some(rest) = p.strip_prefix("//") {
             if let Some(name) = rest.split('/').next() {
@@ -17394,7 +17776,16 @@ fn send_files(
             let st = state.read_ok();
             let files = match store_labels {
                 Some(files) => files,
-                None => files_metadata(&st),
+                // A label is a bounded set of depot paths: copy only those
+                // records instead of the whole map with every history.
+                None => label_depots
+                    .iter()
+                    .filter_map(|depot| {
+                        st.files
+                            .get(depot)
+                            .map(|record| (depot.clone(), record.without_content()))
+                    })
+                    .collect(),
             };
             (st.label_revs.clone_inner(), st.labels.clone_inner(), files)
         };
@@ -17447,60 +17838,40 @@ fn send_files(
         }
         return send_release(stream);
     }
-    // Keep only the fields the listing prints. Cloning full `FileRecord`s
-    // (with their revision histories) here made a 1M-file listing consume
-    // hundreds of MiB per concurrent request.
-    struct FileListRow {
-        depot: String,
-        head_rev: u32,
-        head_action: String,
-        head_change: u32,
-        head_type: String,
-    }
+    // Stream compact rows in depot order. `-m` is applied by the selector, so
+    // an unconstrained listing never builds a full result vector and never
+    // clones a body or revision history.
     let listing_started = std::time::Instant::now();
-    let store_selected = if metadata_store_reads() {
-        store_access_filtered(state, root, user, &patterns, false)
-    } else {
-        None
-    };
-    let mut selected: Vec<FileListRow> = match store_selected {
-        Some(records) => records
-            .into_iter()
-            .map(|(depot, record)| FileListRow {
-                depot,
-                head_rev: record.head_rev,
-                head_action: record.head_action,
-                head_change: record.head_change,
-                head_type: record.head_type,
-            })
-            .collect(),
-        None => {
-            let st = state.read_ok();
-            st.files
-                .iter()
-                .filter(|(depot, _)| {
-                    patterns.is_empty()
-                        || patterns
-                            .iter()
-                            .any(|p| depot_matches(p, depot) || basename(p) == basename(depot))
-                })
-                .filter(|(depot, _)| has_list_access(&st, user, depot))
-                .map(|(depot, record)| FileListRow {
-                    depot: depot.clone(),
-                    head_rev: record.head_rev,
-                    head_action: record.head_action.clone(),
-                    head_change: record.head_change,
-                    head_type: record.head_type.clone(),
-                })
-                .collect()
-        }
-    };
-    selected.sort_by(|a, b| a.depot.cmp(&b.depot));
-    let had_match = !selected.is_empty();
-    selected.truncate(max);
-    metadata::metrics().record_listing(selected.len(), listing_started.elapsed());
-    if selected.is_empty() {
-        if had_match {
+    let stats = for_each_listing_row(
+        state,
+        root,
+        user,
+        &patterns,
+        max,
+        metadata_store_reads(),
+        |rec| {
+            if exclude_deleted && rec.head_action == "delete" {
+                return Ok(());
+            }
+            let rev = format!("#{}", rec.head_rev);
+            let change = format!("change {}", rec.head_change);
+            send_message_line(
+                stream,
+                "352327915",
+                "%depotFile%%depotRev% - %action% %change% (%type%)",
+                &[
+                    ("depotFile", rec.depot.as_str()),
+                    ("depotRev", rev.as_str()),
+                    ("action", rec.head_action.as_str()),
+                    ("change", change.as_str()),
+                    ("type", rec.head_type.as_str()),
+                ],
+            )
+        },
+    )?;
+    metadata::metrics().record_listing(stats.selected, listing_started.elapsed());
+    if stats.selected == 0 {
+        if stats.matched {
             return send_release(stream);
         }
         if !patterns.is_empty() {
@@ -17512,25 +17883,6 @@ fn send_files(
             )?;
         }
         return send_release(stream);
-    }
-    for rec in &selected {
-        if exclude_deleted && rec.head_action == "delete" {
-            continue;
-        }
-        let rev = format!("#{}", rec.head_rev);
-        let change = format!("change {}", rec.head_change);
-        send_message_line(
-            stream,
-            "352327915",
-            "%depotFile%%depotRev% - %action% %change% (%type%)",
-            &[
-                ("depotFile", rec.depot.as_str()),
-                ("depotRev", rev.as_str()),
-                ("action", rec.head_action.as_str()),
-                ("change", change.as_str()),
-                ("type", rec.head_type.as_str()),
-            ],
-        )?;
     }
     send_release(stream)
 }
@@ -24012,6 +24364,231 @@ mod metadata_read_tests {
         }
 
         let _ = std::fs::remove_dir_all(&missing_root);
+    }
+
+    fn listing_message(items: &[&str]) -> Message {
+        let mut msg = Message::new();
+        for item in items {
+            msg.put("", *item);
+        }
+        msg
+    }
+
+    fn run_files(
+        state: &Arc<RwLock<State>>,
+        root: &str,
+        user: &str,
+        args: &[&str],
+    ) -> String {
+        let mut out = Vec::new();
+        let msg = listing_message(args);
+        send_files(&mut out, state, root, "ws", user, &msg).unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn collect_listing(
+        state: &Arc<RwLock<State>>,
+        root: &str,
+        user: &str,
+        patterns: &[String],
+        max: usize,
+        use_store: bool,
+    ) -> (Vec<FileListRow>, ListingStats) {
+        let mut rows = Vec::new();
+        let stats = for_each_listing_row(state, root, user, patterns, max, use_store, |row| {
+            rows.push(row);
+            Ok(())
+        })
+        .unwrap();
+        (rows, stats)
+    }
+
+    #[test]
+    fn compact_listing_rows_match_snapshot_for_supported_patterns() {
+        let mut state = populated_state();
+        let (root, root_s) = persisted("listing-compact", &mut state);
+        let state = Arc::new(RwLock::new(state));
+        let cases = [
+            Vec::new(),
+            vec!["//depot/...".to_string()],
+            vec!["//depot/dir/...".to_string()],
+            vec!["//depot/a.txt".to_string()],
+            vec![
+                "//depot/a.txt".to_string(),
+                "//depot/other/...".to_string(),
+            ],
+            vec!["//...".to_string()],
+        ];
+        for patterns in cases {
+            let (store, store_stats) =
+                collect_listing(&state, &root_s, "alice", &patterns, usize::MAX, true);
+            let (snapshot, snapshot_stats) =
+                collect_listing(&state, &root_s, "alice", &patterns, usize::MAX, false);
+            assert_eq!(store, snapshot, "patterns {patterns:?}");
+            assert_eq!(store_stats.matched, snapshot_stats.matched);
+            assert_eq!(store_stats.selected, snapshot_stats.selected);
+            assert!(!store.is_empty(), "patterns {patterns:?}");
+        }
+
+        let (rows, _) = collect_listing(
+            &state,
+            &root_s,
+            "alice",
+            &["//depot/...".to_string()],
+            usize::MAX,
+            true,
+        );
+        assert!(rows.windows(2).all(|pair| pair[0].depot < pair[1].depot));
+        assert_eq!(rows[0].depot, "//depot/a.txt");
+        assert_eq!(rows[0].head_rev, 1);
+        assert_eq!(rows[0].head_action, "add");
+        assert_eq!(rows[0].head_change, 1);
+        assert_eq!(rows[0].head_type, "text");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn listing_max_stops_the_store_query_early() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let mut state = default_state();
+        for index in 0..2000u32 {
+            state.files.insert(
+                format!("//depot/file{index:05}.txt"),
+                record(1, index + 1, "add", 1_700_000_000 + index as i64),
+            );
+        }
+        let (root, root_s) = persisted("listing-max", &mut state);
+        let state = Arc::new(RwLock::new(state));
+        let patterns = vec!["//depot/...".to_string()];
+
+        let (rows, stats) = collect_listing(&state, &root_s, "alice", &patterns, 5, true);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(stats.selected, 5);
+        assert_eq!(stats.scanned, 5, "the store query should stop at -m");
+
+        let (rows, stats) = collect_listing(&state, &root_s, "alice", &patterns, 0, true);
+        assert!(rows.is_empty());
+        assert!(stats.matched);
+        assert_eq!(stats.selected, 0);
+        assert_eq!(stats.scanned, 1);
+
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+        let text = run_files(&state, &root_s, "alice", &["-m", "3", "//depot/..."]);
+        assert_eq!(text.matches("//depot/file").count(), 3);
+        // The value after `-m` is a limit, not a second filespec.
+        assert!(!text.contains("must refer to client"));
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn listing_ordering_access_and_exclude_deleted_are_unchanged() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let mut state = default_state();
+        state.files.insert(
+            "//depot/a.deleted".to_string(),
+            record(2, 5, "delete", 1_700_000_005),
+        );
+        state
+            .files
+            .insert("//depot/b.txt".to_string(), record(1, 1, "add", 1_700_000_001));
+        state
+            .files
+            .insert("//depot/c.txt".to_string(), record(1, 2, "add", 1_700_000_002));
+        state.files.insert(
+            "//depot/hidden.txt".to_string(),
+            record(1, 3, "add", 1_700_000_003),
+        );
+        state.protects = "write alice * * //...\nread alice * * -//depot/hidden.txt\n".to_string();
+        let (root, root_s) = persisted("listing-access", &mut state);
+        let state = Arc::new(RwLock::new(state));
+        let cases: [&[&str]; 4] = [
+            &["//depot/..."],
+            &["-e", "//depot/..."],
+            &["-m", "2", "//depot/..."],
+            &["-e", "-m", "2", "//depot/..."],
+        ];
+
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+        for args in cases {
+            let store = run_files(&state, &root_s, "alice", args);
+            std::env::remove_var("FORCECRAFT_METADATA_STORE");
+            let snapshot = run_files(&state, &root_s, "alice", args);
+            std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+            assert_eq!(store, snapshot, "args {args:?}");
+            assert!(!store.contains("hidden.txt"));
+        }
+        let text = run_files(&state, &root_s, "alice", &["-e", "//depot/..."]);
+        let b = text.find("//depot/b.txt").expect("b.txt listed");
+        let c = text.find("//depot/c.txt").expect("c.txt listed");
+        assert!(b < c, "depot order changed");
+        assert!(!text.contains("a.deleted"));
+
+        // -m limits the selected rows before -e drops deleted entries.
+        let text = run_files(&state, &root_s, "alice", &["-e", "-m", "2", "//depot/..."]);
+        assert!(!text.contains("a.deleted"));
+        assert!(text.contains("//depot/b.txt"));
+        assert!(!text.contains("//depot/c.txt"));
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_listing_does_not_retain_or_hydrate_histories() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var("FORCECRAFT_METADATA_STORE").ok();
+        let mut state = default_state();
+        for index in 0..1500u32 {
+            state.files.insert(
+                format!("//depot/bulk/{index:05}.txt"),
+                record(1, index + 1, "add", 1_700_000_000 + index as i64),
+            );
+        }
+        let (root, root_s) = persisted("listing-large", &mut state);
+        let flags = metadata::Flags {
+            lazy_revisions: true,
+            store: true,
+            shadow: false,
+            shadow_sample: 1,
+            shadow_store: false,
+            shadow_store_sample: 1,
+            stats_secs: 0,
+        };
+        let mut loaded = metadata::load(&root_s).expect("persisted state");
+        assert_eq!(metadata::apply_lazy_revisions(&mut loaded, &flags), 1500);
+        assert!(loaded
+            .files
+            .values()
+            .all(|record| record.revisions.is_empty()));
+        let state = Arc::new(RwLock::new(loaded));
+        let patterns = vec!["//depot/bulk/...".to_string()];
+
+        std::env::set_var("FORCECRAFT_METADATA_STORE", "1");
+        let (rows, stats) = collect_listing(&state, &root_s, "alice", &patterns, 3, true);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(stats.selected, 3);
+        assert_eq!(stats.scanned, 3);
+        let (rows, stats) = collect_listing(&state, &root_s, "alice", &patterns, usize::MAX, true);
+        assert_eq!(rows.len(), 1500);
+        assert_eq!(stats.selected, 1500);
+        assert!(state
+            .read_ok()
+            .files
+            .values()
+            .all(|record| record.revisions.is_empty()));
+        match previous {
+            Some(value) => std::env::set_var("FORCECRAFT_METADATA_STORE", value),
+            None => std::env::remove_var("FORCECRAFT_METADATA_STORE"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

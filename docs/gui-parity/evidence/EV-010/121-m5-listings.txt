@@ -1,0 +1,58 @@
+File listings — compact rows and early `-m` (2026-12-03)
+
+Issue #9 (M5) changes the `files` response path only. The
+`FORCECRAFT_METADATA_STORE` flag still defaults to off, and the flag-off
+listing keeps the loaded snapshot.
+
+Compact rows:
+- Both sources now produce `FileListRow` values that hold only the four head
+  fields the command prints: depot path, head revision, head action, head
+  change and head type. A body or a revision history is never cloned into a
+  per-request result vector.
+- The store source is a read-only query over the `files(depot)` index
+  (`SELECT depot, body, head_rev, head_type ... ORDER BY depot`). It never
+  joins or reads the `revisions` table and decodes only the head fields from
+  the row body.
+- Label members are copied for the label's own depot paths instead of cloning
+  the whole file map with every history.
+
+`-m` and response bounds:
+- `-m` is applied while the ordered store cursor is read: an unconstrained
+  `files //depot/...` or `files //...` stops after the requested number of
+  selected rows instead of materializing every match.
+- With the store off, `-m` uses a bounded heap of at most `max` rows, so the
+  snapshot path no longer builds the full result vector for a limited listing.
+- No wire-protocol pagination was added. An unbounded listing still emits every
+  row, and `-m` truncates exactly as before; no new truncation message exists.
+
+Behavior retained:
+- Depot-path ordering, the `-e` delete filter (applied after the `-m` count,
+  as before), list access checks, `@label` handling, the archive target check
+  and the existing "must refer to client ... or a depot" message are unchanged.
+- Unsupported patterns (wildcards, bare basenames) and a missing or unreadable
+  store still fall back to the snapshot matcher. A store error on the first
+  row falls back; a later error does not silently restart a partial response.
+- `-m` now consumes its value correctly instead of treating the value as an
+  extra filespec.
+
+Focused tests added in `Server/src/main.rs` (`metadata_read_tests`):
+- compact store rows equal snapshot rows for bare, `//...`, `//depot/...`,
+  directory-prefix, exact and mixed patterns, including head fields and order;
+- `-m 5` selects five rows and the store cursor reports only five scanned
+  rows; `-m 0` still notices a match but selects none;
+- store and snapshot output match for `-e`, `-m`, and `-e -m` together,
+  including the rule that `-e` drops deletes after the `-m` count;
+- 1,500 files with released lazy histories list correctly and are not
+  hydrated by a bounded or unbounded store listing.
+
+Checks:
+  cargo test -p forcecraft --bin forcecraft   170 passed
+  cargo check -p forcecraft                   ok
+  ./scripts/check-original-prose.sh           ok
+
+Residual:
+- The 1M memory/listing measurement is intentionally left to the orchestrator
+  (no 1M/parity/GUI run in this issue).
+- The flag-off snapshot path still sorts matching depot keys, so it keeps an
+  O(matches) key index for an unbounded listing; the flag-on store path streams
+  with O(1) row state. Removing the whole-map snapshot is M7.
