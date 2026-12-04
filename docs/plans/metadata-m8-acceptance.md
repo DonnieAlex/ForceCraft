@@ -280,6 +280,24 @@ record is
 A passing drill is also the restore evidence required before production bundles
 may be pruned; see section 9.
 
+### 8a. Opt-in round gate
+
+The drill is available as a round-gate step through
+[`../../scripts/restore-drill-gate.sh`](../../scripts/restore-drill-gate.sh):
+
+```sh
+SERVER_BIN=... FCC=... scripts/restore-drill-gate.sh --timeout 240
+scripts/restore-drill-gate.sh --dry-run
+```
+
+The helper wraps the drill with a total wall-clock bound and forwards a bounded
+per-command timeout. It never builds. Missing release binaries, required
+commands or a writable sandbox produce a `SKIP` line naming every reason and
+exit 0; `--require` makes a skip fatal and `--keep` forwards the drill sandbox.
+The step is opt-in by design: it is not part of every PR, the M8 harness or the
+twice-weekly scheduled build. Record a pass or skip on the round issue; a skip
+is not restore evidence.
+
 ## 9. Retention of acceptance and production backups
 
 M8 sandboxes, bundles and restored roots are disposable. Delete them with the

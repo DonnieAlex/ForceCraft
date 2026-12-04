@@ -286,6 +286,16 @@ red, revert the round with a revert commit; never rewrite the default branch.
 - Round build (orchestrator): one dispatched build on the round branch plus the
   full workspace tests, release bins and GUI, client/server parity, and a live
   check for behavior unit tests cannot cover.
+- **Restore drill (opt-in round check).** When a round touches backup/restore,
+  metadata storage or the release layout, run
+  `scripts/restore-drill-gate.sh --timeout 240`. It wraps
+  `scripts/restore-drill.sh` under a total timeout, never builds, and prints an
+  explicit skip naming missing binaries or an unavailable sandbox;
+  `--require` turns a skip into a failure and `--dry-run` checks readiness. This
+  stays opt-in: not every PR and not the scheduled build. Record the pass or
+  skip on the round issue; a skip is not restore evidence. See
+  [`metadata-m8-acceptance.md`](metadata-m8-acceptance.md) section 8 and
+  [`backup-retention.md`](../backup-retention.md) section 3.
 - The twice-weekly (Tuesday/Thursday) scheduled build on the default branch is
   the safety net.
 - Performance work adds a before/after measurement and a load run.
@@ -474,6 +484,12 @@ These were signed off and are active rules.
    `issueboard.py fixed` helper remains the fallback.
 9. **Local disk hygiene.** After a round merge, remove worktrees/branches and
    run `git worktree prune`; report reclaimed disk for large `target/` trees.
+10. **Opt-in restore drill.** When a round changes backup, restore, metadata
+    storage or the release layout, run
+    `scripts/restore-drill-gate.sh --timeout 240` and record the pass or skip on
+    the round issue. The helper is not part of the scheduled build or every PR;
+    a skip is not restore evidence. Use `--require` when the round must prove
+    the drill rather than record an unavailable environment.
 
 Still `[PENDING]`:
 

@@ -119,6 +119,21 @@ FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
   schema upgrade. See
   [`docs/upgrade-rollback.md`](../docs/upgrade-rollback.md) and
   [`docs/gui-parity/evidence/EV-010/137-upgrade-drill.txt`](../docs/gui-parity/evidence/EV-010/137-upgrade-drill.txt).
+- `restore-drill-gate.sh` is the opt-in round-gate wrapper for
+  `restore-drill.sh`. It applies a total wall-clock bound, passes a bounded
+  per-command timeout and never builds. When the release binaries, required
+  commands or a writable sandbox are missing it prints a `SKIP` line naming
+  every reason and exits 0, so an unavailable checkout does not fail a round;
+  `--require` makes a skip fatal. `--dry-run` checks readiness, `--keep`
+  forwards the drill sandbox, and the wrapper is not part of the scheduled
+  build or every PR.
+
+  ```sh
+  SERVER_BIN=... FCC=... scripts/restore-drill-gate.sh --timeout 240
+  scripts/restore-drill-gate.sh --dry-run
+  scripts/tests/test-restore-drill-gate.sh
+  ```
+
 - `prune-checkpoints.sh` is the dry-run-first retention helper. It scans
   `--dir` for checkpoint pairs and bundle directories, verifies bundles with
   `verify-backup.sh` at removal time, and keeps at least three verified bundles

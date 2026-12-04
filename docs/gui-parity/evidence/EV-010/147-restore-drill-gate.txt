@@ -1,0 +1,85 @@
+Restore drill opt-in round gate — 2026-12-04
+
+Issue #239. scripts/restore-drill-gate.sh was added as the documented opt-in
+round-gate wrapper for scripts/restore-drill.sh. A real drill run used the
+existing release binaries outside this worktree; no server build, parity suite,
+GUI, scheduled build or CI run was performed. Every server process stopped and
+the temporary sandbox was removed by the drill.
+
+Environment
+  host          Linux x86_64, loopback TCP only
+  server        /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft
+  client        /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc
+  checkout      /home/alessio/OpenCodeProjects/p4d/fc-wt-239
+                branch issue/239-restore-gate
+  dataset       one submitted text file, "forcecraft restore drill seed\n"
+  sandbox       /tmp/opencode/forcecraft-restore-r9UBtz (removed on success)
+
+Commands and results
+  bash -n scripts/restore-drill.sh                  # ok
+  bash -n scripts/restore-drill-gate.sh             # ok
+  scripts/tests/test-restore-drill-gate.sh          # 20 passed, 0 failed
+  scripts/check-original-prose.sh                   # original-prose: ok
+
+Opt-in gate, real drill
+  SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft \
+  FCC=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc \
+    scripts/restore-drill-gate.sh --timeout 180 --command-timeout 60
+
+  exit status 0
+
+Output
+restore-drill-gate: run: 180s total bound, 60s per command
+restore-drill: sandbox /tmp/opencode/forcecraft-restore-r9UBtz
+restore-drill: seed root /tmp/opencode/forcecraft-restore-r9UBtz/root port 54675
+restore-drill: checkpoint checkpoint.1
+restore-drill: backup /tmp/opencode/forcecraft-restore-r9UBtz/bundle
+backup-server: wrote 1 blob(s), 30 bytes to /tmp/opencode/forcecraft-restore-r9UBtz/bundle
+backup-server: all copied blobs verified
+restore-drill: verify /tmp/opencode/forcecraft-restore-r9UBtz/bundle
+verify-backup: OK: 1 blob(s) verified (1 database reference(s), 1 manifest entry, 0 extra warning(s))
+restore-drill: restored root /tmp/opencode/forcecraft-restore-r9UBtz/restore-root port 33135
+Verified 1 blob(s): 0 missing, 0 corrupt.
+restore-drill: restored files/fstat/print match the seed
+restore-drill: missing-blob: verify-backup rejected the bundle (exit 1, expected)
+restore-drill: truncated-blob: verify-backup rejected the bundle (exit 1, expected)
+restore-drill: missing-manifest: verify-backup rejected the bundle (exit 1, expected)
+restore-drill: corrupt-metadata: verify-backup rejected the bundle (exit 1, expected)
+restore-drill: corrupt-metadata: server refused to start (exit 1, expected)
+restore-drill: PASS: good bundle restored and served; corrupt bundles rejected
+restore-drill-gate: PASS: restore drill completed within 180s
+
+Dry run
+  SERVER_BIN=.../forcecraft FCC=.../fcc \
+    scripts/restore-drill-gate.sh --dry-run
+
+  exit status 0
+
+restore-drill-gate: ready: server=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft client=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc sandbox-parent=/tmp/opencode
+restore-drill-gate: dry-run: timeout --signal=TERM --kill-after=10 240 /home/alessio/OpenCodeProjects/p4d/fc-wt-239/scripts/restore-drill.sh --timeout 60
+
+Explicit skip without binaries in this worktree
+  scripts/restore-drill-gate.sh
+
+  exit status 0
+
+restore-drill-gate: SKIP: restore drill prerequisites are unavailable
+  - server binary not executable: /home/alessio/OpenCodeProjects/p4d/fc-wt-239/target/release/forcecraft (set SERVER_BIN; this gate never builds)
+  - client binary not executable: /home/alessio/OpenCodeProjects/p4d/fc-wt-239/target/release/fcc (set FCC; this gate never builds)
+restore-drill-gate: build the release binaries or point SERVER_BIN/FCC at existing ones; use --require to fail instead of skip.
+
+Helper smoke test coverage
+  - bash -n and --help.
+  - unknown option and zero timeout are usage errors.
+  - missing binaries print a skip naming both paths; --require makes it fail.
+  - dry run validates the sandbox probe and prints the resolved bounded command.
+  - a fake drill that outlives the total bound fails with the timeout message.
+  No test starts a server, opens a port, builds or runs the real drill; the
+  real drill is the opt-in gate run above.
+
+Limitations
+  The real run proves the wrapper and the existing drill on one small text
+  seed. It does not exercise a production bundle, TLS, replication, quotas, a
+  real schema upgrade or a full host. The helper is intentionally opt-in and is
+  not wired into .github/workflows/build.yaml, the scheduled build or the per-PR
+  path; a skip is recorded but is not restore evidence.
