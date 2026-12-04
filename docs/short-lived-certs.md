@@ -9,7 +9,9 @@ Use this page when you want routine credential expiry to carry most of the
 revocation burden, instead of publishing and distributing a fresh CRL for every
 ordinary certificate change. The local CRL path and its limits are described in
 [`tls-reverse-proxy.md`](tls-reverse-proxy.md) section 4.1 and
-[`server-security.md`](server-security.md); OCSP is not implemented.
+[`server-security.md`](server-security.md); OCSP is not implemented, and neither
+is a fetch of the certificate's CRL distribution point. The scope decision is
+[`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
 
 ## 1. What short-lived rotation does and does not do
 
@@ -288,7 +290,7 @@ rejected. Remove the override once fresh material is installed.
 | Control | What ForceCraft does | What it does not do |
 |---|---|---|
 | Short-lived leaf | Accepts a valid chain/name until expiry; renewal is operator-driven | No issuer, no scheduler, no automatic renewal, no live leaf reload |
-| Local CRL | Reads an operator-supplied file for server client certificates and proxy/broker upstream peers; applies `thisUpdate`/`nextUpdate` and issuer checks | No network fetch, no OCSP, no certificate-transparency check, no independent CRL signature verification |
+| Local CRL | Reads an operator-supplied file for server client certificates and proxy/broker upstream peers; applies `thisUpdate`/`nextUpdate` and issuer checks | No network fetch, no distribution-point download, no signature verification, no OCSP, no certificate-transparency check |
 | OCSP | Nothing | No responder request, no cached response, no stapling |
 
 The practical combination is:
@@ -298,6 +300,12 @@ The practical combination is:
 - keep the CRL file fresh and readable, and remove the optional override after
   an incident;
 - do not describe this deployment as OCSP-protected.
+
+The CRL is a local file because a network distribution point or an OCSP
+responder would add a handshake-blocking dependency and disclose certificate
+serials to a third party. Section 4.1 of
+[`tls-reverse-proxy.md`](tls-reverse-proxy.md) lists the failure modes; the
+decision record is [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
 
 A short-lived certificate does not bypass the CRL. If a serial is listed by a
 usable CRL, the connection is rejected even when the leaf is otherwise fresh.
@@ -338,6 +346,8 @@ After the overlap:
   trust modes, CRL configuration and the restart-based rotation procedure.
 - [`server-security.md`](server-security.md) — mutual-TLS mapping, audit,
   certificate rotation and the full list of revocation limits.
+- [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md) — why revocation
+  stays on a local file and what a future network implementation must prove.
 - [`upgrade-rollback.md`](upgrade-rollback.md) — upgrade, checkpoint, rollback
   and post-upgrade TLS verification.
 - [`gui-parity/evidence/EV-010/130-crl-revocation.txt`](gui-parity/evidence/EV-010/130-crl-revocation.txt)

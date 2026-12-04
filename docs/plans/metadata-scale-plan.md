@@ -212,19 +212,33 @@ behavior:
 
 ### E3 — Certificate revocation (CRL/OCSP)
 
+Decision: [`decisions/0001-crl-ocsp.md`](../decisions/0001-crl-ocsp.md)
+accepted on 2026-12-04. Revocation stays on an operator-supplied local file;
+no network fetch and no OCSP.
+
 - Implemented: a configured local CRL for client certificates and for
   proxy/broker upstream peers. The loader validates structure, issuer and
   `thisUpdate`/`nextUpdate`, rejects a listed leaf serial, and fails closed by
   default. `FORCECRAFT_TLS_CLIENT_CRL_OPTIONAL` and the proxy/broker
-  `--ssl-crl-optional` flag are the explicit offline overrides.
-- Not implemented: OCSP. No responder request or cached OCSP response exists;
-  do not claim OCSP.
-- Not implemented: fetching a CRL distribution point over the network. The
-  operator supplies and refreshes the file; no external service is used in CI.
+  `--ssl-crl-optional` flag are the explicit offline overrides. A positive
+  serial match is never overridden, and a deleted file keeps the last list
+  until it expires.
+- Not implemented by decision: OCSP. No responder request, cached response or
+  stapling exists; do not claim OCSP.
+- Not implemented by decision: fetching a CRL distribution point over the
+  network. The `CRLDistributionPoints` extension is not read. The operator
+  supplies and refreshes the file; no external service is used in CI.
+- Not implemented: independent CRL signature verification. The local file is a
+  trust input like the CA bundle. A future network fetch must add signature
+  verification first, because a fetched list without it could be forged.
 - Tests use a local CA/CRL generated at test time with `openssl`; the tests skip
   with a clear message when `openssl` is unavailable.
 - Alternative short-lived client certificates with a reloadable trust map remain
   a future option.
+- Reopening the decision requires: signature verification, an opt-in bounded
+  client that never blocks a handshake, local fixtures for valid/forged/stale/
+  unreachable responses, an explicit offline rule, and updated evidence. Do not
+  add a fetch, an OCSP path or a documentation claim before those exist.
 
 ## 10. Issue breakdown for the board
 
