@@ -1,0 +1,119 @@
+P0-10 live check: background refresh, activity and errors
+Date: 2026-12-04
+Task: #262 / P0-10
+
+Build
+-----
+Base commit: 424c722 (origin/master)
+GUI: target/debug/forcecraft-gui, debug profile, built from this branch
+Server: target/debug/forcecraft, same tree
+Tests: cargo test -p forcecraft-gui -> 159 passed, 0 failed
+Test-only hooks used: FORCECRAFT_GUI_SETTINGS, FORCECRAFT_GUI_SOCKET,
+FORCECRAFT_GUI_TAB, FORCECRAFT_GUI_SELECT, FORCECRAFT_GUI_DIALOG and
+FORCECRAFT_GUI_PREF_PAGE. No hook changes product behaviour when unset.
+
+Environment
+-----------
+Server: 127.0.0.1:18220, FORCECRAFT_ROOT=/tmp/opencode/fc-262/root
+Workspace: /tmp/opencode/fc-262/ws, client accept-ws, user accept
+Display: private kwin_wayland virtual output, Xwayland DISPLAY=:4, 1400x900
+Settings: isolated file, ui.refresh.interval=5 for the refresh/error run and
+ui.refresh.interval=0 for the cancellation run. The server and workspace were
+disposable loopback resources and were stopped afterwards.
+
+Seed
+----
+The workspace was created with a client spec whose view is
+//depot/... //accept-ws/...  Three files (src/hello.txt, src/util.rs,
+docs/readme.md) were added and submitted as change 1. hello.txt was edited and
+submitted as change 2, then reopened and edited locally for a pending row.
+With the GUI already loaded, docs/later.txt was added and submitted as change
+3 (the submit also carried the open hello.txt edit, so hello.txt moved to #3).
+
+Observed sequence
+-----------------
+1. Initial Files frame: three rows, status "Connected" and "Refreshed just
+   now". 249-gui-files-before-refresh.png.
+2. docs/later.txt was submitted through a separate fcc process. No refresh
+   key or button was pressed in the GUI. After seven seconds the Files table
+   showed later.txt and hello.txt at #3, the status read "Refreshed just now",
+   and the tree matched the four depot files. 250-gui-files-after-auto-refresh.png.
+3. The activity button opened a list of 12 commands with state, duration and
+   item counts (for example user-files completed in 2-4 ms with 3-4 items,
+   user-have completed in 1 ms, user-changes pending/shelved completed, and
+   user-opened completed in 15 ms). The footer showed the last refresh age.
+   251-gui-activity-popup.png.
+4. The server process was stopped without touching the GUI. After seven
+   seconds the status bar read "Connection lost" and "Refreshed 25.2s ago"; a
+   red error badge and an error banner appeared. The banner named the endpoint
+   and said automatic reconnect was scheduled in 30 seconds (attempt 1). The
+   previous four rows stayed visible, but the age and connection state made
+   their staleness explicit rather than presenting them as fresh.
+   252-gui-before-server-stop.png, 253-gui-server-stopped.png.
+5. The error badge opened the Errors window: "1 of 1", Error, command
+   "user-files", message "connect 127.0.0.1:18220: Connection refused (os
+   error 111)". With one entry Previous and Next were disabled; Copy and Clear
+   were enabled. 254-gui-error-window.png.
+6. Switching to the Pending tab let the timer run another active-view query.
+   A scheduled reconnect probe also failed, so the list held three distinct
+   commands: user-files, user-opened and user-info. 255-gui-second-error-pending.png,
+   256-gui-error-window-three.png. Previous moved to "2 of 3" (user-info) and
+   again to "1 of 3" (user-files); Next was enabled whenever an older entry
+   existed and disabled on the newest entry. 257-gui-error-previous.png,
+   258-gui-error-first.png.
+7. The server was restarted and Connection > Reconnect was used. The menu
+   offered Reconnect while the link was down; after the probe the status bar
+   returned to "Connected" and "Refreshed 2.3s ago". The reconnect notification
+   was visible and the old error history stayed reviewable.
+   259-gui-reconnect-menu.png, 260-gui-reconnected.png.
+8. On the Pending tab the reconnect refresh returned the normal empty-open
+   reply. Activity recorded user-opened as "completed" in 4-5 ms, not failed,
+   and no new error entry was added. 261-gui-activity-after-reconnect.png.
+9. Cancellation: auto-refresh was disabled to isolate the command. With the
+   local copy of later.txt absent, a Get Latest action was launched while the
+   server process was stopped (SIGSTOP), leaving the command blocked. The
+   Activity window showed the command running with elapsed time and an enabled
+   Cancel button. Cancel produced "fcc: cancellation requested" and
+   "fcc: Operation cancelled"; the entry became "cancelled" with its duration
+   and the queued-command list was dropped. 262-gui-cancel-running.png,
+   263-gui-cancelling.png, 264-gui-cancelled.png. The cancelled job in this
+   frame is a listing query, not a sync or submit; the same worker and cancel
+   token are shared, but sync/submit-specific cancellation is [PENDING].
+10. The run exposed a real copy defect in Preferences > Performance: the page
+    said the client core "exposes no cancellation hook, so Cancel stays
+    disabled", while the live Activity window had an enabled Cancel that
+    stopped the command. The stale claim was replaced with the actual
+    client-boundary cancellation behaviour and a regression test now checks
+    that the note keeps describing the wired path.
+    265-gui-preferences-stale-cancel-text.png,
+    266-gui-preferences-cancel-text-fixed.png.
+
+Server/client checks after the run
+----------------------------------
+    fcc files
+    //depot/docs/later.txt#1 - add change 3 (text)
+    //depot/docs/readme.md#1 - add change 1 (text)
+    //depot/src/hello.txt#3 - edit change 3 (text)
+    //depot/src/util.rs#1 - add change 1 (text)
+
+    fcc opened
+    File(s) not opened on this client.
+
+Suggestions/limits
+------------------
+- Timed refresh was observed on the Files view and updated both the table and
+  the tree without F5. The timer pauses while a dialog/popup is open, while a
+  command is running, or while disconnected; this is the designed coalescing
+  behaviour, not a missing refresh.
+- Error entries are aggregated by identical message and command; the count is
+  visible in the window and the family notification. Selection survives new
+  errors, and Previous/Next wrap through the recorded entries.
+- Stale rows remain on screen after a disconnect, but the status bar states
+  "Connection lost" and the elapsed age; they are not labelled as fresh.
+- Cancellation was verified for a blocked listing command. Sync and submit
+  cancellation remain [PENDING] for a later run with a controlled slow
+  transfer.
+- Only the X11/Xwayland backend was exercised. The server was restartable on
+  the same root; a mid-transfer socket drop was simulated by stopping the
+  server, not by a network partition.
+- No vendor assets, copied prose or credentials were added.
