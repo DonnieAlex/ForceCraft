@@ -10087,62 +10087,61 @@ fn handle_client<S: ClientIo + Send>(
                                 ensure_history_for_write(&mut st, root, depot);
                             }
                         }
+                        let callback = msg.get_str("resolveCallback") == Some("1");
+                        let safe_callback = msg.get_str("resolveSafeCallback") == Some("1");
                         for (rec, binary) in records {
-                            let remote_source = if matches!(choice, Some(ResolveChoice::Source))
-                                && !allow_local_io
-                                && msg.get_str("resolveCallback") == Some("1")
-                            {
-                                let st = state.read_ok();
-                                st.resolves
-                                    .get(&resolve_key(&client, &rec.depot))
-                                    .and_then(|resolve| {
-                                        if !workspace_local_allowed(&st, &client, &resolve.local) {
-                                            return None;
+                            let mut remote_safe = RemoteSafe::Unavailable;
+                            let mut remote_source = None;
+                            if !allow_local_io {
+                                if matches!(choice, Some(ResolveChoice::Source)) && callback {
+                                    remote_safe = RemoteSafe::Source;
+                                    let st = state.read_ok();
+                                    remote_source = resolve_stream_content(&st, &client, &rec);
+                                } else if matches!(choice, Some(ResolveChoice::Safe)) {
+                                    let probe = {
+                                        let st = state.read_ok();
+                                        remote_safe_probe(&st, &client, &rec)
+                                    };
+                                    if let Some(probe) = probe {
+                                        let mut status = None;
+                                        if !probe.source_is_base && safe_callback {
+                                            // Ask the client to hash its own copy;
+                                            // the server never opens the path.
+                                            send_resolve_safe_check(&mut stream, &probe)?;
+                                            status = read_resolve_safe_reply(
+                                                &mut stream,
+                                                &mut deferred,
+                                            )?;
                                         }
-                                        let source = st.files.get(&resolve.source_depot)?;
-                                        let (content, content_id, size, digest) =
-                                            if source.head_rev == resolve.source_rev {
-                                                (
-                                                    source.content.clone(),
-                                                    source.content_id.clone(),
-                                                    source.content_size,
-                                                    source.content_digest.clone(),
-                                                )
-                                            } else {
-                                                let revision = source
-                                                    .revisions
-                                                    .iter()
-                                                    .find(|rev| rev.rev == resolve.source_rev)?;
-                                                (
-                                                    revision.content.clone(),
-                                                    revision.content_id.clone(),
-                                                    revision.content_size,
-                                                    revision.content_digest.clone(),
-                                                )
-                                            };
-                                        Some((
-                                            resolve.local.clone(),
-                                            content,
-                                            content_id,
-                                            size,
-                                            digest,
-                                            source.head_type.clone(),
-                                        ))
-                                    })
-                            } else {
-                                None
-                            };
+                                        remote_safe = remote_safe_decision(
+                                            &probe,
+                                            safe_callback,
+                                            status.as_deref(),
+                                        );
+                                        if remote_safe == RemoteSafe::WorkspaceIsBase {
+                                            let st = state.read_ok();
+                                            remote_source =
+                                                resolve_stream_content(&st, &client, &rec);
+                                            if remote_source.is_none() {
+                                                // Never mark the record resolved
+                                                // without the client-side write.
+                                                remote_safe = RemoteSafe::Unavailable;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let defer_commit = remote_source.is_some();
                             let result = {
                                 let mut st = state.write_ok();
-                                accept_resolve(
+                                accept_resolve_with(
                                     &mut st,
                                     &client,
                                     &rec.depot,
                                     choice.unwrap_or(ResolveChoice::Safe),
                                     root,
                                     allow_local_io,
-                                    msg.get_str("resolveCallback") == Some("1"),
+                                    remote_safe,
                                     defer_commit,
                                 )
                             };
@@ -10186,17 +10185,13 @@ fn handle_client<S: ClientIo + Send>(
                                             }
                                             if applied {
                                                 let mut st = state.write_ok();
-                                                if let Some(record) = st
-                                                    .resolves
-                                                    .get_mut(&resolve_key(&client, &rec.depot))
-                                                {
-                                                    record.resolved = true;
-                                                    record.accepted = "source".to_string();
-                                                    record.pending_sources.clear();
+                                                if let Some(record) = mark_remote_source_resolved(
+                                                    &mut st,
+                                                    &client,
+                                                    &rec.depot,
+                                                ) {
+                                                    done.record = record;
                                                 }
-                                                done.record.resolved = true;
-                                                done.record.accepted = "source".to_string();
-                                                done.record.pending_sources.clear();
                                             } else {
                                                 send_message_line(
                                                     &mut stream,
@@ -10208,6 +10203,14 @@ fn handle_client<S: ClientIo + Send>(
                                         }
                                     }
                                     if applied {
+                                        if remote_safe == RemoteSafe::WorkspaceChanged {
+                                            send_message_line(
+                                                &mut stream,
+                                                "318773565",
+                                                "%depot% - safe resolve skipped: the workspace differs from the base revision; use -at, -ay or -am explicitly.",
+                                                &[("depot", &rec.depot)],
+                                            )?;
+                                        }
                                         let lines = match done.stats {
                                             Some(stats) => format_resolve_merge_lines(
                                                 &done.record,
@@ -17428,6 +17431,191 @@ fn path_confined_to_root(root: &str, local: &str) -> bool {
     target.starts_with(&root_path)
 }
 
+/// How a remote resolve request was proven before `accept_resolve_with` runs.
+///
+/// A remote workspace cannot be inspected by the server. `-at` already streams
+/// the source through the client callback; safe resolve (`-as`) additionally
+/// needs to know whether the workspace still matches the recorded base. A
+/// capability client answers that question by hashing its own copy, so the
+/// server never opens the path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RemoteSafe {
+    /// No callback, no proof, or a proof that cannot be trusted.
+    Unavailable,
+    /// `-at` from a callback-capable client; the caller streams the source.
+    Source,
+    /// The incoming side equals the base revision, so the workspace is kept.
+    SourceIsBase,
+    /// The client proved its workspace equals the base revision; stream source.
+    WorkspaceIsBase,
+    /// The client proved its workspace differs from the base; leave unresolved.
+    WorkspaceChanged,
+}
+
+/// Metadata used for a safe-resolve check without touching the workspace.
+struct RemoteSafeProbe {
+    source_is_base: bool,
+    local: String,
+    base_size: u64,
+    base_digest: String,
+}
+
+/// True when `local` is lexically inside the client's declared root.
+///
+/// Remote callback paths are never opened by the server, so the root may not
+/// exist on the server host and cannot be canonicalized. The client still
+/// applies its own canonical workspace confinement before writing. This check
+/// only prevents the server from forwarding an obviously escaped path.
+fn remote_workspace_local_allowed(st: &State, client: &str, local: &str) -> bool {
+    let Some(spec) = st.clients.get(client) else {
+        return false;
+    };
+    let root = spec_field(spec, "Root").unwrap_or_default();
+    let root = root.trim().trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    let root_path = std::path::Path::new(root);
+    let local_path = std::path::Path::new(local);
+    if !root_path.is_absolute() || !local_path.is_absolute() {
+        return false;
+    }
+    if local_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    local_path == root_path || local_path.starts_with(root_path)
+}
+
+/// Compare the incoming revision with the recorded base using stored metadata
+/// only. `None` means safe resolve cannot be evaluated without local I/O.
+fn remote_safe_probe(st: &State, client: &str, rec: &ResolveRecord) -> Option<RemoteSafeProbe> {
+    if !remote_workspace_local_allowed(st, client, &rec.local) {
+        return None;
+    }
+    let source_file = st.files.get(&rec.source_depot)?;
+    let source = content_ref_at_revision(source_file, rec.source_rev)?;
+    let source_digest = content_digest_at_revision(source_file, rec.source_rev);
+    let target_file = st.files.get(&rec.depot)?;
+    let base_rev = if rec.base_rev == 0 {
+        target_file.head_rev
+    } else {
+        rec.base_rev
+    };
+    let base = content_ref_at_revision(target_file, base_rev)?;
+    let base_digest = content_digest_at_revision(target_file, base_rev);
+    let source_is_base = content_refs_equal(&source, source_digest, &base, base_digest);
+    let (base_size, base_digest) =
+        stored_size_digest(base.content, base.content_size, base_digest.unwrap_or(""));
+    if base_digest.is_empty() {
+        // A lazy body without a stored digest cannot be compared client-side.
+        return None;
+    }
+    Some(RemoteSafeProbe {
+        source_is_base,
+        local: rec.local.clone(),
+        base_size,
+        base_digest,
+    })
+}
+
+/// Turn the metadata probe plus the client's check answer into a decision.
+/// A missing answer is treated as "changed", which leaves the record
+/// unresolved instead of accepting bytes the client may not expect.
+fn remote_safe_decision(
+    probe: &RemoteSafeProbe,
+    safe_callback: bool,
+    check_status: Option<&str>,
+) -> RemoteSafe {
+    if probe.source_is_base {
+        return RemoteSafe::SourceIsBase;
+    }
+    if !safe_callback {
+        return RemoteSafe::Unavailable;
+    }
+    match check_status {
+        Some("same") => RemoteSafe::WorkspaceIsBase,
+        _ => RemoteSafe::WorkspaceChanged,
+    }
+}
+
+/// Conservative chunk statistics for a remote safe decision. The workspace
+/// body stays on the client, so the server can report which side changed but
+/// not the reference's exact chunk counts.
+fn remote_safe_stats(proven: RemoteSafe) -> MergeStats {
+    match proven {
+        RemoteSafe::SourceIsBase => MergeStats {
+            yours: 1,
+            ..MergeStats::default()
+        },
+        RemoteSafe::WorkspaceIsBase => MergeStats {
+            theirs: 1,
+            ..MergeStats::default()
+        },
+        _ => MergeStats {
+            conflicting: 1,
+            ..MergeStats::default()
+        },
+    }
+}
+
+/// The source revision body for a remote callback client. Returns `None` when
+/// the path is not confined or the revision is unavailable, so the caller can
+/// fail closed instead of marking a record resolved without a write.
+fn resolve_stream_content(
+    st: &State,
+    client: &str,
+    rec: &ResolveRecord,
+) -> Option<(String, Vec<u8>, String, u64, String, String)> {
+    if !remote_workspace_local_allowed(st, client, &rec.local) {
+        return None;
+    }
+    let source = st.files.get(&rec.source_depot)?;
+    let (content, content_id, size, digest) = if source.head_rev == rec.source_rev {
+        (
+            source.content.clone(),
+            source.content_id.clone(),
+            source.content_size,
+            source.content_digest.clone(),
+        )
+    } else {
+        let revision = source
+            .revisions
+            .iter()
+            .find(|rev| rev.rev == rec.source_rev)?;
+        (
+            revision.content.clone(),
+            revision.content_id.clone(),
+            revision.content_size,
+            revision.content_digest.clone(),
+        )
+    };
+    Some((
+        rec.local.clone(),
+        content,
+        content_id,
+        size,
+        digest,
+        source.head_type.clone(),
+    ))
+}
+
+/// Mark a remote accept-source record resolved after the client confirmed its
+/// workspace write. Kept separate so the deferred commit is testable.
+fn mark_remote_source_resolved(
+    st: &mut State,
+    client: &str,
+    depot: &str,
+) -> Option<ResolveRecord> {
+    let slot = st.resolves.get_mut(&resolve_key(client, depot))?;
+    slot.resolved = true;
+    slot.accepted = "source".to_string();
+    slot.pending_sources.clear();
+    Some(slot.clone())
+}
+
 /// Outcome of applying one accept decision.
 ///
 /// `stats` is present when the decision came from the three-way merge engine
@@ -17689,6 +17877,7 @@ fn analyze_local_merge(
 /// when the source matches the base) and otherwise leaves the file unresolved,
 /// exactly like the reference. Local `-am` writes the merged bytes when the
 /// merge is conflict-free and leaves the workspace untouched on conflict.
+#[cfg(test)]
 fn accept_resolve(
     st: &mut State,
     client: &str,
@@ -17697,6 +17886,35 @@ fn accept_resolve(
     root: &str,
     allow_local_io: bool,
     remote_callback: bool,
+    defer_commit: bool,
+) -> Result<ResolveAcceptance, String> {
+    // Existing callers only distinguish "a callback client may stream the
+    // source" from "no remote proof"; safe resolve uses the richer variant.
+    let remote = if remote_callback {
+        RemoteSafe::Source
+    } else {
+        RemoteSafe::Unavailable
+    };
+    accept_resolve_with(
+        st,
+        client,
+        depot,
+        choice,
+        root,
+        allow_local_io,
+        remote,
+        defer_commit,
+    )
+}
+
+fn accept_resolve_with(
+    st: &mut State,
+    client: &str,
+    depot: &str,
+    choice: ResolveChoice,
+    root: &str,
+    allow_local_io: bool,
+    remote: RemoteSafe,
     defer_commit: bool,
 ) -> Result<ResolveAcceptance, String> {
     let key = resolve_key(client, depot);
@@ -17713,47 +17931,67 @@ fn accept_resolve(
             )
         {
             if !allow_local_io {
-                return Err(format!(
-                    "{} - non-text resolve needs local workspace access to compare the sides; use -at or -ay.",
-                    rec.depot
-                ));
-            }
-            let analysis = analyze_binary_merge(st, client, &rec)?;
-            if analysis.workspace_is_base {
-                // Only the incoming side changed: copy it, exactly like -at.
-                let source = st
-                    .files
-                    .get(&rec.source_depot)
-                    .and_then(|file| content_ref_at_revision(file, rec.source_rev))
-                    .ok_or_else(|| {
-                        format!(
-                            "{}#{} - source revision is no longer available.",
-                            rec.source_depot, rec.source_rev
-                        )
-                    })?;
-                if !workspace_local_allowed(st, client, &rec.local) {
+                if !matches!(choice, ResolveChoice::Safe) {
                     return Err(format!(
-                        "{} - resolve path is outside the client workspace.",
+                        "{} - non-text resolve needs local workspace access to compare the sides; use -at or -ay.",
                         rec.depot
                     ));
                 }
-                write_workspace_content(&rec.local, root, source.content, source.content_id)
-                    .map_err(|error| {
-                        format!("{} - cannot write workspace file: {}", rec.depot, error)
-                    })?;
-                ("source", Some(analysis.stats), false)
-            } else if analysis.source_is_base {
-                // Only the workspace side changed: keep it.
-                ("target", Some(analysis.stats), false)
+                match remote {
+                    RemoteSafe::SourceIsBase => {
+                        ("target", Some(remote_safe_stats(remote)), false)
+                    }
+                    RemoteSafe::WorkspaceIsBase => {
+                        ("source", Some(remote_safe_stats(remote)), false)
+                    }
+                    RemoteSafe::WorkspaceChanged => {
+                        ("", Some(remote_safe_stats(remote)), true)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
+                            rec.depot
+                        ))
+                    }
+                }
             } else {
-                // Binary sides cannot be combined as lines; the reference
-                // prints a non-text diff and leaves the record unresolved.
-                ("", Some(analysis.stats), true)
+                let analysis = analyze_binary_merge(st, client, &rec)?;
+                if analysis.workspace_is_base {
+                    // Only the incoming side changed: copy it, exactly like -at.
+                    let source = st
+                        .files
+                        .get(&rec.source_depot)
+                        .and_then(|file| content_ref_at_revision(file, rec.source_rev))
+                        .ok_or_else(|| {
+                            format!(
+                                "{}#{} - source revision is no longer available.",
+                                rec.source_depot, rec.source_rev
+                            )
+                        })?;
+                    if !workspace_local_allowed(st, client, &rec.local) {
+                        return Err(format!(
+                            "{} - resolve path is outside the client workspace.",
+                            rec.depot
+                        ));
+                    }
+                    write_workspace_content(&rec.local, root, source.content, source.content_id)
+                        .map_err(|error| {
+                            format!("{} - cannot write workspace file: {}", rec.depot, error)
+                        })?;
+                    ("source", Some(analysis.stats), false)
+                } else if analysis.source_is_base {
+                    // Only the workspace side changed: keep it.
+                    ("target", Some(analysis.stats), false)
+                } else {
+                    // Binary sides cannot be combined as lines; the reference
+                    // prints a non-text diff and leaves the record unresolved.
+                    ("", Some(analysis.stats), true)
+                }
             }
         } else {
             match choice {
                 ResolveChoice::Source => {
-                    if !allow_local_io && !remote_callback {
+                    if !allow_local_io && remote != RemoteSafe::Source {
                         return Err(format!(
                             "{} - accepting the source requires local workspace access; sync the source revision and resolve in the workspace.",
                             rec.depot
@@ -17769,7 +18007,12 @@ fn accept_resolve(
                                 rec.source_depot, rec.source_rev
                             )
                         })?;
-                    if !workspace_local_allowed(st, client, &rec.local) {
+                    let confined = if allow_local_io {
+                        workspace_local_allowed(st, client, &rec.local)
+                    } else {
+                        remote_workspace_local_allowed(st, client, &rec.local)
+                    };
+                    if !confined {
                         return Err(format!(
                             "{} - resolve path is outside the client workspace.",
                             rec.depot
@@ -17847,25 +18090,44 @@ fn accept_resolve(
                 }
                 ResolveChoice::Safe => {
                     if !allow_local_io {
-                        return Err(format!(
-                            "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
-                            rec.depot
-                        ));
-                    }
-                    let analysis = analyze_local_merge(st, client, &rec, root)?;
-                    if analysis.source_is_base {
-                        // The incoming side is unchanged: the workspace is the answer.
-                        ("target", Some(analysis.stats), false)
-                    } else if analysis.workspace_is_base {
-                        // The workspace is unchanged: take the incoming side.
-                        write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                            format!("{} - cannot write workspace file: {}", rec.depot, error)
-                        })?;
-                        ("source", Some(analysis.stats), false)
+                        match remote {
+                            RemoteSafe::SourceIsBase => {
+                                // The incoming side is unchanged: the workspace is the answer.
+                                ("target", Some(remote_safe_stats(remote)), false)
+                            }
+                            RemoteSafe::WorkspaceIsBase => {
+                                // The client proved its copy still matches the base;
+                                // the caller streams the source into the workspace.
+                                ("source", Some(remote_safe_stats(remote)), false)
+                            }
+                            RemoteSafe::WorkspaceChanged => {
+                                // The workspace and the incoming side both changed; keep
+                                // the record unresolved, exactly like a local `-as` skip.
+                                ("", Some(remote_safe_stats(remote)), true)
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
+                                    rec.depot
+                                ))
+                            }
+                        }
                     } else {
-                        // Both sides changed: the reference leaves the file unresolved
-                        // even when the edits do not overlap.
-                        ("", Some(analysis.stats), true)
+                        let analysis = analyze_local_merge(st, client, &rec, root)?;
+                        if analysis.source_is_base {
+                            // The incoming side is unchanged: the workspace is the answer.
+                            ("target", Some(analysis.stats), false)
+                        } else if analysis.workspace_is_base {
+                            // The workspace is unchanged: take the incoming side.
+                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                                format!("{} - cannot write workspace file: {}", rec.depot, error)
+                            })?;
+                            ("source", Some(analysis.stats), false)
+                        } else {
+                            // Both sides changed: the reference leaves the file unresolved
+                            // even when the edits do not overlap.
+                            ("", Some(analysis.stats), true)
+                        }
                     }
                 }
                 ResolveChoice::Force => {
@@ -20122,6 +20384,60 @@ fn send_resolve_download(
         .put("handle", "resolve")
         .put("func", "client-CloseFile");
     send(stream, &close)
+}
+
+/// Ask a capability client to compare its own workspace copy with the base
+/// revision digest. The server never opens this path for a remote workspace.
+fn send_resolve_safe_check(
+    stream: &mut impl Write,
+    probe: &RemoteSafeProbe,
+) -> std::io::Result<()> {
+    let mut check = Message::new();
+    check
+        .put("func2", new_token().as_str())
+        .put("path", probe.local.as_str())
+        .put("type", "000")
+        .put("digest", probe.base_digest.as_str())
+        .put("fileSize", probe.base_size.to_string())
+        .put("confirm", "server-ResolveSafe")
+        .put("func", "client-CheckFile");
+    send(stream, &check)
+}
+
+/// Wait for the safe-resolve check answer, deferring unrelated frames for the
+/// session loop. A missing answer leaves the caller in the fail-closed state.
+fn read_resolve_safe_reply(
+    stream: &mut impl Read,
+    deferred: &mut Vec<Message>,
+) -> std::io::Result<Option<String>> {
+    let mut pending: Vec<Message> = Vec::new();
+    loop {
+        match decode(stream) {
+            Ok(Some(msg)) => {
+                if msg.func() == Some("server-ResolveSafe") {
+                    for queued in pending.drain(..).rev() {
+                        deferred.push(queued);
+                    }
+                    return Ok(Some(
+                        msg.get_str("status").unwrap_or_default().to_string(),
+                    ));
+                }
+                pending.push(msg);
+            }
+            Ok(None) => {
+                for queued in pending.drain(..).rev() {
+                    deferred.push(queued);
+                }
+                return Ok(None);
+            }
+            Err(error) => {
+                for queued in pending.drain(..).rev() {
+                    deferred.push(queued);
+                }
+                return Err(error);
+            }
+        }
+    }
 }
 
 /// A client's requested resume offset for one download handle.
@@ -24211,6 +24527,164 @@ mod resolve_tests {
         .unwrap_err();
         assert!(error.contains("local workspace access"));
         assert_eq!(std::fs::read_to_string(&clean).unwrap(), "target head");
+    }
+
+    fn remote_safe_state(
+        tag: &str,
+        base: &str,
+        yours: &str,
+        theirs: &str,
+    ) -> (State, String, RemoteSafeProbe) {
+        let (st, local) = merge_workspace_state(tag, base, yours, theirs);
+        let rec = target_record(&st);
+        let probe = remote_safe_probe(&st, "ws1", &rec).expect("remote safe probe");
+        (st, local, probe)
+    }
+
+    #[test]
+    fn remote_safe_resolve_streams_source_after_the_client_proves_base() {
+        let (mut st, local, probe) =
+            remote_safe_state("remote-safe-callback", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nS\n");
+        let decision = remote_safe_decision(&probe, true, Some("same"));
+        assert_eq!(decision, RemoteSafe::WorkspaceIsBase);
+
+        let key = resolve_key("ws1", "//depot/target.txt");
+        accept_resolve_with(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Safe,
+            "",
+            false,
+            decision,
+            true,
+        )
+        .unwrap();
+        // The deferred commit waits for the client's write acknowledgement.
+        assert!(!st.resolves.get(&key).unwrap().resolved);
+
+        let record = mark_remote_source_resolved(&mut st, "ws1", "//depot/target.txt")
+            .expect("remote source commit");
+        assert!(record.resolved);
+        assert_eq!(record.accepted, "source");
+        // The server never wrote the client path.
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn remote_safe_resolve_leaves_the_record_when_the_workspace_changed() {
+        let (mut st, local, probe) = remote_safe_state(
+            "remote-safe-changed",
+            "a\nb\nc\n",
+            "a\nMINE\nc\n",
+            "a\nb\nS\n",
+        );
+        let decision = remote_safe_decision(&probe, true, Some("modified"));
+        assert_eq!(decision, RemoteSafe::WorkspaceChanged);
+
+        let key = resolve_key("ws1", "//depot/target.txt");
+        let done = accept_resolve_with(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Safe,
+            "",
+            false,
+            decision,
+            false,
+        )
+        .unwrap();
+        assert!(done.skipped);
+        assert_eq!(done.stats.unwrap().conflicting, 1);
+        assert!(!st.resolves.get(&key).unwrap().resolved);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nMINE\nc\n");
+        let lines = format_resolve_merge_lines(&done.record, done.stats.unwrap(), done.skipped, false);
+        assert!(
+            lines[2].contains("resolve skipped."),
+            "unexpected resolve output: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn remote_safe_resolve_without_the_capability_fails_closed() {
+        let (mut st, local, probe) =
+            remote_safe_state("remote-safe-legacy", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nS\n");
+        let decision = remote_safe_decision(&probe, false, None);
+        assert_eq!(decision, RemoteSafe::Unavailable);
+
+        let key = resolve_key("ws1", "//depot/target.txt");
+        let error = accept_resolve_with(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Safe,
+            "",
+            false,
+            decision,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("safe resolve requires local workspace access"),
+            "{error}"
+        );
+        assert!(!st.resolves.get(&key).unwrap().resolved);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn remote_safe_resolve_keeps_the_workspace_when_the_source_is_the_base() {
+        let (mut st, local, probe) =
+            remote_safe_state("remote-safe-source-base", "a\nb\nc\n", "a\nMINE\nc\n", "a\nb\nc\n");
+        assert!(probe.source_is_base);
+        // This needs no workspace comparison, so a legacy client also gets it.
+        let decision = remote_safe_decision(&probe, false, None);
+        assert_eq!(decision, RemoteSafe::SourceIsBase);
+
+        let done = accept_resolve_with(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Safe,
+            "",
+            false,
+            decision,
+            false,
+        )
+        .unwrap();
+        assert!(!done.skipped);
+        assert_eq!(done.record.accepted, "target");
+        assert_eq!(done.stats.unwrap().yours, 1);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nMINE\nc\n");
+    }
+
+    #[test]
+    fn remote_safe_probe_confines_paths_without_server_side_canonicalization() {
+        let (mut st, _local) =
+            merge_workspace_state("remote-safe-lexical", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nS\n");
+        // A remote root usually does not exist on the server host.
+        st.clients.insert(
+            "ws1".to_string(),
+            "Client:\tws1\n\nRoot:\t/remote/ws\n".to_string(),
+        );
+        let key = resolve_key("ws1", "//depot/target.txt");
+        if let Some(rec) = st.resolves.get_mut(&key) {
+            rec.local = "/remote/ws/file.txt".to_string();
+        }
+        let probe = remote_safe_probe(&st, "ws1", &target_record(&st)).expect("lexical probe");
+        assert!(probe.local.starts_with("/remote/ws/"));
+
+        // A sibling with a shared prefix is outside the root.
+        if let Some(rec) = st.resolves.get_mut(&key) {
+            rec.local = "/remote/wsx/file.txt".to_string();
+        }
+        assert!(remote_safe_probe(&st, "ws1", &target_record(&st)).is_none());
+
+        // Parent traversal is never forwarded to the client.
+        if let Some(rec) = st.resolves.get_mut(&key) {
+            rec.local = "/remote/ws/../escape.txt".to_string();
+        }
+        assert!(remote_safe_probe(&st, "ws1", &target_record(&st)).is_none());
     }
 
     #[test]
