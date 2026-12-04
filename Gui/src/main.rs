@@ -705,6 +705,25 @@ fn default_spec_geometry(spec: SpecType) -> Rect {
     )
 }
 
+/// Keep a spec window's remembered rectangle inside the area that is actually
+/// interactive. The bottom log panel owns the region below the central area;
+/// a spec window that extends under it still paints, but its action row stops
+/// receiving clicks. Shrinking and moving the rectangle keeps Save/Cancel
+/// reachable on short screens and after the log panel is enlarged.
+fn clamp_spec_window_rect(rect: Rect, bounds: Rect) -> Rect {
+    let width = rect.width().min(bounds.width()).max(1.0);
+    let height = rect.height().min(bounds.height()).max(1.0);
+    let min_x = rect
+        .min
+        .x
+        .clamp(bounds.min.x, (bounds.max.x - width).max(bounds.min.x));
+    let min_y = rect
+        .min
+        .y
+        .clamp(bounds.min.y, (bounds.max.y - height).max(bounds.min.y));
+    Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(width, height))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpecFieldKind {
     Scalar,
@@ -60978,6 +60997,20 @@ impl App {
             .get(&spec_type)
             .copied()
             .unwrap_or_else(|| default_spec_geometry(spec_type));
+        // The log panel is drawn below the central area and captures pointer
+        // input there even when a spec window paints over it. Clamp the window
+        // to the screen area above that panel so its action row stays
+        // reachable. `available_rect` is not used here: after the side panels
+        // it can name only the table strip, which would push the dialog aside.
+        let mut bounds = ctx.screen_rect().shrink(4.0);
+        // Keep dialogs below the menu/toolbar/address strip even though the
+        // side-panel split can make `available_rect` narrower than the screen.
+        bounds.min.y = bounds.min.y.max(ctx.available_rect().min.y + 4.0);
+        if self.show_log || self.dashboard_open {
+            bounds.max.y =
+                (bounds.max.y - self.bottom_height - 8.0).max(bounds.min.y + 120.0);
+        }
+        let geometry = clamp_spec_window_rect(geometry, bounds);
         if !editor.loading && !editor.saving && !editor.deleting && !editor.advanced {
             let existing = self.existing_spec_names(spec_type);
             validate_spec_form(spec_type, &mut editor.form, editor.is_new, &existing);
@@ -60999,7 +61032,12 @@ impl App {
             .open(&mut open)
             .default_pos(geometry.min)
             .default_size([geometry.width(), geometry.height()])
-            .min_size([560.0, 420.0])
+            .min_size([
+                560.0_f32.min(bounds.width()),
+                420.0_f32.min(bounds.height()),
+            ])
+            .max_size(bounds.size())
+            .constrain_to(bounds)
             .resizable(true)
             .collapsible(false)
             .frame(dialog_frame(ctx))
@@ -61061,9 +61099,17 @@ impl App {
                         });
                 }
                 ui.add_space(4.0);
+                // Leave room for the action row (and a possible error or
+                // delete-confirmation block) so it cannot be laid out below a
+                // height-constrained window where the log panel swallows it.
+                let scroll_height = (ui.available_height() - 120.0).clamp(160.0, 430.0);
                 egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(430.0)
+                    // Shrink to the fields, not to the window's remaining
+                    // height: a full-height scroll area leaves no space for
+                    // the action row in short forms, so the row is laid out
+                    // below the window's interactive rect.
+                    .auto_shrink([false, true])
+                    .max_height(scroll_height)
                     .show(ui, |ui| {
                         ui.add_enabled_ui(enabled, |ui| {
                             collapsed_section(
@@ -72831,6 +72877,27 @@ mod delete_routing_tests {
         assert!(reason
             .expect("disabled reason")
             .contains("Tracked files must be reverted"));
+    }
+}
+
+#[cfg(test)]
+mod spec_window_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn spec_window_is_clamped_above_the_log_panel() {
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 90.0), Pos2::new(1500.0, 650.0));
+        let tall = Rect::from_min_size(Pos2::new(294.0, 184.0), Vec2::new(800.0, 660.0));
+        let clamped = clamp_spec_window_rect(tall, bounds);
+        assert_eq!(clamped.min, Pos2::new(294.0, 90.0));
+        assert_eq!(clamped.size(), Vec2::new(800.0, 560.0));
+        assert!(clamped.max.y <= bounds.max.y);
+
+        let small = Rect::from_min_size(Pos2::new(210.0, 100.0), Vec2::new(640.0, 420.0));
+        assert_eq!(clamp_spec_window_rect(small, bounds), small);
+
+        let oversized = Rect::from_min_size(Pos2::new(-50.0, 400.0), Vec2::new(2000.0, 900.0));
+        assert_eq!(clamp_spec_window_rect(oversized, bounds), bounds);
     }
 }
 
