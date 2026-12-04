@@ -39,7 +39,7 @@ Offset acceptance:
 
 Focused tests (all green):
   cargo test -p forcecraft-client
-    74 lib tests, including
+    80 lib tests, including
     file_backed_print_keeps_a_part_then_finishes_at_the_offset
     a_stale_print_offset_restarts_and_the_part_is_cleaned_up
     a_terminal_print_never_asks_for_resume

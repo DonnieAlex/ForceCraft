@@ -98,6 +98,26 @@ inert in normal use.
 | `54-typemap-editor.png` | — | Server typemap editor: ordered rows, comments, effective examples and test path. |
 | `55-typemap-saved.png` | — | GUI typemap save round-trip, accepted and reloaded. |
 
+## Live workflow smoke (2026-12-04)
+
+A second live run against a fresh disposable server exercised the write flows
+that the first run left open. It used the debug GUI on a real display, a
+disposable workspace and ordinary `fcc` setup commands. Button positions were
+located from the rendered frame so restored window geometry did not affect the
+run.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `138-gui-submit-dialog.png` | P0-3 | Submit Changelist: 2 shows the description, validation notes and the one included file `//depot/src/util.rs`. |
+| `139-gui-submit-result.png` | P0-3 | Submitted Changelists lists change 2 "GUI submit smoke"; the file is no longer pending. |
+| `140-gui-shelve-dialog.png` | P0-5 | Shelve Files: 3 shows the target changelist, the included file and the whole-changelist limitation. |
+| `141-gui-shelve-result.png` | P0-5 | The log reports "Change 3 files shelved." and the pending change remains listed. |
+| `142-gui-unshelve-dialog.png` | P0-5 | Unshelve: default shows shelf 3, the target changelist and the included file. |
+| `143-gui-unshelve-result.png` | P0-5 | The log reports `//depot/docs/readme.md#1 - unshelved, opened for edit`; the default changelist now has two open files. |
+| `144-gui-resolve-dialog.png` | P0-6 | Resolve reports 1 unresolved file, the merge record, reported source, diff, and Accept Source / Target / Merged controls. |
+| `145-gui-resolve-result.png` | P0-6 | Accept Source marks the record resolved (Source) and shows the merged workspace content. |
+| `146-gui-submit-shelve-resolve.txt` | P0-3, P0-5, P0-6 | Environment, setup, server checks and residual notes for the workflow run. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -109,8 +129,9 @@ supervised acceptance run:
   actions (Get Rev/Diff/Annotate);
 - tree toggles (hidden/ignored/deleted/type) and expansion-survives-refresh;
 - stream create/edit/populate/unload, spec create/edit/delete round-trips;
-- submit/shelve/resolve workflows, bookmarks/Go To, custom tools and HTML,
-  print/export dialogs;
+- bookmarks/Go To, custom tools and HTML, print/export dialogs (submit,
+  shelve/unshelve and resolve are covered by the 2026-12-04 workflow smoke
+  above);
 - connection loss/reconnect and dismissal persistence across restarts.
 
 Statuses therefore remain `Implemented (live verification pending)` until each
@@ -208,4 +229,14 @@ without updating its references.
 | `134-m8-10m.txt` | M8 10M store+lazy acceptance: 7.7 MiB startup RSS, full 10,000,001-line listing, restart and restore. |
 | `135-64-client-load.txt` | 64-client full profile after M1-M7; default and store+lazy, reference and clean-room clients, medians of three runs. |
 | `136-remote-safe-resolve.txt` | Remote safe resolve callback: base-revision proof, source streaming, fail-closed legacy and changed-workspace paths. |
-| `137-print-resume.txt` | fcc-only file-backed print resume: capability negotiation, exact size/digest, stale-offset restart and non-resume terminal path. |
+| `137-upgrade-drill.txt` | Disposable installer upgrade and rollback drill: checkpoint/backup verify, staged binary+environment replacement, post-upgrade serve and submit, rollback to the saved binary/environment/root. |
+| `138-gui-submit-dialog.png` | Live GUI submit dialog for change 2. |
+| `139-gui-submit-result.png` | Submitted view after the GUI submit of change 2. |
+| `140-gui-shelve-dialog.png` | Live GUI shelve dialog for change 3. |
+| `141-gui-shelve-result.png` | Pending view and log after the GUI shelve. |
+| `142-gui-unshelve-dialog.png` | Live GUI unshelve dialog for shelf 3. |
+| `143-gui-unshelve-result.png` | Pending view and log after unshelving shelf 3. |
+| `144-gui-resolve-dialog.png` | Live GUI resolve preview for the src/tgt branch conflict. |
+| `145-gui-resolve-result.png` | Resolve result after accepting the source side. |
+| `146-gui-submit-shelve-resolve.txt` | Environment, checks and residual notes for the live workflow smoke. |
+| `147-print-resume.txt` | fcc-only file-backed print resume: capability negotiation, exact size/digest, stale-offset restart and non-resume terminal path. |
