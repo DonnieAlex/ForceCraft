@@ -1,0 +1,137 @@
+P0-9 live check: selection and keyboard
+Date: 2026-12-04
+Task: #261 / P0-9
+
+Build
+-----
+Base commit: 5a1eb60 (merge of origin/master cdd72d5 into issue/261)
+GUI: target/debug/forcecraft-gui, debug profile, built from this tree,
+     SHA-256 d116829b1a13692ee158933bfb3a0d468fee996b194f8e279a0c635d75e78230
+Server: target/debug/forcecraft, same tree,
+     SHA-256 415320c0f81824e879e9f7e3936bd15ef28ae892010f21d7c4e74fa970cb6ef5
+Client: target/debug/fcc, same tree,
+     SHA-256 2ef6bcb6dbb9feb5e17c19efd89a7c225fde4b1f9c79c5efac7dac41d9982421
+Tests: cargo test -p forcecraft-gui -> 162 passed, 0 failed
+Test-only hooks: FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET only.
+No hook changes product behaviour when unset.
+
+Environment
+-----------
+Server: 127.0.0.1:18161, FORCECRAFT_ROOT=/tmp/opencode/fc-261/root,
+        FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=tester.
+Workspace: sel-ws, user tester, root /tmp/opencode/fc-261/ws,
+        view //depot/... //sel-ws/...
+Display: private kwin_wayland virtual output with Xwayland DISPLAY=:5,
+        1600x1000. Input was injected with XTest and frames were read from the
+        GUI window with XGetImage, so the user's real :0 session and settings
+        file were not touched.
+Settings: isolated flat file containing only server, user, client, cwd,
+        workspace_choice, insecure and window size.
+
+Seed
+----
+Change 3 ("Selection and keyboard seed") submitted 15 files:
+//depot/file01.txt through //depot/file14.txt at #1 and
+//depot/docs/notes.md#1. The workspace was synced, so the Files view shows
+15 rows and the Pending view shows only the empty default changelist.
+
+Steps and observations
+----------------------
+268  A plain click on file01 followed by Shift-click on file10 selected the
+     contiguous range file01..file10 (10 rows, visible SELECTION fill). The
+     address bar stayed //... and the footer stayed 15/15 files.
+269  With that range active, Ctrl-click on file12 added it and Ctrl-click on
+     file04 removed it. The result was 10 selected rows:
+     file01, file02, file03, file05..file10, file12.
+270  Ctrl-A selected all 15 visible rows. The selected fill was the focused
+     SELECTION colour, confirming the table still owned keyboard focus.
+271  Starting from a focused row, End, PageUp, PageDown, Home, ArrowDown twice
+     and End moved the lead within bounds and left notes.md (the last row)
+     selected. The table kept focus across the sequence.
+272  Home followed by nine Shift+ArrowDown presses extended the range to the
+     same 10 rows file01..file10. This is the keyboard counterpart of 268.
+273  The Refresh toolbar command was run with the 10-row range active. The
+     list stayed at 15 rows and the same 10 rows remained selected; the fill
+     turned to SELECTION_UNFOCUSED because the toolbar had focus.
+274  Edit > Copy with the 10-row range active. Reading the X clipboard
+     returned exactly these 10 lines and nothing else:
+       //depot/file01.txt
+       //depot/file02.txt
+       //depot/file03.txt
+       //depot/file04.txt
+       //depot/file05.txt
+       //depot/file06.txt
+       //depot/file07.txt
+       //depot/file08.txt
+       //depot/file09.txt
+       //depot/file10.txt
+275  With the same 10-row range active, the Delete toolbar command marked the
+     selection for delete. Pending switched to the default changelist with
+     Files 10, and the Log listed exactly file01..file10 as
+     "delete default change (text)". `fcc opened` returned 10 lines, one for
+     each of those files, and no file11 or later row.
+276  The bulk result was reverted from the GUI (Files tab, Revert with the
+     same selection). Pending returned to Files 0 and the Log reported
+     "File(s) not opened on this client."; `fcc opened` returned the same
+     message. All 15 depot files were still present.
+     Enter on the selected default-changelist row toggled its expansion and
+     showed "Shelved Items (0)", the same primary action as double-click. That
+     was checked live without a separate numbered frame because Enter on a
+     Files row would launch the external viewer.
+
+Defects found and fixed
+-----------------------
+1. Files row selection overwrote the address-bar query scope with the file
+   path. The next timed or manual refresh re-queried that one file: the view
+   showed "1 / 1 files" and a Shift-range collapsed to a single row. The
+   address bar is the view scope, so `on_row_selected` no longer writes to it;
+   the row already carries the selection and action target. Regression test:
+   `files_row_selection_keeps_the_query_scope`.
+
+2. The table body was registered with `Sense::hover()`. egui surrenders focus
+   for a non-focusable widget, so the `request_focus` made by a row click never
+   survived to the next frame and arrows, Home/End, Page keys and Ctrl-A were
+   ignored. The body now uses `table_body_sense()` (focusable, non-clickable).
+   It also installs an arrow/escape focus-lock filter: without it the first
+   arrow press is focus navigation, so a repeated Shift+ArrowDown extended by
+   one row and then lost the table. Tests:
+   `table_body_focus_survives_to_the_next_pass` plus the existing shift-range,
+   Ctrl-toggle, Ctrl-A, Home/End/Page and Enter tests.
+
+Server checks after the destructive bulk step
+---------------------------------------------
+fcc opened (after 275)
+  //depot/file01.txt#1 - delete default change (text)
+  ... one line each through ...
+  //depot/file10.txt#1 - delete default change (text)
+
+fcc opened (after 276)
+  File(s) not opened on this client.
+
+Residual notes
+--------------
+- The manual Refresh command was used for 273; the configured auto-refresh
+  interval is 60 seconds and the same prune path is exercised by both.
+- Copy is a menu action here, not a key binding. The transient
+  "Copied N path(s)" status is not painted by the status bar (it shows the
+  selection path instead), so 274 proves the action through the X clipboard.
+- Files rows open the external viewer on Enter/double-click, so the primary
+  action was verified on the expandable Pending changelist row.
+- Ctrl+Shift+Arrow additive semantics from the P0.md implementation notes were
+  not claimed by this run. The current handler treats Shift as a range replace
+  and keeps Ctrl out of the navigation branch; a future selection task can
+  implement and test that separately.
+- No display blocker: the private virtual compositor gave a real mapped window
+  and real input events, so no headless screenshot fallback was needed.
+
+Artifacts
+---------
+268-gui-selection-shift-range.png
+269-gui-selection-ctrl-toggle.png
+270-gui-selection-ctrl-a.png
+271-gui-selection-keyboard-nav.png
+272-gui-selection-shift-arrows.png
+273-gui-selection-refresh.png
+274-gui-selection-copy.png
+275-gui-selection-mark-delete.png
+276-gui-selection-revert.png
