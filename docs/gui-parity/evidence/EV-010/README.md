@@ -477,6 +477,26 @@ without updating its references.
 | `216-shelve-failed.png` | Unreadable working copy: the shelf dialog keeps the file and shows the error. |
 | `217-shelve-failed-retained.png` | Pending row and content retained after the rejected shelf; no shelf published. |
 | `218-live-shelve-unshelve.txt` | Environment, seed, steps, two fixes, server checks and residual notes for the shelve run. |
+| `229-gui-rename-dialog.png` | Rename/Move for the unopened `hello.txt` with the same-path validation and disabled Apply. |
+| `230-gui-rename-destination-exists.png` | Rename to an existing `util.rs`: destination-exists message and overwrite checkbox. |
+| `231-gui-rename-ready.png` | Rename ready: `//depot/src/greeting.txt` and its workspace path preview. |
+| `232-gui-rename-pending.png` | After Apply: greeting.txt [move/add], hello.txt [move/delete], and a clean Files refresh. |
+| `233-gui-pathmove-ready.png` | Path move of the open readme.md to `//depot/notes` with the destination preview. |
+| `234-gui-pathmove-pending.png` | After the path move: docs/readme.md [move/delete] and notes/readme.md [move/add]. |
+| `235-gui-rename-moved-change2.png` | Move All Files to change 2; both move/delete actions survive the changelist move. |
+| `236-gui-rename-submit-dialog.png` | Submit Changelist: 2 with five included files and the move warnings. |
+| `237-gui-rename-submitted.png` | Change 2 submitted; source workspace files removed by the GUI. |
+| `238-gui-filetype-dialog.png` | Change Filetype for config.txt with the unchanged-type validation and disabled Apply. |
+| `239-gui-filetype-ready.png` | Executable (+x) selected: New filetype text+x and Apply enabled. |
+| `240-gui-filetype-pending.png` | Pending row shows `edit default change (text+x)` after the reopen. |
+| `241-gui-filetype-submit-dialog.png` | Submit Changelist: 4 for the filetype change. |
+| `242-gui-filetype-submitted.png` | After submit: config.txt #2 is visible as `<text+x>`. |
+| `243-gui-properties-before-fix.png` | Baseline defect: the properties grid collapses labels and values to one character per line. |
+| `244-gui-properties-after-fix.png` | Fixed properties layout with full-width values and per-row Copy buttons. |
+| `245-gui-properties-untracked.png` | Untracked scratch.txt properties: local-only note, path, size and modified time. |
+| `246-gui-filetype-disabled-unopened.png` | Actions menu with Change Filetype disabled for a closed file. |
+| `247-gui-final-files.png` | Final `//depot/...` listing: both rename sides, the moved readme and config.txt #2 `<text+x>`. |
+| `248-live-rename-filetype-properties.txt` | Environment, seed, steps, both fixes, server checks, validation cases and residual notes for the P0-8 run. |
 | `219-gui-resolve-dialog-source-target-merged.png` | Interactive Resolve page for `tgt_b.txt`: unresolved record, Source vs Target diff, editable merged pane, Accept Source/Target/Merged. |
 | `220-gui-resolve-accept-target-confirm.png` | Accept Target confirmation for `tgt_a.txt`, naming the workspace path. |
 | `221-gui-resolve-target-result.png` | `tgt_a.txt` resolved (Target); the log shows `user-resolve -ay` and the resolved list shows one file. |

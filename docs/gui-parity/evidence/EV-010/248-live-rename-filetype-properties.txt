@@ -1,0 +1,175 @@
+Rename, path move, filetype and properties live acceptance — 2026-12-04
+
+Task
+  P0-8 (issue #260): rename a tracked file in the GUI, move it to another
+  depot directory, submit, and confirm the depot rename; change a filetype and
+  verify it after submit; view read-only file properties for tracked and
+  untracked workspace files. Check the dialog validation and refusal paths.
+
+Environment
+  host: alinux-pc, X11/Xwayland session on DISPLAY=:1, loopback only.
+  base: origin/master c95372ecba4f1b3118a9687a40c117ff59681d17
+        (the #258 resolve merge; this branch adds the two fixes below).
+  worktree: /home/alessio/OpenCodeProjects/p4d/fc-wt-260
+  server: target/debug/forcecraft,
+          FORCECRAFT_PORT=18191, FORCECRAFT_ROOT=/tmp/opencode/fc-260/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept,
+          sha256 23f1af3fa040d4b6029f6ada47e82c6c1af5b13b39a8adce875868159e9e7415
+  client: target/debug/fcc, user accept, workspace accept-ws,
+          root /tmp/opencode/fc-260/ws,
+          view //depot/... //accept-ws/...,
+          sha256 65ae49bbb838010b8699cf27fef0cb9ada00097ab96900d317cf8ef59fb9397c
+  GUI:    target/debug/forcecraft-gui (debug), with both fixes below,
+          sha256 68f1a8377b73b333a7c3607ebfa7f74cd53bf72fd6994b421e9572d11bd37a99
+  settings: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-260/gui.conf with the
+          connection profile, an isolated FORCECRAFT_GUI_SOCKET, and normal
+          window/tab keys. No production server or user settings file was
+          touched.
+  input/capture: XTest pointer and keyboard events through ctypes
+          libX11/libXtst; ImageMagick `import -window <id>` frames. Screens are
+          the full 1400x877 window frame.
+
+Source changes made by this check
+  1. Gui/src/main.rs: after a rename the Files address was set to the bare
+     parent folder (for example `//depot/src`). A refresh sent that string to
+     `user-files`, which the server rejects as an incomplete file spec
+     ("must refer to client 'accept-ws' or a depot"), so the Files list and
+     tree could stay stale after the move.
+     Fix: `files_query_pattern` appends `/...` to any folder address that ends
+     in `/` (empty addresses become `//...`), every `user-files` browse and
+     refresh call uses it, and the rename finish path stores the destination
+     parent with a trailing slash. Regression test:
+     `files_query_pattern_completes_folder_addresses`.
+  2. Gui/src/main.rs: the File Properties grid collapsed its label and value
+     columns to one character for long depot paths and digests, so every label
+     and value rendered vertically (capture 243). The grid is replaced with
+     stacked full-width label/value rows and one Copy button per property
+     (capture 244).
+  GUI tests after the fixes: 159 passed, 0 failed.
+
+Seed
+  A fresh server root and workspace were created. `fcc client -i` defined
+  accept-ws with root /tmp/opencode/fc-260/ws and the view
+  //depot/... //accept-ws/....
+  Change 1 ("Initial import for rename check") submitted:
+    //depot/src/hello.txt#1       first revision / second line
+    //depot/docs/readme.md#1      # Readme / Initial note.
+    //depot/src/util.rs#1        pub fn helper() {}
+    //depot/assets/pixel.png#1   text fixture named .png
+  docs/readme.md and src/util.rs were then opened for edit and given one local
+  line each. src/hello.txt stayed unopened. `scratch.txt` was created in the
+  workspace root and never added, for the untracked properties check.
+  Numbered change 2 ("Live rename, path move and filetype check") and change 4
+  ("Live filetype change check") were created with `fcc change -i`; the GUI
+  moved the open files into them and performed both submits.
+
+Rename, path move and submit
+  1. F2 on the unopened //depot/src/hello.txt opened Rename/Move: hello.txt
+     with the current path and workspace file, the prefilled name/location and
+     the same-path validation message (229).
+  2. Entering the existing util.rs name showed the destination-exists message
+     `The destination already exists: //depot/src/util.rs. Enable overwrite to
+     replace it.` with the overwrite checkbox and Apply disabled (230).
+     Entering greeting.txt cleared the error and previewed
+     //depot/src/greeting.txt with workspace path .../ws/src/greeting.txt
+     (231).
+  3. Apply checked the unopened source out, then moved it. Pending showed
+     greeting.txt [move/add] and hello.txt [move/delete]; the Files address was
+     //depot/src/ and refreshed without the old incomplete-spec error (232).
+     Server:
+       opened -> //depot/src/greeting.txt#1 - move/add default change
+                 //depot/src/hello.txt#1   - move/delete default change
+  4. A second F2 on the open docs/readme.md, with New location //depot/notes,
+     previewed //depot/notes/readme.md and workspace .../ws/notes/readme.md
+     (233). Apply moved it and created the destination workspace directory;
+     Pending and the log showed docs/readme.md [move/delete] and
+     notes/readme.md [move/add] (234).
+  5. Right-clicking the default changelist and choosing Move All Files to
+     Another Changelist targeted change 2 and moved all five open files. The
+     move/delete actions survived the changelist move: `fcc opened` showed
+     docs/readme.md and src/hello.txt as move/delete change 2 (235).
+  6. Actions > Submit on change 2 opened Submit Changelist: 2 with five included
+     files, the move/delete and move/add warnings, and "Files at head: 5 file(s)
+     checked" (236). Submit completed change 2 (237).
+  7. Server after submit:
+       describe -s 2 ->
+         ... //depot/docs/readme.md#2 move/delete
+         ... //depot/notes/readme.md#1 move/add
+         ... //depot/src/greeting.txt#1 move/add
+         ... //depot/src/hello.txt#2 move/delete
+         ... //depot/src/util.rs#2 edit
+       opened -> File(s) not opened on this client.
+     Local workspace after submit: ws/src/hello.txt and ws/docs/readme.md are
+     gone; ws/src/greeting.txt and ws/notes/readme.md exist with the same
+     sha256 values as the pre-move sources:
+       greeting.txt 0617fe3a84b261f8bfd6c828eee18bb9473529f88de43b616faed65fec610a11
+       notes/readme.md 6be65d66ea9b57cff2028625aff334d8d1c3007fb90008513f95db76f17bff7b
+     The final Files listing at //depot/... (247) shows config.txt #2 text+x,
+     greeting.txt #1, hello.txt #2 move/delete, pixel.png #1,
+     docs/readme.md #2 move/delete, notes/readme.md #1 and util.rs #2.
+
+Filetype
+  1. A new src/config.txt was submitted in change 3 and opened for edit. With
+     the unchanged text type the Change Filetype dialog reported
+     `The new filetype is the same as the current filetype.` and Apply was
+     disabled (238).
+  2. Checking executable (+x) produced New filetype: text+x and enabled Apply
+     (239). Apply ran reopen -t; Pending refreshed as
+     `//depot/src/config.txt#1 - edit default change (text+x)` (240).
+  3. The file was moved to change 4 and submitted through the submit window
+     (241, 242). Server after submit:
+       describe -s 4 -> ... //depot/src/config.txt#2 edit
+       files //depot/src/config.txt -> #2 - edit change 4 (text+x)
+       fstat -> headAction edit, headType text+x, headRev 2
+     The Files list/tree show config.txt #2 <text+x> (242, 247).
+  4. For a closed file, Actions > Change Filetype is visibly disabled
+     (246); the reason is `Only open files can change filetype; check the file
+     out first.`
+
+Properties
+  1. On the tracked config.txt (head #2 text+x, have #2), File Properties
+     showed depot path, client path, local path, mapped state, head/have
+     revision, head action/change, filetype, opened action, changelist,
+     action owner, work revision, lock state, head time/modified time, depot
+     size (19 bytes) and digest. The pre-fix capture 243 shows the grid
+     collapsing every label and value to one character per line; capture 244
+     is the fixed full-width layout.
+  2. Selecting the untracked workspace scratch.txt showed the local-only note
+     `This file is not tracked in the depot; only local workspace properties
+     are shown.` with local path, Opened no, Size 11 bytes and local modified
+     time; Copy is available per value (245).
+  3. Properties is read-only by design: there are no editable fields, only
+     Refresh, Copy All and Close.
+
+Validation and refusal cases exercised
+  - Rename to the same depot path: `The new path is the same as the current
+    path.` Apply disabled (229).
+  - Rename to an existing depot file: destination-exists message, overwrite
+    checkbox and Apply disabled until overwrite is enabled (230).
+  - Rename to a non-normalized location or outside the mapping is rejected by
+    the same dialog validation (unit tests cover both branches).
+  - Filetype unchanged: same-as-current message, Apply disabled (238).
+  - Filetype on a closed file: the Actions item is disabled (246).
+  - Untracked properties: local-only note, no fstat values invented (245).
+
+Checks
+  cargo test -p forcecraft-gui: 159 passed, 0 failed.
+  scripts/check-evidence-index.sh: ok (run after numbering 229-248).
+  ./scripts/check-original-prose.sh: ok.
+
+Residual
+  - Moving to a brand-new depot folder (docs -> notes) leaves the destination
+    folder without a submitted depot path until the submit commits. The
+    immediate Files refresh of `//depot/notes/...` therefore reports the
+    server's empty-pattern message until after submit; the Pending view and
+    tree already show the move, and 247 shows the folder listing normally
+    after submit. Renames inside an existing folder refresh immediately (232).
+  - The old depot paths remain as move/delete heads, which is the server's
+    recorded rename result; `files` lists them unless -e is used. The final
+    Files frame shows both sides of each move.
+  - The local workspace copy is a GUI workaround because the client core's
+    move record does not move bytes; the old local file is removed only after
+    a successful submit (verified above).
+  - Filetype values beyond the offered bases/modifiers are not guessed; unknown
+    modifiers already on the file are preserved by the picker.
+  - Properties is intentionally read-only; there is no property edit path.
