@@ -1,0 +1,21 @@
+[Unit]
+Description=ForceCraft audit collector (local example)
+After=network.target
+
+[Service]
+Type=simple
+User=forcecraft
+Group=forcecraft
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/forcecraft/examples/observability/audit-collector.py --config /var/lib/forcecraft/audit/collector.json
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/forcecraft/audit
+
+[Install]
+WantedBy=multi-user.target

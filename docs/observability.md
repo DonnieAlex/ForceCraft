@@ -166,6 +166,12 @@ and the anchor can rebuild both, and one who can also delete the anchor removes
 the tail check. Ship lines to a collector on another host when that attacker is
 in scope, and keep the collector's copy as the external anchor.
 
+Local examples are in
+[`examples/observability/`](../examples/observability/README.md): environment
+files for the audit file and UDP/TCP shipping, a stdlib collector with
+rotation and validation, a systemd unit, and a text/HTML summary script. They
+bind to loopback, contain no credentials, and validate with
+`examples/observability/check-examples.sh`.
 
 ## 5. Content cache and transfer limits
 

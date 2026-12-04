@@ -1,0 +1,9 @@
+{
+  "listen": "127.0.0.1:5514",
+  "protocol": "udp",
+  "output": "/var/lib/forcecraft/audit/collector.jsonl",
+  "rejects": "/var/lib/forcecraft/audit/collector.rejects.jsonl",
+  "max_bytes": 67108864,
+  "backups": 7,
+  "stats_secs": 60
+}

@@ -17635,6 +17635,7 @@ impl App {
             input_spec,
             verbose: false,
             tickets: net::tickets_path(),
+            ticket_store: net::TicketStoreMode::File,
             trust: net::trust_path(),
             print_output: None,
         })
@@ -21072,7 +21073,8 @@ impl App {
                     // The server invalidates its tickets when the password
                     // changes. Drop the stale local ticket so the next command
                     // uses the new in-memory password instead of a dead ticket.
-                    let mut store = net::TicketStore::load_from(&passwd_cfg.tickets);
+                    let mut store =
+                        net::TicketStore::load_mode(&passwd_cfg.tickets, passwd_cfg.ticket_store);
                     store.remove(&passwd_cfg.addr.key(), &passwd_cfg.user);
                 }
             }

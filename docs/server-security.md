@@ -238,7 +238,13 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   logs a warning and allows an unlisted peer when the CRL cannot be used, but it
   never accepts a serial named by a usable list. The file is re-read when its
   mtime/size changes (rate limited), and a malformed replacement keeps the last
-  good list. OCSP is not implemented.
+  good list.
+- Revocation is deliberately local-file only. `CRLDistributionPoints` in a
+  certificate is not read or followed, and there is no OCSP request, cached
+  response or stapling path. This is a recorded scope decision, not a missing
+  configuration switch: see
+  [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md). A network fetch
+  would first need CRL signature verification and must never block a handshake.
 - The proxy and broker accept the same policy for upstream peers through
   `--ssl-crl`/`FORCECRAFT_SSL_CRL`; `--ssl-crl-optional` or
   `FORCECRAFT_SSL_CRL_OPTIONAL=1` is the matching explicit override.
@@ -263,6 +269,10 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   lines. Tamper protection and retention belong to the collector.
 
 ## TLS certificate rotation
+
+Routine turnover with short-lived leaves, trust overlap and fingerprint-map
+refresh is covered in [`short-lived-certs.md`](short-lived-certs.md). This
+section records what the process actually reloads.
 
 - The certificate chain and private key are read once in `run_server` through
   `load_tls_config`/`load_tls_material`; there is no signal handler, file
@@ -313,7 +323,9 @@ or shared snapshot; it never decides locks locally.
 - TLS client certificates are optional and depend on
   `FORCECRAFT_TLS_CLIENT_CA`; without that CA the server uses tickets/security
   levels for user authentication. Revocation is local-CRL only. There is no OCSP
-  request, no CRL distribution-point fetch and no certificate-transparency check.
+  request, no CRL distribution-point fetch and no certificate-transparency check;
+  the local-file decision and its fail-closed rules are in
+  [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
 - Trust-on-first-use pins a certificate, but the first connection is trust on
   first use by definition. Distribute the expected fingerprint out of band.
 - The client defaults to fingerprint pinning. CA-chain validation is an

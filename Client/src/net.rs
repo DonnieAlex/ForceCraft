@@ -541,6 +541,15 @@ impl TrustStore {
 const TICKET_EXPIRY_PREFIX: &str = "# forcecraft-ticket-expiry";
 const TICKET_LIFETIME_SECS: i64 = 12 * 60 * 60;
 
+/// One keyring item holds the whole collection: the platform APIs retrieve a
+/// single secret per service/account pair and cannot enumerate entries, so a
+/// separate item per server would make a secret-free status listing
+/// impossible.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const TICKET_KEYRING_SERVICE: &str = "forcecraft-client";
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const TICKET_KEYRING_ACCOUNT: &str = "ticket-store";
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -556,75 +565,282 @@ struct TicketEntry {
     expires: Option<i64>,
 }
 
-/// Ticket store in the familiar `host:port=user:ticket` line format.
+/// Where the ticket store keeps its data. The private file is the default; the
+/// OS keyring is an explicit opt-in that still falls back to the file when the
+/// keyring is unavailable, denied or empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TicketStoreMode {
+    /// The private `host:port=user:ticket` file.
+    #[default]
+    File,
+    /// The operating-system keyring, with the private file as a fallback.
+    Keyring,
+}
+
+impl TicketStoreMode {
+    /// Parse the explicit spelling accepted by `--ticket-store` and
+    /// `FORCECRAFT_TICKET_STORE`.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "file" => Ok(Self::File),
+            "keyring" | "os-keyring" | "keychain" => Ok(Self::Keyring),
+            other => Err(format!(
+                "unknown ticket store '{other}'; use 'file' or 'keyring'"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Keyring => "keyring",
+        }
+    }
+}
+
+/// A ticket's non-secret metadata, suitable for a status listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketInfo {
+    pub server: String,
+    pub user: String,
+    pub expires: Option<i64>,
+}
+
+/// Raw storage for the serialized ticket text. `Ok(None)` means the backend is
+/// reachable but has no data; `Err` means it could not be used. Errors never
+/// carry the ticket text.
+trait TicketBackend {
+    fn read(&self) -> Result<Option<String>, &'static str>;
+    fn write(&self, text: &str) -> Result<(), &'static str>;
+}
+
+struct FileTicketBackend<'a> {
+    path: &'a Path,
+}
+
+impl TicketBackend for FileTicketBackend<'_> {
+    fn read(&self) -> Result<Option<String>, &'static str> {
+        match fs::read_to_string(self.path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("the ticket file could not be read"),
+        }
+    }
+
+    fn write(&self, text: &str) -> Result<(), &'static str> {
+        write_private(self.path, text.as_bytes())
+            .map_err(|_| "the ticket file could not be written")
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+struct KeyringTicketBackend;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl KeyringTicketBackend {
+    fn entry(&self) -> Result<keyring::Entry, &'static str> {
+        keyring::Entry::new(TICKET_KEYRING_SERVICE, TICKET_KEYRING_ACCOUNT)
+            .map_err(|_| "the OS keyring could not be opened")
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl TicketBackend for KeyringTicketBackend {
+    fn read(&self) -> Result<Option<String>, &'static str> {
+        match self.entry()?.get_password() {
+            Ok(text) => Ok(Some(text)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err("the OS keyring was unavailable or access was denied"),
+        }
+    }
+
+    fn write(&self, text: &str) -> Result<(), &'static str> {
+        self.entry()?
+            .set_password(text)
+            .map_err(|_| "the OS keyring rejected the ticket write")
+    }
+}
+
+fn keyring_backend() -> Option<Box<dyn TicketBackend>> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        Some(Box::new(KeyringTicketBackend))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn parse_tickets(text: &str) -> Vec<TicketEntry> {
+    let mut raw = Vec::new();
+    let mut expiries = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(TICKET_EXPIRY_PREFIX) {
+            let mut fields = rest.split_whitespace();
+            if let (Some(server), Some(user), Some(expiry)) =
+                (fields.next(), fields.next(), fields.next())
+            {
+                if let Ok(expiry) = expiry.parse::<i64>() {
+                    expiries.insert((server.to_string(), user.to_string()), expiry);
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((server, rest)) = line.split_once('=') else {
+            continue;
+        };
+        let Some((user, ticket)) = rest.split_once(':') else {
+            continue;
+        };
+        if server.is_empty() || user.is_empty() || ticket.is_empty() {
+            continue;
+        }
+        raw.push((server.to_string(), user.to_string(), ticket.to_string()));
+    }
+    raw.into_iter()
+        .map(|(server, user, ticket)| {
+            let expires = expiries.get(&(server.clone(), user.clone())).copied();
+            TicketEntry {
+                server,
+                user,
+                ticket,
+                expires,
+            }
+        })
+        .collect()
+}
+
+fn render_tickets(entries: &[TicketEntry]) -> String {
+    let mut text = String::new();
+    for entry in entries {
+        if let Some(expires) = entry.expires {
+            text.push_str(TICKET_EXPIRY_PREFIX);
+            text.push(' ');
+            text.push_str(&entry.server);
+            text.push(' ');
+            text.push_str(&entry.user);
+            text.push(' ');
+            text.push_str(&expires.to_string());
+            text.push('\n');
+        }
+    }
+    for entry in entries {
+        text.push_str(&entry.server);
+        text.push('=');
+        text.push_str(&entry.user);
+        text.push(':');
+        text.push_str(&entry.ticket);
+        text.push('\n');
+    }
+    text
+}
+
+/// Ticket store in the familiar `host:port=user:ticket` line format. The
+/// default backend is the 0600 file; keyring mode keeps the same text in one
+/// OS keyring item so the format and the wire protocol stay unchanged.
 pub struct TicketStore {
     path: PathBuf,
+    mode: TicketStoreMode,
+    keyring: Option<Box<dyn TicketBackend>>,
     entries: Vec<TicketEntry>,
+    /// A fixed, secret-free reason the keyring was not used.
+    fallback: Option<&'static str>,
 }
 
 impl TicketStore {
     pub fn load_from(path: &Path) -> Self {
-        Self::load_from_at(path, unix_now())
+        Self::load_mode(path, TicketStoreMode::File)
     }
 
+    /// Load the store for an explicit mode. Keyring mode reads the keyring
+    /// first and falls back to the file when the keyring is empty, missing,
+    /// unavailable or denied.
+    pub fn load_mode(path: &Path, mode: TicketStoreMode) -> Self {
+        Self::load_mode_at(path, mode, unix_now(), keyring_backend())
+    }
+
+    #[cfg(test)]
     fn load_from_at(path: &Path, now: i64) -> Self {
-        let path = path.to_path_buf();
-        let mut raw = Vec::new();
-        let mut expiries = HashMap::new();
-        if let Ok(text) = fs::read_to_string(&path) {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
+        Self::load_mode_at(path, TicketStoreMode::File, now, None)
+    }
+
+    fn load_mode_at(
+        path: &Path,
+        mode: TicketStoreMode,
+        now: i64,
+        keyring: Option<Box<dyn TicketBackend>>,
+    ) -> Self {
+        let mut fallback = None;
+        let keyring = if mode == TicketStoreMode::Keyring {
+            match keyring {
+                Some(backend) => Some(backend),
+                None => {
+                    fallback = Some("the OS keyring is not available on this platform");
+                    None
                 }
-                if let Some(rest) = line.strip_prefix(TICKET_EXPIRY_PREFIX) {
-                    let mut fields = rest.split_whitespace();
-                    if let (Some(server), Some(user), Some(expiry)) =
-                        (fields.next(), fields.next(), fields.next())
-                    {
-                        if let Ok(expiry) = expiry.parse::<i64>() {
-                            expiries.insert(
-                                (server.to_string(), user.to_string()),
-                                expiry,
-                            );
-                        }
+            }
+        } else {
+            None
+        };
+        let mut store = Self {
+            path: path.to_path_buf(),
+            mode,
+            keyring,
+            entries: Vec::new(),
+            fallback,
+        };
+        store.reload(now);
+        store
+    }
+
+    fn reload(&mut self, now: i64) {
+        let mut text = None;
+        if let Some(keyring) = &self.keyring {
+            match keyring.read() {
+                Ok(Some(stored)) if !stored.trim().is_empty() => text = Some(stored),
+                // An empty keyring is a normal first run: fall through to the
+                // file without treating the keyring as broken.
+                Ok(_) => {}
+                Err(reason) => {
+                    if self.fallback.is_none() {
+                        self.fallback = Some(reason);
                     }
-                    continue;
                 }
-                if line.starts_with('#') {
-                    continue;
-                }
-                let Some((server, rest)) = line.split_once('=') else {
-                    continue;
-                };
-                let Some((user, ticket)) = rest.split_once(':') else {
-                    continue;
-                };
-                if server.is_empty() || user.is_empty() || ticket.is_empty() {
-                    continue;
-                }
-                raw.push((server.to_string(), user.to_string(), ticket.to_string()));
             }
         }
-        let entries = raw
-            .into_iter()
-            .map(|(server, user, ticket)| {
-                let expires = expiries
-                    .get(&(server.clone(), user.clone()))
-                    .copied();
-                TicketEntry {
-                    server,
-                    user,
-                    ticket,
-                    expires,
+        if text.is_none() {
+            match (FileTicketBackend { path: &self.path }).read() {
+                Ok(Some(stored)) => text = Some(stored),
+                Ok(None) => {}
+                Err(reason) => {
+                    if self.fallback.is_none() && self.mode == TicketStoreMode::Keyring {
+                        self.fallback = Some(reason);
+                    }
                 }
-            })
-            .collect();
-        let mut store = Self { path, entries };
+            }
+        }
+        self.entries = parse_tickets(text.as_deref().unwrap_or(""));
         // Drop anything that outlived its recorded lifetime before the caller
         // can select it. The rewrite also removes the stale ticket text.
-        store.remove_expired(now);
-        store
+        self.remove_expired(now);
+    }
+
+    pub fn mode(&self) -> TicketStoreMode {
+        self.mode
+    }
+
+    /// A fixed, secret-free reason the OS keyring was not used, when the caller
+    /// opted into it. It never contains a ticket value or user name.
+    pub fn fallback_notice(&self) -> Option<&'static str> {
+        self.fallback
     }
 
     pub fn get(&self, server: &str, user: &str) -> Option<String> {
@@ -632,6 +848,18 @@ impl TicketStore {
             .iter()
             .find(|entry| entry.server == server && entry.user == user)
             .map(|entry| entry.ticket.clone())
+    }
+
+    /// Ticket metadata for status output. The secret stays in the store.
+    pub fn list(&self) -> Vec<TicketInfo> {
+        self.entries
+            .iter()
+            .map(|entry| TicketInfo {
+                server: entry.server.clone(),
+                user: entry.user.clone(),
+                expires: entry.expires,
+            })
+            .collect()
     }
 
     pub fn set(&mut self, server: &str, user: &str, ticket: &str) {
@@ -687,33 +915,29 @@ impl TicketStore {
         removed
     }
 
-    fn save(&self) {
-        let mut text = String::new();
-        for entry in &self.entries {
-            if let Some(expires) = entry.expires {
-                text.push_str(TICKET_EXPIRY_PREFIX);
-                text.push(' ');
-                text.push_str(&entry.server);
-                text.push(' ');
-                text.push_str(&entry.user);
-                text.push(' ');
-                text.push_str(&expires.to_string());
-                text.push('\n');
+    fn save(&mut self) {
+        let text = render_tickets(&self.entries);
+        let keyring_result = self
+            .keyring
+            .as_ref()
+            .map(|keyring| keyring.write(&text));
+        if let Some(result) = keyring_result {
+            match result {
+                Ok(()) => return,
+                Err(reason) => self.fallback = Some(reason),
             }
         }
-        for entry in &self.entries {
-            text.push_str(&entry.server);
-            text.push('=');
-            text.push_str(&entry.user);
-            text.push(':');
-            text.push_str(&entry.ticket);
-            text.push('\n');
+        // The file is the primary store in file mode and the fallback in
+        // keyring mode. A keyring failure must never lose the ticket.
+        if let Err(reason) = (FileTicketBackend { path: &self.path }).write(&text) {
+            if self.fallback.is_none() {
+                self.fallback = Some(reason);
+            }
         }
-        let _ = write_private(&self.path, text.as_bytes());
     }
 }
 
-fn write_private(path: &PathBuf, data: &[u8]) -> io::Result<()> {
+fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -1461,6 +1685,297 @@ mod tests {
         let expired = TicketStore::load_from_at(&path, now + 10);
         assert_eq!(expired.get("localhost:1666", "alice"), None);
         assert!(!fs::read_to_string(&path).unwrap().contains("AABB"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// In-memory stand-in for the platform keyring. The real backend is never
+    /// exercised by tests, so no desktop session or unlocked keyring is needed.
+    #[derive(Clone, Default)]
+    struct FakeKeyring {
+        text: Arc<Mutex<Option<String>>>,
+        fail_read: Arc<AtomicBool>,
+        fail_write: Arc<AtomicBool>,
+    }
+
+    impl FakeKeyring {
+        fn with_text(text: &str) -> Self {
+            let keyring = Self::default();
+            *keyring.text.lock().unwrap() = Some(text.to_string());
+            keyring
+        }
+
+        fn backend(&self) -> Box<dyn TicketBackend> {
+            Box::new(self.clone())
+        }
+
+        fn stored(&self) -> Option<String> {
+            self.text.lock().unwrap().clone()
+        }
+    }
+
+    impl TicketBackend for FakeKeyring {
+        fn read(&self) -> Result<Option<String>, &'static str> {
+            if self.fail_read.load(Ordering::SeqCst) {
+                return Err("the OS keyring was unavailable or access was denied");
+            }
+            Ok(self.text.lock().unwrap().clone())
+        }
+
+        fn write(&self, text: &str) -> Result<(), &'static str> {
+            if self.fail_write.load(Ordering::SeqCst) {
+                return Err("the OS keyring rejected the ticket write");
+            }
+            *self.text.lock().unwrap() = Some(text.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ticket_store_mode_is_explicit() {
+        assert_eq!(TicketStoreMode::default(), TicketStoreMode::File);
+        assert_eq!(TicketStoreMode::File.as_str(), "file");
+        assert_eq!(TicketStoreMode::Keyring.as_str(), "keyring");
+
+        assert_eq!(
+            TicketStoreMode::parse("file").unwrap(),
+            TicketStoreMode::File
+        );
+        assert_eq!(
+            TicketStoreMode::parse(" KEYRING ").unwrap(),
+            TicketStoreMode::Keyring
+        );
+        assert_eq!(
+            TicketStoreMode::parse("os-keyring").unwrap(),
+            TicketStoreMode::Keyring
+        );
+
+        let error = TicketStoreMode::parse("vault").unwrap_err();
+        assert!(error.contains("file") && error.contains("keyring"), "{error}");
+    }
+
+    #[test]
+    fn keyring_store_add_get_list_remove_round_trip() {
+        let dir = temp_dir("keyring-roundtrip");
+        let path = dir.join("tickets");
+        let now = 1_700_000_000;
+        let keyring = FakeKeyring::default();
+
+        let mut store = TicketStore::load_mode_at(
+            &path,
+            TicketStoreMode::Keyring,
+            now,
+            Some(keyring.backend()),
+        );
+        assert_eq!(store.mode(), TicketStoreMode::Keyring);
+        assert!(store.list().is_empty());
+
+        store.set_with_expiry("localhost:1666", "alice", "AABB", Some(now + 60));
+        store.set_with_expiry("localhost:1667", "bob", "CCDD", Some(now + 60));
+
+        assert_eq!(
+            store.get("localhost:1666", "alice").as_deref(),
+            Some("AABB")
+        );
+        assert_eq!(store.get("localhost:1667", "bob").as_deref(), Some("CCDD"));
+
+        let list = store.list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].server, "localhost:1666");
+        assert_eq!(list[0].user, "alice");
+        assert_eq!(list[0].expires, Some(now + 60));
+
+        let stored = keyring.stored().unwrap();
+        assert!(stored.contains("localhost:1666=alice:AABB"));
+        assert!(stored.contains("localhost:1667=bob:CCDD"));
+        // Keyring mode must not leave a plaintext copy in the file when the
+        // keyring write succeeds.
+        assert!(!path.exists(), "keyring mode wrote the ticket file");
+
+        store.remove("localhost:1666", "alice");
+        assert_eq!(store.get("localhost:1666", "alice"), None);
+        assert_eq!(store.list().len(), 1);
+        let stored = keyring.stored().unwrap();
+        assert!(!stored.contains("AABB"));
+        assert!(stored.contains("CCDD"));
+
+        let reloaded = TicketStore::load_mode_at(
+            &path,
+            TicketStoreMode::Keyring,
+            now + 1,
+            Some(keyring.backend()),
+        );
+        assert_eq!(
+            reloaded.get("localhost:1667", "bob").as_deref(),
+            Some("CCDD")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keyring_failure_falls_back_to_file_without_leaking_secrets() {
+        let dir = temp_dir("keyring-fallback");
+        let path = dir.join("tickets");
+        let now = 1_700_000_000;
+        fs::write(&path, "localhost:1666=alice:FILE01\n").unwrap();
+        let keyring = FakeKeyring::default();
+        keyring.fail_read.store(true, Ordering::SeqCst);
+        keyring.fail_write.store(true, Ordering::SeqCst);
+
+        let mut store = TicketStore::load_mode_at(
+            &path,
+            TicketStoreMode::Keyring,
+            now,
+            Some(keyring.backend()),
+        );
+        assert_eq!(
+            store.get("localhost:1666", "alice").as_deref(),
+            Some("FILE01")
+        );
+        let notice = store.fallback_notice().unwrap();
+        assert!(notice.contains("keyring"));
+        assert!(!notice.contains("FILE01"));
+        assert!(!notice.contains("alice"));
+        assert!(!notice.contains("localhost"));
+
+        store.set_with_expiry("localhost:1667", "bob", "SECRET02", Some(now + 60));
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("localhost:1667=bob:SECRET02"));
+        assert!(!store.fallback_notice().unwrap().contains("SECRET02"));
+
+        // The fallback copy remains readable on the next command.
+        let reloaded = TicketStore::load_mode_at(
+            &path,
+            TicketStoreMode::Keyring,
+            now + 1,
+            Some(keyring.backend()),
+        );
+        assert_eq!(
+            reloaded.get("localhost:1667", "bob").as_deref(),
+            Some("SECRET02")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn empty_keyring_uses_the_file_and_migrates_on_write() {
+        let dir = temp_dir("keyring-empty");
+        let path = dir.join("tickets");
+        let now = 1_700_000_000;
+        fs::write(&path, "localhost:1666=alice:FILE01\n").unwrap();
+        let keyring = FakeKeyring::default();
+
+        let mut store = TicketStore::load_mode_at(
+            &path,
+            TicketStoreMode::Keyring,
+            now,
+            Some(keyring.backend()),
+        );
+        assert_eq!(
+            store.get("localhost:1666", "alice").as_deref(),
+            Some("FILE01")
+        );
+        // An empty keyring is a normal first run, not a backend failure.
+        assert_eq!(store.fallback_notice(), None);
+
+        store.set_with_expiry("localhost:1667", "bob", "NEW02", Some(now + 60));
+        let stored = keyring.stored().unwrap();
+        assert!(stored.contains("localhost:1666=alice:FILE01"));
+        assert!(stored.contains("localhost:1667=bob:NEW02"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_keyring_entries_are_ignored() {
+        let dir = temp_dir("keyring-malformed");
+        let path = dir.join("tickets");
+        let now = 1_700_000_000;
+        let keyring = FakeKeyring::with_text(
+            "not a ticket line\n\
+             localhost:1666=:missing-user\n\
+             localhost:1667=user:\n\
+             # comment only\n\
+             localhost:1668=alice:GOOD01\n",
+        );
+
+        let store = TicketStore::load_mode_at(
+            &path,
+            TicketStoreMode::Keyring,
+            now,
+            Some(keyring.backend()),
+        );
+        assert_eq!(
+            store.get("localhost:1668", "alice").as_deref(),
+            Some("GOOD01")
+        );
+        assert_eq!(store.list().len(), 1);
+        assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keyring_store_drops_expired_entries() {
+        let dir = temp_dir("keyring-expiry");
+        let path = dir.join("tickets");
+        let now = 1_700_000_000;
+        let keyring = FakeKeyring::with_text(&format!(
+            "{TICKET_EXPIRY_PREFIX} localhost:1666 alice {}\n\
+             localhost:1666=alice:OLD01\n\
+             {TICKET_EXPIRY_PREFIX} localhost:1667 bob {}\n\
+             localhost:1667=bob:ACTIVE02\n",
+            now - 1,
+            now + 60
+        ));
+
+        let store = TicketStore::load_mode_at(
+            &path,
+            TicketStoreMode::Keyring,
+            now,
+            Some(keyring.backend()),
+        );
+        assert_eq!(store.get("localhost:1666", "alice"), None);
+        assert_eq!(
+            store.get("localhost:1667", "bob").as_deref(),
+            Some("ACTIVE02")
+        );
+        let stored = keyring.stored().unwrap();
+        assert!(!stored.contains("OLD01"));
+        assert!(stored.contains("ACTIVE02"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_mode_never_reads_or_writes_the_keyring() {
+        let dir = temp_dir("file-mode");
+        let path = dir.join("tickets");
+        let now = 1_700_000_000;
+        let keyring = FakeKeyring::with_text("localhost:1666=alice:KEY01\n");
+        keyring.fail_read.store(true, Ordering::SeqCst);
+        keyring.fail_write.store(true, Ordering::SeqCst);
+
+        let mut store = TicketStore::load_mode_at(
+            &path,
+            TicketStoreMode::File,
+            now,
+            Some(keyring.backend()),
+        );
+        assert_eq!(store.mode(), TicketStoreMode::File);
+        assert!(store.list().is_empty());
+        assert_eq!(store.fallback_notice(), None);
+
+        store.set_with_expiry("localhost:1667", "bob", "FILE02", Some(now + 60));
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("localhost:1667=bob:FILE02"));
+        // The keyring fake was never read or written in file mode.
+        assert_eq!(
+            keyring.stored().as_deref().map(str::trim),
+            Some("localhost:1666=alice:KEY01")
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

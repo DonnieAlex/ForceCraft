@@ -55,6 +55,8 @@ Documentation:
   verify, replace binaries, upgrade replicas and roll back safely.
 - [TLS, DNS and reverse-proxy cookbook](docs/tls-reverse-proxy.md) — local CA,
   TLS termination or SNI passthrough, trust and troubleshooting.
+- [Certificate revocation decision](docs/decisions/0001-crl-ocsp.md) — local
+  CRL only; no distribution-point fetch and no OCSP.
 - [Cross-machine test](docs/CROSS_MACHINE_TEST.md) — install, connect two
   clients, populate a depot, and verify sync/submit end to end.
 - [PARITY.md](PARITY.md) — measured server/client parity against official reference server.

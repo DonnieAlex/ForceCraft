@@ -8,7 +8,9 @@ TLS-protected endpoint reachable over the network. It covers two layouts:
    one address).
 
 Certificate revocation uses a configured local CRL file (see section 4.1).
-OCSP is not implemented: ForceCraft never contacts an OCSP responder.
+Distribution points named in certificates are not fetched, and OCSP is not
+implemented: ForceCraft never contacts an OCSP responder. The recorded scope
+decision is [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
 
 ## 1. Prerequisites
 
@@ -217,10 +219,33 @@ changes. A malformed replacement keeps the previous list, which remains
 enforced until it expires. A deleted file is not a way to disable checks: the
 last list stays in force until `nextUpdate`, then the connection fails closed.
 
+The certificate's `CRLDistributionPoints` extension is not read. ForceCraft
+does not download a list from a URL in the peer certificate, and it does not
+send an OCSP request or accept a cached OCSP response. The reasons are recorded
+in [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md):
+
+- a fetched list would be attacker-influenced input from a certificate the
+  server is still validating, and the current check does not verify the CRL
+  signature, so a forged empty list could suppress a real revocation;
+- a synchronous fetch would let a slow or hostile distribution point stall a
+  TLS handshake, which is a denial-of-service surface the local-file path does
+  not have;
+- OCSP discloses a certificate serial to the CA's responder on every check,
+  while the local file leaks nothing;
+- the local file keeps loopback, air-gapped and offline deployments working
+  with no outbound call.
+
+Reopening the decision requires CRL/OCSP signature verification first, an
+opt-in bounded client that never blocks the handshake, and local fixtures for
+valid, forged, stale and unreachable responses. Until then, treat "local CRL
+only" as the supported design.
+
 ## 5. Rotate the certificate and key
 
 ForceCraft reads the certificate and key once at startup. There is no live
 reload: stopping and starting the server is the supported rotation action.
+For short-lived leaves, the dual-trust overlap window, client certificate
+renewal and failure cases, see [`short-lived-certs.md`](short-lived-certs.md).
 
 1. Write the new certificate chain and key to the configured paths. To move to
    new paths, update the service environment
@@ -298,7 +323,10 @@ Confirm:
 - Protect private keys (`chmod 600`, root ownership); the installer warns on
   group/world-readable keys.
 - Set `FORCECRAFT_SUPERUSER` before exposing the service at security 0.
-- Revocation checks use a local CRL only. OCSP is not implemented; do not claim
-  OCSP. Keep the CRL file fresh and readable by the service account.
+- Revocation checks use a local CRL only. The certificate distribution point is
+  not fetched and OCSP is not implemented; do not claim either. Keep the CRL
+  file fresh and readable by the service account. The decision and its
+  fail-closed rules are in
+  [`decisions/0001-crl-ocsp.md`](decisions/0001-crl-ocsp.md).
 - The scheduled parity/build jobs do not test a real proxy; run this cookbook
   on the target network as part of the round-2 bare-metal test.
