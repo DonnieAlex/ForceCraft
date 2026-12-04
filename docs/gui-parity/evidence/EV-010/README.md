@@ -208,6 +208,32 @@ and then submitted. Server `change -o`, `files`, `opened`, `changes` and
 | `186-submit-result.png` | P0-2 | The dialog reports "Change 2 was submitted." and Pending drops to one match (the default changelist). |
 | `187-submit-live.txt` | P0-2 | Build hashes, seed, GUI steps, server before/after output, checks and residual notes. |
 
+## Shelve and unshelve live check (2026-12-04)
+
+A disposable loopback server held a working edit in numbered change 2. The live
+debug GUI shelved it with the revert option, unshelved the same shelf into the
+default changelist, and deleted the shelf through its confirmation dialog. The
+restored file hash matched the pre-shelve file, and the server showed the shelf
+created, retained and removed in that order. A second change exposed a rejected
+shelf transfer: the dialog reported the unreadable working copy, the pending
+row and included file stayed visible, no shelf was published, and the local
+bytes did not change. The check also exposed and fixed two defects: unshelve
+wrote nested depot paths to a basename at the workspace root, and a successful
+shelve with revert raised a false command error from the canonical empty-open
+reply.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `188-shelve-dialog.png` | P0-5 | "Shelve Files: 2" shows the target change, the included `//depot/src/hello.txt` row, the revert option and the whole-changelist limitation. |
+| `189-shelve-result.png` | P0-5 | Pending shows change 2 with "Shelved Items (1)" and the file marked shelved; the log reports the shelf and the revert, with no error toast. |
+| `190-unshelve-dialog.png` | P0-5 | "Unshelve: default" shows shelf 2, its source change and the included file. |
+| `191-unshelve-result.png` | P0-5 | The log reports the unshelve and the file is open in the default changelist; the restored hash equals the pre-shelve hash and no root-basename copy exists. |
+| `192-delete-shelf-confirm.png` | P0-5 | "Delete Shelved Files" names change 2, states that one shelved file will be removed and requires an explicit Delete. |
+| `193-delete-shelf-result.png` | P0-5 | The log reports the shelved files deleted, the shelf row is gone and the unshelved local content is unchanged. |
+| `194-shelve-failed.png` | P0-5 | A shelf whose working copy became unreadable keeps the dialog, the included file and the change row, and shows the read error. |
+| `195-shelve-failed-retained.png` | P0-5 | After closing the failed dialog, change 3 remains pending with its file, the shelf list is empty and the error notification names the path. |
+| `196-live-shelve-unshelve.txt` | P0-5 | Build hashes, seed, GUI steps, server before/after output, the two fixes, checks and residual notes. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -220,8 +246,8 @@ supervised acceptance run:
 - tree toggles (hidden/ignored/deleted/type) and expansion-survives-refresh;
 - stream create/edit/populate/unload, spec create/edit/delete round-trips;
 - bookmarks/Go To, custom tools and HTML, print/export dialogs (submit is
-  covered by the 2026-12-04 submit check above; shelve/unshelve and resolve by
-  the 2026-12-04 workflow smoke);
+  covered by the 2026-12-04 submit check above; shelve/unshelve by the
+  2026-12-04 shelve check; resolve by the earlier workflow smoke);
 - connection loss/reconnect and dismissal persistence across restarts.
 
 Statuses therefore remain `Implemented (live verification pending)` until each
@@ -371,3 +397,12 @@ without updating its references.
 | `185-submit-progress.png` | Spinner and "Submitting…" stage while both files are locked and sent. |
 | `186-submit-result.png` | "Change 2 was submitted." and the pending list reduced to the default changelist. |
 | `187-submit-live.txt` | Environment, seed, steps, server before/after, checks and residual notes for the submit run. |
+| `188-shelve-dialog.png` | Shelve dialog for change 2 with the file included and revert enabled. |
+| `189-shelve-result.png` | Shelf row created after the shelve and revert; no false error toast. |
+| `190-unshelve-dialog.png` | Unshelve dialog for shelf 2 into the default changelist. |
+| `191-unshelve-result.png` | Unshelved file open in the default changelist after the mapped-path fix. |
+| `192-delete-shelf-confirm.png` | Delete Shelved Files confirmation for change 2. |
+| `193-delete-shelf-result.png` | Shelf removed and the unshelved local content retained. |
+| `194-shelve-failed.png` | Unreadable working copy: the shelf dialog keeps the file and shows the error. |
+| `195-shelve-failed-retained.png` | Pending row and content retained after the rejected shelf; no shelf published. |
+| `196-live-shelve-unshelve.txt` | Environment, seed, steps, two fixes, server checks and residual notes for the shelve run. |

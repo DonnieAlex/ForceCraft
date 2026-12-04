@@ -10952,7 +10952,10 @@ fn handle_client<S: ClientIo + Send>(
                         let files = rec.shelved.clone();
                         unshelve_pending = files.len();
                         for f in &files {
-                            let local = format!("{}/{}", cwd, basename(&f.depot_file));
+                            // Unshelve writes back through the workspace view, not a
+                            // basename at the client root; a nested depot path must
+                            // land on its mapped local file.
+                            let local = local_for(&cwd, &f.depot_file);
                             state.write_ok().opened.insert(
                                 local.clone(),
                                 OpenedFile {
@@ -29208,6 +29211,15 @@ mod lazy_write_tests {
         bytes
     }
 
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
     fn client_spec(client: &str, owner: &str, root: &str) -> String {
         format!(
             "# A ForceCraft Client Specification.\n\nClient:\t{client}\n\nOwner:\t{owner}\n\nRoot:\t{root}\n\nView:\n\t//depot/... //{client}/...\n"
@@ -29396,6 +29408,59 @@ mod lazy_write_tests {
             assert_eq!(change.shelved[0].content_size, 3);
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn unshelve_opens_the_view_mapped_local_path() {
+        let root = scratch("unshelve-path");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/src/a.txt";
+        let cwd = "/ws";
+        let state = loaded_for_write(&root_s, false, |state| {
+            let content_id = write_blob(&root_s, b"two").unwrap();
+            state.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "ws1".to_string(),
+                    time: 1,
+                    description: "shelf".to_string(),
+                    files: vec![depot.to_string()],
+                    status: "shelved".to_string(),
+                    shelved: vec![ShelvedFile {
+                        depot_file: depot.to_string(),
+                        action: "edit".to_string(),
+                        content: Vec::new(),
+                        content_id,
+                        content_size: 3,
+                        content_digest: md5_hex(b"two"),
+                    }],
+                    unsubmitted: false,
+                },
+            );
+        });
+        let mut unshelve = message("user-unshelve", "alice", "ws1", cwd);
+        unshelve.put("", "-s").put("", "7");
+
+        let output = run(&root_s, &state, &[unshelve]);
+        let frames = decode_all(&output);
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("unshelve sends the shelved content");
+        assert_eq!(
+            open.get_str("path"),
+            Some("/ws/src/a.txt"),
+            "the nested depot path must write to its mapped local file"
+        );
+        let loaded = metadata::load(&root_s).expect("unshelve persisted");
+        assert!(loaded.opened.contains_key("/ws/src/a.txt"));
+        assert!(
+            !loaded.opened.contains_key("/ws/a.txt"),
+            "the client root basename is not the workspace file"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
