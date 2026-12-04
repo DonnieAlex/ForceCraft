@@ -67849,9 +67849,20 @@ fn parse_timestamp(value: &str) -> Option<ParsedTimestamp> {
     if text.is_empty() {
         return None;
     }
-    let (date_part, time_part) = if let Some((date, time)) = text.split_once('T') {
-        (date, Some(time))
-    } else if let Some((date, time)) = text.split_once(' ') {
+    // Prefer a space separator when the part before it is a date. Splitting on
+    // the first `T` unconditionally turns the `T` inside `UTC` into a date/time
+    // separator ("2026/12/04 19:32:25 U" + "C"), which leaves the raw string
+    // unparsed and makes formatted dates append a second zone marker. A real
+    // ISO separator still wins when the space-separated date is not a date.
+    let (date_part, time_part) = if let Some((date, time)) = text.split_once(' ') {
+        if parse_date_part(date).is_some() {
+            (date, Some(time))
+        } else if let Some((date, time)) = text.split_once('T') {
+            (date, Some(time))
+        } else {
+            (text, None)
+        }
+    } else if let Some((date, time)) = text.split_once('T') {
         (date, Some(time))
     } else {
         (text, None)
@@ -76080,6 +76091,51 @@ mod tab_lifecycle_tests {
         assert_eq!(
             reloaded.torn_tabs,
             vec![MainTab::History, MainTab::Pending]
+        );
+    }
+}
+
+#[cfg(test)]
+mod date_display_tests {
+    use super::*;
+
+    fn display(date: DateFormat) -> DateTimeDisplay {
+        DateTimeDisplay {
+            date,
+            time: TimeFormat::Hour24,
+            seconds: true,
+            zone: TimeZoneMode::Server,
+        }
+    }
+
+    #[test]
+    fn dates_with_utc_zone_keep_one_marker_and_honour_the_layout() {
+        let os = display(DateFormat::Os);
+        assert_eq!(
+            format_date_time("2026/12/04 19:32:25 UTC", os),
+            "04/12/2026 19:32:25"
+        );
+        let unix = format_unix_timestamp("1796412745", os);
+        assert_eq!(unix, "04/12/2026 19:32:25 UTC");
+        assert_eq!(unix.matches("UTC").count(), 1, "{unix}");
+
+        let iso = display(DateFormat::Iso);
+        assert_eq!(
+            format_date_time("2026/12/04 19:32:25 UTC", iso),
+            "2026-12-04 19:32:25"
+        );
+    }
+
+    #[test]
+    fn iso_t_separator_still_parses() {
+        let os = display(DateFormat::Os);
+        assert_eq!(
+            format_date_time("2026-12-04T19:32:25Z", os),
+            "04/12/2026 19:32:25"
+        );
+        assert_eq!(
+            format_date_time("2026-12-04T19:32:25 UTC", os),
+            "04/12/2026 19:32:25"
         );
     }
 }
