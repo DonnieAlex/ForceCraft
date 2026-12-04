@@ -86,7 +86,9 @@ A bundle may be deleted only after all of the following:
 5. The most recent `scripts/restore-drill.sh` run passed within the last 90
    days, or the operator has a recorded successful restore of a bundle from the
    same backup path. Verification proves the bytes are intact; the drill proves
-   the bundle can actually be served.
+   the bundle can actually be served. The opt-in gate wrapper
+   `scripts/restore-drill-gate.sh` records the same pass or skip; a skip does
+   not satisfy this check.
 6. The live service is healthy: `fcc admin verifyblobs` reports zero missing
    and zero corrupt blobs, and the last restore or upgrade verification passed.
 7. The deletion is recorded with the bundle path, creation time, verification

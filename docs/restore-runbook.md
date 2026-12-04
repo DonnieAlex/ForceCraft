@@ -119,6 +119,9 @@ produced is verified and stored off-host.
 
 - CRL/OCSP is not implemented (#14); TLS revocation is not checked.
 - A restore is not a backup test: run the M8 restore drill periodically
-  (`scripts/restore-drill.sh`).
+  (`scripts/restore-drill.sh`). For an opt-in round gate use
+  `scripts/restore-drill-gate.sh --timeout 240`; it bounds the whole run and
+  prints an explicit skip when binaries or a sandbox are unavailable.
+  `--require` turns a skip into a failure.
 - Keep at least one copy of the backup and the rollback root on separate
   storage until the next successful verify.

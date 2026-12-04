@@ -74,6 +74,22 @@ P4D_BIN=/home/alessio/OpenCodeProjects/p4d/helix-core-server_x86_64/p4d \
 Plus live checks for behavior that unit tests cannot prove (wire paths,
 transfers, restarts, concurrency, proxy/server topology).
 
+The restore drill is an **opt-in** round step, not part of every PR and not part
+of the twice-weekly scheduled build. Run it when a round touches backup,
+restore, metadata storage or the release layout, and periodically for
+[`backup-retention.md`](backup-retention.md) section 3:
+
+```sh
+scripts/restore-drill-gate.sh --timeout 240
+```
+
+The helper runs `scripts/restore-drill.sh` under a total wall-clock bound and a
+bounded per-command timeout, and never builds. If release binaries, required
+commands or a writable sandbox are missing, it prints a `SKIP` line naming every
+reason and exits 0; `--require` makes a skip fatal and `--dry-run` prints the
+resolved command without running. Record the pass or skip on the round issue. A
+skip is not restore evidence.
+
 Baseline at 2026-11-29 (`668dfd4`): 10 suites, 189 server tests, 14 GUI tests,
 client parity 69/69, server parity 81/81. Counts and case totals are updated in
 the docs whenever tests or parity cases are added.
