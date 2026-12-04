@@ -12906,6 +12906,43 @@ fn cells_for(columns: &[Column], values: &[(&str, Cell)]) -> Vec<Cell> {
         .collect()
 }
 
+fn parse_sort_number(raw: &str) -> Option<u64> {
+    // Numeric sort keys are either plain counts (`12`, `2050`) or a revision
+    // token (`#11` / `#11/11`). Date strings such as `2026/12/04` deliberately
+    // fail here so they keep their chronological string ordering.
+    let value = raw.trim();
+    if let Some(revision) = value.strip_prefix('#') {
+        let (number, _) = revision.split_once('/').unwrap_or((revision, ""));
+        return number.parse::<u64>().ok();
+    }
+    value.parse::<u64>().ok()
+}
+
+/// Compares two row cells for the table sort. A numeric column is detected by
+/// the caller from the whole row set, so mixed/missing values fall back to the
+/// same case-insensitive text order used before typed sorting.
+fn compare_row_cells(
+    left: &[Cell],
+    right: &[Cell],
+    column: usize,
+    numeric: bool,
+) -> std::cmp::Ordering {
+    let (Some(left), Some(right)) = (left.get(column), right.get(column)) else {
+        return std::cmp::Ordering::Equal;
+    };
+    if numeric {
+        if let (Some(left), Some(right)) = (
+            parse_sort_number(left.raw_text()),
+            parse_sort_number(right.raw_text()),
+        ) {
+            return left.cmp(&right);
+        }
+    }
+    left.raw_text()
+        .to_lowercase()
+        .cmp(&right.raw_text().to_lowercase())
+}
+
 fn cell(text: impl Into<String>) -> Cell {
     Cell {
         text: text.into(),
@@ -41903,23 +41940,12 @@ impl App {
         let (sort_column, sort_ascending) = self.sort_state(tab);
         let column = sort_column.min(columns.len().saturating_sub(1));
         if rows.iter().all(|row| row.cells.len() > column) {
-            let numeric = rows
-                .iter()
-                .all(|row| row.cells[column].raw_text().parse::<u64>().is_ok());
-            if numeric {
-                rows.sort_by(|left, right| {
-                    let a = left.cells[column].raw_text().parse::<u64>().unwrap_or(0);
-                    let b = right.cells[column].raw_text().parse::<u64>().unwrap_or(0);
-                    a.cmp(&b)
-                });
-            } else {
-                rows.sort_by(|left, right| {
-                    left.cells[column]
-                        .raw_text()
-                        .to_lowercase()
-                        .cmp(&right.cells[column].raw_text().to_lowercase())
-                });
-            }
+            let numeric = rows.iter().all(|row| {
+                parse_sort_number(row.cells[column].raw_text()).is_some()
+            });
+            rows.sort_by(|left, right| {
+                compare_row_cells(&left.cells, &right.cells, column, numeric)
+            });
             if !sort_ascending {
                 rows.reverse();
             }
@@ -42140,7 +42166,7 @@ impl App {
                                     (
                                         "host",
                                         if workspace.host.trim().is_empty() {
-                                            cell_colored("not recorded", TEXT_DIM)
+                                            cell("")
                                         } else {
                                             cell(&workspace.host)
                                         },
@@ -42466,6 +42492,7 @@ impl App {
         if self.connected {
             changes.entry(0).or_default();
         }
+        let mut groups: Vec<(TableRow, Vec<TableRow>)> = Vec::new();
         for (change, files) in changes {
             let expanded = self.expanded_changes.contains(&change);
             let label = if change == 0 {
@@ -42474,25 +42501,27 @@ impl App {
                 change.to_string()
             };
             let (user, description, _, _) = self.pending_change_meta(change);
-            rows.push(
-                TableRow::new(
-                    cells_for(
-                        &columns,
-                        &[
-                            ("change", cell(label)),
-                            ("user", cell(user)),
-                            ("description", cell(description)),
-                            ("files", cell(files.len().to_string())),
-                        ],
-                    ),
-                    Some("change"),
-                )
-                .tree(0, expanded, RowToggle::Change(change), Some(change)),
-            );
+            let top = TableRow::new(
+                cells_for(
+                    &columns,
+                    &[
+                        // The default changelist is change 0; keeping the
+                        // numeric raw value lets Change sort typed instead of
+                        // falling back to the literal word "default".
+                        ("change", cell_with_raw(label, change.to_string())),
+                        ("user", cell(user)),
+                        ("description", cell(description)),
+                        ("files", cell(files.len().to_string())),
+                    ],
+                ),
+                Some("change"),
+            )
+            .tree(0, expanded, RowToggle::Change(change), Some(change));
+            let mut children = Vec::new();
             if expanded {
                 for entry in files {
                     let (status, stale) = self.file_status(entry);
-                    rows.push(
+                    children.push(
                         TableRow::new(
                             vec![cell(format!(
                                 "{} #{}/{} <{}>",
@@ -42517,7 +42546,7 @@ impl App {
                     Some(_) => "Shelved Items (shelf present; files not listed)".to_string(),
                     None => "Shelved Items (0)".to_string(),
                 };
-                rows.push(
+                children.push(
                     TableRow::new(vec![cell(shelf_label)], Some("folder"))
                         .span_all()
                         .with_change(change)
@@ -42525,7 +42554,7 @@ impl App {
                 );
                 if let Some(shelf) = shelf {
                     for path in &shelf.files {
-                        rows.push(
+                        children.push(
                             TableRow::new(
                                 vec![cell(format!("{path}  (shelved)"))],
                                 Some(file_icon(
@@ -42539,6 +42568,27 @@ impl App {
                     }
                 }
             }
+            groups.push((top, children));
+        }
+        // Pending is a grouped tree: sort the changelist rows by the selected
+        // column and move each group's expanded files/shelf rows with it. This
+        // is why the view cannot use the flat `sorted_rows` path.
+        let (sort_column, sort_ascending) = self.sort_state(MainTab::Pending);
+        let sort_column = sort_column.min(columns.len().saturating_sub(1));
+        let numeric = groups.iter().all(|(top, _)| {
+            top.cells
+                .get(sort_column)
+                .is_some_and(|cell| parse_sort_number(cell.raw_text()).is_some())
+        });
+        groups.sort_by(|(left, _), (right, _)| {
+            compare_row_cells(&left.cells, &right.cells, sort_column, numeric)
+        });
+        if !sort_ascending {
+            groups.reverse();
+        }
+        for (top, children) in groups {
+            rows.push(top);
+            rows.extend(children);
         }
         rows
     }
@@ -70693,6 +70743,71 @@ mod pending_changelist_tests {
     }
 
     #[test]
+    fn pending_groups_sort_by_the_selected_column_and_keep_children() {
+        let (mut app, _settings) = test_app("pending-sort");
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.pending_changes = vec![
+            change_entry(5, "alice", "first"),
+            change_entry(7, "alice", "second"),
+        ];
+        app.pending = vec![file_entry("//depot/a.txt", 5)];
+        app.expanded_changes.insert(5);
+
+        app.set_sort_state(MainTab::Pending, 0, false); // Change, descending
+        let rows = app.pending_rows();
+        let top: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.depth == 0 && !row.span_all)
+            .map(|row| row.cells[0].text.as_str())
+            .collect();
+        assert_eq!(
+            top,
+            vec!["7", "5", "default"],
+            "typed change sort puts the numbered changelists before change 0"
+        );
+        let five = rows
+            .iter()
+            .position(|row| row.cells[0].text == "5")
+            .expect("change 5 is present");
+        assert_eq!(
+            rows[five + 1].path.as_deref(),
+            Some("//depot/a.txt"),
+            "the expanded file row moves with its changelist"
+        );
+
+        app.set_sort_state(MainTab::Pending, 2, false); // Description descending
+        let rows = app.pending_rows();
+        let descriptions: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.depth == 0 && !row.span_all)
+            .map(|row| row.cells[2].text.as_str())
+            .collect();
+        assert_eq!(descriptions, vec!["second", "first", ""]);
+    }
+
+    #[test]
+    fn revision_sort_is_numeric_across_multi_digit_revisions() {
+        let (mut app, _settings) = test_app("files-revision-sort");
+        let mut entries = Vec::new();
+        for (name, rev) in [("//depot/a.txt", 11u32), ("//depot/b.txt", 1), ("//depot/c.txt", 2)] {
+            let mut entry = file_entry(name, 0);
+            entry.rev = rev;
+            entries.push(entry);
+        }
+        app.files = entries;
+        app.set_sort_state(MainTab::Files, 1, true); // Revision, ascending
+
+        let rows = app.sorted_rows(MainTab::Files);
+        let revisions: Vec<&str> = rows
+            .iter()
+            .map(|row| row.cells[1].text.as_str())
+            .collect();
+        assert_eq!(revisions, vec!["#1/1", "#2/2", "#11/11"]);
+    }
+
+    #[test]
     fn default_changelist_rules_stay_intact() {
         let (mut app, _settings) = test_app("pending-default");
         app.user = "alice".to_string();
@@ -71821,6 +71936,15 @@ mod column_state_tests {
         assert!(state.iter().any(|entry| entry.visible), "one column stays visible");
         let gone = state.iter().find(|entry| entry.id == "a").unwrap();
         assert!((gone.width - 100.0).abs() < 0.01, "missing column gets its schema width");
+    }
+
+    #[test]
+    fn sort_numbers_accept_revisions_but_not_dates() {
+        assert_eq!(parse_sort_number("#11/11"), Some(11));
+        assert_eq!(parse_sort_number("#1"), Some(1));
+        assert_eq!(parse_sort_number("0"), Some(0));
+        assert_eq!(parse_sort_number("2026/12/04 18:55"), None);
+        assert_eq!(parse_sort_number(""), None);
     }
 
     #[test]
@@ -75958,6 +76082,26 @@ mod selection_keyboard_tests {
         assert!(selected(&app, tab).is_empty());
         app.select_all_visible(tab, rows.len());
         assert!(selected(&app, tab).is_empty());
+    }
+
+    #[test]
+    fn workspace_rows_leave_a_missing_host_empty() {
+        let (mut app, _settings) = test_app("workspace-host");
+        let mut entry = workspace("alpha-ws");
+        entry.host.clear();
+        app.workspaces = vec![entry];
+
+        let rows = app.table_rows(MainTab::Workspaces);
+        assert_eq!(rows.len(), 1);
+        let host = MainTab::Workspaces
+            .columns()
+            .iter()
+            .position(|column| column.id == "host")
+            .expect("host column");
+        assert_eq!(
+            rows[0].cells[host].text, "",
+            "a workspace without a host must not show a synthetic placeholder"
+        );
     }
 }
 
