@@ -152,6 +152,23 @@ post-fix frames and the text log are the acceptance record.
 | `164-gui-delete-local-result.png` | P0-0.1 | After Delete and Refresh, `scratch.txt` is gone from the tree while tracked `src/hello.txt` remains. |
 | `165-gui-delete-routing.txt` | P0-0.1 | Builds and hashes, seed, server before/after output, checks and residual notes. |
 
+## Workspace editor save round-trip (2026-12-04)
+
+A disposable server held an existing workspace with four custom mappings (one
+exclude line), non-default options and submit options, an alternate root, a
+unix line ending and a description. The live GUI opened that spec, saved it
+without edits, and read it back. All mappings, options, alt roots, line ending
+and description were unchanged; only the server-maintained Update/Access
+timestamps moved. A New Workspace attempt with the same name was rejected by
+inline validation before any write.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `170-workspace-editor-existing.png` | P0-0.4 | Workspace editor loads custws with every custom mapping (including the exclude line), options, submit options, alt root and line ending; no fixed default mapping is shown. |
+| `171-workspace-save-roundtrip.txt` | P0-0.4 | Environment, binary hashes, seed, capture method, normalized body hashes, stored-spec comparison and residual notes. |
+| `172-new-workspace-existing-name.png` | P0-0.4 | New Workspace with the existing name custws shows the "already exists" validation error and does not create or overwrite. |
+| `173-workspace-save-result.png` | P0-0.4 | The unchanged save closes the editor and the Log reports "Workspace 'custws' saved." |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -296,3 +313,7 @@ without updating its references.
 | `167-gui-layout-after-relaunch.png` | Same window size, tab, filter, column order/width/visibility and sort after SIGKILL and relaunch. |
 | `168-gui-layout-columns-after-relaunch.png` | Columns chooser after relaunch showing the persisted order Change, Description, User with Files unchecked. |
 | `169-gui-layout-persistence.txt` | Environment, seed, GUI-set state, saved keys, kill/relaunch observations and residual notes for the layout persistence run. |
+| `170-workspace-editor-existing.png` | Existing workspace loaded with custom mappings, options, alt root and line ending. |
+| `171-workspace-save-roundtrip.txt` | Environment, hashes and field-by-field comparison for the unchanged workspace save. |
+| `172-new-workspace-existing-name.png` | New Workspace rejects an existing name with inline validation. |
+| `173-workspace-save-result.png` | Editor closes after the save and the Log reports the workspace save. |
