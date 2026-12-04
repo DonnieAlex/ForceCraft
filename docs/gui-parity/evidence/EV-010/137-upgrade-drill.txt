@@ -1,0 +1,143 @@
+Upgrade and rollback drill — 2026-12-04
+
+Issue #234. scripts/upgrade-drill.sh was smoke-tested with the existing release
+binaries on a disposable install layout. No server build, systemd unit, service
+account, live root, parity suite or CI run was performed. All processes were
+stopped and the capture sandbox was removed after the log was recorded.
+
+Environment
+  host          Linux x86_64, loopback TCP only
+  server        /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft
+  client        /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc
+  checkout      issue/234-installer-upgrade
+  dataset       one text file, "forcecraft upgrade drill seed\n" (30-byte blob),
+                plus one file submitted after the upgrade
+  sandbox       /tmp/opencode/forcecraft-upgrade-PN26UM (kept with --keep for
+                capture, removed afterwards)
+
+Command
+  SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft \
+  FCC=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc \
+    scripts/upgrade-drill.sh --timeout 60 --keep
+
+A second run without --keep exited 0 and removed its sandbox, which exercises
+the success cleanup path.
+
+Result
+  exit status 0, all steps passed
+
+Output
+upgrade-drill: sandbox /tmp/opencode/forcecraft-upgrade-PN26UM
+upgrade-drill: install layout bin=/tmp/opencode/forcecraft-upgrade-PN26UM/prefix/bin/forcecraft config=/tmp/opencode/forcecraft-upgrade-PN26UM/etc/forcecraft/forcecraft.env root=/tmp/opencode/forcecraft-upgrade-PN26UM/var/lib/forcecraft
+upgrade-drill: installer dry run targets the sandbox paths
+upgrade-drill: seed server on port 60143 (before sha256 ef4d59c6fcfbe024c3c2c66945194d434ce9d7dc5db7f42ccb48a83c8f6b2921)
+upgrade-drill: checkpoint checkpoint.1
+upgrade-drill: backup /tmp/opencode/forcecraft-upgrade-PN26UM/bundle
+backup-server: wrote 1 blob(s), 30 bytes to /tmp/opencode/forcecraft-upgrade-PN26UM/bundle
+backup-server: all copied blobs verified
+upgrade-drill: verify /tmp/opencode/forcecraft-upgrade-PN26UM/bundle
+verify-backup: OK: 1 blob(s) verified (1 database reference(s), 1 manifest entry, 0 extra warning(s))
+upgrade-drill: saved pre-upgrade binary, environment and root in /tmp/opencode/forcecraft-upgrade-PN26UM/before-upgrade
+upgrade-drill: staged new binary /tmp/opencode/forcecraft-upgrade-PN26UM/stage/forcecraft-after-upgrade (sha256 ef4d59c6fcfbe024c3c2c66945194d434ce9d7dc5db7f42ccb48a83c8f6b2921)
+upgrade-drill: note: new binary is byte-identical to the old one; this proves the procedure, not a schema upgrade
+upgrade-drill: start upgraded server
+upgrade-drill: upgraded: process image /tmp/opencode/forcecraft-upgrade-PN26UM/prefix/bin/forcecraft
+upgrade-drill: upgraded server serves the old seed and a new submit
+upgrade-drill: roll back binary, environment and root
+upgrade-drill: start rolled-back server
+upgrade-drill: rolled-back: process image /tmp/opencode/forcecraft-upgrade-PN26UM/prefix/bin/forcecraft
+upgrade-drill: rollback discarded the post-upgrade submit and kept the seed
+upgrade-drill: PASS: upgrade served the seed and a new submit; rollback restored the pre-upgrade state
+upgrade-drill: artifacts under /tmp/opencode/forcecraft-upgrade-PN26UM
+upgrade-drill: kept sandbox: /tmp/opencode/forcecraft-upgrade-PN26UM
+
+Installer plan (--dry-run, no host change)
+install-server-linux: data=/tmp/opencode/forcecraft-upgrade-PN26UM/var/lib/forcecraft config=/tmp/opencode/forcecraft-upgrade-PN26UM/etc/forcecraft
++ install -d -m 0700 -o forcecraft -g forcecraft /tmp/opencode/forcecraft-upgrade-PN26UM/var/lib/forcecraft
++ install -d -m 0755 -o root -g root /tmp/opencode/forcecraft-upgrade-PN26UM/prefix/bin
++ install -m 0755 .../target/release/forcecraft /tmp/opencode/forcecraft-upgrade-PN26UM/prefix/bin/forcecraft
++ write /tmp/opencode/forcecraft-upgrade-PN26UM/etc/forcecraft/forcecraft.env (mode 0600, root:root) <<EOF
+
+The dry run printed the unit path under /etc/systemd/system but, as a dry run,
+created no unit, account, directory or environment file outside the sandbox.
+
+Pre-upgrade environment (saved for the rollback)
+FORCECRAFT_PORT=60143
+FORCECRAFT_BIND=127.0.0.1
+FORCECRAFT_ROOT=/tmp/opencode/forcecraft-upgrade-PN26UM/var/lib/forcecraft
+FORCECRAFT_SUPERUSER=admin
+FORCECRAFT_ADVERTISE_ADDR=forcecraft-before-upgrade
+
+Upgrade environment
+Same values with FORCECRAFT_ADVERTISE_ADDR=forcecraft-after-upgrade. The marker
+is served by `fcc info`, so the replacement environment is observable:
+
+  upgraded `fcc info`
+    Server address: forcecraft-after-upgrade
+    Server root: /tmp/opencode/forcecraft-upgrade-PN26UM/var/lib/forcecraft
+
+  rolled-back `fcc info`
+    Server address: forcecraft-before-upgrade
+    Server root: /tmp/opencode/forcecraft-upgrade-PN26UM/var/lib/forcecraft
+
+Binary replacement
+  pre-upgrade install, saved rollback copy and staged replacement all hashed
+  ef4d59c6fcfbe024c3c2c66945194d434ce9d7dc5db7f42ccb48a83c8f6b2921.
+  /proc/<pid>/exe resolved to the sandbox install path for both the upgraded
+  and rolled-back servers. Because the two builds were the same file, this run
+  proves the install/start/verify/rollback procedure and binary+root pairing,
+  not a version or metadata-schema change. `--new-binary` accepts a second
+  build for that case.
+
+Served data
+  upgraded `fcc files //depot/...`
+    //depot/seed.txt#1 - add change 1 (text)
+    //depot/upgrade.txt#1 - add change 2 (text)
+
+  rolled-back `fcc files //depot/...`
+    //depot/seed.txt#1 - add change 1 (text)
+
+  `fcc fstat //depot/seed.txt` after each phase reported depotFile, headRev 1,
+  headChange 1 and haveRev 1. `fcc print -q //depot/seed.txt` matched the
+  submitted workspace file byte for byte.
+
+  `fcc admin verifyblobs`
+    upgraded     Verified 2 blob(s): 0 missing, 0 corrupt.
+    rolled-back  Verified 1 blob(s): 0 missing, 0 corrupt.
+
+  The upgraded root (with upgrade.txt) was kept aside under
+  failed-upgrade/root; the restored root matched the saved pre-upgrade root,
+  so the post-upgrade submit disappeared as intended.
+
+Bundle
+  scripts/backup-server.sh produced a 30-byte, one-blob bundle from
+  checkpoint.1 and scripts/verify-backup.sh accepted it before the upgrade and
+  again after the rollback.
+
+Second-binary check
+  A separate run used the existing debug build as the staged replacement:
+
+    SERVER_BIN=.../target/release/forcecraft \
+    FCC=.../target/release/fcc \
+      scripts/upgrade-drill.sh --timeout 90 \
+        --new-binary .../target/debug/forcecraft
+
+  It exited 0 and reported the staged sha256 as
+  f4edc5b6ac30c0a803f9917c705b1aa5c9ca06edd1c7e7ac2ed405674a94e962, different
+  from the pre-upgrade release binary, then served the data and rolled back to
+  the saved release binary and root. This exercises the differing-binary branch;
+  it still does not claim a schema upgrade.
+
+Static checks
+  bash -n scripts/upgrade-drill.sh                 # ok
+  scripts/upgrade-drill.sh --help                  # usage printed, exit 0
+  scripts/check-original-prose.sh                  # original-prose: ok
+  scripts/check-evidence-index.sh                  # evidence-index: ok
+
+Limitations
+  This is a small procedural smoke run. It does not test a real schema upgrade,
+  TLS, replication, quotas, the GUI, systemd, or a service account. It does not
+  measure downtime. It proves that a checked and verified backup can be taken,
+  that a staged binary and environment replace a stopped server and serve both
+  old and new data, and that restoring the saved binary, environment and root
+  brings back the pre-upgrade state while discarding post-upgrade writes.

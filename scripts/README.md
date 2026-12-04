@@ -109,6 +109,38 @@ FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
   manifest covers the references, and requires private files to be owner-only.
   Missing or corrupt entries are listed and the script exits nonzero. Use
   `--quiet` for exit status only.
+- `upgrade-drill.sh` proves the upgrade/rollback procedure on a disposable
+  install layout: seed a server, checkpoint and verify a bundle, save the
+  pre-upgrade binary/environment/root, replace the staged binary and
+  environment, serve old and new data, then restore the saved pair and confirm
+  the pre-upgrade state is back. It runs the Linux installer only with
+  `--dry-run` and never touches systemd or system paths. Without `--new-binary`
+  the replacement is the same build, so it proves the procedure rather than a
+  schema upgrade. See
+  [`docs/upgrade-rollback.md`](../docs/upgrade-rollback.md) and
+  [`docs/gui-parity/evidence/EV-010/137-upgrade-drill.txt`](../docs/gui-parity/evidence/EV-010/137-upgrade-drill.txt).
+- `prune-checkpoints.sh` is the dry-run-first retention helper. It scans
+  `--dir` for checkpoint pairs and bundle directories, verifies bundles with
+  `verify-backup.sh` at removal time, and keeps at least three verified bundles
+  plus the newest three checkpoints. It never removes the checkpoint recorded
+  by the newest verified bundle. `--store` points at the verified bundle store
+  used as proof for checkpoint removal; bundles found only there are never
+  deleted. `--keep N` raises the newest-N target. Without `--apply` it only
+  prints the plan.
+
+  ```sh
+  scripts/prune-checkpoints.sh --dir /var/lib/forcecraft \
+    --store /var/backups/forcecraft            # dry run
+  scripts/prune-checkpoints.sh --dir /var/lib/forcecraft \
+    --store /var/backups/forcecraft --apply    # after the policy checks
+  scripts/tests/test-prune-checkpoints.sh      # temp fixtures, no server root
+  ```
+
+  It enforces the documented minimums, not the full 7/4/6 promotion: review the
+  dry run and set `--keep` so the tiers the site needs are protected. The helper
+  also cannot prove an off-host copy, a recent restore drill or live
+  `verifyblobs` health; see
+  [`docs/backup-retention.md`](../docs/backup-retention.md) section 3.
 - Restore by stopping the server, replacing `metadata.db` (or legacy
   `state.json`/`state.json.prev`) and `blobs/` with the bundle contents, then
   running `fcc admin verifyblobs`. A restored legacy JSON is migrated to

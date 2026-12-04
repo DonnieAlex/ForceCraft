@@ -147,6 +147,11 @@ pub struct BrokerConfig {
     pub redirection: Redirection,
     pub altservers: HashMap<String, String>,
     pub rules: Vec<Rule>,
+    /// CA that must sign inbound client certificates. When set, the listener
+    /// requires TLS and a valid client certificate.
+    pub ssl_client_ca: Option<String>,
+    /// Optional fingerprint -> user file for inbound client certificates.
+    pub ssl_client_cert_map: Option<String>,
 }
 
 impl Default for BrokerConfig {
@@ -167,6 +172,8 @@ impl Default for BrokerConfig {
             redirection: Redirection::Selective,
             altservers: HashMap::new(),
             rules: Vec::new(),
+            ssl_client_ca: None,
+            ssl_client_cert_map: None,
         }
     }
 }
@@ -377,6 +384,8 @@ impl BrokerConfig {
                 }
                 "service-user" => config.service_user = Some(value),
                 "ticket-file" => config.ticket_file = Some(value),
+                "ssl-client-ca" => config.ssl_client_ca = Some(value),
+                "ssl-client-cert-map" => config.ssl_client_cert_map = Some(value),
                 "redirection" => {
                     config.redirection = match value.to_ascii_lowercase().as_str() {
                         "selective" => Redirection::Selective,
@@ -458,6 +467,18 @@ impl BrokerConfig {
         if let Some(path) = &config.ticket_file {
             if path.trim().is_empty() {
                 return Err(format!("{origin}: ticket-file must not be empty"));
+            }
+        }
+        if let Some(path) = &config.ssl_client_ca {
+            if path.trim().is_empty() {
+                return Err(format!("{origin}: ssl-client-ca must not be empty"));
+            }
+        }
+        if let Some(path) = &config.ssl_client_cert_map {
+            if path.trim().is_empty() {
+                return Err(format!(
+                    "{origin}: ssl-client-cert-map must not be empty"
+                ));
             }
         }
         for rule in &config.rules {
@@ -666,6 +687,61 @@ fn parse_listen(value: &str) -> Result<Endpoint, String> {
         }
     }
     Endpoint::parse(value)
+}
+
+/// Normalise the host spellings that all address the same local interfaces.
+fn normalized_listen_host(host: &str) -> String {
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    match host.as_str() {
+        "localhost" | "127.0.0.1" | "::1" => "loopback".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_wildcard_listen_host(host: &str) -> bool {
+    matches!(host, "0.0.0.0" | "::" | "*")
+}
+
+/// True when `candidate` would connect back to this broker's `listen` socket.
+/// A bare port binds every local interface, so a same-port loopback or
+/// wildcard altserver is a self-loop even when the text differs.
+fn same_listen_endpoint(listen: &Endpoint, candidate: &Endpoint) -> bool {
+    if listen.port != candidate.port {
+        return false;
+    }
+    let listen_host = normalized_listen_host(&listen.host);
+    let candidate_host = normalized_listen_host(&candidate.host);
+    if listen_host == candidate_host {
+        return true;
+    }
+    let listen_wild = is_wildcard_listen_host(&listen_host);
+    let candidate_wild = is_wildcard_listen_host(&candidate_host);
+    (listen_wild && (candidate_wild || candidate_host == "loopback"))
+        || (candidate_wild && listen_host == "loopback")
+}
+
+/// Parse and validate altserver targets, rejecting any that would loop back to
+/// the broker's own listen endpoint.
+fn resolve_altservers(
+    config: &BrokerConfig,
+    listen: &Endpoint,
+) -> Result<HashMap<String, Endpoint>, String> {
+    let mut altservers = HashMap::new();
+    for (name, value) in &config.altservers {
+        let endpoint =
+            Endpoint::parse(value).map_err(|e| format!("altserver '{name}': {e}"))?;
+        if same_listen_endpoint(listen, &endpoint) {
+            return Err(format!(
+                "altserver '{name}' uses the broker's own listen endpoint"
+            ));
+        }
+        altservers.insert(name.clone(), endpoint);
+    }
+    Ok(altservers)
 }
 
 /// Command metadata extracted from one client frame.
@@ -945,6 +1021,10 @@ pub struct BrokerCli {
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
     pub tls_ca: Option<String>,
+    /// CA used to require and verify inbound client certificates.
+    pub tls_client_ca: Option<String>,
+    /// Optional fingerprint -> user file for inbound client certificates.
+    pub tls_client_cert_map: Option<String>,
     /// Local CRL enforced against the upstream certificate.
     pub tls_crl: Option<String>,
     /// Log and allow an absent, stale or unusable upstream CRL.
@@ -1035,11 +1115,136 @@ impl BrokerCli {
                     );
                     index += 1;
                 }
+                arg if arg.starts_with("--ssl-client-ca=") => {
+                    cli.tls_client_ca = Some(arg["--ssl-client-ca=".len()..].to_string())
+                }
+                "--ssl-client-ca" => {
+                    cli.tls_client_ca = Some(
+                        all.get(index)
+                            .ok_or("--ssl-client-ca requires a file")?
+                            .clone(),
+                    );
+                    index += 1;
+                }
+                arg if arg.starts_with("--ssl-client-cert-map=") => {
+                    cli.tls_client_cert_map =
+                        Some(arg["--ssl-client-cert-map=".len()..].to_string())
+                }
+                "--ssl-client-cert-map" => {
+                    cli.tls_client_cert_map = Some(
+                        all.get(index)
+                            .ok_or("--ssl-client-cert-map requires a file")?
+                            .clone(),
+                    );
+                    index += 1;
+                }
                 other => return Err(format!("unknown p4broker option '{other}' (try -h)")),
             }
         }
         Ok(cli)
     }
+}
+
+/// Inbound client-certificate fingerprint -> user map.
+///
+/// Fingerprints are SHA-256 of the DER leaf certificate, accepted with or
+/// without colons and in either hex case. The file is checked for changes on
+/// new connections (rate limited). A failed reload keeps the previous map so a
+/// typo cannot silently turn mapped identities into ticket fallback.
+struct ClientCertMap {
+    path: PathBuf,
+    inner: Mutex<CertMapInner>,
+}
+
+struct CertMapInner {
+    map: Arc<HashMap<String, String>>,
+    modified: Option<SystemTime>,
+    len: u64,
+    checked: Instant,
+}
+
+fn parse_client_cert_map(path: &Path) -> std::io::Result<Arc<HashMap<String, String>>> {
+    let text = fs::read_to_string(path)?;
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let fingerprint = parts
+            .next()
+            .unwrap_or("")
+            .replace(':', "")
+            .to_ascii_lowercase();
+        let user = parts.next().unwrap_or("");
+        if fingerprint.len() == 64 && !user.is_empty() {
+            map.insert(fingerprint, user.to_string());
+        }
+    }
+    if map.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "client certificate map {} has no valid fingerprint entries",
+                path.display()
+            ),
+        ));
+    }
+    Ok(Arc::new(map))
+}
+
+impl ClientCertMap {
+    fn load(path: &Path) -> std::io::Result<Arc<Self>> {
+        let meta = fs::metadata(path)?;
+        let map = parse_client_cert_map(path)?;
+        Ok(Arc::new(Self {
+            path: path.to_path_buf(),
+            inner: Mutex::new(CertMapInner {
+                map,
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                checked: Instant::now(),
+            }),
+        }))
+    }
+
+    fn current(&self) -> Arc<HashMap<String, String>> {
+        let mut inner = match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(error) => error.into_inner(),
+        };
+        if inner.checked.elapsed() < Duration::from_secs(5) {
+            return Arc::clone(&inner.map);
+        }
+        inner.checked = Instant::now();
+        let Ok(meta) = fs::metadata(&self.path) else {
+            return Arc::clone(&inner.map);
+        };
+        let modified = meta.modified().ok();
+        if modified == inner.modified && meta.len() == inner.len {
+            return Arc::clone(&inner.map);
+        }
+        match parse_client_cert_map(&self.path) {
+            Ok(map) => {
+                inner.map = map;
+                inner.modified = modified;
+                inner.len = meta.len();
+            }
+            Err(error) => {
+                crate::safe_eprintln!(
+                    "forcecraft-broker: cannot reload client certificate map {}: {error}; keeping the previous map",
+                    self.path.display()
+                );
+            }
+        }
+        Arc::clone(&inner.map)
+    }
+}
+
+/// Compact SHA-256 fingerprint used as the client-certificate map key.
+fn certificate_fingerprint(der: &[u8]) -> String {
+    relay::fingerprint(der).replace(':', "").to_ascii_lowercase()
 }
 
 struct BrokerState {
@@ -1050,6 +1255,9 @@ struct BrokerState {
     altservers: HashMap<String, Endpoint>,
     altserver_raw: HashMap<String, String>,
     upstream_tls: UpstreamTls,
+    /// Fingerprint -> user map for inbound client certificates. The map is
+    /// only meaningful together with a configured client CA.
+    client_cert_map: Option<Arc<ClientCertMap>>,
     active: AtomicU64,
     connections: AtomicU64,
     started: Instant,
@@ -1212,20 +1420,10 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
 
     let listen = parse_listen(&config.listen)?;
     let target = Endpoint::parse(&config.target)?;
-    if listen.authority() == target.authority() {
+    if same_listen_endpoint(&listen, &target) {
         return Err("target and listen must be different endpoints".to_string());
     }
-    let mut altservers = HashMap::new();
-    for (name, value) in &config.altservers {
-        let endpoint = Endpoint::parse(value)
-            .map_err(|e| format!("altserver '{name}': {e}"))?;
-        if endpoint.authority() == listen.authority() {
-            return Err(format!(
-                "altserver '{name}' uses the broker's own listen endpoint"
-            ));
-        }
-        altservers.insert(name.clone(), endpoint);
-    }
+    let altservers = resolve_altservers(&config, &listen)?;
 
     let tls_cert = cli
         .tls_cert
@@ -1251,6 +1449,45 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         || crate::tls_revocation::env_flag(
             crate::tls_revocation::UPSTREAM_CRL_OPTIONAL_ENV,
         );
+    let tls_client_ca = cli
+        .tls_client_ca
+        .clone()
+        .or_else(|| {
+            std::env::var("FORCECRAFT_TLS_CLIENT_CA")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| config.ssl_client_ca.clone())
+        .map(|path| resolve_path(&directory, &path));
+    let tls_client_cert_map = cli
+        .tls_client_cert_map
+        .clone()
+        .or_else(|| {
+            std::env::var("FORCECRAFT_TLS_CLIENT_CERT_MAP")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| config.ssl_client_cert_map.clone())
+        .map(|path| resolve_path(&directory, &path));
+
+    if tls_client_cert_map.is_some() && tls_client_ca.is_none() {
+        return Err(
+            "client certificate mapping requires --ssl-client-ca (or FORCECRAFT_TLS_CLIENT_CA)"
+                .to_string(),
+        );
+    }
+    if tls_client_ca.is_some() && (tls_cert.is_none() || tls_key.is_none()) {
+        return Err(
+            "client certificate authentication requires --ssl-cert and --ssl-key".to_string(),
+        );
+    }
+    let client_cert_map = match tls_client_cert_map.as_deref() {
+        Some(path) => Some(
+            ClientCertMap::load(Path::new(path))
+                .map_err(|e| format!("client certificate map {path}: {e}"))?,
+        ),
+        None => None,
+    };
 
     if cli.daemon && !daemonized() {
         let child_args: Vec<String> = args.iter().filter(|arg| *arg != "-d").cloned().collect();
@@ -1259,7 +1496,11 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     }
 
     let inbound_tls = match (&tls_cert, &tls_key) {
-        (Some(cert), Some(key)) => Some(relay::load_server_tls(cert, key)?),
+        (Some(cert), Some(key)) => Some(relay::load_server_tls_with_client_ca(
+            cert,
+            key,
+            tls_client_ca.as_deref(),
+        )?),
         (None, None) if listen.tls => {
             return Err("ssl: listen endpoint requires --ssl-cert and --ssl-key".to_string())
         }
@@ -1316,6 +1557,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         altservers,
         altserver_raw: config.altservers.clone(),
         upstream_tls,
+        client_cert_map,
         active: AtomicU64::new(0),
         connections: AtomicU64::new(0),
         started: Instant::now(),
@@ -1327,6 +1569,15 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
     });
 
     let ip_limiter = IpLimiter::from_env();
+
+    if let Some(ca_path) = &tls_client_ca {
+        let map_path = tls_client_cert_map
+            .as_deref()
+            .unwrap_or("(none; all certificates use ticket fallback)");
+        state.log(&format!(
+            "inbound client certificates required: CA {ca_path}; fingerprint map: {map_path}"
+        ));
+    }
 
     if let Some(user) = &state.config.service_user {
         // Never log the ticket itself, only the lookup configuration.
@@ -1489,20 +1740,67 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
     // does not answer the handshake until the next client frame, so the broker
     // forwards the handshake together with the first command on the first
     // upstream connection.
-    let hello = match client.next_blocking().map_err(|e| e.to_string())? {
-        Some(frame) if frame.func() == Some("protocol") => frame,
-        Some(frame) => {
+    let hello = match client.next_blocking() {
+        Ok(Some(frame)) if frame.func() == Some("protocol") => frame,
+        Ok(Some(frame)) => {
+            closer.close();
             return Err(format!(
                 "expected protocol handshake, got '{}'",
                 frame.func().unwrap_or("(none)")
-            ))
+            ));
         }
-        None => return Ok(()),
+        Ok(None) => return Ok(()),
+        Err(error) if client.connection().is_tls() => {
+            // A configured client CA makes rustls reject a missing or
+            // wrong-CA certificate during the handshake. Surface the reason
+            // and close without forwarding anything upstream.
+            closer.close();
+            return Err(format!("TLS handshake failed: {error}"));
+        }
+        Err(error) => {
+            closer.close();
+            return Err(error.to_string());
+        }
     };
     if let Some(reason) = duplicate_identity(&hello) {
         closer.close();
         return Err(reason);
     }
+
+    // The handshake has completed while the protocol frame was read, so the
+    // peer leaf certificate (when one was presented) is available now. Map it
+    // once per connection; a mapped certificate binds every later command to
+    // that user. An unmapped certificate deliberately keeps the normal ticket
+    // path.
+    let certificate_user = state.client_cert_map.as_ref().and_then(|map| {
+        let user = client
+            .connection()
+            .peer_certificate()
+            .map(certificate_fingerprint)
+            .and_then(|fingerprint| map.current().get(&fingerprint).cloned());
+        match &user {
+            Some(mapped) => state.log(&format!(
+                "inbound client certificate mapped to user '{mapped}'"
+            )),
+            None if client.connection().peer_certificate().is_some() => {
+                state.log("inbound client certificate has no mapping; using ticket fallback")
+            }
+            None => {}
+        }
+        user
+    });
+    if let (Some(mapped), Some(claimed)) = (
+        certificate_user.as_deref(),
+        hello.get_str("user").filter(|value| !value.is_empty()),
+    ) {
+        if !claimed.eq_ignore_ascii_case(mapped) {
+            closer.close();
+            return Err(format!(
+                "client certificate identity '{mapped}' does not match requested user '{claimed}'"
+            ));
+        }
+    }
+
     let ctx = ClientContext::new(&hello, peer);
 
     // Send the greeting upstream immediately and relay it. Clients that wait
@@ -1545,6 +1843,32 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
             // safely rather than corrupting a policy decision.
             continue;
         };
+
+        // A mapped certificate is authoritative for this connection. The
+        // harmless discovery probe carries no user and is allowed; every
+        // other command must name exactly the mapped account. This check runs
+        // before policy matching, triggers and any upstream request, so a
+        // mismatch cannot inherit another identity or expose a ticket.
+        if let Some(mapped) = certificate_user.as_deref() {
+            if info.name != "discover"
+                && (info.user.is_empty() || !info.user.eq_ignore_ascii_case(mapped))
+            {
+                let requested = if info.user.is_empty() {
+                    "(missing)".to_string()
+                } else {
+                    info.user.clone()
+                };
+                let reason = format!(
+                    "Client certificate identity '{mapped}' does not match user '{requested}'."
+                );
+                reject_command(&mut client, &reason)?;
+                closer.close();
+                state.log(&format!(
+                    "client certificate identity mismatch: mapped={mapped} requested={requested}"
+                ));
+                return Err(reason);
+            }
+        }
 
         // Evaluate the first matching handler. A trigger program may return
         // CONTINUE, which defers to the next matching handler.
@@ -1785,10 +2109,25 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
                         &format!("redirect->master (pinned, requested={destination})"),
                     );
                 } else {
-                    let endpoint = state
-                        .altservers
-                        .get(&destination)
-                        .ok_or_else(|| format!("unknown altserver '{destination}'"))?;
+                    let Some(endpoint) = state.altservers.get(&destination) else {
+                        let message = format!(
+                            "Request for redirection to alternate server '{destination}' when no such server has been configured"
+                        );
+                        if !handshake_sent {
+                            client
+                                .write(&synthetic_protocol_reply())
+                                .map_err(|e| format!("send handshake reply: {e}"))?;
+                            handshake_sent = true;
+                        }
+                        reject_command(&mut client, &message)?;
+                        state.audit(
+                            &info,
+                            &ctx,
+                            matched_rule,
+                            &format!("redirect-error: {message} ({source})"),
+                        );
+                        continue;
+                    };
                     let raw = state
                         .altserver_raw
                         .get(&destination)
@@ -1807,18 +2146,44 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
                         &info,
                         None,
                         forward_protocol,
-                    )? {
-                        RemoteOutcome::Executed { protocol_forwarded } => {
+                    ) {
+                        Ok(RemoteOutcome::Executed { protocol_forwarded }) => {
                             handshake_sent = handshake_sent || protocol_forwarded;
+                            state.audit(
+                                &info,
+                                &ctx,
+                                matched_rule,
+                                &format!("redirect->{destination} ({source})"),
+                            );
                         }
-                        RemoteOutcome::Rejected => handshake_sent = true,
+                        Ok(RemoteOutcome::Rejected) => {
+                            handshake_sent = true;
+                            state.audit(
+                                &info,
+                                &ctx,
+                                matched_rule,
+                                &format!("redirect->{destination} ({source})"),
+                            );
+                        }
+                        Err(error) => {
+                            if !handshake_sent {
+                                client
+                                    .write(&synthetic_protocol_reply())
+                                    .map_err(|e| format!("send handshake reply: {e}"))?;
+                                handshake_sent = true;
+                            }
+                            let message = format!(
+                                "Broker could not redirect the command to alternate server '{destination}': {error}"
+                            );
+                            reject_command(&mut client, &message)?;
+                            state.audit(
+                                &info,
+                                &ctx,
+                                matched_rule,
+                                &format!("redirect-error->{destination}: {error} ({source})"),
+                            );
+                        }
                     }
-                    state.audit(
-                        &info,
-                        &ctx,
-                        matched_rule,
-                        &format!("redirect->{destination} ({source})"),
-                    );
                 }
             }
             Decision::Reject(message) => {
@@ -3036,6 +3401,8 @@ Usage: forcecraft-broker [options]\n\n\
 TLS:\n\
 \t--ssl-cert FILE / --ssl-key FILE  serve TLS (and use TLS to the target)\n\
 \t--ssl-ca FILE                     CA for ssl: targets/altservers\n\
+\t--ssl-client-ca FILE              require client certs signed by this CA\n\
+\t--ssl-client-cert-map FILE        map client cert fingerprints to users\n\
 \t--ssl-crl FILE                    CRL for ssl: targets/altservers (fail closed)\n\
 \t--ssl-crl-optional                allow an absent/stale CRL with a warning\n\
 \t--ssl-insecure                    accept any upstream certificate (test only)\n\
@@ -3065,6 +3432,11 @@ compress    = false;
 # service-user = "svc-broker";
 # ticket-file  = ".p4tickets";
 redirection  = selective;
+
+# Require inbound client certificates signed by this CA and optionally map
+# certificate fingerprints to users. Both paths are relative to `directory`.
+#ssl-client-ca       = client-ca.pem;
+#ssl-client-cert-map = client-users.txt;
 
 # Optional replicas. The target and altservers must share authentication
 # (for example with P4AUTH) so login tickets remain valid.
@@ -3302,6 +3674,113 @@ redirection = selective;
              admin-email = a@b;\n\
              altserver: replica\n{{\n    target = localhost:1669;\n}}\n{rules}"
         )
+    }
+
+    fn redirect_state(redirection: Redirection, altservers: &[(&str, &str)]) -> Arc<BrokerState> {
+        let mut config = BrokerConfig::default();
+        config.redirection = redirection;
+        for (name, target) in altservers {
+            config.altservers.insert(name.to_string(), target.to_string());
+        }
+        broker_state_with_config(
+            config,
+            Endpoint {
+                host: "127.0.0.1".to_string(),
+                port: 1666,
+                tls: false,
+            },
+        )
+    }
+
+    #[test]
+    fn selective_redirect_resolves_the_configured_destination() {
+        let state = redirect_state(Redirection::Selective, &[("replica", "127.0.0.1:1669")]);
+        assert_eq!(
+            resolve_redirect(&state, Some("replica"), false).unwrap(),
+            "replica"
+        );
+        // After the base target executes a command, selective routing pins the
+        // connection to the base target; the caller still accepts the name.
+        assert_eq!(
+            resolve_redirect(&state, Some("replica"), true).unwrap(),
+            "replica"
+        );
+        assert_eq!(
+            resolve_redirect(&state, Some("unknown"), true).unwrap(),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn pedantic_redirect_keeps_validating_after_a_master_command() {
+        let state = redirect_state(Redirection::Pedantic, &[("replica", "127.0.0.1:1669")]);
+        assert_eq!(
+            resolve_redirect(&state, Some("replica"), true).unwrap(),
+            "replica"
+        );
+        assert!(resolve_redirect(&state, Some("unknown"), true).is_err());
+    }
+
+    #[test]
+    fn redirect_rejects_unknown_and_missing_altservers() {
+        let state = redirect_state(Redirection::Selective, &[("replica", "127.0.0.1:1669")]);
+
+        let missing = resolve_redirect(&state, None, false).unwrap_err();
+        assert!(missing.contains("no destination"), "{missing}");
+
+        let unknown = resolve_redirect(&state, Some("missing"), false).unwrap_err();
+        assert!(
+            unknown.contains("Request for redirection to alternate server 'missing'"),
+            "{unknown}"
+        );
+        assert!(
+            unknown.contains("no such server has been configured"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn random_redirect_selects_a_configured_altserver() {
+        let state = redirect_state(
+            Redirection::Selective,
+            &[("alpha", "127.0.0.1:1669"), ("beta", "127.0.0.1:1670")],
+        );
+        let chosen = resolve_redirect(&state, Some("random"), false).unwrap();
+        assert!(chosen == "alpha" || chosen == "beta", "{chosen}");
+
+        let empty = redirect_state(Redirection::Selective, &[]);
+        let error = resolve_redirect(&empty, Some("random"), false).unwrap_err();
+        assert!(
+            error.contains("no such server has been configured"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_altserver_that_loops_to_the_listen_endpoint() {
+        let config = BrokerConfig::parse_str(&config_with_rules(""), "test").unwrap();
+        let listen = parse_listen("127.0.0.1:1667").unwrap();
+
+        let mut looped = config.clone();
+        looped
+            .altservers
+            .insert("replica".to_string(), "127.0.0.1:1667".to_string());
+        let error = resolve_altservers(&looped, &listen).unwrap_err();
+        assert!(error.contains("own listen endpoint"), "{error}");
+
+        // A bare listen port binds every local interface, so a loopback
+        // altserver on that port is the same socket even though the text
+        // differs.
+        let wildcard = parse_listen("1667").unwrap();
+        let mut looped = config.clone();
+        looped
+            .altservers
+            .insert("replica".to_string(), "localhost:1667".to_string());
+        let error = resolve_altservers(&looped, &wildcard).unwrap_err();
+        assert!(error.contains("own listen endpoint"), "{error}");
+
+        let accepted = resolve_altservers(&config, &listen).unwrap();
+        assert!(accepted.contains_key("replica"));
     }
 
     #[test]
@@ -3588,13 +4067,30 @@ redirection = selective;
 
     fn broker_state_with_config(config: BrokerConfig, target: Endpoint) -> Arc<BrokerState> {
         let directory = config.directory.clone();
+        let client_cert_map = config.ssl_client_cert_map.as_deref().map(|path| {
+            let path = if Path::new(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                directory.join(path)
+            };
+            ClientCertMap::load(&path).expect("load test client certificate map")
+        });
+        let mut altservers = HashMap::new();
+        let mut altserver_raw = HashMap::new();
+        for (name, raw) in &config.altservers {
+            if let Ok(endpoint) = Endpoint::parse(raw) {
+                altservers.insert(name.clone(), endpoint);
+                altserver_raw.insert(name.clone(), raw.clone());
+            }
+        }
         Arc::new(BrokerState {
             config,
             target_raw: target.authority(),
             target,
-            altservers: HashMap::new(),
-            altserver_raw: HashMap::new(),
+            altservers,
+            altserver_raw,
             upstream_tls: UpstreamTls::default(),
+            client_cert_map,
             active: AtomicU64::new(0),
             connections: AtomicU64::new(0),
             started: Instant::now(),
@@ -4029,6 +4525,7 @@ redirection = selective;
             altservers: HashMap::new(),
             altserver_raw: HashMap::new(),
             upstream_tls: UpstreamTls::default(),
+            client_cert_map: None,
             active: AtomicU64::new(0),
             connections: AtomicU64::new(0),
             started: Instant::now(),
@@ -4311,6 +4808,7 @@ echo not-a-trigger-response
             altservers: HashMap::new(),
             altserver_raw: HashMap::new(),
             upstream_tls: UpstreamTls::default(),
+            client_cert_map: None,
             active: AtomicU64::new(0),
             connections: AtomicU64::new(0),
             started: Instant::now(),
@@ -4599,5 +5097,858 @@ echo not-a-trigger-response
             "repeated drops took {:?}",
             started.elapsed()
         );
+    }
+
+    // ---- redirect and altserver coverage ----------------------------------
+
+    fn redirect_config(base: &Endpoint, alt: &str, rules: &str) -> BrokerConfig {
+        let text = format!(
+            "target = {};\n\
+             listen = 127.0.0.1:1667;\n\
+             directory = /tmp/p4broker;\n\
+             admin-name = A;\n\
+             admin-phone = 1;\n\
+             admin-email = a@b;\n\
+             altserver: replica\n{{\n    target = {alt};\n}}\n{rules}",
+            base.authority()
+        );
+        BrokerConfig::parse_str(&text, "test").expect("parse redirect config")
+    }
+
+    fn reserved_refused_endpoint() -> Endpoint {
+        // Reserve a loopback port and release it so the next connect is
+        // refused without a listener that could accept it.
+        let port = {
+            let probe = TcpListener::bind(("127.0.0.1", 0)).expect("reserve port");
+            probe.local_addr().unwrap().port()
+        };
+        Endpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            tls: false,
+        }
+    }
+
+    #[test]
+    fn selective_redirect_forwards_to_the_configured_altserver() {
+        const REPLY: &str = "broker test: replica answered";
+        let (base_listener, base) = bind_upstream();
+        let (alt_listener, alt) = bind_upstream();
+        let config = redirect_config(
+            &base,
+            &alt.authority(),
+            "command: changes\n{\n    action = redirect;\n    destination = replica;\n}\n",
+        );
+        let state = broker_state_with_config(config, base);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let base_thread = std::thread::spawn(move || {
+            let (stream, _) = base_listener.accept().expect("accept primed base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            match next_wire_event(&mut frames, Duration::from_millis(250)) {
+                WireEvent::Frame(frame) => {
+                    panic!("base target received a redirected command: {frame:?}")
+                }
+                WireEvent::Closed | WireEvent::Timeout => {}
+            }
+        });
+        let alt_thread = std::thread::spawn(move || {
+            let (stream, _) = alt_listener.accept().expect("accept redirected connection");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-changes"));
+            assert_eq!(command.get_str("user"), Some("alice"));
+            frames.write(&upstream_output(REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        assert_eq!(
+            read_frame_within(&mut client, Duration::from_secs(2)).func(),
+            Some("protocol")
+        );
+        client.write(&command_frame("changes")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(REPLY)),
+            "the redirected command did not reach the altserver: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        base_thread.join().expect("base thread panicked");
+        alt_thread.join().expect("alt thread panicked");
+    }
+
+    #[test]
+    fn selective_redirect_pins_to_base_target_after_a_master_command() {
+        const INFO_REPLY: &str = "broker test: info from base";
+        const CHANGES_REPLY: &str = "broker test: changes from base";
+        let (base_listener, base) = bind_upstream();
+        // Selective routing must never contact the altserver after the base
+        // target has executed a command, so a refused address is a safe probe.
+        let alt = reserved_refused_endpoint();
+        let config = redirect_config(
+            &base,
+            &alt.authority(),
+            "command: info\n{\n    action = pass;\n}\n\
+             command: changes\n{\n    action = redirect;\n    destination = replica;\n}\n",
+        );
+        let state = broker_state_with_config(config, base);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let base_thread = std::thread::spawn(move || {
+            // Primed connection: greeting, then the first command.
+            let (stream, _) = base_listener.accept().expect("accept primed base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-info"));
+            frames.write(&upstream_output(INFO_REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+
+            // Fresh connection for the redirect decision pinned to the base.
+            let (stream, _) = base_listener.accept().expect("accept pinned base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-changes"));
+            frames.write(&upstream_output(CHANGES_REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        assert_eq!(
+            read_frame_within(&mut client, Duration::from_secs(2)).func(),
+            Some("protocol")
+        );
+
+        client.write(&command_frame("info")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(INFO_REPLY)),
+            "the master command did not reach the base target: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        client.write(&command_frame("changes")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(CHANGES_REPLY)),
+            "selective redirect did not pin the command to the base target: {frames:?}"
+        );
+        assert!(
+            failing_frame(&frames, "redirect").is_none(),
+            "a pinned command must not report a redirect failure: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        base_thread.join().expect("base thread panicked");
+    }
+
+    #[test]
+    fn unreachable_altserver_redirect_is_an_explicit_rejection() {
+        const BASE_REPLY: &str = "broker test: base answered after redirect failure";
+        let (base_listener, base) = bind_upstream();
+        let alt = reserved_refused_endpoint();
+        let config = redirect_config(
+            &base,
+            &alt.authority(),
+            "command: changes\n{\n    action = redirect;\n    destination = replica;\n}\n",
+        );
+        let state = broker_state_with_config(config, base);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let base_thread = std::thread::spawn(move || {
+            let (stream, _) = base_listener.accept().expect("accept primed base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            // A failed redirect must not fall through to the base target.
+            match next_wire_event(&mut frames, Duration::from_millis(300)) {
+                WireEvent::Frame(frame) => {
+                    panic!("redirect failure fell through to the base target: {frame:?}")
+                }
+                WireEvent::Closed | WireEvent::Timeout => {}
+            }
+
+            // The client connection stays usable: the next command opens a
+            // fresh base connection.
+            let (stream, _) = base_listener.accept().expect("accept reconnected base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-info"));
+            frames.write(&upstream_output(BASE_REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        assert_eq!(
+            read_frame_within(&mut client, Duration::from_secs(2)).func(),
+            Some("protocol")
+        );
+
+        client.write(&command_frame("changes")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            failing_frame(&frames, "could not redirect").is_some(),
+            "a redirect connection failure must be explicit: {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(BASE_REPLY)),
+            "a failed redirect must not run on the base target: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        client.write(&command_frame("info")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(BASE_REPLY)),
+            "the connection was not usable after a redirect failure: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        base_thread.join().expect("base thread panicked");
+    }
+
+    // -----------------------------------------------------------------------
+    // Inbound client-certificate (mutual TLS) coverage.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parses_inbound_client_certificate_options() {
+        let cli = BrokerCli::parse(&[
+            "--ssl-client-ca=/tmp/client-ca.pem".to_string(),
+            "--ssl-client-cert-map".to_string(),
+            "/tmp/client-map.txt".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(cli.tls_client_ca.as_deref(), Some("/tmp/client-ca.pem"));
+        assert_eq!(
+            cli.tls_client_cert_map.as_deref(),
+            Some("/tmp/client-map.txt")
+        );
+
+        let separated = BrokerCli::parse(&[
+            "--ssl-client-ca".to_string(),
+            "/tmp/other-ca.pem".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(separated.tls_client_ca.as_deref(), Some("/tmp/other-ca.pem"));
+        assert!(separated.tls_client_cert_map.is_none());
+    }
+
+    #[test]
+    fn parses_and_normalizes_the_client_certificate_map() {
+        let dir = TempDir::new("cert-map");
+        let path = dir.join("map.txt");
+        fs::write(
+            &path,
+            "# comment\nAB:CD:EF alice\n\
+             00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff bob\n",
+        )
+        .unwrap();
+        let map = parse_client_cert_map(&path).expect("parse map");
+        // The short colon form is ignored; the complete fingerprint is
+        // normalized to lower-case without separators.
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map.get("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+            Some(&"bob".to_string())
+        );
+
+        fs::write(&path, "# no entries\n").unwrap();
+        assert!(parse_client_cert_map(&path).is_err());
+    }
+
+    fn openssl_available() -> bool {
+        Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    fn run_openssl(args: &[&str]) {
+        let output = Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("run openssl");
+        assert!(
+            output.status.success(),
+            "openssl {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    struct TestPki {
+        dir: TempDir,
+        ca_pem: PathBuf,
+        server_pem: PathBuf,
+        server_key: PathBuf,
+        mapped_pem: PathBuf,
+        mapped_key: PathBuf,
+        unmapped_pem: PathBuf,
+        unmapped_key: PathBuf,
+        wrong_pem: PathBuf,
+        wrong_key: PathBuf,
+    }
+
+    impl TestPki {
+        fn generate(tag: &str) -> Option<Self> {
+            if !openssl_available() {
+                eprintln!("skipping broker mTLS test '{tag}': openssl is unavailable");
+                return None;
+            }
+            let dir = TempDir::new(tag);
+            let path = |name: &str| dir.join(name);
+            let text = |name: &str| path(name).to_string_lossy().into_owned();
+
+            let ca_key = text("ca.key");
+            let ca_pem = text("ca.pem");
+            run_openssl(&[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-sha256",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=ForceCraft Broker Test CA",
+                "-keyout",
+                &ca_key,
+                "-out",
+                &ca_pem,
+            ]);
+
+            let server_key = text("server.key");
+            let server_csr = text("server.csr");
+            let server_pem = text("server.pem");
+            let server_ext = text("server.ext");
+            fs::write(&server_ext, "subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+                .expect("write server extension");
+            run_openssl(&[
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-sha256",
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+                &server_key,
+                "-out",
+                &server_csr,
+            ]);
+            run_openssl(&[
+                "x509",
+                "-req",
+                "-in",
+                &server_csr,
+                "-CA",
+                &ca_pem,
+                "-CAkey",
+                &ca_key,
+                "-CAcreateserial",
+                "-days",
+                "2",
+                "-sha256",
+                "-extfile",
+                &server_ext,
+                "-out",
+                &server_pem,
+            ]);
+
+            let sign_leaf = |name: &str, ca: &str, ca_key: &str| -> (String, String) {
+                let key = text(&format!("{name}.key"));
+                let csr = text(&format!("{name}.csr"));
+                let pem = text(&format!("{name}.pem"));
+                run_openssl(&[
+                    "req",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-sha256",
+                    "-subj",
+                    &format!("/CN={name}"),
+                    "-keyout",
+                    &key,
+                    "-out",
+                    &csr,
+                ]);
+                run_openssl(&[
+                    "x509",
+                    "-req",
+                    "-in",
+                    &csr,
+                    "-CA",
+                    ca,
+                    "-CAkey",
+                    ca_key,
+                    "-CAcreateserial",
+                    "-days",
+                    "2",
+                    "-sha256",
+                    "-out",
+                    &pem,
+                ]);
+                (pem, key)
+            };
+
+            let (mapped_pem, mapped_key) = sign_leaf("mapped-client", &ca_pem, &ca_key);
+            let (unmapped_pem, unmapped_key) =
+                sign_leaf("unmapped-client", &ca_pem, &ca_key);
+
+            let wrong_ca_key = text("wrong-ca.key");
+            let wrong_ca_pem = text("wrong-ca.pem");
+            run_openssl(&[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-sha256",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=ForceCraft Wrong Test CA",
+                "-keyout",
+                &wrong_ca_key,
+                "-out",
+                &wrong_ca_pem,
+            ]);
+            let (wrong_pem, wrong_key) =
+                sign_leaf("wrong-client", &wrong_ca_pem, &wrong_ca_key);
+
+            Some(Self {
+                dir,
+                ca_pem: PathBuf::from(ca_pem),
+                server_pem: PathBuf::from(server_pem),
+                server_key: PathBuf::from(server_key),
+                mapped_pem: PathBuf::from(mapped_pem),
+                mapped_key: PathBuf::from(mapped_key),
+                unmapped_pem: PathBuf::from(unmapped_pem),
+                unmapped_key: PathBuf::from(unmapped_key),
+                wrong_pem: PathBuf::from(wrong_pem),
+                wrong_key: PathBuf::from(wrong_key),
+            })
+        }
+    }
+
+    fn mtls_config(
+        directory: &Path,
+        map_entry: Option<(&str, &str)>,
+    ) -> BrokerConfig {
+        let map_line = match map_entry {
+            Some((fingerprint, user)) => {
+                fs::write(
+                    directory.join("client-map.txt"),
+                    format!("# fingerprint user\n{fingerprint} {user}\n"),
+                )
+                .expect("write client certificate map");
+                "ssl-client-cert-map = client-map.txt;\n".to_string()
+            }
+            None => String::new(),
+        };
+        let text = format!(
+            "target = 127.0.0.1:1666;\n\
+             listen = 127.0.0.1:1667;\n\
+             directory = {};\n\
+             admin-name = A;\n\
+             admin-phone = 1;\n\
+             admin-email = a@b;\n\
+             {map_line}\
+             command: .*\n\
+             {{\n    action = respond;\n    message = \"certificate accepted\";\n}}\n",
+            directory.display()
+        );
+        BrokerConfig::parse_str(&text, "mtls-test").expect("parse mTLS test config")
+    }
+
+    fn client_tls_config(
+        ca_pem: &Path,
+        client: Option<(&Path, &Path)>,
+    ) -> Arc<rustls::ClientConfig> {
+        use std::fs::File;
+        use std::io::BufReader;
+        relay::install_crypto();
+        let mut roots = rustls::RootCertStore::empty();
+        let certs = rustls_pemfile::certs(&mut BufReader::new(
+            File::open(ca_pem).expect("open client trust CA"),
+        ))
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read client trust CA");
+        for cert in certs {
+            roots.add(cert).expect("add client trust CA");
+        }
+        let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+        let config = match client {
+            Some((cert_path, key_path)) => {
+                let certs = rustls_pemfile::certs(&mut BufReader::new(
+                    File::open(cert_path).expect("open client certificate"),
+                ))
+                .collect::<Result<Vec<_>, _>>()
+                .expect("read client certificate");
+                let key = rustls_pemfile::private_key(&mut BufReader::new(
+                    File::open(key_path).expect("open client key"),
+                ))
+                .expect("read client key")
+                .expect("client key present");
+                builder
+                    .with_client_auth_cert(certs, key)
+                    .expect("configure client certificate")
+            }
+            None => builder.with_no_client_auth(),
+        };
+        Arc::new(config)
+    }
+
+    fn tls_client(
+        address: std::net::SocketAddr,
+        config: Arc<rustls::ClientConfig>,
+    ) -> FrameStream {
+        relay::install_crypto();
+        let tcp = TcpStream::connect(address).expect("connect TLS broker");
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        tcp.set_write_timeout(Some(Duration::from_secs(2))).ok();
+        tcp.set_nodelay(true).ok();
+        let name = rustls::pki_types::ServerName::try_from("localhost".to_string())
+            .expect("server name");
+        let connection =
+            rustls::ClientConnection::new(config, name).expect("create TLS client");
+        FrameStream::new(Connection::ClientTls(Box::new(
+            rustls::StreamOwned::new(connection, tcp),
+        )))
+    }
+
+    fn spawn_tls_broker(
+        state: Arc<BrokerState>,
+        server_tls: Arc<rustls::ServerConfig>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<Result<(), String>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind TLS broker");
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept TLS client");
+            accept_and_run(stream, Some(server_tls), &state)
+        });
+        (address, handle)
+    }
+
+    fn spawn_greeting_upstream(upstream: TcpListener) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (stream, _) = upstream.accept().expect("accept upstream handshake");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let hello = read_frame_within(&mut frames, Duration::from_secs(2));
+            assert_eq!(hello.func(), Some("protocol"));
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            // The respond rule needs no upstream command. Make sure a mapped
+            // identity failure or an accepted command never forwards one.
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < deadline {
+                match next_wire_event(&mut frames, Duration::from_millis(20)) {
+                    WireEvent::Frame(frame) => {
+                        assert!(
+                            !frame
+                                .func()
+                                .map(|func| func.starts_with("user-"))
+                                .unwrap_or(false),
+                            "broker forwarded a command upstream: {frame:?}"
+                        );
+                    }
+                    WireEvent::Closed => return,
+                    WireEvent::Timeout => {}
+                }
+            }
+        })
+    }
+
+    fn command_frame_for(user: &str, name: &str) -> Message {
+        let mut command = Message::new();
+        command
+            .put("", "-m1")
+            .put("user", user)
+            .put("client", "ws")
+            .put("prog", "p4")
+            .put("version", "2026.1")
+            .put("func", format!("user-{name}"));
+        command
+    }
+
+    fn run_mtls_command(
+        pki: &TestPki,
+        map_entry: Option<(&str, &str)>,
+        client_cert: Option<(&Path, &Path)>,
+        trust_ca: &Path,
+        user: &str,
+    ) -> (
+        std::thread::JoinHandle<Result<(), String>>,
+        std::thread::JoinHandle<()>,
+        Vec<Message>,
+    ) {
+        let (upstream, target) = bind_upstream();
+        let config = mtls_config(&pki.dir.path, map_entry);
+        let state = broker_state_with_config(config, target);
+        let server_tls = relay::load_server_tls_with_client_ca(
+            pki.server_pem.to_str().unwrap(),
+            pki.server_key.to_str().unwrap(),
+            Some(pki.ca_pem.to_str().unwrap()),
+        )
+        .expect("load broker TLS with client CA");
+        let (address, broker) = spawn_tls_broker(state, server_tls);
+        let upstream_thread = spawn_greeting_upstream(upstream);
+
+        let client_config = client_tls_config(trust_ca, client_cert);
+        let mut client = tls_client(address, client_config);
+        client.write(&protocol_hello()).expect("send TLS protocol hello");
+        let greeting = read_frame_within(&mut client, Duration::from_secs(2));
+        assert_eq!(greeting.func(), Some("protocol"));
+        client
+            .write(&command_frame_for(user, "changes"))
+            .expect("send TLS command");
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        client.write(&client_release2()).expect("send release2");
+        client
+            .send_tls_close_notify()
+            .expect("send TLS close_notify");
+        drop(client);
+        (broker, upstream_thread, frames)
+    }
+
+    #[test]
+    fn broker_mtls_accepts_a_mapped_certificate() {
+        let Some(pki) = TestPki::generate("mapped-ok") else {
+            return;
+        };
+        let fingerprint = relay::pem_fingerprint(pki.mapped_pem.to_str().unwrap())
+            .expect("mapped fingerprint");
+        let (broker, upstream, frames) = run_mtls_command(
+            &pki,
+            Some((&fingerprint, "alice")),
+            Some((&pki.mapped_pem, &pki.mapped_key)),
+            &pki.ca_pem,
+            "alice",
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some("certificate accepted")),
+            "a mapped certificate was not accepted: {frames:?}"
+        );
+        upstream.join().expect("upstream thread panicked");
+        let outcome = broker.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+    }
+
+    #[test]
+    fn broker_mtls_requires_a_client_certificate() {
+        let Some(pki) = TestPki::generate("missing-client-cert") else {
+            return;
+        };
+        let (upstream, target) = bind_upstream();
+        upstream.set_nonblocking(true).unwrap();
+        let config = mtls_config(&pki.dir.path, None);
+        let state = broker_state_with_config(config, target);
+        let server_tls = relay::load_server_tls_with_client_ca(
+            pki.server_pem.to_str().unwrap(),
+            pki.server_key.to_str().unwrap(),
+            Some(pki.ca_pem.to_str().unwrap()),
+        )
+        .unwrap();
+        let (address, broker) = spawn_tls_broker(state, server_tls);
+
+        let client_config = client_tls_config(&pki.ca_pem, None);
+        let mut client = tls_client(address, client_config);
+        let _ = client.write(&protocol_hello());
+        let _ = client.next_blocking();
+        drop(client);
+
+        let outcome = broker.join().expect("broker thread panicked");
+        let error = outcome.expect_err("missing certificate must fail the handshake");
+        assert!(
+            error.contains("TLS handshake failed"),
+            "unexpected handshake error: {error}"
+        );
+        assert!(
+            upstream.accept().is_err(),
+            "a failed handshake must not open an upstream connection"
+        );
+    }
+
+    #[test]
+    fn broker_mtls_rejects_a_certificate_from_the_wrong_ca() {
+        let Some(pki) = TestPki::generate("wrong-ca-client") else {
+            return;
+        };
+        let (upstream, target) = bind_upstream();
+        upstream.set_nonblocking(true).unwrap();
+        let config = mtls_config(&pki.dir.path, None);
+        let state = broker_state_with_config(config, target);
+        let server_tls = relay::load_server_tls_with_client_ca(
+            pki.server_pem.to_str().unwrap(),
+            pki.server_key.to_str().unwrap(),
+            Some(pki.ca_pem.to_str().unwrap()),
+        )
+        .unwrap();
+        let (address, broker) = spawn_tls_broker(state, server_tls);
+
+        // The client trusts the broker's server certificate but presents a
+        // leaf signed by an unrelated CA.
+        let client_config = client_tls_config(
+            &pki.ca_pem,
+            Some((&pki.wrong_pem, &pki.wrong_key)),
+        );
+        let mut client = tls_client(address, client_config);
+        let _ = client.write(&protocol_hello());
+        let _ = client.next_blocking();
+        drop(client);
+
+        let outcome = broker.join().expect("broker thread panicked");
+        let error = outcome.expect_err("a wrong-CA certificate must fail the handshake");
+        assert!(
+            error.contains("TLS handshake failed"),
+            "unexpected handshake error: {error}"
+        );
+        assert!(
+            upstream.accept().is_err(),
+            "a failed handshake must not open an upstream connection"
+        );
+    }
+
+    #[test]
+    fn broker_mtls_unmapped_certificate_uses_ticket_fallback() {
+        let Some(pki) = TestPki::generate("unmapped-client") else {
+            return;
+        };
+        // Map one unrelated fingerprint. The connected certificate is valid
+        // but absent from the map, so it must keep the normal ticket path
+        // instead of being bound to a user.
+        let unrelated = "00".repeat(32);
+        let (broker, upstream, frames) = run_mtls_command(
+            &pki,
+            Some((&unrelated, "other")),
+            Some((&pki.unmapped_pem, &pki.unmapped_key)),
+            &pki.ca_pem,
+            "carol",
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some("certificate accepted")),
+            "an unmapped certificate should fall back to tickets: {frames:?}"
+        );
+        upstream.join().expect("upstream thread panicked");
+        let outcome = broker.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+    }
+
+    #[test]
+    fn broker_mtls_mapped_certificate_cannot_claim_another_user() {
+        let Some(pki) = TestPki::generate("mapped-mismatch") else {
+            return;
+        };
+        let fingerprint = relay::pem_fingerprint(pki.mapped_pem.to_str().unwrap())
+            .expect("mapped fingerprint");
+        let (broker, upstream, frames) = run_mtls_command(
+            &pki,
+            Some((&fingerprint, "alice")),
+            Some((&pki.mapped_pem, &pki.mapped_key)),
+            &pki.ca_pem,
+            "bob",
+        );
+        assert!(
+            frames.iter().any(|frame| {
+                frame
+                    .get_str("reason")
+                    .map(|reason| {
+                        reason.contains("Client certificate identity 'alice'")
+                            && reason.contains("does not match user 'bob'")
+                    })
+                    .unwrap_or(false)
+            }),
+            "a mapped certificate did not reject another user: {frames:?}"
+        );
+        upstream.join().expect("upstream thread panicked");
+        let outcome = broker.join().expect("broker thread panicked");
+        let error = outcome.expect_err("an identity mismatch must fail closed");
+        assert!(error.contains("does not match user 'bob'"), "{error}");
     }
 }

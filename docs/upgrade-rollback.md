@@ -14,6 +14,21 @@ roll back a schema change, restore the old data and the old binary together.
 Retention, verification and pruning rules for checkpoints, rollback copies and
 bundles are in [`backup-retention.md`](backup-retention.md).
 
+Exercise the procedure on a disposable layout before a live window:
+
+```sh
+scripts/upgrade-drill.sh --timeout 60
+```
+
+The drill seeds a throwaway install, checkpoints and verifies a backup bundle,
+replaces a staged binary and environment, starts and checks the data, then
+restores the saved binary, environment and root and checks that post-upgrade
+writes are gone. It runs the installer only with `--dry-run` and never touches
+systemd, service accounts, `/etc`, `/var` or `/usr`. Without `--new-binary` the
+replacement is a copy of the same build, so the run proves the procedure and
+rollback pairing, not a metadata-schema upgrade. A recorded smoke run is in
+[`gui-parity/evidence/EV-010/137-upgrade-drill.txt`](gui-parity/evidence/EV-010/137-upgrade-drill.txt).
+
 ## 1. Before the upgrade window
 
 - [ ] Read the release notes and the linked issues; identify schema, protocol,

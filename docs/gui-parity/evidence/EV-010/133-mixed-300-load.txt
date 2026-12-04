@@ -1,0 +1,98 @@
+Mixed read/add storm — 300 sessions after M1-M7
+2026-12-04, issue #220
+
+Claim
+  The mixed read/add storm completes 300 sessions with zero errors, records
+  p50/p99 latency and peak RSS, on both the default metadata path and the
+  store+lazy path introduced by M1-M7.
+
+Environment
+  host          Linux 6.12.0-264.22.1.el10_3.x86_64 x86_64, 32 logical CPUs
+  commit        93b2188e878f68516f235afe095177eb5040b67c
+  server        target/release/forcecraft, SHA-256
+                665c66959359880514e73b5d64dabfbbe9cd56223b94e6dd074d9c0b51925b95
+  load client   target/release/fccload, SHA-256
+                6842f04ba21607fb4dfb7dc18e2594d8fb57c6cb0d6902247c884c494376e9c1
+  CLI client    target/release/fcc, SHA-256
+                92b403593be365d6ff7e119172b79bcf55208210945e607ab39d49de78468312
+  reference cli p4 2025.2/2882317 (workspace setup only)
+  binaries      built from the measured commit with
+                cargo build --release -p forcecraft -p forcecraft-client
+  sandbox       disposable root under /tmp/opencode/forcecraft-storm.*,
+                random loopback port, removed after recording
+
+Profile
+  scripts/session-storm.sh opens 300 protocol connections from one process,
+  waits for the barrier, then runs one command per session. Odd sessions run
+  user-add on a distinct local file; even sessions run user-files. The script
+  creates one workspace and seeds one file with the bytes:
+
+    session storm seed\n
+
+  It submits that file as change "storm-seed" and reverts the opens after the
+  report. Each run below used a fresh root and a fresh port.
+
+Commands
+  Default metadata path (three runs):
+
+    PARITY_TMPDIR=/tmp/opencode \
+      ./scripts/session-storm.sh --sessions 300 --mixed --keep
+
+  Store+lazy path (three runs):
+
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      PARITY_TMPDIR=/tmp/opencode \
+      ./scripts/session-storm.sh --sessions 300 --mixed --keep
+
+Admission note
+  All 300 sessions come from 127.0.0.1. The server's default per-source-address
+  admission cap is 256, so the first run of the unchanged harness rejected 44
+  connections during the handshake and logged "per-IP connection limit 256
+  reached". That is the security default, not a server fault. The harness now
+  sets FORCECRAFT_MAX_CONNECTIONS_PER_IP=0 for its disposable benchmark server
+  unless the caller supplies a value; production defaults are unchanged. The
+  recorded runs below therefore have zero errors.
+
+Results (median of three runs)
+  Path             Sessions Count Errors p50 ms p95 ms p99 ms Max ms Req/s Peak threads Peak RSS
+  default          300      300   0      2.70   31.00  31.13  31.21  2877  256          22 MiB
+  store+lazy       300      300   0      33.30  69.03  70.20  70.59  2041  304          57 MiB
+
+Individual runs (report.json values)
+  Path          Run  p50 ms   p95 ms   p99 ms   Max ms   Elapsed s  Req/s   Peak RSS
+  default       1    1.71     36.19    36.45    36.60    0.105      2861.95  23 MiB
+  default       2    3.51     31.00    31.13    31.21    0.104      2877.15  22 MiB
+  default       3    2.70     23.95    24.38    24.76    0.080      3731.39  20 MiB
+  store+lazy    1    28.62    64.65    65.12    65.41    0.145      2066.79  53 MiB
+  store+lazy    2    33.30    69.03    70.20    70.59    0.147      2040.73  60 MiB
+  store+lazy    3    38.86    79.25    84.71    85.42    0.153      1958.01  57 MiB
+
+  The elapsed_s value covers connection establishment and the barrier wait;
+  the latency percentiles measure the command round-trip after every
+  connection is open. Peak RSS and peak threads come from the script sampler.
+
+Metadata after the run
+  files 1, revisions 1, changes 1, have 1, opened 0, clients 1.
+  The revert removes the benchmark opens, so the root ends with only the seed
+  revision and no pending opens.
+
+Server log
+  No "panic" or "fatal" lines in any recorded run, and no admission or
+  connection errors after the per-IP override.
+
+Reproduction
+  The values above repeat within the spread shown in the individual runs. Use
+  the exact commands in "Commands"; the script prints the JSON report and keeps
+  the sandbox with --keep for inspection.
+
+Limits
+  - Loopback and one host only; no TLS, proxy, network RTT or real disk.
+  - The root holds one seed file, so this measures admission, the read path and
+    the open/write lock, not a large metadata set. The 1M mixed target stays
+    manual M8 work.
+  - user-add opens a file; it does not submit. Submit throughput and durability
+    remain covered by scripts/load-server.py.
+  - The store+lazy latency is higher than the default path at this tiny scale,
+    where the default path reads an in-memory map. The flag remains off by
+    default; this run records the observation and does not claim a regression
+    or improvement at 1M.

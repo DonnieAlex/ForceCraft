@@ -77,8 +77,15 @@ For remote clients without the override:
 - `-at` (accept source/theirs) streams the source revision to a client that
   advertises `resolveCallback=1` (fcc/GUI), which writes it inside its own
   workspace; the server never touches the path. `-ay` and `-am` record the
-  decision only. Safe resolve (`-as`) is refused remotely because it must compare
-  the workspace body; sync/fetch and resolve locally instead.
+  decision only.
+- Safe resolve (`-as`) works remotely when the incoming revision equals the
+  recorded base: the decision is provable from depot metadata alone, so the
+  workspace is kept and nothing is streamed. Otherwise the server asks a
+  `resolveSafeCallback=1` client to hash its own copy of the file against the
+  base digest. `same` streams the source through the normal callback; any other
+  answer (or no capability) leaves the record unresolved and reports why. The
+  server still never opens a remote workspace path, and the client applies its
+  own canonical confinement before writing.
 
 For trusted shared-filesystem deployments (client and server on the same host,
 or a shared root), set `FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` to restore the
@@ -215,6 +222,14 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   to that user and satisfies the ticket challenge. An unmapped certificate falls
   back to tickets. Clients send a certificate with
   `FORCECRAFT_TLS_CLIENT_CERT` and `FORCECRAFT_TLS_CLIENT_KEY`.
+- The broker accepts the same inbound policy through `--ssl-client-ca` /
+  `FORCECRAFT_TLS_CLIENT_CA` and `--ssl-client-cert-map` /
+  `FORCECRAFT_TLS_CLIENT_CERT_MAP` (or the `ssl-client-ca` and
+  `ssl-client-cert-map` configuration settings). A configured CA makes the TLS
+  handshake mandatory and fail closed; a mapped certificate binds every command
+  to its user and cannot claim another account. An unmapped certificate keeps
+  the normal relayed ticket path. The broker still relays target challenges, so
+  target and broker identities must agree.
 - `FORCECRAFT_TLS_CLIENT_CRL=<crl.pem>` adds a local CRL check after the client
   CA chain is accepted. The CRL issuer must match the leaf issuer and its
   `thisUpdate`/`nextUpdate` window must cover the handshake time; a listed serial
@@ -293,8 +308,15 @@ or shared snapshot; it never decides locks locally.
   request, no CRL distribution-point fetch and no certificate-transparency check.
 - Trust-on-first-use pins a certificate, but the first connection is trust on
   first use by definition. Distribute the expected fingerprint out of band.
-- Remote clients lose server-side resolve/fstat convenience (see above) because
-  the clean-room server does not implement the reference client's local
-  workspace callbacks for those paths.
+- The client defaults to fingerprint pinning. CA-chain validation is an
+  explicit opt-in (`--ca-file` / `FORCECRAFT_CA_FILE`) that delegates the
+  chain and SAN check to rustls' normal server verifier. It is separate from
+  pinning and never falls back to a stored pin when the chain is invalid. It
+  does not fetch CRLs, OCSP responses or certificate-transparency data.
+- Remote clients lose server-side fstat convenience (see above) because the
+  server does not inspect their workspace. Remote accept-source and safe
+  resolve are available only through the client callback; safe resolve also
+  depends on the client's own base-revision hash. A client that does not
+  advertise the capability keeps the fail-closed refusal.
 - The server is single-node. It is not a hardened multi-tenant sandbox; run it
   under a dedicated account and restrict filesystem access to its root.

@@ -1,6 +1,6 @@
 # Server load benchmarks
 
-Status: repeatable harness + published numbers · 2026-11-28
+Status: repeatable harness + published numbers · 2026-12-04
 
 The harness is [`scripts/load-server.py`](../scripts/load-server.py). It starts
 a fresh server, creates real client workspaces, seeds content, and runs
@@ -21,6 +21,9 @@ operations), so the client process scheduler is usually the limiter.
 - `read` rotates `files`, `fstat`, `print`, `changes -m 20` and `filelog`.
 - `submit` runs `add` + `submit` for a distinct file per task.
 - `sync -f` re-transfers a seeded file.
+- `--client fcc` drives read, submit and sync with the clean-room client;
+  workspace setup and seeding always use the reference client. Each load client
+  runs inside its own workspace so downloads resolve under the client root.
 - Percentiles are nearest-rank over successful command wall times.
 - `--profile quick` is a smoke run; `--profile full` is the published profile.
 - Metadata rows are read from `metadata.db` after the phases.
@@ -148,20 +151,52 @@ in the p4 sense is a long-lived **connection** only for the duration of a
 command. `fccload` therefore validates the 1,000-simultaneous-connection target,
 not 1,000 commands multiplexed on one socket.
 
-## Mixed read/write storm — 1,000 sessions
+## Mixed read/write storm — 300 sessions
 
-`session-storm.sh --mixed` keeps the 1,000-connection barrier but makes odd
-sessions run `user-add` on a distinct local file while even sessions run
-`user-files`. This exercises the write lock, SQLite save and persistence writer
-under the same connection storm.
+`session-storm.sh --mixed` keeps the connection barrier and makes odd sessions
+run `user-add` on a distinct local file while even sessions run `user-files`.
+This exercises the write lock, SQLite save and persistence writer under the
+same connection storm.
+
+All sessions come from the loopback address, so the harness disables the
+per-source-address admission cap for its disposable benchmark server
+(`FORCECRAFT_MAX_CONNECTIONS_PER_IP=0`); a stock server keeps its 256 default.
+Without the override the unchanged 300-session run rejected 44 connections
+during the handshake and logged `per-IP connection limit 256 reached`.
+
+| Path | Sessions | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Req/s | Peak threads | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default | 300 | 300 | 0 | 2.70 | 31.00 | 31.13 | 31.21 | 2,877 | 256 | 22 MiB |
+| store+lazy | 300 | 300 | 0 | 33.30 | 69.03 | 70.20 | 70.59 | 2,041 | 304 | 57 MiB |
+
+Values are the median of three runs on commit `93b2188`; individual run p50
+ranged 1.71-3.51 ms on the default path and 28.62-38.86 ms on the store+lazy
+path. `store+lazy` sets `FORCECRAFT_METADATA_STORE=1` and
+`FORCECRAFT_METADATA_LAZY_REVISIONS=1`; both flags remain off by default. The
+small-root store latency is recorded with the run in
+[`133-mixed-300-load.txt`](gui-parity/evidence/EV-010/133-mixed-300-load.txt).
+
+Reproduce:
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
+```
+
+### Historical 1,000-session mixed run (2026-11-28, before the per-IP cap)
 
 | Mode | Sessions | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Peak threads | Peak RSS |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | mixed read/add | 1,000 | 1,000 | 0 | 113.0 | 236.3 | 262.1 | 270.0 | 987 | 56 MiB |
 
+That run predates the per-source-address admission cap; the same command with
+default limits now stops at 256 connections from one address.
+
 The script reverts the created opens after the report. This is a write-open
-storm, not 1,000 concurrent submits; submit durability and throughput are
-covered by the full CLI profile.
+storm, not 300 concurrent submits; submit durability and throughput are covered
+by the full CLI profile.
 
 ## Metadata scale — 1,000,000 files
 
@@ -182,6 +217,42 @@ immediately before a backup. Targeted read commands clone only matching records.
 Full 1M-line `files //depot/...` output remains inherently large (~3 s) because
 it emits every row.
 
+## Metadata scale — 10,000,000 files (store+lazy)
+
+The store+lazy path was run at 10,000,000 synthetic rows with
+`scripts/acceptance-1m.sh --files 10000000 --timeout 1800 --keep`:
+
+| Measurement | 1M store+lazy | 10M store+lazy |
+|---|---:|---:|
+| Synthetic metadata | 1,000,001 rows, 8.2 s | 10,000,001 rows, 118.1 s |
+| Startup | 389 ms, 7.4 MiB RSS | 3,919 ms, 7.7 MiB RSS |
+| Startup HWM | 7.5 MiB | 7.7 MiB |
+| Full listing | 1,000,001 rows, 4.1 s | 10,000,001 rows, 38.1 s |
+| Full-listing HWM | 8.9 MiB | 9.1 MiB |
+| `files -m 1000` | 7 ms | 12 ms |
+| Targeted `fstat` | 20/20, 2.0 ms avg | 20/20, 2.0 ms avg |
+| Restart | 384 ms, 7.5 MiB RSS | 3,890 ms, 7.7 MiB RSS |
+| Backup/restore | passed | passed |
+
+Startup RSS stayed effectively flat (7.4 to 7.7 MiB) while the row count grew
+tenfold, under the plan's 1 GiB target at 10M. The database held
+10,000,001 files and revisions in 9.0 GiB; the server logged
+`metadata loaded rows=0 revisions=0 deferred=true`, so rows were not loaded into
+a whole-file map. The listing time and output size grow with the emitted rows;
+this is a synthetic-row run, not a production dataset.
+
+Reproduce (set `SERVER_BIN`/`FCC` if the binaries are not in this checkout's
+`target/release`):
+
+```sh
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  TMPDIR=/tmp/opencode \
+  scripts/acceptance-1m.sh --files 10000000 --timeout 1800 --keep
+```
+
+The full record is
+[`134-m8-10m.txt`](gui-parity/evidence/EV-010/134-m8-10m.txt).
+
 ## Group-commit write path
 
 `FORCECRAFT_GROUP_COMMIT_MS` (default 2 ms, 0 disables the artificial window)
@@ -196,6 +267,48 @@ commit result.
 The previous full-profile baseline was ~314-450 submits/s. A burst of eight
 concurrent mutate/release connections produces one writer save; a connection
 that ends without a release persists at connection end.
+
+### Full profile rerun after M1-M7 (2026-12-04)
+
+Rerun of the same 64-client / 8-user / 1 MiB-seed profile on commit `a3c90bd`,
+with the default path and the M7 store+lazy path. Values are the median of
+three fresh-root runs per row; every phase had zero errors and the server log
+had no error lines.
+
+| Path | Client | Reads/s | Submits/s | Syncs/s | Read p50/p99 ms | Submit p50/p99 ms | Sync p50/p99 ms | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| default | `p4` | 5,629 | 574 | 2,217 | 12.83 / 40.91 | 66.65 / 100.58 | 20.15 / 31.23 | 52.05 MiB |
+| default | `fcc` | 6,359 | 537 | 2,315 | 10.78 / 33.49 | 82.48 / 104.36 | 16.20 / 28.47 | 59.64 MiB |
+| store+lazy | `p4` | 5,114 | 552 | 2,038 | 14.49 / 44.46 | 81.06 / 103.09 | 19.08 / 30.62 | 57.05 MiB |
+| store+lazy | `fcc` | 5,353 | 519 | 2,127 | 13.77 / 40.36 | 80.53 / 110.27 | 16.02 / 30.68 | 57.20 MiB |
+
+The earlier group-commit run recorded 596 submits/s at commit `93b2188`. The
+only product change between that commit and this HEAD is stream-creation code
+in `Server/src/main.rs`; no submit, persistence, group-commit or store path
+changed. The default `p4` submit median of 574/s is 3.7% below the record and
+inside this session's own run-to-run spread (545-582/s), so it is host variance
+rather than a regression. All rows remain well above the pre-group-commit
+~328 submits/s baseline. The `fcc` submit rows are slightly lower because the
+harness now drives `add` and `submit` with the selected client; earlier `fcc`
+tables used the reference client for the submit phase.
+
+The harness now runs each submit and sync inside the owning workspace. This was
+required for the clean-room client, whose download path confinement rejects a
+server path outside the invocation directory. No server, client or GUI source
+changed. Exact commands, seed bytes and the individual runs are in
+[`135-64-client-load.txt`](gui-parity/evidence/EV-010/135-64-client-load.txt).
+
+Reproduce:
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+scripts/load-server.py --profile full
+scripts/load-server.py --profile full --client fcc
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  scripts/load-server.py --profile full
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  scripts/load-server.py --profile full --client fcc
+```
 
 ## Current large-asset re-test
 
@@ -225,8 +338,9 @@ against the opened base revision and advances the have record to the new head.
 
 - The CLI profiles cover 64 clients and 128–256 concurrent commands; the storm
   harness separately covers 1,000 simultaneous connections.
-- Mixed read/write storms at 1,000 sessions, TLS, and multi-host networking are
-  not yet profiled.
+- The mixed storm is profiled at 300 sessions on loopback; TLS, multi-host
+  networking and storms above the default 256-connection per-address cap are
+  not part of the published mixed numbers.
 - Every operation forks a client process; server CPU is ~2 s, so the client
   scheduler and process startup bound the published throughput.
 - Metrics are single-host loopback; network RTT, TLS and real disk are not

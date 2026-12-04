@@ -104,8 +104,22 @@ fn real_main(
 ) -> Result<u8, String> {
     let (opts, command, cmd_args) = parse_args(argv)?;
 
-    if opts.help || command.as_deref() == Some("help") {
-        print_help(cmd_args.first().map(String::as_str), out);
+    if opts.help {
+        // The global help flag stands alone; a following word is a command,
+        // not a help topic.
+        print_help(None, out);
+        return Ok(0);
+    }
+    if command.as_deref() == Some("help") {
+        let topic = cmd_args.first().map(String::as_str);
+        if let Some(topic) = topic {
+            if command_func(topic).is_none() && !matches!(topic, "help" | "version" | "trust") {
+                return Err(format!(
+                    "no help for '{topic}'; run `fcc help` for the command list"
+                ));
+            }
+        }
+        print_help(topic, out);
         return Ok(0);
     }
     if opts.version || command.as_deref() == Some("version") {
@@ -148,6 +162,18 @@ fn real_main(
         .or_else(|| lookup("P4TRUST"))
         .map(PathBuf::from)
         .unwrap_or_else(net::trust_path);
+    let ca_file = opts
+        .ca_file
+        .clone()
+        .or_else(|| lookup("FORCECRAFT_CA_FILE"))
+        .map(PathBuf::from);
+    if ca_file.is_some() && opts.insecure {
+        return Err(
+            "--insecure cannot be combined with a CA file; choose certificate pinning or \
+             CA-chain validation, not both"
+                .to_string(),
+        );
+    }
 
     if command.as_deref() == Some("trust") {
         return cmd_trust(&port, &trust, &cmd_args, out);
@@ -223,6 +249,7 @@ fn real_main(
         cwd,
         host: net::hostname(),
         insecure: opts.insecure,
+        ca_file,
         password,
         input_spec,
         verbose: opts.verbose,
@@ -269,7 +296,7 @@ fn real_main(
     Ok(exit)
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Options {
     port: String,
     port_cli: bool,
@@ -278,6 +305,7 @@ struct Options {
     cwd: Option<String>,
     password: Option<String>,
     insecure: bool,
+    ca_file: Option<String>,
     verbose: bool,
     help: bool,
     version: bool,
@@ -292,37 +320,97 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
     let mut i = 0;
     while i < argv.len() {
         let arg = &argv[i];
-        match arg.as_str() {
-            "-p" | "--port" => {
-                opts.port = take_value(argv, &mut i, arg)?;
-                opts.port_cli = true;
-            }
-            "-u" | "--user" => {
-                opts.user = Some(take_value(argv, &mut i, arg)?);
-            }
-            "-c" | "--client" => {
-                opts.client = Some(take_value(argv, &mut i, arg)?);
-            }
-            "-d" | "--cwd" => {
-                opts.cwd = Some(take_value(argv, &mut i, arg)?);
-            }
-            "-P" | "--password" => {
-                opts.password = Some(take_value(argv, &mut i, arg)?);
-            }
-            "--insecure" | "-k" => opts.insecure = true,
-            "-v" | "--verbose" => opts.verbose = true,
-            "-h" | "--help" => opts.help = true,
-            "-V" | "--version" => opts.version = true,
-            "--" => {
-                i += 1;
-                break;
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown global option '{other}' (put command options after the command)"));
-            }
-            _ => break,
+        if arg == "--" {
+            i += 1;
+            break;
         }
-        i += 1;
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (long, None),
+            };
+            match name {
+                "port" => {
+                    opts.port = option_value(argv, &mut i, "--port", inline)?;
+                    opts.port_cli = true;
+                }
+                "user" => opts.user = Some(option_value(argv, &mut i, "--user", inline)?),
+                "client" => opts.client = Some(option_value(argv, &mut i, "--client", inline)?),
+                "cwd" => opts.cwd = Some(option_value(argv, &mut i, "--cwd", inline)?),
+                "password" => {
+                    opts.password = Some(option_value(argv, &mut i, "--password", inline)?)
+                }
+                "insecure" => {
+                    require_no_value("--insecure", &inline)?;
+                    opts.insecure = true;
+                }
+                "ca-file" => {
+                    opts.ca_file = Some(option_value(argv, &mut i, "--ca-file", inline)?)
+                }
+                "verbose" => {
+                    require_no_value("--verbose", &inline)?;
+                    opts.verbose = true;
+                }
+                "help" => {
+                    require_no_value("--help", &inline)?;
+                    opts.help = true;
+                }
+                "version" => {
+                    require_no_value("--version", &inline)?;
+                    opts.version = true;
+                }
+                _ => {
+                    return Err(unknown_global_option(arg));
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            // Short options may be clustered, and a value-taking option takes
+            // the rest of the cluster or the next argument: -vp1666 is the
+            // same as -v -p 1666.
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut j = 0;
+            while j < chars.len() {
+                match chars[j] {
+                    'p' | 'u' | 'c' | 'd' | 'P' => {
+                        let rest: String = chars[j + 1..].iter().collect();
+                        let inline = if rest.is_empty() { None } else { Some(rest) };
+                        let flag = format!("-{}", chars[j]);
+                        let value = option_value(argv, &mut i, &flag, inline)?;
+                        match chars[j] {
+                            'p' => {
+                                opts.port = value;
+                                opts.port_cli = true;
+                            }
+                            'u' => opts.user = Some(value),
+                            'c' => opts.client = Some(value),
+                            'd' => opts.cwd = Some(value),
+                            'P' => opts.password = Some(value),
+                            _ => unreachable!(),
+                        }
+                        break;
+                    }
+                    'k' => opts.insecure = true,
+                    'v' => opts.verbose = true,
+                    'h' => opts.help = true,
+                    'V' => opts.version = true,
+                    other => {
+                        if chars.len() == 1 {
+                            return Err(unknown_global_option(arg));
+                        }
+                        return Err(format!(
+                            "unknown global option '-{other}' in '{arg}' (put command options after the command)"
+                        ));
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+        break;
     }
 
     if i >= argv.len() {
@@ -333,11 +421,33 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
     Ok((opts, Some(command), argv[i..].to_vec()))
 }
 
-fn take_value(argv: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+/// Read an option value from an inline long form, the rest of a short cluster,
+/// or the next argument. The hint names the single-letter form so a clustered
+/// error still says which option is short of a value.
+fn option_value(
+    argv: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<String>,
+) -> Result<String, String> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
     *i += 1;
     argv.get(*i)
         .cloned()
         .ok_or_else(|| format!("option {flag} needs a value"))
+}
+
+fn require_no_value(flag: &str, inline: &Option<String>) -> Result<(), String> {
+    if inline.is_some() {
+        return Err(format!("option {flag} does not take a value"));
+    }
+    Ok(())
+}
+
+fn unknown_global_option(arg: &str) -> String {
+    format!("unknown global option '{arg}' (put command options after the command)")
 }
 
 /// Parsed `fcc move`/`fcc rename` arguments.
@@ -755,6 +865,18 @@ fn help_text(topic: Option<&str>) -> String {
     let mut text = String::new();
 
     if let Some(topic) = topic {
+        if topic == "help" {
+            let _ = writeln!(text, "usage: fcc help [command]");
+            let _ = writeln!(text);
+            let _ = writeln!(text, "Show global usage or the usage of one command.");
+            return text;
+        }
+        if topic == "version" {
+            let _ = writeln!(text, "usage: fcc [global options] version");
+            let _ = writeln!(text);
+            let _ = writeln!(text, "Print the client version.");
+            return text;
+        }
         if let Some(func) = command_func(topic) {
             let _ = writeln!(text, "usage: fcc [global options] {topic} [options] [arguments]");
             let _ = writeln!(text);
@@ -797,6 +919,10 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "      --insecure        accept any TLS certificate (testing only)"
+    );
+    let _ = writeln!(
+        text,
+        "      --ca-file PATH    validate the server chain and name against a CA PEM file"
     );
     let _ = writeln!(text, "  -v, --verbose         show wire message names on stderr");
     let _ = writeln!(text, "  -h, --help            this help");
@@ -863,7 +989,11 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "             P4ENVIRO|FCCENVIRO, FORCECRAFT_TRUST (pin store)"
+        "             P4ENVIRO|FCCENVIRO, FORCECRAFT_TRUST (pin store),"
+    );
+    let _ = writeln!(
+        text,
+        "             FORCECRAFT_CA_FILE (CA-chain validation)"
     );
     let _ = writeln!(text);
     let _ = writeln!(
@@ -1049,6 +1179,224 @@ mod tests {
             assert!(out.is_empty(), "{args:?} wrote to stdout");
             let text = String::from_utf8_lossy(&err);
             assert!(text.starts_with("fcc: "), "{args:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn command_aliases_keep_their_wire_commands() {
+        for (alias, wire) in [
+            ("changelist", "user-change"),
+            ("changelists", "user-changelists"),
+            ("workspace", "user-workspace"),
+            ("workspaces", "user-workspaces"),
+            ("rename", "user-rename"),
+            ("rec", "user-rec"),
+            ("update", "user-update"),
+            ("blame", "user-annotate"),
+            ("flush", "user-flush"),
+        ] {
+            assert_eq!(command_func(alias), Some(wire), "alias {alias}");
+        }
+
+        // The canonical spellings remain the ones the server names directly.
+        assert_eq!(command_func("change"), Some("user-change"));
+        assert_eq!(command_func("reconcile"), Some("user-reconcile"));
+        assert_eq!(command_func("move"), Some("user-move"));
+        assert_eq!(command_func("client"), Some("user-client"));
+        assert_eq!(command_func("clients"), Some("user-clients"));
+    }
+
+    #[test]
+    fn alias_help_names_the_wire_command_and_unknown_topics_fail() {
+        for (alias, wire) in [
+            ("changelist", "user-change"),
+            ("workspaces", "user-workspaces"),
+            ("rename", "user-rename"),
+            ("rec", "user-rec"),
+            ("update", "user-update"),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&strings(&["help", alias]), &mut out, &mut err);
+            assert_eq!(code, 0, "help {alias}");
+            assert!(err.is_empty(), "help {alias}: {}", String::from_utf8_lossy(&err));
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.contains(&format!("Wire command: {wire}")), "{text}");
+        }
+
+        for (topic, usage) in [
+            ("help", "usage: fcc help [command]"),
+            ("version", "usage: fcc [global options] version"),
+            ("trust", "usage: fcc [global options] trust"),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&strings(&["help", topic]), &mut out, &mut err);
+            assert_eq!(code, 0, "help {topic}");
+            assert!(err.is_empty(), "help {topic}");
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.contains(usage), "help {topic}: {text}");
+        }
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(&strings(&["help", "not-a-command"]), &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "unknown help topic wrote to stdout");
+        let text = String::from_utf8_lossy(&err);
+        assert!(
+            text.contains("no help for 'not-a-command'"),
+            "unclear error: {text}"
+        );
+    }
+
+    #[test]
+    fn global_help_flag_ignores_a_following_word() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(&strings(&["-h", "changelist"]), &mut out, &mut err);
+        assert_eq!(code, 0);
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("global options (before the command)"), "{text}");
+        assert!(!text.contains("Wire command:"), "{text}");
+    }
+
+    #[test]
+    fn attached_and_clustered_global_options_are_accepted() {
+        let (opts, command, args) = parse_args(&strings(&[
+            "-pssl:example:1666",
+            "-ualice",
+            "-cmyws",
+            "-d/work",
+            "-Psecret",
+            "-vV",
+            "info",
+        ]))
+        .unwrap();
+        assert_eq!(opts.port, "ssl:example:1666");
+        assert!(opts.port_cli);
+        assert_eq!(opts.user.as_deref(), Some("alice"));
+        assert_eq!(opts.client.as_deref(), Some("myws"));
+        assert_eq!(opts.cwd.as_deref(), Some("/work"));
+        assert_eq!(opts.password.as_deref(), Some("secret"));
+        assert!(opts.verbose);
+        assert!(opts.version);
+        assert!(!opts.help);
+        assert_eq!(command.as_deref(), Some("info"));
+        assert!(args.is_empty());
+
+        let (opts, command, _) = parse_args(&strings(&[
+            "--port=ssl:example:1666",
+            "--user=bob",
+            "--client=other",
+            "--cwd=/tmp",
+            "--password=pw",
+            "--insecure",
+            "info",
+        ]))
+        .unwrap();
+        assert_eq!(opts.port, "ssl:example:1666");
+        assert_eq!(opts.user.as_deref(), Some("bob"));
+        assert_eq!(opts.client.as_deref(), Some("other"));
+        assert_eq!(opts.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(opts.password.as_deref(), Some("pw"));
+        assert!(opts.insecure);
+        assert_eq!(command.as_deref(), Some("info"));
+
+        // A value-taking letter ends the cluster and takes the rest of it.
+        let (opts, command, _) = parse_args(&strings(&["-vkp1666", "info"])).unwrap();
+        assert!(opts.verbose);
+        assert!(opts.insecure);
+        assert_eq!(opts.port, "1666");
+        assert!(opts.port_cli);
+        assert_eq!(command.as_deref(), Some("info"));
+
+        // If nothing follows it in the cluster, the next argument is the value.
+        let (opts, command, _) = parse_args(&strings(&["-kvp", "1666", "info"])).unwrap();
+        assert!(opts.verbose);
+        assert!(opts.insecure);
+        assert_eq!(opts.port, "1666");
+        assert_eq!(command.as_deref(), Some("info"));
+    }
+
+    #[test]
+    fn ca_file_option_is_parsed_and_conflicts_with_insecure() {
+        let (opts, command, _) =
+            parse_args(&strings(&["--ca-file", "/etc/forcecraft/ca.pem", "info"])).unwrap();
+        assert_eq!(opts.ca_file.as_deref(), Some("/etc/forcecraft/ca.pem"));
+        assert_eq!(command.as_deref(), Some("info"));
+
+        let (opts, _, _) =
+            parse_args(&strings(&["--ca-file=/tmp/ca.pem", "info"])).unwrap();
+        assert_eq!(opts.ca_file.as_deref(), Some("/tmp/ca.pem"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["--ca-file", "/tmp/ca.pem", "--insecure", "info"]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("cannot be combined with a CA file"), "{text}");
+    }
+
+    #[test]
+    fn global_options_after_the_command_are_arguments() {
+        let (opts, command, args) =
+            parse_args(&strings(&["-v", "diff", "-du", "//depot/a.txt"])).unwrap();
+        assert!(opts.verbose);
+        assert_eq!(command.as_deref(), Some("diff"));
+        assert_eq!(args, strings(&["-du", "//depot/a.txt"]));
+
+        let (_, command, args) = parse_args(&strings(&["--", "-v", "extra"])).unwrap();
+        assert_eq!(command.as_deref(), Some("-v"));
+        assert_eq!(args, strings(&["extra"]));
+    }
+
+    #[test]
+    fn missing_option_values_name_the_option() {
+        for (args, flag) in [
+            (&["-p"][..], "-p"),
+            (&["-u"][..], "-u"),
+            (&["-c"][..], "-c"),
+            (&["-d"][..], "-d"),
+            (&["-P"][..], "-P"),
+            (&["--port"][..], "--port"),
+            (&["--user"][..], "--user"),
+            (&["--ca-file"][..], "--ca-file"),
+            (&["-vp"][..], "-p"),
+            (&["-kvP"][..], "-P"),
+        ] {
+            let error = parse_args(&strings(args)).unwrap_err();
+            assert!(error.contains(flag), "{args:?}: {error}");
+            assert!(error.contains("needs a value"), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn unknown_options_and_commands_are_reported_clearly() {
+        for (args, expected) in [
+            (&["-Z"][..], "unknown global option '-Z'"),
+            (&["-vZ"][..], "unknown global option '-Z'"),
+            (&["--bogus"][..], "unknown global option '--bogus'"),
+            (&["--insecure=1"][..], "option --insecure does not take a value"),
+            (
+                &["definitely-not-a-command"][..],
+                "unknown command 'definitely-not-a-command'",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_and_report(&strings(args), &mut out, &mut err);
+            assert_eq!(code, 1, "{args:?}");
+            assert!(out.is_empty(), "{args:?} wrote to stdout");
+            let text = String::from_utf8_lossy(&err);
+            assert!(text.starts_with("fcc: "), "{args:?}: {text}");
+            assert!(text.contains(expected), "{args:?}: {text}");
         }
     }
 

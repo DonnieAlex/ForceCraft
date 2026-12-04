@@ -1,7 +1,8 @@
 # M8 large-metadata acceptance harness
 
 Issue: #12. Status: `[PENDING]`; the harness is implemented and smoke-tested,
-while the 1M and 10M runs stay manual and operator-driven. Parent plan:
+and the 1M and 10M manual acceptance runs are recorded in sections 4a and 4b.
+Parent plan:
 [`metadata-scale-plan.md`](metadata-scale-plan.md).
 
 ## 1. Purpose
@@ -140,11 +141,46 @@ FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
 | Targeted fstat | 20/20, 2 ms average |
 | Backup/restore | passed |
 
-This is a synthetic-row run, not a production dataset or a 10M test. The
-checked-in summary is
+This is a synthetic-row run, not a production dataset; the 10M run is in
+section 4b. The checked-in summary is
 [`../gui-parity/evidence/EV-010/124-m7-1m.txt`](../gui-parity/evidence/EV-010/124-m7-1m.txt).
 The M7 details are in
 [`../gui-parity/evidence/EV-010/123-m7-cache.txt`](../gui-parity/evidence/EV-010/123-m7-cache.txt).
+
+## 4b. Measured 10M store+lazy run (2026-12-04)
+
+The opt-in 10M run was executed on the same harness with both metadata flags
+enabled:
+
+```sh
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  scripts/acceptance-1m.sh --files 10000000 --timeout 1800 --keep
+```
+
+| Measurement | Result |
+|---|---:|
+| Synthetic metadata | 10,000,001 files, 10,000,001 revisions in 118,080 ms |
+| Startup RSS / HWM | 7.7 MiB / 7.7 MiB (3,919 ms) |
+| Full listing | 10,000,001 rows, 38,054 ms, HWM 9.1 MiB |
+| Bounded listing | `files -m 1000`, 1,000 rows, 12 ms |
+| Targeted fstat | 20/20, 40 ms total, 2.0 ms average |
+| Restart | 3,890 ms, 7.7 MiB RSS / HWM |
+| Backup/restore | passed; root copy 1,679 ms; `files -m 1` returned 1 row |
+| Failures | 0 |
+
+The store held a 9.0 GiB `metadata.db` (2,362,895 pages of 4,096 bytes); the
+kept sandbox, including the backup root copy, was about 18.5 GiB. Startup RSS
+stayed essentially level from the 1M run (7.4 MiB) to 10M (7.7 MiB), well under
+the plan's 1 GiB target at 10M. The server logged
+`metadata loaded rows=0 revisions=0 deferred=true`, confirming that the rows
+were not materialised into the whole-map representation.
+
+The checked-in summary is
+[`../gui-parity/evidence/EV-010/134-m8-10m.txt`](../gui-parity/evidence/EV-010/134-m8-10m.txt).
+It is a synthetic-row run: all clones share one real blob and revision body, so
+it measures row count, listing, startup and targeted reads, not multi-revision
+histories or content variety. The mixed 300-session profile is recorded in
+[`../gui-parity/evidence/EV-010/133-mixed-300-load.txt`](../gui-parity/evidence/EV-010/133-mixed-300-load.txt).
 
 ## 5. Why 10M is opt-in
 

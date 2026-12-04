@@ -822,7 +822,7 @@ struct ResolveRecord {
     #[serde(default)]
     resolved: bool,
     #[serde(default)]
-    accepted: String, // "source" | "target" | "merged"
+    accepted: String, // "source" | "target" | "merged" | "edit"
     #[serde(default)]
     created: i64,
     #[serde(default)]
@@ -5402,6 +5402,374 @@ fn label_spec_text(label: &LabelRecord) -> String {
     )
 }
 
+const DEPOT_TYPES: &[&str] = &[
+    "local", "remote", "stream", "spec", "archive", "tangent", "unload", "extension", "trait",
+    "graph",
+];
+const STREAM_TYPES: &[&str] = &[
+    "mainline",
+    "development",
+    "release",
+    "virtual",
+    "task",
+    "sparsedev",
+    "sparserel",
+];
+const MAX_STREAM_DEPTH: usize = 10;
+
+/// A depot name is a single path component. It cannot carry the separators,
+/// wildcards or revision punctuation that depot paths reserve, and it must fit
+/// the depot spec's name field.
+fn valid_depot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("...")
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !name
+            .chars()
+            .any(|c| matches!(c, '@' | '#' | '*' | '%' | '"'))
+}
+
+/// One component below the depot in a stream path.
+fn valid_stream_component(component: &str) -> bool {
+    !component.is_empty()
+        && component != "."
+        && component != ".."
+        && component != "..."
+        && !component.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !component
+            .chars()
+            .any(|c| matches!(c, '@' | '#' | '*' | '%' | '"' | '\\'))
+}
+
+/// Split a stream name into its depot and the number of components below it.
+/// The component count is the stream depth the depot must allow.
+fn parse_stream_name(name: &str) -> Result<(String, usize), String> {
+    let rest = name.strip_prefix("//").ok_or_else(|| {
+        format!("Stream '{name}' must be a depot path such as //depot/main.")
+    })?;
+    let mut parts = rest.split('/');
+    let depot = parts.next().unwrap_or_default();
+    if !valid_depot_name(depot) {
+        return Err(format!("Invalid depot name '{depot}' in stream '{name}'."));
+    }
+    let components: Vec<&str> = parts.collect();
+    if components.is_empty() || components.len() > MAX_STREAM_DEPTH {
+        return Err(format!(
+            "Stream '{name}' must be 1 to {MAX_STREAM_DEPTH} levels below //{depot}/."
+        ));
+    }
+    if let Some(bad) = components.iter().find(|part| !valid_stream_component(part)) {
+        return Err(format!("Invalid stream path component '{bad}' in '{name}'."));
+    }
+    Ok((depot.to_string(), components.len()))
+}
+
+/// Read a depot `StreamDepth` value. An empty field means one level. A numeric
+/// value is the level count; a `//depot/...` value is accepted by counting the
+/// components that follow the depot name.
+fn parse_stream_depth(depot: &str, raw: &str) -> Result<usize, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(1);
+    }
+    if let Ok(depth) = raw.parse::<usize>() {
+        if (1..=MAX_STREAM_DEPTH).contains(&depth) {
+            return Ok(depth);
+        }
+        return Err(format!(
+            "StreamDepth must be between 1 and {MAX_STREAM_DEPTH}."
+        ));
+    }
+    let rest = raw
+        .strip_prefix("//")
+        .ok_or_else(|| "StreamDepth must be a number or a depot-relative path.".to_string())?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.first().copied() != Some(depot) {
+        return Err(format!("StreamDepth must start with //{depot}/."));
+    }
+    let depth = parts.len().saturating_sub(1);
+    if depth == 0 || depth > MAX_STREAM_DEPTH || parts.iter().any(|part| part.is_empty()) {
+        return Err(format!(
+            "StreamDepth must name between 1 and {MAX_STREAM_DEPTH} components below //{depot}/."
+        ));
+    }
+    Ok(depth)
+}
+
+/// The default mainline name for a depot. At the usual depth of one this is
+/// `//<depot>/main`; deeper depots get placeholder directory components so
+/// the generated stream still satisfies the depot depth.
+fn default_mainline_name(depot: &str, depth: usize) -> String {
+    if depth <= 1 {
+        format!("//{depot}/main")
+    } else {
+        let dirs: Vec<String> = (1..depth).map(|level| level.to_string()).collect();
+        format!("//{depot}/{}/main", dirs.join("/"))
+    }
+}
+
+/// Validate a `Paths:` list. The path type is a short compatibility token;
+/// the remaining text is the path or mapping the client will generate.
+fn validate_stream_paths(raw: &str) -> Result<(), String> {
+    let mut saw_path = false;
+    let mut seen_paths: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let kind = parts.next().unwrap_or_default();
+        if !matches!(
+            kind,
+            "share" | "isolate" | "import" | "import+" | "exclude"
+        ) {
+            return Err(format!("Invalid stream path type '{kind}'."));
+        }
+        let Some(path) = parts.next() else {
+            return Err(format!("Stream path '{kind}' needs a depot path."));
+        };
+        // Paths are relative to the stream root or absolute depot paths. A
+        // revision specifier would bind the view to one revision, so reject
+        // it before it can be saved.
+        if path.contains('@') || path.contains('#') {
+            return Err(format!(
+                "Stream path '{path}' must not contain a revision specifier."
+            ));
+        }
+        if seen_paths.iter().any(|seen| seen == path) {
+            return Err(format!("Duplicate stream path '{path}'."));
+        }
+        seen_paths.push(path.to_string());
+        saw_path = true;
+    }
+    if !saw_path {
+        return Err("Stream spec must contain at least one Paths entry.".to_string());
+    }
+    Ok(())
+}
+
+/// Validate a depot record before it is written. A stream depot may not change
+/// its depth once it contains streams, and a name that another spec kind owns
+/// is refused.
+fn validate_depot_record(st: &State, record: &DepotRecord) -> Result<(), String> {
+    if !valid_depot_name(&record.name) {
+        return Err(format!("Invalid depot name '{}'.", record.name));
+    }
+    let kind = if record.kind.is_empty() {
+        "local"
+    } else {
+        record.kind.as_str()
+    };
+    if !DEPOT_TYPES.contains(&kind) {
+        return Err(format!("Unknown depot type '{kind}'."));
+    }
+    if kind == "stream" {
+        let depth = parse_stream_depth(&record.name, &record.stream_depth)?;
+        if let Some(existing) = st.depots.get(&record.name) {
+            let old_depth = parse_stream_depth(&record.name, &existing.stream_depth)?;
+            if old_depth != depth
+                && st
+                    .streams
+                    .keys()
+                    .any(|name| name.starts_with(&format!("//{}/", record.name)))
+            {
+                return Err(
+                    "StreamDepth cannot change while the depot contains streams.".to_string(),
+                );
+            }
+        }
+    }
+    if matches!(
+        kind,
+        "local" | "remote" | "stream" | "spec" | "archive" | "unload" | "tangent"
+    ) && (record.map.is_empty() || !record.map.contains("..."))
+    {
+        return Err("Depot Map must contain '...'.".to_string());
+    }
+    if !st.depots.contains_key(&record.name)
+        && (st.clients.contains_key(&record.name)
+            || st.label_specs.contains_key(&record.name)
+            || st.labels.contains_key(&record.name)
+            || st.branches.contains_key(&record.name)
+            || st
+                .streams
+                .keys()
+                .any(|name| name.starts_with(&format!("//{}/", record.name))))
+    {
+        return Err(format!("The name '{}' is already in use.", record.name));
+    }
+    Ok(())
+}
+
+/// Validate a stream record against its depot, type, parent and path rules.
+/// `extra_depot` lets a depot and its first mainline be validated together
+/// before either record is written.
+fn validate_stream_record_with_depot(
+    st: &State,
+    record: &StreamRecord,
+    extra_depot: Option<&DepotRecord>,
+) -> Result<(), String> {
+    let (depot, depth) = parse_stream_name(&record.name)?;
+    let depot_record = st
+        .depots
+        .get(&depot)
+        .or_else(|| extra_depot.filter(|candidate| candidate.name == depot));
+    let Some(depot_record) = depot_record else {
+        return Err(format!("Depot '{depot}' doesn't exist."));
+    };
+    if depot_record.kind != "stream" {
+        return Err(format!("Depot type for '{depot}' must be 'stream'."));
+    }
+    let expected_depth = parse_stream_depth(&depot, &depot_record.stream_depth)?;
+    if depth != expected_depth {
+        return Err(format!(
+            "Stream '{}' must be {expected_depth} level(s) below //{depot}/.",
+            record.name
+        ));
+    }
+    let kind = if record.kind.is_empty() {
+        "development"
+    } else {
+        record.kind.as_str()
+    };
+    if !STREAM_TYPES.contains(&kind) {
+        return Err(format!("Invalid stream type '{kind}'."));
+    }
+    let parent = record.parent.trim();
+    if kind == "mainline" {
+        if !(parent.is_empty() || parent == "none") {
+            return Err("A mainline stream cannot have a parent.".to_string());
+        }
+        let prefix = format!("//{depot}/");
+        if let Some(existing) = st.streams.values().find(|stream| {
+            stream.name.starts_with(&prefix)
+                && stream.name != record.name
+                && (stream.kind.is_empty() || stream.kind == "mainline")
+        }) {
+            return Err(format!(
+                "Depot '{depot}' already has a mainline stream '{}'.",
+                existing.name
+            ));
+        }
+    } else {
+        if parent.is_empty() || parent == "none" {
+            return Err(format!(
+                "A {kind} stream must name a parent stream."
+            ));
+        }
+        let (parent_depot, parent_depth) = parse_stream_name(parent)?;
+        if parent_depot != depot || parent_depth != expected_depth {
+            return Err(format!(
+                "Parent stream '{parent}' must be in the same depot at the same depth."
+            ));
+        }
+        if parent == record.name {
+            return Err("A stream cannot be its own parent.".to_string());
+        }
+        let Some(parent_record) = st.streams.get(parent) else {
+            return Err(format!("Parent stream '{parent}' doesn't exist."));
+        };
+        let parent_kind = if parent_record.kind.is_empty() {
+            "mainline"
+        } else {
+            parent_record.kind.as_str()
+        };
+        if parent_kind == "task" {
+            return Err(format!(
+                "Task stream '{parent}' cannot have child streams."
+            ));
+        }
+    }
+    validate_stream_paths(&record.paths)?;
+    Ok(())
+}
+
+fn validate_stream_record(st: &State, record: &StreamRecord) -> Result<(), String> {
+    validate_stream_record_with_depot(st, record, None)
+}
+
+/// Resolve the name a new stream form should propose. A full depot path is
+/// kept as given. A bare depot name becomes its default mainline, and no name
+/// keeps the historical `//depot/main` default.
+fn resolve_stream_template_name(requested: Option<&str>, st: &State) -> String {
+    match requested {
+        Some(name) if name.starts_with("//") && name.len() > 2 => name.to_string(),
+        Some(depot) if !depot.is_empty() => {
+            let depth = st
+                .depots
+                .get(depot)
+                .and_then(|record| parse_stream_depth(depot, &record.stream_depth).ok())
+                .unwrap_or(1);
+            default_mainline_name(depot, depth)
+        }
+        _ => {
+            let depth = st
+                .depots
+                .get("depot")
+                .and_then(|record| parse_stream_depth("depot", &record.stream_depth).ok())
+                .unwrap_or(1);
+            default_mainline_name("depot", depth)
+        }
+    }
+}
+
+/// Resolve the Parent value for a new child form. A full stream path is kept,
+/// a bare depot name selects that depot's mainline, a bare child name is read
+/// relative to the parent depot, and an empty value keeps the resolved default.
+fn resolve_stream_parent_name(
+    requested: Option<&str>,
+    depot: &str,
+    fallback: &str,
+    st: &State,
+) -> String {
+    match requested.map(str::trim) {
+        Some(value) if value.is_empty() => fallback.to_string(),
+        Some(value) if value.eq_ignore_ascii_case("none") => "none".to_string(),
+        Some(value) if value.starts_with("//") => value.to_string(),
+        Some(value) if st.depots.contains_key(value) => {
+            let depth = st
+                .depots
+                .get(value)
+                .and_then(|record| parse_stream_depth(value, &record.stream_depth).ok())
+                .unwrap_or(1);
+            default_mainline_name(value, depth)
+        }
+        Some(value) => format!("//{depot}/{value}"),
+        None => fallback.to_string(),
+    }
+}
+
+fn new_mainline_record(depot: &str, depth: usize, user: &str) -> StreamRecord {
+    StreamRecord {
+        name: default_mainline_name(depot, depth),
+        owner: user.to_string(),
+        time: unix_now(),
+        description: format!("Created by {user}."),
+        kind: "mainline".to_string(),
+        parent: "none".to_string(),
+        parent_view: "inherit".to_string(),
+        options: "allsubmit unlocked notoparent nofromparent mergedown".to_string(),
+        paths: "share ...".to_string(),
+        change: 0,
+        client: String::new(),
+    }
+}
+
+/// Render a list field with one indented entry per line so a saved spec can be
+/// read back by the same field parser.
+fn spec_list_block(raw: &str) -> String {
+    raw.lines()
+        .map(|line| format!("\t{}", line.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Render a stream record in the same spec shape used by `p4 stream -o`.
 fn stream_spec_text(stream: &StreamRecord) -> String {
     format!(
@@ -5428,7 +5796,7 @@ fn stream_spec_text(stream: &StreamRecord) -> String {
         } else {
             &stream.parent_view
         },
-        stream.paths
+        spec_list_block(&stream.paths)
     )
 }
 
@@ -6982,6 +7350,9 @@ fn handle_client<S: ClientIo + Send>(
                     )?;
                     send_release(&mut stream)?;
                 } else {
+                    let requested_kind = flag_value(&args, "-t")
+                        .or_else(|| flag_value(&args, "--type"))
+                        .unwrap_or_default();
                     let existing = { state.read_ok().depots.get(&name).cloned() };
                     let data = match existing {
                         Some(d) => format!(
@@ -6997,16 +7368,31 @@ fn handle_client<S: ClientIo + Send>(
                                 String::new()
                             }
                         ),
-                        None if name == "depot" => format!(
+                        None if name == "depot" && requested_kind.is_empty() => format!(
                             "# A ForceCraft Depot Specification.\n#\n\nDepot:\tdepot\n\nDate:\t{}\n\nDescription:\n\tDefault depot\n\nType:\tlocal\n\nMap:\tdepot/...\n",
                             fmt_date_time(unix_now())
                         ),
-                        None => format!(
-                            "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\t<enter description here>\n\nType:\tlocal\n\nMap:\t{}/...\n",
-                            name,
-                            fmt_date_time(unix_now()),
-                            name
-                        ),
+                        None => {
+                            let kind = if requested_kind.is_empty() {
+                                "local"
+                            } else {
+                                requested_kind.as_str()
+                            };
+                            let depth_line = if kind == "stream" {
+                                format!("StreamDepth:\t//{name}/1\n\n")
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\tCreated by {}.\n\nType:\t{}\n\n{}Map:\t{}/...\n",
+                                name,
+                                fmt_date_time(unix_now()),
+                                user,
+                                kind,
+                                depth_line,
+                                name
+                            )
+                        }
                     };
                     send_spec(&mut stream, &data)?;
                 }
@@ -7023,10 +7409,92 @@ fn handle_client<S: ClientIo + Send>(
                     let kind = spec_field(&spec, "Type").unwrap_or_else(|| "local".to_string());
                     let map = spec_field(&spec, "Map").unwrap_or_else(|| format!("{}/...", name));
                     let stream_depth = spec_field(&spec, "StreamDepth").unwrap_or_default();
-                    state.write_ok().depots.insert(
-                        name.clone(),
-                        DepotRecord { name: name.clone(), time: unix_now(), description: desc, kind, map, stream_depth },
-                    );
+                    let depth = if kind == "stream" {
+                        match parse_stream_depth(&name, &stream_depth) {
+                            Ok(depth) => depth,
+                            Err(reason) => {
+                                send_message_line(
+                                    &mut stream,
+                                    "805379470",
+                                    "Depot not saved: %reason%",
+                                    &[("reason", &reason)],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue 'session;
+                            }
+                        }
+                    } else {
+                        1
+                    };
+                    let record = DepotRecord {
+                        name: name.clone(),
+                        time: unix_now(),
+                        description: desc,
+                        kind: kind.clone(),
+                        map,
+                        stream_depth: if kind == "stream" {
+                            depth.to_string()
+                        } else {
+                            String::new()
+                        },
+                    };
+                    let is_new = { state.read_ok().depots.get(&name).is_none() };
+                    // A new stream depot is created together with its first
+                    // mainline. Existing depots keep the ordinary edit path so
+                    // repeated saves and manual edits do not add streams.
+                    let mainline = if is_new && kind == "stream" {
+                        Some(new_mainline_record(&name, depth, &user))
+                    } else {
+                        None
+                    };
+                    let validation = {
+                        let st = state.read_ok();
+                        validate_depot_record(&st, &record).and_then(|_| {
+                            if let Some(mainline) = &mainline {
+                                validate_stream_record_with_depot(
+                                    &st,
+                                    mainline,
+                                    Some(&record),
+                                )?;
+                            }
+                            Ok(())
+                        })
+                    };
+                    if let Err(reason) = validation {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "Depot not saved: %reason%",
+                            &[("reason", &reason)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                    {
+                        let mut st = state.write_ok();
+                        if let Some(mut mainline) = mainline {
+                            let change = st.next_change;
+                            st.next_change += 1;
+                            mainline.change = change;
+                            let stream_name = mainline.name.clone();
+                            st.changes.insert(
+                                change,
+                                ChangeRecord {
+                                    number: change,
+                                    user: user.clone(),
+                                    client: client.clone(),
+                                    time: unix_now(),
+                                    description: format!("Stream {stream_name} saved."),
+                                    files: Vec::new(),
+                                    status: "submitted".to_string(),
+                                    shelved: Vec::new(),
+                                    unsubmitted: false,
+                                },
+                            );
+                            st.streams.insert(stream_name, mainline);
+                        }
+                        st.depots.insert(name.clone(), record);
+                    }
                     send_message_line(
                         &mut stream,
                         "301996258",
@@ -9556,17 +10024,7 @@ fn handle_client<S: ClientIo + Send>(
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .collect();
                 let preview = args.iter().any(|arg| arg == "-n");
-                let choice = if args.iter().any(|arg| arg == "-at") {
-                    Some(ResolveChoice::Source)
-                } else if args.iter().any(|arg| arg == "-ay") {
-                    Some(ResolveChoice::Target)
-                } else if args.iter().any(|arg| arg == "-am") {
-                    Some(ResolveChoice::Merged)
-                } else if args.iter().any(|arg| arg == "-as") {
-                    Some(ResolveChoice::Safe)
-                } else {
-                    None
-                };
+                let choice = resolve_choice_from_args(&args);
                 let patterns: Vec<String> = args
                     .iter()
                     .filter(|arg| !arg.starts_with('-'))
@@ -9576,13 +10034,19 @@ fn handle_client<S: ClientIo + Send>(
                     let records = {
                         let st = state.read_ok();
                         resolve_records_for(&st, &client, Some(false), &patterns, &cwd)
+                            .into_iter()
+                            .map(|rec| {
+                                let binary = resolve_is_binary(&st, &rec);
+                                (rec, binary)
+                            })
+                            .collect::<Vec<_>>()
                     };
                     if records.is_empty() {
                         let arg = last_nonflag_arg(&msg).unwrap_or_default();
                         send_message_line(&mut stream, "554768771", "[%argc% - no|No] file(s) to resolve.", &[("argc", &arg)])?;
                     } else {
-                        for rec in records {
-                            for line in format_resolve_preview_lines(&rec) {
+                        for (rec, binary) in records {
+                            for line in format_resolve_preview_lines(&rec, binary) {
                                 send_message_line(&mut stream, "402659753", "%line%", &[("line", &line)])?;
                             }
                         }
@@ -9594,6 +10058,12 @@ fn handle_client<S: ClientIo + Send>(
                         // re-resolved; a bare accept applies every unresolved one.
                         let resolved_filter = if patterns.is_empty() { Some(false) } else { None };
                         resolve_records_for(&st, &client, resolved_filter, &patterns, &cwd)
+                            .into_iter()
+                            .map(|rec| {
+                                let binary = resolve_is_binary(&st, &rec);
+                                (rec, binary)
+                            })
+                            .collect::<Vec<_>>()
                     };
                     if records.is_empty() {
                         if patterns.is_empty() {
@@ -9608,7 +10078,7 @@ fn handle_client<S: ClientIo + Send>(
                     } else {
                         let depots: Vec<String> = records
                             .iter()
-                            .flat_map(|rec| [rec.depot.clone(), rec.source_depot.clone()])
+                            .flat_map(|(rec, _)| [rec.depot.clone(), rec.source_depot.clone()])
                             .filter(|depot| !depot.is_empty())
                             .collect();
                         {
@@ -9617,62 +10087,61 @@ fn handle_client<S: ClientIo + Send>(
                                 ensure_history_for_write(&mut st, root, depot);
                             }
                         }
-                        for rec in records {
-                            let remote_source = if matches!(choice, Some(ResolveChoice::Source))
-                                && !allow_local_io
-                                && msg.get_str("resolveCallback") == Some("1")
-                            {
-                                let st = state.read_ok();
-                                st.resolves
-                                    .get(&resolve_key(&client, &rec.depot))
-                                    .and_then(|resolve| {
-                                        if !workspace_local_allowed(&st, &client, &resolve.local) {
-                                            return None;
+                        let callback = msg.get_str("resolveCallback") == Some("1");
+                        let safe_callback = msg.get_str("resolveSafeCallback") == Some("1");
+                        for (rec, binary) in records {
+                            let mut remote_safe = RemoteSafe::Unavailable;
+                            let mut remote_source = None;
+                            if !allow_local_io {
+                                if matches!(choice, Some(ResolveChoice::Source)) && callback {
+                                    remote_safe = RemoteSafe::Source;
+                                    let st = state.read_ok();
+                                    remote_source = resolve_stream_content(&st, &client, &rec);
+                                } else if matches!(choice, Some(ResolveChoice::Safe)) {
+                                    let probe = {
+                                        let st = state.read_ok();
+                                        remote_safe_probe(&st, &client, &rec)
+                                    };
+                                    if let Some(probe) = probe {
+                                        let mut status = None;
+                                        if !probe.source_is_base && safe_callback && callback {
+                                            // Ask the client to hash its own copy;
+                                            // the server never opens the path.
+                                            send_resolve_safe_check(&mut stream, &probe)?;
+                                            status = read_resolve_safe_reply(
+                                                &mut stream,
+                                                &mut deferred,
+                                            )?;
                                         }
-                                        let source = st.files.get(&resolve.source_depot)?;
-                                        let (content, content_id, size, digest) =
-                                            if source.head_rev == resolve.source_rev {
-                                                (
-                                                    source.content.clone(),
-                                                    source.content_id.clone(),
-                                                    source.content_size,
-                                                    source.content_digest.clone(),
-                                                )
-                                            } else {
-                                                let revision = source
-                                                    .revisions
-                                                    .iter()
-                                                    .find(|rev| rev.rev == resolve.source_rev)?;
-                                                (
-                                                    revision.content.clone(),
-                                                    revision.content_id.clone(),
-                                                    revision.content_size,
-                                                    revision.content_digest.clone(),
-                                                )
-                                            };
-                                        Some((
-                                            resolve.local.clone(),
-                                            content,
-                                            content_id,
-                                            size,
-                                            digest,
-                                            source.head_type.clone(),
-                                        ))
-                                    })
-                            } else {
-                                None
-                            };
+                                        remote_safe = remote_safe_decision(
+                                            &probe,
+                                            safe_callback,
+                                            status.as_deref(),
+                                        );
+                                        if remote_safe == RemoteSafe::WorkspaceIsBase {
+                                            let st = state.read_ok();
+                                            remote_source =
+                                                resolve_stream_content(&st, &client, &rec);
+                                            if remote_source.is_none() {
+                                                // Never mark the record resolved
+                                                // without the client-side write.
+                                                remote_safe = RemoteSafe::Unavailable;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             let defer_commit = remote_source.is_some();
                             let result = {
                                 let mut st = state.write_ok();
-                                accept_resolve(
+                                accept_resolve_with(
                                     &mut st,
                                     &client,
                                     &rec.depot,
                                     choice.unwrap_or(ResolveChoice::Safe),
                                     root,
                                     allow_local_io,
-                                    msg.get_str("resolveCallback") == Some("1"),
+                                    remote_safe,
                                     defer_commit,
                                 )
                             };
@@ -9716,17 +10185,13 @@ fn handle_client<S: ClientIo + Send>(
                                             }
                                             if applied {
                                                 let mut st = state.write_ok();
-                                                if let Some(record) = st
-                                                    .resolves
-                                                    .get_mut(&resolve_key(&client, &rec.depot))
-                                                {
-                                                    record.resolved = true;
-                                                    record.accepted = "source".to_string();
-                                                    record.pending_sources.clear();
+                                                if let Some(record) = mark_remote_source_resolved(
+                                                    &mut st,
+                                                    &client,
+                                                    &rec.depot,
+                                                ) {
+                                                    done.record = record;
                                                 }
-                                                done.record.resolved = true;
-                                                done.record.accepted = "source".to_string();
-                                                done.record.pending_sources.clear();
                                             } else {
                                                 send_message_line(
                                                     &mut stream,
@@ -9738,11 +10203,20 @@ fn handle_client<S: ClientIo + Send>(
                                         }
                                     }
                                     if applied {
+                                        if remote_safe == RemoteSafe::WorkspaceChanged {
+                                            send_message_line(
+                                                &mut stream,
+                                                "318773565",
+                                                "%depot% - safe resolve skipped: the workspace differs from the base revision; use -at, -ay or -am explicitly.",
+                                                &[("depot", &rec.depot)],
+                                            )?;
+                                        }
                                         let lines = match done.stats {
                                             Some(stats) => format_resolve_merge_lines(
                                                 &done.record,
                                                 stats,
                                                 done.skipped,
+                                                binary,
                                             ),
                                             None => format_resolve_result_lines(
                                                 &done.record,
@@ -13978,26 +14452,27 @@ fn handle_client<S: ClientIo + Send>(
             "user-stream" => {
                 let args = msg.args();
                 if let Some(name) = last_nonflag_arg(&msg) {
-                    if let Some(rest) = name.strip_prefix("//") {
-                        let depot = rest.split('/').next().unwrap_or("");
-                        let (exists, kind) = {
-                            let st = state.read_ok();
-                            match st.depots.get(depot) {
-                                Some(record) => (true, record.kind.clone()),
-                                None if depot == "depot" => (true, "local".to_string()),
-                                None => (false, String::new()),
-                            }
-                        };
-                        if exists && kind != "stream" {
-                            send_message_line(
-                                &mut stream,
-                                "822220069",
-                                "Depot type for '%depot%' must be 'stream'.",
-                                &[("depot", depot)],
-                            )?;
-                            send_release(&mut stream)?;
-                            continue;
+                    let depot = name
+                        .strip_prefix("//")
+                        .and_then(|rest| rest.split('/').next())
+                        .unwrap_or(name.as_str());
+                    let (exists, kind) = {
+                        let st = state.read_ok();
+                        match st.depots.get(depot) {
+                            Some(record) => (true, record.kind.clone()),
+                            None if depot == "depot" => (true, "local".to_string()),
+                            None => (false, String::new()),
                         }
+                    };
+                    if exists && kind != "stream" {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "Depot type for '%depot%' must be 'stream'.",
+                            &[("depot", depot)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
                     }
                 }
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
@@ -14092,18 +14567,67 @@ fn handle_client<S: ClientIo + Send>(
                             s.description,
                             s.options,
                             if s.parent_view.is_empty() { "inherit" } else { &s.parent_view },
-                            s.paths
+                            spec_list_block(&s.paths)
                         ),
                         None => {
-                            let full = name.unwrap_or_else(|| "//depot/main".to_string());
+                            let requested_type =
+                                flag_value(&args, "-t").unwrap_or_default();
+                            let requested_parent =
+                                flag_value(&args, "-P").unwrap_or_default();
+                            let (full, depot, depot_has_stream, default_parent) = {
+                                let st = state.read_ok();
+                                let full = resolve_stream_template_name(name.as_deref(), &st);
+                                let depot = parse_stream_name(&full)
+                                    .map(|(depot, _)| depot)
+                                    .unwrap_or_default();
+                                let prefix = format!("//{depot}/");
+                                let has_stream =
+                                    st.streams.keys().any(|stream| stream.starts_with(&prefix));
+                                let default_parent = st
+                                    .streams
+                                    .values()
+                                    .find(|stream| {
+                                        stream.name.starts_with(&prefix)
+                                            && (stream.kind.is_empty()
+                                                || stream.kind == "mainline")
+                                    })
+                                    .map(|stream| stream.name.clone())
+                                    .unwrap_or_else(|| "none".to_string());
+                                (full, depot, has_stream, default_parent)
+                            };
+                            let kind = if !requested_type.is_empty() {
+                                requested_type
+                            } else if depot_has_stream {
+                                "development".to_string()
+                            } else {
+                                "mainline".to_string()
+                            };
+                            let parent = if kind == "mainline" {
+                                "none".to_string()
+                            } else {
+                                let st = state.read_ok();
+                                resolve_stream_parent_name(
+                                    Some(requested_parent.as_str()),
+                                    &depot,
+                                    &default_parent,
+                                    &st,
+                                )
+                            };
+                            let options = if kind == "mainline" {
+                                "allsubmit unlocked notoparent nofromparent mergedown"
+                            } else {
+                                "allsubmit unlocked toparent fromparent mergedown"
+                            };
                             let short = full.rsplit('/').next().unwrap_or("main").to_string();
                             format!(
-                                "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\tdevelopment\n\nDescription:\n\tCreated by {}.\n\nOptions:\tallsubmit unlocked toparent fromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n",
+                                "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\tCreated by {}.\n\nOptions:\t{}\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n",
                                 full,
                                 user,
                                 short,
-                                "none",
-                                user
+                                parent,
+                                kind,
+                                user,
+                                options
                             )
                         }
                     };
@@ -14125,6 +14649,32 @@ fn handle_client<S: ClientIo + Send>(
                     let parent_view = spec_field(&spec, "ParentView").unwrap_or_else(|| "inherit".to_string());
                     let options = spec_field(&spec, "Options").unwrap_or_default();
                     let paths = spec_field(&spec, "Paths").unwrap_or_default();
+                    let record = StreamRecord {
+                        name: name.clone(),
+                        owner,
+                        time: unix_now(),
+                        description: desc,
+                        kind,
+                        parent,
+                        parent_view,
+                        options,
+                        paths,
+                        change: 0,
+                        client: client.clone(),
+                    };
+                    if let Err(reason) = {
+                        let st = state.read_ok();
+                        validate_stream_record(&st, &record)
+                    } {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "Stream not saved: %reason%",
+                            &[("reason", &reason)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     {
                         let mut st = state.write_ok();
                         let n = st.next_change;
@@ -14146,17 +14696,8 @@ fn handle_client<S: ClientIo + Send>(
                         st.streams.insert(
                             name.clone(),
                             StreamRecord {
-                                name: name.clone(),
-                                owner,
-                                time: unix_now(),
-                                description: desc,
-                                kind,
-                                parent,
-                                parent_view,
-                                options,
-                                paths,
                                 change: n,
-                                client: client.clone(),
+                                ..record
                             },
                         );
                     }
@@ -16150,6 +16691,37 @@ fn content_ref_at_revision(rec: &FileRecord, rev: u32) -> Option<ContentRef<'_>>
         })
 }
 
+/// Stored digest for one revision, used to compare possibly-lazy bodies without
+/// materializing them (binary resolve must not load large blobs).
+fn content_digest_at_revision(rec: &FileRecord, rev: u32) -> Option<&str> {
+    if rec.head_rev == rev {
+        return Some(rec.content_digest.as_str());
+    }
+    rec.revisions
+        .iter()
+        .find(|revision| revision.rev == rev)
+        .map(|revision| revision.content_digest.as_str())
+}
+
+/// Compare two revision bodies using the strongest available identity: the
+/// content id, then the stored digest, then the inline bytes.
+fn content_refs_equal(
+    left: &ContentRef<'_>,
+    left_digest: Option<&str>,
+    right: &ContentRef<'_>,
+    right_digest: Option<&str>,
+) -> bool {
+    if !left.content_id.is_empty() && !right.content_id.is_empty() {
+        return left.content_id == right.content_id;
+    }
+    if let (Some(left_digest), Some(right_digest)) = (left_digest, right_digest) {
+        if !left_digest.is_empty() && !right_digest.is_empty() {
+            return left_digest == right_digest;
+        }
+    }
+    left.content == right.content
+}
+
 /// True when a body must be reopened from its blob instead of read from RAM.
 fn content_streams_from_blob(content: &[u8], content_id: &str) -> bool {
     content.is_empty() && !content_id.is_empty()
@@ -16448,21 +17020,23 @@ fn resolve_records_for(
 }
 
 /// `resolve -n` preview: starts with the depot path, names the action as
-/// "merging", and includes the source depot path for the GUI parser.
-fn format_resolve_preview(rec: &ResolveRecord) -> String {
-    format_resolve_preview_at(rec, rec.source_rev)
+/// "merging" (or "vs" for binary sides), and includes the source depot path for
+/// the GUI parser.
+fn format_resolve_preview(rec: &ResolveRecord, binary: bool) -> String {
+    format_resolve_preview_at(rec, rec.source_rev, binary)
 }
 
-fn format_resolve_preview_at(rec: &ResolveRecord, rev: u32) -> String {
-    // The reference prints the workspace path followed by the incoming
-    // revision, e.g. `/ws/f.txt - merging //depot/f.txt#2`.
+fn format_resolve_preview_at(rec: &ResolveRecord, rev: u32, binary: bool) -> String {
+    // Text previews say "merging"; binary sides are only compared, so the
+    // reference prints "vs" with the same workspace/depot paths.
+    let verb = if binary { "vs" } else { "merging" };
     let target = if rec.local.is_empty() { &rec.depot } else { &rec.local };
     let source = if rec.source_depot.is_empty() {
         &rec.depot
     } else {
         &rec.source_depot
     };
-    format!("{} - merging {}#{}", target, source, rev.max(1))
+    format!("{} - {} {}#{}", target, verb, source, rev.max(1))
 }
 
 /// Source revisions represented by one resolve record: older skipped heads plus
@@ -16482,15 +17056,15 @@ fn resolve_source_revisions(rec: &ResolveRecord) -> Vec<u32> {
 /// One preview line per skipped source revision plus the current source, in
 /// ascending revision order. The record stays a single resolve; only the
 /// displayed lines expand.
-fn format_resolve_preview_lines(rec: &ResolveRecord) -> Vec<String> {
+fn format_resolve_preview_lines(rec: &ResolveRecord, binary: bool) -> Vec<String> {
     let revs = resolve_source_revisions(rec);
     if revs.is_empty() {
         // Preserve the historical single line (and its `#1` floor) for records
         // without a usable revision.
-        return vec![format_resolve_preview(rec)];
+        return vec![format_resolve_preview(rec, binary)];
     }
     revs.into_iter()
-        .map(|rev| format_resolve_preview_at(rec, rev))
+        .map(|rev| format_resolve_preview_at(rec, rev, binary))
         .collect()
 }
 
@@ -16524,6 +17098,7 @@ fn resolve_action(accepted: &str) -> &'static str {
         "source" => "copy from",
         "target" => "ignored",
         "merged" => "merge from",
+        "edit" => "edit from",
         _ => "resolved from",
     }
 }
@@ -16589,6 +17164,7 @@ fn format_resolve_merge_lines(
     rec: &ResolveRecord,
     stats: MergeStats,
     skipped: bool,
+    binary: bool,
 ) -> Vec<String> {
     let source = if rec.source_depot.is_empty() {
         rec.depot.as_str()
@@ -16606,11 +17182,15 @@ fn format_resolve_merge_lines(
             source
         )
     };
-    vec![
-        format_resolve_preview(rec),
-        stats.reference_line(),
-        action,
-    ]
+    let stats_line = if binary {
+        format!(
+            "Non-text diff: {} yours + {} theirs + {} both + {} conflicting",
+            stats.yours, stats.theirs, stats.both, stats.conflicting
+        )
+    } else {
+        stats.reference_line()
+    };
+    vec![format_resolve_preview(rec, binary), stats_line, action]
 }
 
 /// Unresolved records that block submitting any of the selected open files.
@@ -16692,12 +17272,33 @@ fn client_has_open_files(st: &State, client: &str) -> bool {
     st.opened.values().any(|entry| entry.client == client)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ResolveChoice {
     Source,
     Target,
     Merged,
     Safe,
+    /// `-af`: take the merge result even when the engine reports conflicts.
+    /// Binary inputs cannot be merged as text, so this still skips them.
+    Force,
+}
+
+/// Map `resolve` flags to the accept decision. `-af` is a real choice, not a
+/// preview or an alias: treating it as "no choice" would silently run `-n`.
+fn resolve_choice_from_args(args: &[String]) -> Option<ResolveChoice> {
+    if args.iter().any(|arg| arg == "-at") {
+        Some(ResolveChoice::Source)
+    } else if args.iter().any(|arg| arg == "-ay") {
+        Some(ResolveChoice::Target)
+    } else if args.iter().any(|arg| arg == "-am") {
+        Some(ResolveChoice::Merged)
+    } else if args.iter().any(|arg| arg == "-as") {
+        Some(ResolveChoice::Safe)
+    } else if args.iter().any(|arg| arg == "-af") {
+        Some(ResolveChoice::Force)
+    } else {
+        None
+    }
 }
 
 fn write_workspace_file(local: &str, data: &[u8]) -> std::io::Result<()> {
@@ -16830,12 +17431,198 @@ fn path_confined_to_root(root: &str, local: &str) -> bool {
     target.starts_with(&root_path)
 }
 
+/// How a remote resolve request was proven before `accept_resolve_with` runs.
+///
+/// A remote workspace cannot be inspected by the server. `-at` already streams
+/// the source through the client callback; safe resolve (`-as`) additionally
+/// needs to know whether the workspace still matches the recorded base. A
+/// capability client answers that question by hashing its own copy, so the
+/// server never opens the path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RemoteSafe {
+    /// No callback, no proof, or a proof that cannot be trusted.
+    Unavailable,
+    /// `-at` from a callback-capable client; the caller streams the source.
+    Source,
+    /// The incoming side equals the base revision, so the workspace is kept.
+    SourceIsBase,
+    /// The client proved its workspace equals the base revision; stream source.
+    WorkspaceIsBase,
+    /// The client proved its workspace differs from the base; leave unresolved.
+    WorkspaceChanged,
+}
+
+/// Metadata used for a safe-resolve check without touching the workspace.
+struct RemoteSafeProbe {
+    source_is_base: bool,
+    local: String,
+    base_size: u64,
+    base_digest: String,
+}
+
+/// True when `local` is lexically inside the client's declared root.
+///
+/// Remote callback paths are never opened by the server, so the root may not
+/// exist on the server host and cannot be canonicalized. The client still
+/// applies its own canonical workspace confinement before writing. This check
+/// only prevents the server from forwarding an obviously escaped path.
+fn remote_workspace_local_allowed(st: &State, client: &str, local: &str) -> bool {
+    let Some(spec) = st.clients.get(client) else {
+        return false;
+    };
+    let root = spec_field(spec, "Root").unwrap_or_default();
+    let root = root.trim().trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    let root_path = std::path::Path::new(root);
+    let local_path = std::path::Path::new(local);
+    if !root_path.is_absolute() || !local_path.is_absolute() {
+        return false;
+    }
+    if local_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    local_path == root_path || local_path.starts_with(root_path)
+}
+
+/// Compare the incoming revision with the recorded base using stored metadata
+/// only. `None` means safe resolve cannot be evaluated without local I/O.
+fn remote_safe_probe(st: &State, client: &str, rec: &ResolveRecord) -> Option<RemoteSafeProbe> {
+    if !remote_workspace_local_allowed(st, client, &rec.local) {
+        return None;
+    }
+    let source_file = st.files.get(&rec.source_depot)?;
+    let source = content_ref_at_revision(source_file, rec.source_rev)?;
+    let source_digest = content_digest_at_revision(source_file, rec.source_rev);
+    let target_file = st.files.get(&rec.depot)?;
+    let base_rev = if rec.base_rev == 0 {
+        target_file.head_rev
+    } else {
+        rec.base_rev
+    };
+    let base = content_ref_at_revision(target_file, base_rev)?;
+    let base_digest = content_digest_at_revision(target_file, base_rev);
+    let source_is_base = content_refs_equal(&source, source_digest, &base, base_digest);
+    let (base_size, base_digest) =
+        stored_size_digest(base.content, base.content_size, base_digest.unwrap_or(""));
+    if base_digest.is_empty() {
+        // A lazy body without a stored digest cannot be compared client-side.
+        return None;
+    }
+    Some(RemoteSafeProbe {
+        source_is_base,
+        local: rec.local.clone(),
+        base_size,
+        base_digest,
+    })
+}
+
+/// Turn the metadata probe plus the client's check answer into a decision.
+/// A missing answer is treated as "changed", which leaves the record
+/// unresolved instead of accepting bytes the client may not expect.
+fn remote_safe_decision(
+    probe: &RemoteSafeProbe,
+    safe_callback: bool,
+    check_status: Option<&str>,
+) -> RemoteSafe {
+    if probe.source_is_base {
+        return RemoteSafe::SourceIsBase;
+    }
+    if !safe_callback {
+        return RemoteSafe::Unavailable;
+    }
+    match check_status {
+        Some("same") => RemoteSafe::WorkspaceIsBase,
+        _ => RemoteSafe::WorkspaceChanged,
+    }
+}
+
+/// Conservative chunk statistics for a remote safe decision. The workspace
+/// body stays on the client, so the server can report which side changed but
+/// not the reference's exact chunk counts.
+fn remote_safe_stats(proven: RemoteSafe) -> MergeStats {
+    match proven {
+        RemoteSafe::SourceIsBase => MergeStats {
+            yours: 1,
+            ..MergeStats::default()
+        },
+        RemoteSafe::WorkspaceIsBase => MergeStats {
+            theirs: 1,
+            ..MergeStats::default()
+        },
+        _ => MergeStats {
+            conflicting: 1,
+            ..MergeStats::default()
+        },
+    }
+}
+
+/// The source revision body for a remote callback client. Returns `None` when
+/// the path is not confined or the revision is unavailable, so the caller can
+/// fail closed instead of marking a record resolved without a write.
+fn resolve_stream_content(
+    st: &State,
+    client: &str,
+    rec: &ResolveRecord,
+) -> Option<(String, Vec<u8>, String, u64, String, String)> {
+    if !remote_workspace_local_allowed(st, client, &rec.local) {
+        return None;
+    }
+    let source = st.files.get(&rec.source_depot)?;
+    let (content, content_id, size, digest) = if source.head_rev == rec.source_rev {
+        (
+            source.content.clone(),
+            source.content_id.clone(),
+            source.content_size,
+            source.content_digest.clone(),
+        )
+    } else {
+        let revision = source
+            .revisions
+            .iter()
+            .find(|rev| rev.rev == rec.source_rev)?;
+        (
+            revision.content.clone(),
+            revision.content_id.clone(),
+            revision.content_size,
+            revision.content_digest.clone(),
+        )
+    };
+    Some((
+        rec.local.clone(),
+        content,
+        content_id,
+        size,
+        digest,
+        source.head_type.clone(),
+    ))
+}
+
+/// Mark a remote accept-source record resolved after the client confirmed its
+/// workspace write. Kept separate so the deferred commit is testable.
+fn mark_remote_source_resolved(
+    st: &mut State,
+    client: &str,
+    depot: &str,
+) -> Option<ResolveRecord> {
+    let slot = st.resolves.get_mut(&resolve_key(client, depot))?;
+    slot.resolved = true;
+    slot.accepted = "source".to_string();
+    slot.pending_sources.clear();
+    Some(slot.clone())
+}
+
 /// Outcome of applying one accept decision.
 ///
 /// `stats` is present when the decision came from the three-way merge engine
-/// (`-as` and local `-am`); the reference then prints the merge preview, the
-/// `Diff chunks` line and either the accepted action or `resolve skipped.`.
-/// `skipped` records the reference's deliberate "leave it unresolved" result.
+/// (`-as`, local `-am`, `-af`) or from the non-text comparison; the reference
+/// then prints the merge preview, the `Diff chunks`/`Non-text diff` line and
+/// either the accepted action or `resolve skipped.`. `skipped` records the
+/// reference's deliberate "leave it unresolved" result.
 /// `printed_sources` keeps the skipped head revisions so the accept output can
 /// describe every one even though the persisted record drops the history.
 #[derive(Debug)]
@@ -16883,6 +17670,101 @@ fn load_merge_content(
         return None;
     }
     read_blob(root, content_id).ok()
+}
+
+/// True when either side of a resolve is a binary file type. The reference
+/// reports these as a non-text diff and never runs the line merge engine.
+fn resolve_is_binary(st: &State, rec: &ResolveRecord) -> bool {
+    st.files
+        .get(&rec.source_depot)
+        .map(|file| file.head_type.starts_with("binary"))
+        .unwrap_or(false)
+        || st
+            .files
+            .get(&rec.depot)
+            .map(|file| file.head_type.starts_with("binary"))
+            .unwrap_or(false)
+}
+
+/// Non-text side classification for one resolve record.
+struct BinaryMerge {
+    workspace_is_base: bool,
+    source_is_base: bool,
+    stats: MergeStats,
+}
+
+/// Compare a binary workspace copy with its base and source without loading
+/// depot bodies: digests identify lazy revisions, inline bodies cover old
+/// records, and a missing/unreadable workspace counts as changed.
+fn analyze_binary_merge(
+    st: &State,
+    client: &str,
+    rec: &ResolveRecord,
+) -> Result<BinaryMerge, String> {
+    if !workspace_local_allowed(st, client, &rec.local) {
+        return Err(format!(
+            "{} - resolve path is outside the client workspace.",
+            rec.depot
+        ));
+    }
+    let source_file = st
+        .files
+        .get(&rec.source_depot)
+        .ok_or_else(|| format!("{} - source file is no longer available.", rec.source_depot))?;
+    let source = content_ref_at_revision(source_file, rec.source_rev).ok_or_else(|| {
+        format!(
+            "{}#{} - source revision is no longer available.",
+            rec.source_depot, rec.source_rev
+        )
+    })?;
+    let source_digest = content_digest_at_revision(source_file, rec.source_rev);
+
+    let target_file = st
+        .files
+        .get(&rec.depot)
+        .ok_or_else(|| format!("{} - target file is no longer available.", rec.depot))?;
+    let base_rev = if rec.base_rev == 0 {
+        target_file.head_rev
+    } else {
+        rec.base_rev
+    };
+    let base = content_ref_at_revision(target_file, base_rev).ok_or_else(|| {
+        format!(
+            "{}#{} - base revision is no longer available.",
+            rec.depot, base_rev
+        )
+    })?;
+    let base_digest = content_digest_at_revision(target_file, base_rev);
+
+    let source_is_base = content_refs_equal(&source, source_digest, &base, base_digest);
+    let workspace_is_base = local_matches_content(
+        std::path::Path::new(&rec.local),
+        base.content,
+        base_digest.unwrap_or(""),
+    );
+    let stats = if source_is_base && workspace_is_base {
+        MergeStats::default()
+    } else if source_is_base {
+        MergeStats {
+            yours: 1,
+            ..MergeStats::default()
+        }
+    } else if workspace_is_base {
+        MergeStats {
+            theirs: 1,
+            ..MergeStats::default()
+        }
+    } else {
+        MergeStats {
+            conflicting: 1,
+            ..MergeStats::default()
+        }
+    };
+    Ok(BinaryMerge {
+        workspace_is_base,
+        source_is_base,
+        stats,
+    })
 }
 
 /// Load base, workspace and source and run the shared diff3 engine.
@@ -16995,6 +17877,7 @@ fn analyze_local_merge(
 /// when the source matches the base) and otherwise leaves the file unresolved,
 /// exactly like the reference. Local `-am` writes the merged bytes when the
 /// merge is conflict-free and leaves the workspace untouched on conflict.
+#[cfg(test)]
 fn accept_resolve(
     st: &mut State,
     client: &str,
@@ -17005,129 +17888,280 @@ fn accept_resolve(
     remote_callback: bool,
     defer_commit: bool,
 ) -> Result<ResolveAcceptance, String> {
+    // Existing callers only distinguish "a callback client may stream the
+    // source" from "no remote proof"; safe resolve uses the richer variant.
+    let remote = if remote_callback {
+        RemoteSafe::Source
+    } else {
+        RemoteSafe::Unavailable
+    };
+    accept_resolve_with(
+        st,
+        client,
+        depot,
+        choice,
+        root,
+        allow_local_io,
+        remote,
+        defer_commit,
+    )
+}
+
+fn accept_resolve_with(
+    st: &mut State,
+    client: &str,
+    depot: &str,
+    choice: ResolveChoice,
+    root: &str,
+    allow_local_io: bool,
+    remote: RemoteSafe,
+    defer_commit: bool,
+) -> Result<ResolveAcceptance, String> {
     let key = resolve_key(client, depot);
     let Some(rec) = st.resolves.get(&key).cloned() else {
         return Err(format!("{} - no resolve record found.", depot));
     };
     let printed_sources = resolve_source_revisions(&rec);
-    let (accepted, stats, skipped): (&str, Option<MergeStats>, bool) = match choice {
-        ResolveChoice::Source => {
-            if !allow_local_io && !remote_callback {
-                return Err(format!(
-                    "{} - accepting the source requires local workspace access; sync the source revision and resolve in the workspace.",
-                    rec.depot
-                ));
-            }
-            let source = st
-                .files
-                .get(&rec.source_depot)
-                .and_then(|file| content_ref_at_revision(file, rec.source_rev))
-                .ok_or_else(|| {
-                    format!(
-                        "{}#{} - source revision is no longer available.",
-                        rec.source_depot, rec.source_rev
-                    )
-                })?;
-            if !workspace_local_allowed(st, client, &rec.local) {
-                return Err(format!(
-                    "{} - resolve path is outside the client workspace.",
-                    rec.depot
-                ));
-            }
-            if allow_local_io {
-                write_workspace_content(&rec.local, root, source.content, source.content_id)
-                    .map_err(|error| {
-                        format!("{} - cannot write workspace file: {}", rec.depot, error)
-                    })?;
-            }
-            ("source", None, false)
-        }
-        ResolveChoice::Target => ("target", None, false),
-        ResolveChoice::Merged => {
-            if allow_local_io {
-                let analysis = analyze_local_merge(st, client, &rec, root)?;
-                if analysis.source_is_base {
-                    // Only the workspace changed: keep it.
-                    ("target", Some(analysis.stats), false)
-                } else if analysis.workspace_is_base {
-                    // Only the incoming side changed: take the source.
-                    write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                        format!("{} - cannot write workspace file: {}", rec.depot, error)
-                    })?;
-                    ("source", Some(analysis.stats), false)
-                } else if analysis.conflict {
-                    // The reference leaves conflicted merges untouched and
-                    // unresolved for `-am`.
-                    ("", Some(analysis.stats), true)
-                } else {
-                    write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                        format!("{} - cannot write workspace file: {}", rec.depot, error)
-                    })?;
-                    ("merged", Some(analysis.stats), false)
-                }
-            } else {
-                // Remote clients own the merge result (`-am` is client-driven):
-                // the server can only record the decision, and only when the
-                // incoming side is unchanged so no server-side merge is needed.
-                let source = st
-                    .files
-                    .get(&rec.source_depot)
-                    .and_then(|file| content_ref_at_revision(file, rec.source_rev))
-                    .ok_or_else(|| {
-                        format!(
-                            "{}#{} - source revision is no longer available.",
-                            rec.source_depot, rec.source_rev
-                        )
-                    })?;
-                let base = if rec.base_rev == 0 {
-                    None
-                } else {
-                    st.files
-                        .get(&rec.depot)
-                        .and_then(|file| content_ref_at_revision(file, rec.base_rev))
-                };
-                let source_is_base = base
-                    .as_ref()
-                    .map(|base| {
-                        (!source.content_id.is_empty() && source.content_id == base.content_id)
-                            || (source.content_id.is_empty()
-                                && base.content_id.is_empty()
-                                && source.content == base.content)
-                    })
-                    .unwrap_or(false);
-                if !source_is_base {
+    let binary = resolve_is_binary(st, &rec);
+    let (accepted, stats, skipped): (&str, Option<MergeStats>, bool) =
+        if binary
+            && matches!(
+                choice,
+                ResolveChoice::Safe | ResolveChoice::Merged | ResolveChoice::Force
+            )
+        {
+            if !allow_local_io {
+                if !matches!(choice, ResolveChoice::Safe) {
                     return Err(format!(
-                        "{} - automatic merge needs local workspace access to compare the target side; use -at or -ay.",
+                        "{} - non-text resolve needs local workspace access to compare the sides; use -at or -ay.",
                         rec.depot
                     ));
                 }
-                ("merged", None, false)
-            }
-        }
-        ResolveChoice::Safe => {
-            if !allow_local_io {
-                return Err(format!(
-                    "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
-                    rec.depot
-                ));
-            }
-            let analysis = analyze_local_merge(st, client, &rec, root)?;
-            if analysis.source_is_base {
-                // The incoming side is unchanged: the workspace is the answer.
-                ("target", Some(analysis.stats), false)
-            } else if analysis.workspace_is_base {
-                // The workspace is unchanged: take the incoming side.
-                write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                    format!("{} - cannot write workspace file: {}", rec.depot, error)
-                })?;
-                ("source", Some(analysis.stats), false)
+                match remote {
+                    RemoteSafe::SourceIsBase => {
+                        ("target", Some(remote_safe_stats(remote)), false)
+                    }
+                    RemoteSafe::WorkspaceIsBase => {
+                        ("source", Some(remote_safe_stats(remote)), false)
+                    }
+                    RemoteSafe::WorkspaceChanged => {
+                        ("", Some(remote_safe_stats(remote)), true)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
+                            rec.depot
+                        ))
+                    }
+                }
             } else {
-                // Both sides changed: the reference leaves the file unresolved
-                // even when the edits do not overlap.
-                ("", Some(analysis.stats), true)
+                let analysis = analyze_binary_merge(st, client, &rec)?;
+                if analysis.workspace_is_base {
+                    // Only the incoming side changed: copy it, exactly like -at.
+                    let source = st
+                        .files
+                        .get(&rec.source_depot)
+                        .and_then(|file| content_ref_at_revision(file, rec.source_rev))
+                        .ok_or_else(|| {
+                            format!(
+                                "{}#{} - source revision is no longer available.",
+                                rec.source_depot, rec.source_rev
+                            )
+                        })?;
+                    if !workspace_local_allowed(st, client, &rec.local) {
+                        return Err(format!(
+                            "{} - resolve path is outside the client workspace.",
+                            rec.depot
+                        ));
+                    }
+                    write_workspace_content(&rec.local, root, source.content, source.content_id)
+                        .map_err(|error| {
+                            format!("{} - cannot write workspace file: {}", rec.depot, error)
+                        })?;
+                    ("source", Some(analysis.stats), false)
+                } else if analysis.source_is_base {
+                    // Only the workspace side changed: keep it.
+                    ("target", Some(analysis.stats), false)
+                } else {
+                    // Binary sides cannot be combined as lines; the reference
+                    // prints a non-text diff and leaves the record unresolved.
+                    ("", Some(analysis.stats), true)
+                }
             }
-        }
-    };
+        } else {
+            match choice {
+                ResolveChoice::Source => {
+                    if !allow_local_io && remote != RemoteSafe::Source {
+                        return Err(format!(
+                            "{} - accepting the source requires local workspace access; sync the source revision and resolve in the workspace.",
+                            rec.depot
+                        ));
+                    }
+                    let source = st
+                        .files
+                        .get(&rec.source_depot)
+                        .and_then(|file| content_ref_at_revision(file, rec.source_rev))
+                        .ok_or_else(|| {
+                            format!(
+                                "{}#{} - source revision is no longer available.",
+                                rec.source_depot, rec.source_rev
+                            )
+                        })?;
+                    let confined = if allow_local_io {
+                        workspace_local_allowed(st, client, &rec.local)
+                    } else {
+                        remote_workspace_local_allowed(st, client, &rec.local)
+                    };
+                    if !confined {
+                        return Err(format!(
+                            "{} - resolve path is outside the client workspace.",
+                            rec.depot
+                        ));
+                    }
+                    if allow_local_io {
+                        write_workspace_content(&rec.local, root, source.content, source.content_id)
+                            .map_err(|error| {
+                                format!("{} - cannot write workspace file: {}", rec.depot, error)
+                            })?;
+                    }
+                    ("source", None, false)
+                }
+                ResolveChoice::Target => ("target", None, false),
+                ResolveChoice::Merged => {
+                    if allow_local_io {
+                        let analysis = analyze_local_merge(st, client, &rec, root)?;
+                        if analysis.source_is_base {
+                            // Only the workspace changed: keep it.
+                            ("target", Some(analysis.stats), false)
+                        } else if analysis.workspace_is_base {
+                            // Only the incoming side changed: take the source.
+                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                                format!("{} - cannot write workspace file: {}", rec.depot, error)
+                            })?;
+                            ("source", Some(analysis.stats), false)
+                        } else if analysis.conflict {
+                            // The reference leaves conflicted merges untouched and
+                            // unresolved for `-am`.
+                            ("", Some(analysis.stats), true)
+                        } else {
+                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                                format!("{} - cannot write workspace file: {}", rec.depot, error)
+                            })?;
+                            ("merged", Some(analysis.stats), false)
+                        }
+                    } else {
+                        // Remote clients own the merge result (`-am` is client-driven):
+                        // the server can only record the decision, and only when the
+                        // incoming side is unchanged so no server-side merge is needed.
+                        let source = st
+                            .files
+                            .get(&rec.source_depot)
+                            .and_then(|file| content_ref_at_revision(file, rec.source_rev))
+                            .ok_or_else(|| {
+                                format!(
+                                    "{}#{} - source revision is no longer available.",
+                                    rec.source_depot, rec.source_rev
+                                )
+                            })?;
+                        let base = if rec.base_rev == 0 {
+                            None
+                        } else {
+                            st.files
+                                .get(&rec.depot)
+                                .and_then(|file| content_ref_at_revision(file, rec.base_rev))
+                        };
+                        let source_is_base = base
+                            .as_ref()
+                            .map(|base| {
+                                (!source.content_id.is_empty() && source.content_id == base.content_id)
+                                    || (source.content_id.is_empty()
+                                        && base.content_id.is_empty()
+                                        && source.content == base.content)
+                            })
+                            .unwrap_or(false);
+                        if !source_is_base {
+                            return Err(format!(
+                                "{} - automatic merge needs local workspace access to compare the target side; use -at or -ay.",
+                                rec.depot
+                            ));
+                        }
+                        ("merged", None, false)
+                    }
+                }
+                ResolveChoice::Safe => {
+                    if !allow_local_io {
+                        match remote {
+                            RemoteSafe::SourceIsBase => {
+                                // The incoming side is unchanged: the workspace is the answer.
+                                ("target", Some(remote_safe_stats(remote)), false)
+                            }
+                            RemoteSafe::WorkspaceIsBase => {
+                                // The client proved its copy still matches the base;
+                                // the caller streams the source into the workspace.
+                                ("source", Some(remote_safe_stats(remote)), false)
+                            }
+                            RemoteSafe::WorkspaceChanged => {
+                                // The workspace and the incoming side both changed; keep
+                                // the record unresolved, exactly like a local `-as` skip.
+                                ("", Some(remote_safe_stats(remote)), true)
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "{} - safe resolve requires local workspace access; use -at, -ay or -am explicitly.",
+                                    rec.depot
+                                ))
+                            }
+                        }
+                    } else {
+                        let analysis = analyze_local_merge(st, client, &rec, root)?;
+                        if analysis.source_is_base {
+                            // The incoming side is unchanged: the workspace is the answer.
+                            ("target", Some(analysis.stats), false)
+                        } else if analysis.workspace_is_base {
+                            // The workspace is unchanged: take the incoming side.
+                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                                format!("{} - cannot write workspace file: {}", rec.depot, error)
+                            })?;
+                            ("source", Some(analysis.stats), false)
+                        } else {
+                            // Both sides changed: the reference leaves the file unresolved
+                            // even when the edits do not overlap.
+                            ("", Some(analysis.stats), true)
+                        }
+                    }
+                }
+                ResolveChoice::Force => {
+                    if !allow_local_io {
+                        return Err(format!(
+                            "{} - force resolve requires local workspace access; use -at or -ay.",
+                            rec.depot
+                        ));
+                    }
+                    let analysis = analyze_local_merge(st, client, &rec, root)?;
+                    if analysis.source_is_base {
+                        // The incoming side is unchanged: keep the workspace copy.
+                        ("target", Some(analysis.stats), false)
+                    } else if analysis.workspace_is_base {
+                        // The workspace is unchanged: take the incoming side.
+                        write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                            format!("{} - cannot write workspace file: {}", rec.depot, error)
+                        })?;
+                        ("source", Some(analysis.stats), false)
+                    } else {
+                        // Unlike -am, -af keeps the merge result even when the engine
+                        // found conflicts. The reference labels that accept "edit".
+                        write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                            format!("{} - cannot write workspace file: {}", rec.depot, error)
+                        })?;
+                        if analysis.conflict {
+                            ("edit", Some(analysis.stats), false)
+                        } else {
+                            ("merged", Some(analysis.stats), false)
+                        }
+                    }
+                }
+            }
+        };
     if defer_commit {
         // The caller commits after the source download has been fully sent, so
         // a broken stream leaves the record unresolved.
@@ -19352,6 +20386,60 @@ fn send_resolve_download(
     send(stream, &close)
 }
 
+/// Ask a capability client to compare its own workspace copy with the base
+/// revision digest. The server never opens this path for a remote workspace.
+fn send_resolve_safe_check(
+    stream: &mut impl Write,
+    probe: &RemoteSafeProbe,
+) -> std::io::Result<()> {
+    let mut check = Message::new();
+    check
+        .put("func2", new_token().as_str())
+        .put("path", probe.local.as_str())
+        .put("type", "000")
+        .put("digest", probe.base_digest.as_str())
+        .put("fileSize", probe.base_size.to_string())
+        .put("confirm", "server-ResolveSafe")
+        .put("func", "client-CheckFile");
+    send(stream, &check)
+}
+
+/// Wait for the safe-resolve check answer, deferring unrelated frames for the
+/// session loop. A missing answer leaves the caller in the fail-closed state.
+fn read_resolve_safe_reply(
+    stream: &mut impl Read,
+    deferred: &mut Vec<Message>,
+) -> std::io::Result<Option<String>> {
+    let mut pending: Vec<Message> = Vec::new();
+    loop {
+        match decode(stream) {
+            Ok(Some(msg)) => {
+                if msg.func() == Some("server-ResolveSafe") {
+                    for queued in pending.drain(..).rev() {
+                        deferred.push(queued);
+                    }
+                    return Ok(Some(
+                        msg.get_str("status").unwrap_or_default().to_string(),
+                    ));
+                }
+                pending.push(msg);
+            }
+            Ok(None) => {
+                for queued in pending.drain(..).rev() {
+                    deferred.push(queued);
+                }
+                return Ok(None);
+            }
+            Err(error) => {
+                for queued in pending.drain(..).rev() {
+                    deferred.push(queued);
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
 /// A client's requested resume offset for one download handle.
 struct ResumeRequest {
     offset: Option<u64>,
@@ -21505,6 +22593,728 @@ mod type_lock_tests {
 }
 
 #[cfg(test)]
+mod stream_creation_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-stream-{tag}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn admin_state() -> Arc<RwLock<State>> {
+        let state = Arc::new(RwLock::new(default_state()));
+        state.write_ok().protects = "super user alice * //...\n".to_string();
+        state
+    }
+
+    fn request(func: &str, user: &str, client: &str) -> Message {
+        let mut message = Message::new();
+        message.put("func", func).put("user", user).put("client", client);
+        message
+    }
+
+    fn with_args(func: &str, args: &[&str]) -> Message {
+        let mut message = request(func, "alice", "wsa");
+        for arg in args {
+            message.put("", *arg);
+        }
+        message
+    }
+
+    fn update_spec(func: &str, data: &str) -> Message {
+        let mut message = request(func, "alice", "wsa");
+        message.put("data", data);
+        message
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn run(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        messages: &[Message],
+    ) -> Vec<Message> {
+        // The audit tests install a process-wide log; keep these protocol runs
+        // from interleaving with the request that inspects it.
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let cert_map: Option<Arc<ClientCertMap>> = None;
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream,
+            None,
+            None,
+            &root,
+            state,
+            &monitors,
+            1,
+            &persist,
+            false,
+            cert_map,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        decode_all(&bytes)
+    }
+
+    fn spec_output(frames: &[Message]) -> String {
+        frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OutputData"))
+            .and_then(|frame| frame.get_str("data"))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn has_fmt(frames: &[Message], needle: &str) -> bool {
+        frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .map(|text| text.contains(needle))
+                .unwrap_or(false)
+        })
+    }
+
+    fn has_field(frames: &[Message], key: &str, needle: &str) -> bool {
+        frames.iter().any(|frame| {
+            frame
+                .get_str(key)
+                .map(|text| text.contains(needle))
+                .unwrap_or(false)
+        })
+    }
+
+    fn saved(frames: &[Message], name: &str) -> bool {
+        has_fmt(frames, "saved.") && has_field(frames, "domainName", name)
+    }
+
+    fn stream_depot_spec(depot: &str, depth: &str) -> String {
+        format!(
+            "Depot:\t{depot}\n\nDescription:\n\tCreated by alice.\n\nType:\tstream\n\nStreamDepth:\t{depth}\n\nMap:\t{depot}/...\n"
+        )
+    }
+
+    fn mainline_spec(depot: &str) -> String {
+        format!(
+            "Stream:\t//{depot}/main\n\nOwner:\talice\n\nName:\tmain\n\nParent:\tnone\n\nType:\tmainline\n\nDescription:\n\tCreated by alice.\n\nOptions:\tallsubmit unlocked notoparent nofromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n"
+        )
+    }
+
+    fn child_spec(depot: &str, stream: &str, parent: &str, kind: &str, paths: &str) -> String {
+        let rendered = paths
+            .lines()
+            .map(|line| format!("\t{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Stream:\t//{depot}/{stream}\n\nOwner:\talice\n\nName:\t{stream}\n\nParent:\t{parent}\n\nType:\t{kind}\n\nDescription:\n\tCreated by alice.\n\nOptions:\tallsubmit unlocked toparent fromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n{rendered}\n"
+        )
+    }
+
+    fn create_stream_depot_with_mainline(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        depot: &str,
+    ) {
+        let frames = run(
+            root,
+            state,
+            &[update_spec("dm-UpdateDepotSpec", &stream_depot_spec(depot, "1"))],
+        );
+        assert!(saved(&frames, depot), "{frames:#?}");
+        assert!(state.read_ok().streams.contains_key(&format!("//{depot}/main")));
+    }
+
+    #[test]
+    fn stream_depot_form_creates_the_depot_and_default_mainline() {
+        let root = scratch("depot-create");
+        let state = admin_state();
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-depot", &["-o", "-t", "stream", "proj"])],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Type:\tstream"), "{spec}");
+        assert!(spec.contains("StreamDepth:\t//proj/1"), "{spec}");
+        assert!(spec.contains("Map:\tproj/..."), "{spec}");
+
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", &spec)]);
+        assert!(saved(&frames, "proj"), "{frames:#?}");
+
+        let st = state.read_ok();
+        let depot = st.depots.get("proj").expect("depot record");
+        assert_eq!(depot.kind, "stream");
+        assert_eq!(depot.stream_depth, "1");
+        let mainline = st.streams.get("//proj/main").expect("mainline record");
+        assert_eq!(mainline.kind, "mainline");
+        assert_eq!(mainline.parent, "none");
+        assert_eq!(mainline.paths, "share ...");
+        assert!(st.changes.contains_key(&mainline.change));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mainline_template_defaults_to_the_depot_main_path() {
+        let root = scratch("mainline-template");
+        let state = admin_state();
+        {
+            let mut st = state.write_ok();
+            st.depots.insert(
+                "proj".to_string(),
+                DepotRecord {
+                    name: "proj".to_string(),
+                    time: 1,
+                    description: String::new(),
+                    kind: "stream".to_string(),
+                    map: "proj/...".to_string(),
+                    stream_depth: "1".to_string(),
+                },
+            );
+        }
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-stream", &["-o", "-t", "mainline", "proj"])],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Stream:\t//proj/main"), "{spec}");
+        assert!(spec.contains("Parent:\tnone"), "{spec}");
+        assert!(spec.contains("Type:\tmainline"), "{spec}");
+
+        let frames = run(&root, &state, &[update_spec("dm-UpdateStreamSpec", &spec)]);
+        assert!(saved(&frames, "//proj/main"), "{frames:#?}");
+        assert!(state.read_ok().streams.contains_key("//proj/main"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_local_depot_does_not_implicitly_create_a_stream() {
+        let root = scratch("manual-depot");
+        let state = admin_state();
+        let spec = "Depot:\tlocaldepot\n\nDescription:\n\tA local depot.\n\nType:\tlocal\n\nMap:\tlocaldepot/...\n";
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", spec)]);
+        assert!(saved(&frames, "localdepot"), "{frames:#?}");
+        let st = state.read_ok();
+        assert!(st.depots.contains_key("localdepot"));
+        assert!(st.streams.is_empty());
+        assert!(st.changes.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_depot_name_and_depth_leave_no_records() {
+        let root = scratch("bad-depot");
+        let state = admin_state();
+
+        let bad_name = "Depot:\tbad/name\n\nType:\tstream\n\nStreamDepth:\t1\n\nMap:\tbad/name/...\n";
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", bad_name)]);
+        assert!(has_fmt(&frames, "Depot not saved:"), "{frames:#?}");
+
+        let bad_depth = "Depot:\tproj\n\nType:\tstream\n\nStreamDepth:\t0\n\nMap:\tproj/...\n";
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", bad_depth)]);
+        assert!(has_fmt(&frames, "Depot not saved:"), "{frames:#?}");
+
+        let bad_map = "Depot:\tproj\n\nType:\tstream\n\nStreamDepth:\t1\n\nMap:\tproj\n";
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", bad_map)]);
+        assert!(has_fmt(&frames, "Depot not saved:"), "{frames:#?}");
+
+        let st = state.read_ok();
+        assert!(st.depots.is_empty());
+        assert!(st.streams.is_empty());
+        assert!(st.changes.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_stream_path_parent_and_depth_leave_no_records() {
+        let root = scratch("bad-stream");
+        let state = admin_state();
+        {
+            let mut st = state.write_ok();
+            st.depots.insert(
+                "proj".to_string(),
+                DepotRecord {
+                    name: "proj".to_string(),
+                    time: 1,
+                    description: String::new(),
+                    kind: "stream".to_string(),
+                    map: "proj/...".to_string(),
+                    stream_depth: "1".to_string(),
+                },
+            );
+        }
+
+        for (name, parent, kind, paths) in [
+            ("//proj", "none", "mainline", "share ..."),
+            ("//proj/dev/tool", "none", "mainline", "share ..."),
+            ("//proj/ma@in", "none", "mainline", "share ..."),
+            ("//proj/main", "//proj/other", "mainline", "share ..."),
+            ("//proj/main", "none", "development", "share ..."),
+            ("//proj/main", "none", "mainline", ""),
+            ("//proj/main", "none", "mainline", "bogus ..."),
+            ("//proj/main", "none", "mainline", "share docs/...@1"),
+        ] {
+            let spec = format!(
+                "Stream:\t{name}\n\nParent:\t{parent}\n\nType:\t{kind}\n\nDescription:\n\tBad.\n\nOptions:\tallsubmit unlocked notoparent nofromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\t{paths}\n"
+            );
+            let frames = run(&root, &state, &[update_spec("dm-UpdateStreamSpec", &spec)]);
+            assert!(
+                has_fmt(&frames, "Stream not saved:"),
+                "{name} {parent} {kind} {paths} -> {frames:#?}"
+            );
+        }
+
+        let st = state.read_ok();
+        assert!(st.streams.is_empty());
+        assert!(st.changes.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_depot_name_is_rejected() {
+        let root = scratch("duplicate-depot");
+        let state = admin_state();
+        state.write_ok().label_specs.insert(
+            "proj".to_string(),
+            LabelRecord {
+                name: "proj".to_string(),
+                ..LabelRecord::default()
+            },
+        );
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateDepotSpec",
+                &stream_depot_spec("proj", "1"),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "already in use"), "{frames:#?}");
+        let st = state.read_ok();
+        assert!(!st.depots.contains_key("proj"));
+        assert!(st.streams.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_mainline_leaves_no_partial_depot() {
+        let root = scratch("duplicate-stream");
+        let state = admin_state();
+        {
+            let mut st = state.write_ok();
+            st.streams.insert(
+                "//proj/main".to_string(),
+                StreamRecord {
+                    name: "//proj/main".to_string(),
+                    kind: "mainline".to_string(),
+                    parent: "none".to_string(),
+                    paths: "share ...".to_string(),
+                    ..StreamRecord::default()
+                },
+            );
+        }
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateDepotSpec",
+                &stream_depot_spec("proj", "1"),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "already"), "{frames:#?}");
+        let st = state.read_ok();
+        assert!(!st.depots.contains_key("proj"));
+        assert_eq!(st.streams.len(), 1);
+        assert!(st.streams.contains_key("//proj/main"));
+        assert!(st.changes.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deeper_stream_depot_gets_a_depth_matching_mainline() {
+        let root = scratch("deep-depot");
+        let state = admin_state();
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateDepotSpec",
+                &stream_depot_spec("proj", "2"),
+            )],
+        );
+        assert!(saved(&frames, "proj"), "{frames:#?}");
+        let st = state.read_ok();
+        assert_eq!(st.depots.get("proj").unwrap().stream_depth, "2");
+        assert!(st.streams.contains_key("//proj/1/main"));
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manually_supplied_mainline_spec_is_validated_and_saved() {
+        let root = scratch("manual-stream");
+        let state = admin_state();
+        run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateDepotSpec",
+                &stream_depot_spec("proj", "1"),
+            )],
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateStreamSpec", &mainline_spec("proj"))],
+        );
+        assert!(saved(&frames, "//proj/main"), "{frames:#?}");
+        assert!(state.read_ok().streams.contains_key("//proj/main"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_stream_is_created_from_a_valid_parent() {
+        let root = scratch("child-create");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let st = state.read_ok();
+        let child = st.streams.get("//proj/dev").expect("child record");
+        assert_eq!(child.kind, "development");
+        assert_eq!(child.parent, "//proj/main");
+        assert_eq!(child.paths, "share ...");
+        assert!(st.changes.contains_key(&child.change));
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_template_defaults_a_bare_parent_to_the_mainline() {
+        let root = scratch("child-template");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-stream",
+                &["-o", "-t", "development", "-P", "main", "//proj/dev"],
+            )],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Stream:\t//proj/dev"), "{spec}");
+        assert!(spec.contains("Parent:\t//proj/main"), "{spec}");
+        assert!(spec.contains("Type:\tdevelopment"), "{spec}");
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-stream",
+                &["-o", "-t", "development", "//proj/review"],
+            )],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Parent:\t//proj/main"), "{spec}");
+
+        let frames = run(&root, &state, &[update_spec("dm-UpdateStreamSpec", &spec)]);
+        assert!(saved(&frames, "//proj/review"), "{frames:#?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_depth_and_path_mismatches_leave_no_records() {
+        let root = scratch("child-mismatch");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let before = {
+            let st = state.read_ok();
+            (st.streams.len(), st.changes.len(), st.next_change)
+        };
+
+        for (stream, parent, kind, paths) in [
+            ("dev/tool", "//proj/main", "development", "share ..."),
+            ("ma@in", "//proj/main", "development", "share ..."),
+            ("dev", "//proj/main", "bogus", "share ..."),
+            ("dev", "//proj/main", "development", "bogus ..."),
+        ] {
+            let frames = run(
+                &root,
+                &state,
+                &[update_spec(
+                    "dm-UpdateStreamSpec",
+                    &child_spec("proj", stream, parent, kind, paths),
+                )],
+            );
+            assert!(
+                has_fmt(&frames, "Stream not saved:"),
+                "{stream} {parent} {kind} {paths} -> {frames:#?}"
+            );
+        }
+
+        let st = state.read_ok();
+        assert_eq!(
+            (st.streams.len(), st.changes.len(), st.next_change),
+            before
+        );
+        assert_eq!(st.streams.len(), 1);
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wrong_child_parent_is_rejected_without_mutation() {
+        let root = scratch("child-wrong-parent");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let before = {
+            let st = state.read_ok();
+            (st.streams.len(), st.changes.len(), st.next_change)
+        };
+
+        for parent in ["//proj/missing", "//proj", "//other/main"] {
+            let frames = run(
+                &root,
+                &state,
+                &[update_spec(
+                    "dm-UpdateStreamSpec",
+                    &child_spec("proj", "dev", parent, "development", "share ..."),
+                )],
+            );
+            assert!(
+                has_fmt(&frames, "Stream not saved:"),
+                "{parent} -> {frames:#?}"
+            );
+        }
+
+        {
+            let mut st = state.write_ok();
+            st.streams.insert(
+                "//proj/task".to_string(),
+                StreamRecord {
+                    name: "//proj/task".to_string(),
+                    kind: "task".to_string(),
+                    parent: "//proj/main".to_string(),
+                    paths: "share ...".to_string(),
+                    ..StreamRecord::default()
+                },
+            );
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "taskchild", "//proj/task", "development", "share ..."),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "cannot have child streams"), "{frames:#?}");
+        assert!(!state.read_ok().streams.contains_key("//proj/taskchild"));
+
+        let st = state.read_ok();
+        assert_eq!(st.streams.len(), before.0 + 1);
+        assert_eq!(st.changes.len(), before.1);
+        assert_eq!(st.next_change, before.2);
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_child_paths_are_rejected() {
+        let root = scratch("child-duplicate-paths");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let before = {
+            let st = state.read_ok();
+            (st.streams.len(), st.changes.len(), st.next_change)
+        };
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec(
+                    "proj",
+                    "dev",
+                    "//proj/main",
+                    "development",
+                    "share ...\nshare ...",
+                ),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "Duplicate stream path"), "{frames:#?}");
+        assert!(!state.read_ok().streams.contains_key("//proj/dev"));
+
+        let st = state.read_ok();
+        assert_eq!(
+            (st.streams.len(), st.changes.len(), st.next_change),
+            before
+        );
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_mainline_in_the_same_depot_is_rejected() {
+        let root = scratch("second-mainline");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let before = {
+            let st = state.read_ok();
+            (st.streams.len(), st.changes.len(), st.next_change)
+        };
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "other", "none", "mainline", "share ..."),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "already has a mainline"), "{frames:#?}");
+        assert!(!state.read_ok().streams.contains_key("//proj/other"));
+
+        let st = state.read_ok();
+        assert_eq!(
+            (st.streams.len(), st.changes.len(), st.next_change),
+            before
+        );
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_edit_of_an_existing_child_still_saves() {
+        let root = scratch("child-edit");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-stream", &["-o", "//proj/dev"])],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Update:"), "{spec}");
+        let edited = spec.replace("Created by alice.", "Edited by alice.");
+        assert_ne!(edited, spec);
+
+        let frames = run(&root, &state, &[update_spec("dm-UpdateStreamSpec", &edited)]);
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let st = state.read_ok();
+        assert_eq!(st.streams.len(), 2);
+        assert_eq!(
+            st.streams.get("//proj/dev").expect("child").description,
+            "Edited by alice."
+        );
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
 mod storage_blob_tests {
     use super::*;
 
@@ -22719,6 +24529,164 @@ mod resolve_tests {
         assert_eq!(std::fs::read_to_string(&clean).unwrap(), "target head");
     }
 
+    fn remote_safe_state(
+        tag: &str,
+        base: &str,
+        yours: &str,
+        theirs: &str,
+    ) -> (State, String, RemoteSafeProbe) {
+        let (st, local) = merge_workspace_state(tag, base, yours, theirs);
+        let rec = target_record(&st);
+        let probe = remote_safe_probe(&st, "ws1", &rec).expect("remote safe probe");
+        (st, local, probe)
+    }
+
+    #[test]
+    fn remote_safe_resolve_streams_source_after_the_client_proves_base() {
+        let (mut st, local, probe) =
+            remote_safe_state("remote-safe-callback", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nS\n");
+        let decision = remote_safe_decision(&probe, true, Some("same"));
+        assert_eq!(decision, RemoteSafe::WorkspaceIsBase);
+
+        let key = resolve_key("ws1", "//depot/target.txt");
+        accept_resolve_with(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Safe,
+            "",
+            false,
+            decision,
+            true,
+        )
+        .unwrap();
+        // The deferred commit waits for the client's write acknowledgement.
+        assert!(!st.resolves.get(&key).unwrap().resolved);
+
+        let record = mark_remote_source_resolved(&mut st, "ws1", "//depot/target.txt")
+            .expect("remote source commit");
+        assert!(record.resolved);
+        assert_eq!(record.accepted, "source");
+        // The server never wrote the client path.
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn remote_safe_resolve_leaves_the_record_when_the_workspace_changed() {
+        let (mut st, local, probe) = remote_safe_state(
+            "remote-safe-changed",
+            "a\nb\nc\n",
+            "a\nMINE\nc\n",
+            "a\nb\nS\n",
+        );
+        let decision = remote_safe_decision(&probe, true, Some("modified"));
+        assert_eq!(decision, RemoteSafe::WorkspaceChanged);
+
+        let key = resolve_key("ws1", "//depot/target.txt");
+        let done = accept_resolve_with(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Safe,
+            "",
+            false,
+            decision,
+            false,
+        )
+        .unwrap();
+        assert!(done.skipped);
+        assert_eq!(done.stats.unwrap().conflicting, 1);
+        assert!(!st.resolves.get(&key).unwrap().resolved);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nMINE\nc\n");
+        let lines = format_resolve_merge_lines(&done.record, done.stats.unwrap(), done.skipped, false);
+        assert!(
+            lines[2].contains("resolve skipped."),
+            "unexpected resolve output: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn remote_safe_resolve_without_the_capability_fails_closed() {
+        let (mut st, local, probe) =
+            remote_safe_state("remote-safe-legacy", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nS\n");
+        let decision = remote_safe_decision(&probe, false, None);
+        assert_eq!(decision, RemoteSafe::Unavailable);
+
+        let key = resolve_key("ws1", "//depot/target.txt");
+        let error = accept_resolve_with(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Safe,
+            "",
+            false,
+            decision,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("safe resolve requires local workspace access"),
+            "{error}"
+        );
+        assert!(!st.resolves.get(&key).unwrap().resolved);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn remote_safe_resolve_keeps_the_workspace_when_the_source_is_the_base() {
+        let (mut st, local, probe) =
+            remote_safe_state("remote-safe-source-base", "a\nb\nc\n", "a\nMINE\nc\n", "a\nb\nc\n");
+        assert!(probe.source_is_base);
+        // This needs no workspace comparison, so a legacy client also gets it.
+        let decision = remote_safe_decision(&probe, false, None);
+        assert_eq!(decision, RemoteSafe::SourceIsBase);
+
+        let done = accept_resolve_with(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Safe,
+            "",
+            false,
+            decision,
+            false,
+        )
+        .unwrap();
+        assert!(!done.skipped);
+        assert_eq!(done.record.accepted, "target");
+        assert_eq!(done.stats.unwrap().yours, 1);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nMINE\nc\n");
+    }
+
+    #[test]
+    fn remote_safe_probe_confines_paths_without_server_side_canonicalization() {
+        let (mut st, _local) =
+            merge_workspace_state("remote-safe-lexical", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nS\n");
+        // A remote root usually does not exist on the server host.
+        st.clients.insert(
+            "ws1".to_string(),
+            "Client:\tws1\n\nRoot:\t/remote/ws\n".to_string(),
+        );
+        let key = resolve_key("ws1", "//depot/target.txt");
+        if let Some(rec) = st.resolves.get_mut(&key) {
+            rec.local = "/remote/ws/file.txt".to_string();
+        }
+        let probe = remote_safe_probe(&st, "ws1", &target_record(&st)).expect("lexical probe");
+        assert!(probe.local.starts_with("/remote/ws/"));
+
+        // A sibling with a shared prefix is outside the root.
+        if let Some(rec) = st.resolves.get_mut(&key) {
+            rec.local = "/remote/wsx/file.txt".to_string();
+        }
+        assert!(remote_safe_probe(&st, "ws1", &target_record(&st)).is_none());
+
+        // Parent traversal is never forwarded to the client.
+        if let Some(rec) = st.resolves.get_mut(&key) {
+            rec.local = "/remote/ws/../escape.txt".to_string();
+        }
+        assert!(remote_safe_probe(&st, "ws1", &target_record(&st)).is_none());
+    }
+
     #[test]
     fn sync_leaves_opened_files_and_records_a_base_conflict() {
         let mut st = default_state();
@@ -22861,7 +24829,7 @@ mod resolve_tests {
         assert_eq!(st.resolves.len(), 1);
 
         assert_eq!(
-            format_resolve_preview_lines(&record),
+            format_resolve_preview_lines(&record, false),
             vec![
                 format!("{} - merging {depot}#2", record.local),
                 format!("{} - merging {depot}#3", record.local),
@@ -23096,7 +25064,7 @@ mod resolve_tests {
         assert_eq!(rec.base_rev, 2);
         assert!(!rec.resolved);
 
-        let preview = format_resolve_preview(&rec);
+        let preview = format_resolve_preview(&rec, false);
         assert!(preview.starts_with(&rec.local));
         assert!(preview.contains(" - merging //depot/source.txt#5"));
 
@@ -23248,7 +25216,7 @@ mod resolve_tests {
             .resolved);
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "local edit");
 
-        let lines = format_resolve_merge_lines(&done.record, done.stats.unwrap(), true);
+        let lines = format_resolve_merge_lines(&done.record, done.stats.unwrap(), true, false);
         assert_eq!(
             lines[0],
             format!("{} - merging //depot/source.txt#5", done.record.local)
@@ -23335,7 +25303,7 @@ mod resolve_tests {
             stats.reference_line(),
             "Diff chunks: 0 yours + 1 theirs + 0 both + 0 conflicting"
         );
-        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped);
+        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped, false);
         assert_eq!(
             lines[0],
             format!("{} - merging //depot/source.txt#2", done.record.local)
@@ -23361,7 +25329,7 @@ mod resolve_tests {
             stats.reference_line(),
             "Diff chunks: 1 yours + 0 theirs + 0 both + 0 conflicting"
         );
-        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped);
+        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped, false);
         assert_eq!(lines[2], "//ws1/file.txt - ignored //depot/source.txt");
     }
 
@@ -23380,7 +25348,7 @@ mod resolve_tests {
             stats.reference_line(),
             "Diff chunks: 1 yours + 1 theirs + 0 both + 0 conflicting"
         );
-        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped);
+        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped, false);
         assert_eq!(lines[2], "//ws1/file.txt - resolve skipped.");
         assert!(!target_record(&st).resolved);
     }
@@ -23399,7 +25367,7 @@ mod resolve_tests {
             stats.reference_line(),
             "Diff chunks: 0 yours + 0 theirs + 0 both + 1 conflicting"
         );
-        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped);
+        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped, false);
         assert_eq!(lines[2], "//ws1/file.txt - resolve skipped.");
         assert!(!target_record(&st).resolved);
     }
@@ -23419,7 +25387,7 @@ mod resolve_tests {
             stats.reference_line(),
             "Diff chunks: 1 yours + 1 theirs + 0 both + 0 conflicting"
         );
-        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped);
+        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped, false);
         assert_eq!(lines[2], "//ws1/file.txt - merge from //depot/source.txt");
         let stored = target_record(&st);
         assert!(stored.resolved);
@@ -23437,7 +25405,7 @@ mod resolve_tests {
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nY\nc\n");
         let stats = done.stats.expect("merge statistics");
         assert_eq!(stats.conflicting, 1);
-        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped);
+        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped, false);
         assert_eq!(lines[2], "//ws1/file.txt - resolve skipped.");
         assert!(!target_record(&st).resolved);
     }
@@ -23454,28 +25422,255 @@ mod resolve_tests {
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nb\nS\n");
     }
 
-    #[test]
-    fn binary_resolve_fails_closed() {
+    fn assert_non_text_skip(choice: ResolveChoice) {
         let (mut st, local) =
-            merge_workspace_state("binary", "a\nb\nc\n", "B\nb\nc\n", "a\nb\nC\n");
+            merge_workspace_state("binary-skip", "a\nb\nc\n", "B\nb\nc\n", "a\nb\nC\n");
         st.files
             .get_mut(&"//depot/source.txt".to_string())
             .unwrap()
             .head_type = "binary+l".to_string();
-        let error = accept_resolve(
+        let done = accept_resolve(
             &mut st,
             "ws1",
             "//depot/target.txt",
-            ResolveChoice::Merged,
+            choice,
             "",
             true,
             false,
             false,
         )
-        .unwrap_err();
-        assert!(error.contains("binary"), "{error}");
+        .unwrap();
+        assert!(done.skipped);
+        assert!(!done.record.resolved);
         assert!(!target_record(&st).resolved);
         assert_eq!(std::fs::read_to_string(&local).unwrap(), "B\nb\nc\n");
+        let stats = done.stats.unwrap();
+        assert_eq!(
+            (stats.yours, stats.theirs, stats.both, stats.conflicting),
+            (0, 0, 0, 1)
+        );
+        let lines = format_resolve_merge_lines(&done.record, stats, done.skipped, true);
+        assert_eq!(
+            lines[0],
+            format!("{} - vs //depot/source.txt#2", done.record.local)
+        );
+        assert_eq!(
+            lines[1],
+            "Non-text diff: 0 yours + 0 theirs + 0 both + 1 conflicting"
+        );
+        assert_eq!(lines[2], "//ws1/file.txt - resolve skipped.");
+        let opened = vec![OpenedFile {
+            depot_file: "//depot/target.txt".to_string(),
+            action: "branch".to_string(),
+            local_file: local,
+            change: 0,
+            locked: false,
+            client: "ws1".to_string(),
+            file_type: "binary".to_string(),
+        }];
+        assert_eq!(unresolved_for_submit(&st, "ws1", &opened).len(), 1);
+    }
+
+    #[test]
+    fn binary_merge_choices_skip_with_a_non_text_diff() {
+        // The reference reports a non-text diff for binary sides and never
+        // guesses a line merge. `-af` does not override that refusal.
+        for choice in [
+            ResolveChoice::Safe,
+            ResolveChoice::Merged,
+            ResolveChoice::Force,
+        ] {
+            assert_non_text_skip(choice);
+        }
+    }
+
+    #[test]
+    fn binary_resolve_copies_source_when_only_the_source_changed() {
+        let (mut st, local) =
+            merge_workspace_state("binary-source", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nC\n");
+        st.files
+            .get_mut(&"//depot/source.txt".to_string())
+            .unwrap()
+            .head_type = "binary".to_string();
+        let done = accept_resolve(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Force,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!done.skipped);
+        assert!(done.record.resolved);
+        assert_eq!(done.record.accepted, "source");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nb\nC\n");
+        let stats = done.stats.unwrap();
+        assert_eq!(
+            (stats.yours, stats.theirs, stats.both, stats.conflicting),
+            (0, 1, 0, 0)
+        );
+        let lines = format_resolve_merge_lines(&done.record, stats, false, true);
+        assert_eq!(
+            lines[1],
+            "Non-text diff: 0 yours + 1 theirs + 0 both + 0 conflicting"
+        );
+        assert!(lines[2].ends_with("- copy from //depot/source.txt"));
+    }
+
+    #[test]
+    fn binary_preview_and_result_use_vs_instead_of_merging() {
+        let (st, _local) = merge_workspace_state("binary-preview", "a\nb\nc\n", "a\nb\nc\n", "a\nb\nC\n");
+        let rec = target_record(&st);
+        assert_eq!(
+            format_resolve_preview_lines(&rec, true),
+            vec![format!("{} - vs //depot/source.txt#2", rec.local)]
+        );
+        assert_eq!(
+            format_resolve_preview(&rec, false),
+            format!("{} - merging //depot/source.txt#2", rec.local)
+        );
+    }
+
+    #[test]
+    fn force_resolve_accepts_a_text_conflict_with_markers() {
+        let (mut st, local) =
+            merge_workspace_state("force-conflict", "a\nb\nc\n", "a\nMINE\nc\n", "a\nTHEIRS\nc\n");
+        let done = accept_resolve(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Force,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!done.skipped);
+        assert!(done.record.resolved);
+        assert_eq!(done.record.accepted, "edit");
+        let merged = std::fs::read_to_string(&local).unwrap();
+        assert!(merged.contains("<<<<"), "{merged}");
+        assert!(merged.contains(">>>>"), "{merged}");
+        assert!(merged.contains("THEIRS"), "{merged}");
+        assert!(merged.contains("MINE"), "{merged}");
+        let stats = done.stats.unwrap();
+        assert_eq!(stats.conflicting, 1);
+        let lines = format_resolve_merge_lines(&done.record, stats, false, false);
+        assert_eq!(
+            lines[1],
+            "Diff chunks: 0 yours + 0 theirs + 0 both + 1 conflicting"
+        );
+        assert!(lines[2].ends_with("- edit from //depot/source.txt"));
+        assert_eq!(
+            format_resolved_line(&target_record(&st)),
+            format!("{local} - edit from //depot/source.txt#2")
+        );
+        let opened = vec![OpenedFile {
+            depot_file: "//depot/target.txt".to_string(),
+            action: "branch".to_string(),
+            local_file: local,
+            change: 0,
+            locked: false,
+            client: "ws1".to_string(),
+            file_type: "text".to_string(),
+        }];
+        assert!(unresolved_for_submit(&st, "ws1", &opened).is_empty());
+    }
+
+    #[test]
+    fn force_resolve_merges_non_overlapping_text_edits() {
+        let (mut st, local) =
+            merge_workspace_state("force-clean", "a\nb\nc\n", "a\nb\nMINE\n", "a\nTHEIRS\nc\n");
+        let done = accept_resolve(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Force,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!done.skipped);
+        assert_eq!(done.record.accepted, "merged");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nTHEIRS\nMINE\n");
+        let stats = done.stats.unwrap();
+        assert_eq!((stats.yours, stats.theirs, stats.conflicting), (1, 1, 0));
+        let lines = format_resolve_merge_lines(&done.record, stats, false, false);
+        assert!(lines[2].ends_with("- merge from //depot/source.txt"));
+    }
+
+    #[test]
+    fn force_resolve_keeps_the_workspace_when_the_source_is_unchanged() {
+        let (mut st, local) =
+            merge_workspace_state("force-target", "a\nb\nc\n", "a\nMINE\nc\n", "a\nb\nc\n");
+        let done = accept_resolve(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Force,
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!done.skipped);
+        assert_eq!(done.record.accepted, "target");
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "a\nMINE\nc\n");
+        assert!(format_resolve_merge_lines(&done.record, done.stats.unwrap(), false, false)[2]
+            .ends_with("- ignored //depot/source.txt"));
+    }
+
+    #[test]
+    fn remote_force_resolve_is_refused_with_a_reason() {
+        let (mut st, _local) = conflicted_state("local edit");
+        let error = accept_resolve(
+            &mut st,
+            "ws1",
+            "//depot/target.txt",
+            ResolveChoice::Force,
+            "",
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("force resolve requires local workspace access"), "{error}");
+    }
+
+    #[test]
+    fn resolve_flag_parsing_keeps_af_distinct_from_preview() {
+        fn args(values: &[&str]) -> Vec<String> {
+            values.iter().map(|value| value.to_string()).collect()
+        }
+        assert_eq!(
+            resolve_choice_from_args(&args(&["-af"])),
+            Some(ResolveChoice::Force)
+        );
+        assert_eq!(
+            resolve_choice_from_args(&args(&["-as"])),
+            Some(ResolveChoice::Safe)
+        );
+        assert_eq!(
+            resolve_choice_from_args(&args(&["-am"])),
+            Some(ResolveChoice::Merged)
+        );
+        assert_eq!(
+            resolve_choice_from_args(&args(&["-at"])),
+            Some(ResolveChoice::Source)
+        );
+        assert_eq!(
+            resolve_choice_from_args(&args(&["-ay"])),
+            Some(ResolveChoice::Target)
+        );
+        assert_eq!(resolve_choice_from_args(&args(&["-n"])), None);
+        assert_eq!(resolve_choice_from_args(&args(&["file.txt"])), None);
     }
 
     #[test]
