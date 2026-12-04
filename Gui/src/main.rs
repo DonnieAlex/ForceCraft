@@ -15490,6 +15490,8 @@ struct App {
     selected_change: Option<u32>,
     selected_change_row: Option<usize>,
     pending_reselect: Option<u32>,
+    /// Changelist to reveal once an outstanding Submitted listing arrives.
+    submitted_reselect: Option<u32>,
     selected_tree: Option<TreeSelection>,
 
     active_tab: MainTab,
@@ -17635,6 +17637,7 @@ impl App {
             selected_change: None,
             selected_change_row: None,
             pending_reselect: None,
+            submitted_reselect: None,
             selected_tree: None,
             active_tab: initial,
             open_tabs,
@@ -23867,6 +23870,9 @@ impl App {
                     .collect();
                 self.start_batch(Job::RepoSpecs, "user-repo", arg_sets);
             }
+            if job == Job::Changes && !error {
+                self.restore_submitted_reselection();
+            }
             if job == Job::PendingChanges && !error {
                 // Leave an unresolved reselect for the shelf fetch: a
                 // shelf-only change appears in `changes -s shelved`, not in
@@ -25674,6 +25680,25 @@ impl App {
             self.pending_reselect = None;
         }
         present
+    }
+
+    /// Reapply the Submitted selection queued by Go To once the changelist
+    /// listing arrives. Without this the target tab opens empty and no row is
+    /// highlighted when it had not been loaded before.
+    fn restore_submitted_reselection(&mut self) -> bool {
+        let Some(change) = self.submitted_reselect else {
+            return false;
+        };
+        let rows = self.visible_rows(MainTab::Submitted);
+        let Some(index) = rows.iter().position(|row| row.change == Some(change)) else {
+            return false;
+        };
+        if let Some(row) = rows.get(index).cloned() {
+            self.select_single(MainTab::Submitted, index);
+            self.on_row_selected(MainTab::Submitted, index, &row);
+        }
+        self.submitted_reselect = None;
+        true
     }
 
     fn open_pending_editor(&mut self, target: Option<u32>) {
@@ -42182,6 +42207,7 @@ impl App {
                             ),
                             Some("changeset"),
                         )
+                        .with_change(change.number)
                     })
                     .collect()
             }
@@ -54601,6 +54627,16 @@ impl App {
         self.selected_change = Some(number);
         if pending {
             self.pending_reselect = Some(number);
+            if self.pending_changes.is_empty() && self.pending.is_empty() {
+                self.refresh_pending(Some(number));
+            }
+        } else {
+            self.submitted_reselect = Some(number);
+            if self.changes.is_empty() {
+                self.start(Job::Changes, "user-changes", vec![]);
+            } else {
+                self.restore_submitted_reselection();
+            }
         }
         let rows = self.visible_rows(tab);
         if let Some(index) = rows.iter().position(|row| row.change == Some(number)) {
@@ -70935,6 +70971,31 @@ mod pending_changelist_tests {
         assert!(app.restore_pending_reselection(true));
         assert_eq!(app.selected_change, Some(9));
         assert_eq!(app.pending_reselect, None);
+    }
+
+    #[test]
+    fn submitted_reselection_waits_for_the_loaded_changelists() {
+        let (mut app, _settings) = test_app("submitted-reselect");
+        app.submitted_reselect = Some(2);
+        app.selected_change = Some(9);
+
+        // Go To opened the view before the changelist listing arrived: keep
+        // the request pending and do not fabricate a selection.
+        assert!(!app.restore_submitted_reselection());
+        assert_eq!(app.selected_change, Some(9));
+        assert_eq!(app.submitted_reselect, Some(2));
+
+        app.changes = vec![
+            change_entry(1, "alice", "first"),
+            change_entry(2, "alice", "second"),
+        ];
+        assert!(app.restore_submitted_reselection());
+        assert_eq!(app.selected_change, Some(2));
+        assert_eq!(app.submitted_reselect, None);
+        let index = app.selected_row[MainTab::Submitted.index()]
+            .expect("the requested changelist row is selected");
+        let rows = app.visible_rows(MainTab::Submitted);
+        assert_eq!(rows[index].change, Some(2));
     }
 
     #[test]

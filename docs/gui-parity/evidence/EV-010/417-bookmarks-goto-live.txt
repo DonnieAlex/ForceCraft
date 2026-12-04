@@ -1,0 +1,148 @@
+Bookmarks and Go To live check (P1-9)
+Date: 2026-12-04
+Host: Linux, X11 virtual display :1 (kwin_wayland --virtual + Xwayland)
+GUI: forcecraft-gui debug build from issue/275-gui-bookmarks
+     Frames 408-411 and 413 were taken on the base build (217c083) before the
+     Go To change fix; 412 and 414-416 use the fixed build (ba452a6). The
+     bookmark, depot and stream paths are unchanged by the fix.
+Server: forcecraft 0.1.0 at 127.0.0.1:18701
+Root: /tmp/opencode/fc-275/root
+User: tester
+Workspace: bookmark-ws, root /tmp/opencode/fc-275/ws
+
+Seed
+----
+Depot files and changes:
+  //depot/docs/readme.md#1  change 1  add
+  //depot/src/app.txt#2     change 2  edit (change 1 add)
+  //depot/src/util.txt#1    change 1  add
+Stream depot main: //main/main (mainline), //main/dev (development, parent
+  //main/main)
+Label: rel-1
+
+Run
+---
+1. Add bookmark
+   The address bar was set to //depot/src/ (Files listed 2 rows). The
+   address-bar bookmark menu showed No bookmarks. Add Bookmark... opened
+   with Kind "Depot folder", Target "//depot/src", Connection
+   "127.0.0.1:18701 / tester / bookmark-ws". The label was changed from
+   "src" to "Source files" and Add wrote:
+     ui.bookmarks.v1=Source%20files|depot-folder|//depot/src|127.0.0.1:18701|tester|bookmark-ws
+
+2. Add and rename a workspace bookmark
+   The Workspace tab was opened and ws/src selected. Add Bookmark...
+   captured Kind "Workspace folder" and Target
+   /tmp/opencode/fc-275/ws/src. After Add, Manage Bookmarks listed both
+   entries; "Workspace src" was renamed to "WS source" with Rename. The
+   store became:
+     ui.bookmarks.v1=Source%20files|depot-folder|//depot/src|127.0.0.1:18701|tester|bookmark-ws;WS%20source|workspace-folder|/tmp/opencode/fc-275/ws/src|127.0.0.1:18701|tester|bookmark-ws
+   Duplicate targets are refused with "already bookmarked"; the label
+   validator rejects an empty label and control characters.
+
+3. Open a depot bookmark
+   Selecting "Source files" switched the left tab to Depot, revealed and
+   selected //depot/src, set the address to //depot/src/, and reloaded
+   Files with app.txt #2/2 and util.txt #1/1. The open happened from the
+   address-bar menu without pressing Refresh.
+
+4. Open a workspace bookmark
+   Open on "WS source" switched to the Workspace tab, revealed and
+   selected ws/src, set the address to /tmp/opencode/fc-275/ws/src and
+   listed the workspace files (app.txt #2 <text>, util.txt #1 <text>).
+   The dialog stayed open, as designed, so the reordered list could be
+   inspected.
+
+5. Go To a depot file
+   Ctrl+G, Type Depot, Name //depot/src/app.txt, Enter. The view moved to
+   the Depot tree, expanded //depot/src, selected app.txt, and listed
+   1/1 file (app.txt #2/2); the status bar showed //depot/src/app.txt.
+   Go To a depot folder (//depot/src/) also works and leaves the folder
+   address selected.
+
+6. Go To a change
+   Ctrl+G, Type Change, Name 2, Enter. The Submitted Changelists tab
+   opened with 5 matches (changes 5, 4, 3, 2, 1) and change 2's row
+   selected. Pending Changelist: 2 showed Workspace bookmark-ws, User
+   tester, Status submitted and the description "second change gamma".
+   Closing the editor left change 2 selected in the table.
+   First attempt exposed a defect: with Submitted not loaded, the tab
+   opened empty ("no matches") and no row was selected. See the fix below.
+
+7. Go To a stream
+   The Streams tab was opened (2 matches: //main/dev, //main/main), a
+   stream row was selected, Ctrl+G seeded Type Stream and the same value
+   was entered in Name. Enter opened Stream Spec: //main/dev with Owner
+   tester, Name dev, Parent //main/main, Type development, Options
+   allsubmit unlocked toparent fromparent mergedown. The Streams table
+   remained behind the editor.
+
+8. Empty and invalid targets
+   An empty Change name reports the inline "Enter a change name." and
+   sends no command. Branch and Label types reject a stream path with
+   "Branch name cannot contain '/'." / "Label name cannot contain '/'."
+   (the branch editor also flagged it inline). Go To File on
+   //depot/missing.txt produced the server reply
+     //depot/missing.txt - must refer to client 'bookmark-ws' or a depot.
+   in the Log/error notification, with no file navigation; stale targets
+   are reported, not silently ignored.
+
+9. Persistence across relaunch
+   The GUI was killed and restarted with the same FORCECRAFT_GUI_SETTINGS
+   file. The bookmark menu listed both "Source files [Depot folder]" and
+   "WS source [Workspace folder]" before any new command. Manage
+   Bookmarks showed the same labels, targets, server, user and workspace,
+   so the flat settings record survives a real relaunch.
+
+10. Remove
+   Selecting "Source files" in Manage Bookmarks and pressing Remove took
+   it out immediately; the list then held only "WS source" and the store
+   was reduced to:
+     ui.bookmarks.v1=WS%20source|workspace-folder|/tmp/opencode/fc-275/ws/src|127.0.0.1:18701|tester|bookmark-ws
+   Closing the dialog and reopening the menu showed the single remaining
+   entry.
+
+Defect and fix
+--------------
+Go To change opened the Submitted tab without loading the changelist
+listing, and Submitted table rows did not carry their changelist number,
+so selection could not be restored even after a refresh.
+
+Fix in Gui/src/main.rs:
+  - Submitted rows are built with .with_change(change.number).
+  - goto_change asks for user-changes when the listing is empty and keeps a
+    pending Submitted selection.
+  - restore_submitted_reselection applies that selection when the listing
+    finishes.
+Regression test:
+  pending_changelist_tests::submitted_reselection_waits_for_the_loaded_changelists
+Targeted checks:
+  cargo test -p forcecraft-gui  -> 177 passed, 0 failed
+  cargo build -p forcecraft-gui -> clean
+
+Residual
+--------
+- Go To chooses Pending vs Submitted from the lists already in memory when
+  the change is not present in either. A pending change that has never been
+  loaded can therefore open Submitted first; the change editor still shows
+  the real status. This run had no unloaded pending change to exercise it.
+- Go To workspace/stream opens the target tab and spec editor; their list
+  tables are populated only when the tab was loaded earlier in the session.
+  This run loaded Streams/Workspaces first, so the tables were present.
+- Selecting a bookmark while its server/workspace differs is refused with a
+  scope message; only the matching connection was available here.
+- No capture was taken of the workspace-bookmark open or the removal list
+  as separate numbered frames; both are recorded above and the settings
+  before/after are exact.
+
+Artifacts
+---------
+408-add-bookmark-dialog.png        Add Bookmark with the Source files target.
+409-manage-bookmarks-renamed.png   Manage list, renamed WS source selected.
+410-bookmark-open-depot.png        Source files opened //depot/src and selected it.
+411-goto-depot-file.png            Go To Depot //depot/src/app.txt.
+412-goto-change.png                Go To change 2 after the fix; row selected.
+413-goto-stream.png                Go To stream //main/dev; spec editor.
+414-goto-empty-target.png          Empty Change name inline validation.
+415-bookmark-removed.png           Source files removed; WS source remains.
+416-bookmarks-after-relaunch.png    Both bookmarks survived kill/relaunch.
