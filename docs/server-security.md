@@ -256,6 +256,10 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
 
 ## TLS certificate rotation
 
+Routine turnover with short-lived leaves, trust overlap and fingerprint-map
+refresh is covered in [`short-lived-certs.md`](short-lived-certs.md). This
+section records what the process actually reloads.
+
 - The certificate chain and private key are read once in `run_server` through
   `load_tls_config`/`load_tls_material`; there is no signal handler, file
   watcher or SIGHUP reload for this material. Restarting the process is the

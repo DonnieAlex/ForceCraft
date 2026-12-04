@@ -221,6 +221,8 @@ last list stays in force until `nextUpdate`, then the connection fails closed.
 
 ForceCraft reads the certificate and key once at startup. There is no live
 reload: stopping and starting the server is the supported rotation action.
+For short-lived leaves, the dual-trust overlap window, client certificate
+renewal and failure cases, see [`short-lived-certs.md`](short-lived-certs.md).
 
 1. Write the new certificate chain and key to the configured paths. To move to
    new paths, update the service environment
