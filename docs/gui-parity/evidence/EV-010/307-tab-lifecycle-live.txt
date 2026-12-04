@@ -1,0 +1,157 @@
+Tab lifecycle live acceptance — 2026-12-04
+
+Task
+  P0-12 (issue #264): close Pending Changelists, reopen it from "+", and show
+  that its filters, columns and sort are unchanged. Check the tab labels, the
+  new-tab menu, duplicate prevention, restart restoration, the close-all
+  fallback and the all-views-open/overflow state. Exercise any unsaved-edit or
+  close prompt the views expose.
+
+Environment
+  host: alinux-pc, X11 display :1 (private Xvfb, no window manager),
+        loopback only.
+  base: origin/master b00db5a (merge of #346), worktree
+        /home/alessio/OpenCodeProjects/p4d/fc-wt-264.
+  server: target/debug/forcecraft, FORCECRAFT_PORT=18194,
+          FORCECRAFT_ROOT=/tmp/opencode/fc-264/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept,
+          sha256 7e8249b55acd3f302363accafc59158bf65cf3dcaff39b256d001a62558647a1.
+  client: target/debug/fcc, user accept, workspace accept-ws,
+          root /tmp/opencode/fc-264/ws,
+          view //depot/... //accept-ws/...,
+          sha256 fd385b8742734cefdd95932acdee5d2ce84f8703c4beaa6d75e453ec8dd78535.
+  GUI:    target/debug/forcecraft-gui (debug), final build with the overflow
+          fix below,
+          sha256 2a66d0f02c9835560a0d9e522f0ee0aada40a27059c4520b8d5d18a053363293.
+  settings: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-264/gui.conf with only the
+          connection profile, a private FORCECRAFT_GUI_SOCKET, normal window
+          and tab keys, a custom Pending column/filter/sort fixture, and
+          ui.version=1. No production server or user settings file was touched.
+  input/capture: XTest pointer events through ctypes libX11/libXtst and
+          ImageMagick `import -window <id>` frames. Screens are the full
+          1400x877 window frame; pointer hover was moved away before captures
+          unless a menu was being shown.
+
+Seed
+  A fresh server root and workspace were created. `fcc client -i` defined
+  accept-ws with root /tmp/opencode/fc-264/ws and the view
+  //depot/... //accept-ws/....
+  Change 2 ("Initial import for tab lifecycle check") submitted:
+    //depot/src/hello.txt#1
+    //depot/docs/readme.md#1
+    //depot/src/util.rs#1
+  All three files were opened for edit. Numbered changes were created and the
+  open files moved into them:
+    change 3 "Alpha pending edit"  -- hello.txt and util.rs (2 files)
+    change 4 "Zebra pending edit"  -- readme.md (1 file)
+  Pending therefore had three rows: the default change (0 files) and changes 3
+  and 4. The custom Pending state was loaded from settings before the run:
+    columns = description:700.0:1;change:80.0:1;user:100.0:1;files:60.0:0
+              (Description first and wide; Files hidden)
+    filter  = Files match any of "1,2"   (rows with one or two files)
+    sort    = Description ascending
+  The filter shows the two numbered changes in Description order and hides the
+  empty default row.
+
+Labels and initial state (298)
+  The tab strip shows the agreed labels in order: Files in Folder, Pending
+  Changelists, History, Workspaces, Submitted Changelists, Streams. The Pending
+  view shows the applied filter and its count ("2 matches"), the Description,
+  Change and User columns with no Files column, and Alpha (change 3) sorted
+  before Zebra (change 4).
+
+Close and reopen (299-301)
+  1. The close control on the active Pending Changelists tab removed it. The
+     active view moved to its left neighbour, Files in Folder (299). The
+     settings file was written immediately:
+       ui.tabs=files,history,workspaces,submitted,streams
+       ui.current_tab=files
+  2. The "+" menu listed only views that were not open: Pending Changelists,
+     Branch Mappings, Labels, Jobs, Stream Graph, Groups, Remote Mappings,
+     Repos, Git References and HTML (300). Open views were absent, so the menu
+     cannot create a duplicate. The reserved shortcuts shown for the entries
+     (Ctrl+1, Ctrl+3, Ctrl+4, Ctrl+6, Alt+7) belong to the same stable view IDs.
+  3. Selecting Pending Changelists from that menu reopened it at the end of the
+     open set and made it active (301). The filter line still read
+     `Files match any of "1,2"`, the count was still 2, both rows were drawn in
+     the same order, and Description/Change/User remained the visible columns
+     with Files hidden. The settings file kept the same three per-view values:
+       ui.tabs=files,history,workspaces,submitted,streams,pending
+       ui.current_tab=pending
+
+Restart restoration (302-303)
+  History was selected and the process was killed after the immediate tab
+  write. A fresh launch restored the saved open set in the same order and made
+  History active (302). Selecting Pending in the restored strip showed the same
+  filter, count, row order and column set as before the restart (303).
+  ui.tabs=files,history,workspaces,submitted,streams,pending was unchanged
+  across the relaunch.
+
+Close-all and empty state (304)
+  Window > Close Tab was used on the active view six times. Each close selected
+  the nearest remaining neighbour. Closing the last view left a defined state
+  with one Files in Folder tab rather than an empty window; the settings file
+  ended at ui.tabs=files and ui.current_tab=files.
+
+All views open, overflow and duplicate guard (305-306)
+  Opening the remaining nine views from "+" (fourteen more selections in total
+  from the one-tab state) produced all fifteen stable keys:
+    files,pending,history,workspaces,submitted,streams,branches,labels,jobs,
+    streamgraph,groups,remotes,repos,gitrefs,html
+  305 is the pre-fix frame from the same worktree before the overflow change:
+  the strip ran under the view-mode control and the last tabs could not be
+  reached at all.
+  After the fix (306) the strip is clipped before the view-mode control, wheel
+  scrolling over the strip moves the open set, and selecting a view scrolls it
+  into range. The frame shows the tail Labels/Jobs/Stream Graph/Groups/Remote
+  Mappings/Repos/Git References/HTML with HTML active, while "+" stays in its
+  own fixed slot at the left. With every view open, "+" takes no click and the
+  open set stays at fifteen keys.
+  Duplicate guard: while all fifteen were open, View > Pending Changelists
+  selected Pending and left the tab list at the same fifteen keys (no second
+  Pending entry); ui.current_tab changed to pending.
+
+Defect and fix
+  The live all-open case exposed a real P0-12 gap: `draw_tab_strip` laid tabs
+  out past the right edge with no clipping or scroll, so tabs after the visible
+  run were unreachable (305). The fix in Gui/src/main.rs:
+    - clip the tab strip to the area before the view-mode control and keep the
+      "+" slot outside that area, so scrolled icons cannot paint over it;
+    - add `App.tab_scroll` and wheel scrolling over the strip with a clamped
+      range;
+    - add `tab_scroll_for_visibility` and `App.reveal_tab` so selecting a view
+      (including one restored from "+" or View) brings it fully into range;
+    - keep interactions clipped with the drawing so off-screen tabs cannot
+      steal clicks from the view-mode or add controls.
+  Targeted test: `tab_scroll_reveals_offscreen_tabs_and_clamps` covers the last
+  tab reveal, the return to the first tab, the already-visible case and the
+  empty/zero-viewport cases. GUI tests after the fix: 160 passed, 0 failed.
+
+Unsaved edits and close prompts
+  None of the main views expose a per-tab editable document buffer: Files,
+  Pending, Submitted, History and the spec lists render server replies, and
+  closing a view preserves its per-view filter/column/sort/details state in the
+  index-keyed arrays. There is therefore no unsaved-edit prompt to exercise on
+  a tab close, and no local content is discarded by closing a view. Dialogs
+  that do hold unsaved input (changelist, submit, workspace) are separate
+  windows and were not part of this tab check.
+
+Checks
+  cargo test -p forcecraft-gui: 160 passed, 0 failed.
+  ./scripts/check-original-prose.sh: see the PR check log.
+  scripts/check-evidence-index.sh: contiguous 1..307 and every numbered file
+    is named in the EV-010 index.
+
+Residual
+  - Overflow is now operable with the mouse wheel and auto-reveal, but there
+    are no arrow buttons or scrollbar in the strip; discoverability is a
+    follow-up polish item, not a reachability gap.
+  - The pre-fix frame 305 predates the overflow fix; its binary hash was not
+    retained after the rebuild. All other frames are from the final build
+    listed above.
+  - Opening all views triggered unrelated background loads. The Stream Graph
+    reported `No such stream.` because this seed has no stream depot; the tab
+    lifecycle behaviour is unaffected.
+  - Closing a view does not clear its per-view state by design; reopening or a
+    restart restores the old filter/columns/sort. A user who wants a clean view
+    uses the filter Reset/Clear actions rather than close.

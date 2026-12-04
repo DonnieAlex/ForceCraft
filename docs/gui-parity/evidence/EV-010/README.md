@@ -189,6 +189,29 @@ filter bar, keeps its filter commands visibly disabled.
 | `179-gui-filter-disabled-files.png` | P0-0.5 | Files in Folder has no filter bar; Save Filter…, Clear Filter and Refresh Filter are greyed out in the menu. |
 | `180-gui-filter-builder.txt` | P0-0.5 | Environment, seed, input/capture method, the two defects and fixes, targeted checks and residual notes. |
 
+## Tab lifecycle live check (2026-12-04)
+
+A disposable loopback server held three pending changelists and a custom
+Pending column/filter/sort fixture. On the live debug GUI the Pending tab was
+closed, reopened from "+", selected again after a restart, and finally removed
+with the rest of the open set to exercise the fallback. Opening all fifteen
+views exposed an overflow defect: tabs after the visible run could not be
+reached. The strip now clips before the view-mode control, scrolls with the
+wheel and reveals the selected tab.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `298-tab-strip-labels.png` | P0-12 | Agreed labels in order: Files in Folder, Pending Changelists, History, Workspaces, Submitted Changelists, Streams. Pending shows the custom filter (2 matches), Description-first columns with Files hidden, and Alpha before Zebra. |
+| `299-pending-closed-neighbor.png` | P0-12 | Closing the active Pending tab selects the left neighbour Files in Folder; settings immediately record `ui.tabs=files,history,workspaces,submitted,streams` and `ui.current_tab=files`. |
+| `300-add-view-menu.png` | P0-12 | The "+" menu lists only unopened views (Pending Changelists, Branch Mappings, Labels, Jobs, Stream Graph, Groups, Remote Mappings, Repos, Git References, HTML); no open view can be duplicated. |
+| `301-pending-reopened-state.png` | P0-12 | Pending reopened from "+" at the end of the strip; filter, count, row order and visible columns are unchanged, and `ui.tabs` now ends in `pending`. |
+| `302-restart-active-tab.png` | P0-12 | After a kill and relaunch the saved open set returns in the same order and History is active. |
+| `303-restart-pending-state.png` | P0-12 | Selecting the restored Pending tab shows the same filter, count, sort and column set as before the restart. |
+| `304-close-last-tab-fallback.png` | P0-12 | Six Window > Close Tab closes reduce the strip to the defined single-tab fallback: Files in Folder remains, `ui.tabs=files`. |
+| `305-all-open-before-fix.png` | P0-12 | Baseline defect: with all fifteen views open the strip runs under the view-mode control and later tabs are unreachable. |
+| `306-all-open-scrolled.png` | P0-12 | After the overflow fix the strip is clipped and scrolled to the tail (Labels through HTML) with HTML active; "+" remains in its own slot and takes no click when every view is open. |
+| `307-tab-lifecycle-live.txt` | P0-12 | Environment, seed, step log, settings snapshots, the overflow fix and its test, duplicate guard, checks and residual notes. |
+
 ## Submit window live check (2026-12-04)
 
 A disposable loopback server held two edited files in numbered changelist 2 and
@@ -319,6 +342,61 @@ cancel path, with a regression test.
 | `265-gui-preferences-stale-cancel-text.png` | P0-10 | Defect frame: Performance page wrongly says Cancel stays disabled because the core has no cancellation hook. |
 | `266-gui-preferences-cancel-text-fixed.png` | P0-10 | Fixed copy describes client-boundary cancellation and the server-side completion caveat. |
 | `267-live-refresh-activity-errors.txt` | P0-10 | Build, seed, steps, exact observations, the copy defect and fix, checks and residual limits. |
+## Saved filters live check (2026-12-04)
+
+A fresh disposable server and workspace held three Pending rows: the default
+changelist, change 2 from `accept-ws` with a shelved file, and change 4 from
+`accept-ws` without a shelf. A numbered change from another workspace/user was
+seeded as well, but the Pending shelf fetch is scoped to the current user and
+workspace, so it was not drawn. The debug GUI ran on a private nested
+`kwin_wayland` Xwayland display with an isolated settings file and instance
+socket.
+
+The run applied the built-in "My workspace with shelved files" filter, saved it
+as "Workspace shelf view", killed and relaunched the app, cleared the restored
+filter, and re-applied the saved filter from the Search submenu. The visible
+list went from three rows to the single change 2 row in both directions, and
+the persisted keys were:
+
+```text
+ui.filters.pending.Workspace%20shelf%20view=1;5;1;1;1:0:Current workspace
+ui.filters.pending.last=Workspace shelf view
+ui.view.pending.filter=1;5;1;1;1:0:Current workspace
+```
+
+`flags=5` is the shelved-only bit plus the default stream-contains bit; the
+row is `Workspace is "Current workspace"`. Renaming the filter to "Workspace
+shelf v2" replaced the key and the last-used marker, and deleting it through
+the confirmation removed both the row and the key. An empty name leaves Save
+disabled, and typing an existing name switches the action to Replace with the
+note that saving replaces the filter.
+
+The run exposed one real UI defect: the custom checkbox painter drew the
+`U+2713` character from a font that does not provide it, so a checked
+`shelved files only` box looked empty even while the list was filtered. The
+mark is now drawn as two painter line segments, and
+`saved_filter_tests::check_mark_segments_stay_inside_the_box_and_are_visible`
+covers the geometry.
+
+A malformed-settings pass injected an invalid encoded name, a non-state value,
+an empty name and out-of-range field/operator indices. On relaunch the malformed
+entries were dropped, the out-of-range row was clamped to the last Pending
+field/operator, and the valid rows loaded without a panic. Deleting the clamped
+row removed its key and left only the valid entry. `ui.filters.version=2`
+read-only loading was not exercised.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `278-gui-saved-filter-pending-unfiltered.png` | P0-11 | Pending with no filter: 3 matches and the default, change 2 and change 4 rows. |
+| `279-gui-saved-filter-builtin-applied.png` | P0-11 | Built-in "My workspace with shelved files": summary names the workspace and shelved-only conditions, 1 match, only change 2, and the checked shelved box is visible after the fix. |
+| `280-gui-saved-filter-save-dialog.png` | P0-11 | Save Filter with the name "Workspace shelf view" and Save enabled. |
+| `281-gui-saved-filter-menu-after-relaunch.png` | P0-11 | After a kill/relaunch and Clear Filter: 3 matches and the saved "Workspace shelf view" entry under Pending Changelist Filters. |
+| `282-gui-saved-filter-reapplied.png` | P0-11 | Applying the saved filter again returns 1 match and the same change 2 row. |
+| `283-gui-saved-filter-manage.png` | P0-11 | Manage Filters lists the filter, its two conditions, Apply/Duplicate/Delete and the rename controls. |
+| `284-gui-saved-filter-renamed.png` | P0-11 | Renamed to "Workspace shelf v2"; the list, last-applied line, settings key and message all use the new name. |
+| `285-gui-saved-filter-duplicate-name.png` | P0-11 | Reusing an existing name shows the replace note and changes the action to Replace. |
+| `286-gui-saved-filter-empty-name.png` | P0-11 | Empty name: Save is disabled and the hint remains visible. |
+| `287-gui-saved-filter-invalid-settings.png` | P0-11 | Malformed settings: only the valid `Good` and clamped `Clamped` filters load; the invalid name, non-state value and empty-name entry are absent. |
 
 ## Not covered by this run
 
@@ -544,6 +622,16 @@ without updating its references.
 | `246-gui-filetype-disabled-unopened.png` | Actions menu with Change Filetype disabled for a closed file. |
 | `247-gui-final-files.png` | Final `//depot/...` listing: both rename sides, the moved readme and config.txt #2 `<text+x>`. |
 | `248-live-rename-filetype-properties.txt` | Environment, seed, steps, both fixes, server checks, validation cases and residual notes for the P0-8 run. |
+| `219-gui-resolve-dialog-source-target-merged.png` | Interactive Resolve page for `tgt_b.txt`: unresolved record, Source vs Target diff, editable merged pane, Accept Source/Target/Merged. |
+| `220-gui-resolve-accept-target-confirm.png` | Accept Target confirmation for `tgt_a.txt`, naming the workspace path. |
+| `221-gui-resolve-target-result.png` | `tgt_a.txt` resolved (Target); the log shows `user-resolve -ay` and the resolved list shows one file. |
+| `222-gui-resolve-accept-source-confirm.png` | Accept Source confirmation for `tgt_b.txt`. |
+| `223-gui-resolve-source-result.png` | `tgt_b.txt` resolved (Source); the log shows the source print, `user-resolve -at`, and the source content in the merged pane. |
+| `224-gui-resolve-merged-edited.png` | Merged pane edited in-app with both sides for `tgt_c.txt`. |
+| `225-gui-resolve-accept-merged-confirm.png` | Accept Merged confirmation for the edited `tgt_c.txt` buffer. |
+| `226-gui-resolve-merged-result.png` | `tgt_c.txt` resolved (Merged) after the fix; the log shows `user-resolve -af` and the server reports "- edit from //depot/src_c.txt". |
+| `227-gui-resolve-am-before-fix.png` | Pre-fix defect frame: `user-resolve -am` returned "automatic merge needs local workspace access"; the record stayed unresolved. |
+| `228-gui-resolve-live.txt` | Environment, seed, three accept paths, the `-am` defect and fix, server content checks and residual notes. |
 | `249-gui-files-before-refresh.png` | Initial Files view with three live rows, "Connected" and "Refreshed just now". |
 | `250-gui-files-after-auto-refresh.png` | Timed refresh adds later.txt and hello.txt #3 without F5. |
 | `251-gui-activity-popup.png` | Activity popup with 12 completed commands, durations, item counts and refresh age. |
@@ -573,3 +661,55 @@ without updating its references.
 | `275-gui-selection-mark-delete.png` | Delete acts on the 10-row selection; Pending and the Log list only file01..file10. |
 | `276-gui-selection-revert.png` | GUI Revert of the bulk delete returns Pending to Files 0 and clears the opens. |
 | `277-live-selection-keyboard.txt` | Environment, seed, steps, two defects with fixes/tests, server checks and residuals for the P0-9 run. |
+| `278-gui-saved-filter-pending-unfiltered.png` | P0-11 | Pending, no filter: 3 matches and default/change 2/change 4 rows. |
+| `279-gui-saved-filter-builtin-applied.png` | P0-11 | Built-in my-workspace-plus-shelved filter: 1 match, only change 2, checked box visible. |
+| `280-gui-saved-filter-save-dialog.png` | P0-11 | Save Filter dialog with the name entered and Save enabled. |
+| `281-gui-saved-filter-menu-after-relaunch.png` | P0-11 | After relaunch and Clear Filter: saved filter is still listed under Pending Changelist Filters. |
+| `282-gui-saved-filter-reapplied.png` | P0-11 | Saved filter re-applied: 1 match and the same change 2 row. |
+| `283-gui-saved-filter-manage.png` | P0-11 | Manage Filters: conditions, Apply/Duplicate/Delete and rename controls. |
+| `284-gui-saved-filter-renamed.png` | P0-11 | Rename to "Workspace shelf v2" updates the row, last-applied line and settings key. |
+| `285-gui-saved-filter-duplicate-name.png` | P0-11 | Existing name shows the replace note and a Replace action. |
+| `286-gui-saved-filter-empty-name.png` | P0-11 | Empty name leaves Save disabled. |
+| `287-gui-saved-filter-invalid-settings.png` | P0-11 | Malformed settings are dropped or clamped; only valid filters load. |
+| `288-gui-workspace-new-fields.png` | New Workspace with mapws details: root, alt root, description and custom option/line-ending fields. |
+| `289-gui-workspace-test-mapping.png` | Non-default view rows and Test Mapping for `//depot/src/hello.txt` -> `//mapws/proj/src/hello.txt` with its local path. |
+| `290-gui-workspace-validate.png` | Validate reports "Validation passed. Nothing was sent to the server." and Create stays enabled. |
+| `291-gui-workspace-created.png` | After Create: the workspace list includes mapws and the Log reports "Workspace 'mapws' saved." |
+| `292-gui-workspace-reloaded.png` | Reopened mapws editor: saved Root, AltRoots, Options, SubmitOptions and LineEnd are loaded in the structured form. |
+| `293-gui-workspace-spec.txt` | Server read-back of mapws with the include/exclude view, alt root, options and description. |
+| `294-gui-workspace-sync.png` | Selected mapws row and Get Latest; the Log shows the recursive sync into `/tmp/opencode/fc-259/ws/proj/...`. |
+| `295-gui-workspace-synced-files.txt` | Files, sizes and SHA-256 values created through the mapping, plus the exclude residual. |
+| `296-gui-workspace-stream-editor.png` | streamws editor with Stream `//streams/main`, Root and option fields loaded from the server. |
+| `297-gui-workspace-live.txt` | Environment, build hashes, seed, steps, the Get Latest routing fix and residual notes for the P0-7 run. |
+| `298-tab-strip-labels.png` | Agreed tab labels and the custom Pending filter/column/sort fixture. |
+| `299-pending-closed-neighbor.png` | Closing the active Pending tab selects the left neighbour and writes the reduced tab set. |
+| `300-add-view-menu.png` | The "+" menu lists only unopened views. |
+| `301-pending-reopened-state.png` | Pending reopened from "+" with filters, columns and sort unchanged. |
+| `302-restart-active-tab.png` | The open set and active History tab return after a relaunch. |
+| `303-restart-pending-state.png` | Pending state is unchanged after the restart. |
+| `304-close-last-tab-fallback.png` | Closing every view leaves the defined Files in Folder fallback. |
+| `305-all-open-before-fix.png` | Pre-fix overflow: all-open tabs are unreachable past the view-mode control. |
+| `306-all-open-scrolled.png` | Post-fix clipped/scrolled all-open strip with HTML active; "+" stays fixed. |
+| `307-tab-lifecycle-live.txt` | Environment, seed, steps, settings snapshots, overflow fix and residual notes. |
+
+## Command dispatch live check (2026-12-04)
+
+A disposable loopback server held three depot files and a label. The live
+debug GUI invoked representative commands from the toolbar, a menu and a
+context menu; each visible command text was compared with the server audit
+record and the returned listing. A server refusal and an invalid name stayed
+visible failures instead of closing as success.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `308-toolbar-refresh-dispatch.png` | P0-13 | Toolbar Refresh; the Files table stays at 3/3 and the Log lists the same three depot paths returned by the server. |
+| `309-activity-command-log.png` | P0-13 | Activity names `fcc user-files //...` with 3 items, plus user-have and user-opened for the same refresh. |
+| `310-actions-checkout-dispatch.png` | P0-13 | Actions > Check Out on util.rs; Activity and Log report `fcc user-edit //depot/src/util.rs`, and the file opens in the default changelist. |
+| `311-context-menu-commands.png` | P0-13 | File-row context menu with enabled commands and grayed entries (Mark for Add, Delete Local File, Change Filetype, Shelve), no silent placeholders. |
+| `312-context-mark-delete-dispatch.png` | P0-13 | Context Mark for Delete on util.rs; the Log reports the delete and the Pending view shows one open file. |
+| `313-context-disabled-mark-add.png` | P0-13 | Clicking the grayed Mark for Add on a tracked file does nothing; no command reaches the server. |
+| `314-context-revert-refused.png` | P0-13 | Context Revert Files on a modified unopened file is refused by the server; the red banner and Log show `file(s) not opened on this client.` |
+| `315-open-label-invalid-name.png` | P0-13 | Empty Open Label Spec name: inline `Enter a name.` and no command sent. |
+| `316-open-label-unknown-name.png` | P0-13 | Unknown label name opens a new-spec template with empty fields, not a fabricated existing label. |
+| `317-live-command-dispatch.txt` | P0-13 | Environment, build hashes, seed, step log, audit excerpt, server state and residual notes. |
+
