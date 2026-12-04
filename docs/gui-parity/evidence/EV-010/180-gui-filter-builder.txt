@@ -79,7 +79,7 @@ Targeted checks
   cargo test -p forcecraft-gui
     -> 152 passed, 0 failed, 0 ignored.
   ./scripts/check-evidence-index.sh
-    -> evidence-index: ok: 165 numbered files, contiguous 1..165, all indexed.
+    -> evidence-index: ok: 180 numbered files, contiguous 1..180, all indexed.
   ./scripts/check-original-prose.sh
     -> original-prose: ok.
 
