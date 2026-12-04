@@ -169,6 +169,26 @@ inline validation before any write.
 | `172-new-workspace-existing-name.png` | P0-0.4 | New Workspace with the existing name custws shows the "already exists" validation error and does not create or overwrite. |
 | `173-workspace-save-result.png` | P0-0.4 | The unchanged save closes the editor and the Log reports "Workspace 'custws' saved." |
 
+## Filter builder facade live check (2026-12-04)
+
+A disposable server and workspace held four streams (two of them development),
+three submitted changes and two numbered pending changelists. On the live debug
+GUI, the Streams field/operator controls changed the predicate and reduced the
+table to the two matching rows; an unsupported Streams field stayed labelled
+"(ignored: no data)" and returned all rows. The Pending view exposed a real
+count/rows mismatch, which is fixed and re-checked here. Files, which has no
+filter bar, keeps its filter commands visibly disabled.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `174-gui-filter-streams-initial.png` | P0-0.5 | Streams with no filter: "4 matches" and four rows (dev, feat, main, rel); summary says "none applied". |
+| `175-gui-filter-streams-applied.png` | P0-0.5 | Streams with Type is "development": "2 matches" and only dev and feat are drawn. |
+| `176-gui-filter-field-ignored.png` | P0-0.5 | Streams with the unsupported Depot field: summary says "(ignored: no data)" and all four rows return; the count agrees. |
+| `177-gui-filter-pending-bug.png` | P0-0.5 | Before the fix: Pending "Files is 1" reported "2 matches" but still drew the default, 4 and 5 changelists. |
+| `178-gui-filter-pending-fixed.png` | P0-0.5 | After the fix: the same filter reports "2 matches" and draws only changes 4 and 5. |
+| `179-gui-filter-disabled-files.png` | P0-0.5 | Files in Folder has no filter bar; Save Filter…, Clear Filter and Refresh Filter are greyed out in the menu. |
+| `180-gui-filter-builder.txt` | P0-0.5 | Environment, seed, input/capture method, the two defects and fixes, targeted checks and residual notes. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -317,3 +337,10 @@ without updating its references.
 | `171-workspace-save-roundtrip.txt` | Environment, hashes and field-by-field comparison for the unchanged workspace save. |
 | `172-new-workspace-existing-name.png` | New Workspace rejects an existing name with inline validation. |
 | `173-workspace-save-result.png` | Editor closes after the save and the Log reports the workspace save. |
+| `174-gui-filter-streams-initial.png` | Streams with no filter: 4 matches and four rows. |
+| `175-gui-filter-streams-applied.png` | Streams filtered to Type is "development": 2 matches and two rows. |
+| `176-gui-filter-field-ignored.png` | Streams unsupported Depot field labelled ignored; all four rows remain. |
+| `177-gui-filter-pending-bug.png` | Pending "Files is 1" before the fix: 2 matches but three rows. |
+| `178-gui-filter-pending-fixed.png` | Pending "Files is 1" after the fix: 2 matches and two rows. |
+| `179-gui-filter-disabled-files.png` | Files view with the filter commands visibly disabled. |
+| `180-gui-filter-builder.txt` | Filter facade run: environment, seed, method, defects, checks and residual. |
