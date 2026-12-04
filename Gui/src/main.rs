@@ -2010,6 +2010,14 @@ fn classify_line_severity(text: &str, error: bool) -> LogSeverity {
     if !error {
         return LogSeverity::Info;
     }
+    // The core reports an empty open list on stderr with a 5xxx record, so it
+    // arrives with the error flag set. It is the normal reply, not a failure.
+    if matches!(
+        text.trim(),
+        "File(s) not opened on this client." | "File(s) not opened anywhere."
+    ) {
+        return LogSeverity::Info;
+    }
     let lower = text.to_ascii_lowercase();
     if lower.contains("warning") || lower.starts_with("warn:") {
         LogSeverity::Warning
@@ -70940,6 +70948,25 @@ mod shelf_workflow_tests {
         app.open_delete_shelf_dialog(Some(7));
         assert!(app.delete_shelf_confirm.is_none());
         assert_eq!(app.status, "Select a changelist with shelved files first");
+    }
+
+    #[test]
+    fn empty_open_list_after_shelve_is_informational() {
+        // Shelve-with-revert can leave no open files. The core sends the empty
+        // open list with its warning/error flag raised; it must not surface as
+        // a command error beside a successful shelf.
+        assert!(matches!(
+            classify_line_severity("File(s) not opened on this client.", true),
+            LogSeverity::Info
+        ));
+        assert!(matches!(
+            classify_line_severity("File(s) not opened anywhere.", true),
+            LogSeverity::Info
+        ));
+        assert!(matches!(
+            classify_line_severity("shelve failed", true),
+            LogSeverity::Error
+        ));
     }
 
     #[test]
