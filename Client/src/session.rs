@@ -1,7 +1,7 @@
 //! One protocol session: command framing, prompts, file transfer, and spec
 //! exchange. A session is opened per command, matching the server's model.
 
-use crate::net::{self, CancelToken, Conn, ServerAddr, TicketStore, TrustStore};
+use crate::net::{self, CancelToken, Conn, ProxyConfig, ServerAddr, TicketStore, TrustStore};
 use crate::protocol::{decode, encode, Message};
 use crate::ui::Ui;
 use std::collections::{HashMap, VecDeque};
@@ -311,12 +311,32 @@ impl<'a> Session<'a> {
         Self::open_with_cancel(cfg, ui, None)
     }
 
+    /// Open a session through an explicit proxy. The proxy is a connection
+    /// parameter rather than a `Config` field so front ends that do not expose
+    /// a proxy setting keep the direct path.
+    pub fn open_with_proxy(
+        cfg: &'a Config,
+        ui: &'a mut dyn Ui,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<Self, String> {
+        Self::open_inner(cfg, ui, None, proxy)
+    }
+
     /// Open a session that a front end can cancel. The token is optional so
     /// the CLI and every existing caller keep the plain `open` entry point.
     pub fn open_with_cancel(
         cfg: &'a Config,
         ui: &'a mut dyn Ui,
         cancel: Option<CancelToken>,
+    ) -> Result<Self, String> {
+        Self::open_inner(cfg, ui, cancel, None)
+    }
+
+    fn open_inner(
+        cfg: &'a Config,
+        ui: &'a mut dyn Ui,
+        cancel: Option<CancelToken>,
+        proxy: Option<&ProxyConfig>,
     ) -> Result<Self, String> {
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(net::cancelled_message());
@@ -327,7 +347,7 @@ impl<'a> Session<'a> {
             None
         };
         let policy = net::trust_policy(cfg.ca_file.as_deref(), pinned, cfg.insecure);
-        let mut link = net::connect_with_cancel(&cfg.addr, policy, cancel.as_ref())?;
+        let mut link = net::connect_with_proxy(&cfg.addr, policy, cancel.as_ref(), proxy)?;
         let greeted = net::greet(&mut link.conn, &cfg.addr, &cfg.user, &cfg.client, &cfg.cwd);
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(net::cancelled_message());
@@ -398,8 +418,12 @@ impl<'a> Session<'a> {
             // Ask the server to stream accepted-source content back as a
             // normal download instead of writing a local path server-side, and
             // confirm the local write so the server only marks the record
-            // resolved after the file is on disk.
-            cmd.put("resolveCallback", "1").put("resolveAck", "1");
+            // resolved after the file is on disk. The safe callback lets the
+            // server ask whether this workspace still matches the base before
+            // it allows `-as`.
+            cmd.put("resolveCallback", "1")
+                .put("resolveAck", "1")
+                .put("resolveSafeCallback", "1");
         }
         self.send(&cmd)?;
         self.drive()?;
@@ -1016,6 +1040,23 @@ impl<'a> Session<'a> {
                 .put("path", path.as_str())
                 .put("type", msg.get_str("type").unwrap_or("000"))
                 .put("handle", msg.get_str("handle").unwrap_or("revert"))
+                .put("digest", digest.as_str())
+                .put("status", status)
+                .put("func2", msg.get_str("func2").unwrap_or(""))
+                .put("confirm", confirm.as_str())
+                .put("func", confirm.as_str());
+        } else if confirm == "server-ResolveSafe" {
+            // The server cannot inspect a remote workspace; hash the copy here
+            // and report whether it still equals the recorded base revision.
+            let digest = msg.get_str("digest").unwrap_or("").to_string();
+            let status = match self.safe_workspace_path(&path) {
+                Some(safe) => reconcile_status(&safe, &digest),
+                None => "missing",
+            };
+            reply
+                .put("path", path.as_str())
+                .put("type", msg.get_str("type").unwrap_or("000"))
+                .put("handle", msg.get_str("handle").unwrap_or("resolve"))
                 .put("digest", digest.as_str())
                 .put("status", status)
                 .put("func2", msg.get_str("func2").unwrap_or(""))
@@ -2777,6 +2818,89 @@ mod tests {
         let (file, offset, _context) = open_resume_part(&part, 5).unwrap();
         assert_eq!(offset, 0);
         assert_eq!(file.metadata().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_runs_through_an_http_connect_proxy() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let dir = temp_dir("proxy-sync").canonicalize().unwrap();
+        let target = dir.join("proxied.txt");
+        let data = b"proxied content".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_path = target.clone();
+        let digest_for_server = digest.clone();
+        let body = data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting(&mut stream, false);
+            send_message(
+                &mut stream,
+                &open_file_message(&target_path, size, &digest_for_server, false),
+            );
+            send_message(&mut stream, &write_file_message(&body));
+            send_message(&mut stream, &close_file_message());
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = proxy_listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let expected = format!("CONNECT 127.0.0.1:{port} HTTP/1.1");
+            let text = String::from_utf8_lossy(&head);
+            assert_eq!(text.lines().next(), Some(expected.as_str()));
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .unwrap();
+
+            let mut upstream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let mut client_read = stream.try_clone().unwrap();
+            let mut upstream_write = upstream.try_clone().unwrap();
+            let up = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut client_read, &mut upstream_write);
+                let _ = upstream_write.shutdown(Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut upstream, &mut stream);
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = up.join();
+        });
+
+        let cfg = sync_config(port, &dir);
+        let proxy_cfg = ProxyConfig {
+            kind: net::ProxyKind::HttpConnect,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let outcome = {
+            let mut ui = SilentUi;
+            let session =
+                Session::open_with_proxy(&cfg, &mut ui, Some(&proxy_cfg)).unwrap();
+            session
+                .run("user-sync", &[String::from("//depot/proxied.txt")])
+                .unwrap()
+        };
+
+        server.join().unwrap();
+        proxy.join().unwrap();
+        assert!(!outcome.error);
+        assert_eq!(fs::read(&target).unwrap(), data);
         let _ = fs::remove_dir_all(&dir);
     }
 }

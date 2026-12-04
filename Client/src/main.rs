@@ -5,7 +5,7 @@
 //! workspace and administration commands implemented by the ForceCraft server.
 
 use forcecraft_client::config;
-use forcecraft_client::net::{self, ServerAddr, TrustStore};
+use forcecraft_client::net::{self, ProxyConfig, ServerAddr, TrustStore};
 use forcecraft_client::session::{Config, Session};
 use forcecraft_client::ui::Ui;
 use std::io::{Read, Write};
@@ -174,9 +174,16 @@ fn real_main(
                 .to_string(),
         );
     }
+    let proxy = opts
+        .proxy
+        .clone()
+        .or_else(|| lookup("FORCECRAFT_PROXY"))
+        .map(|value| ProxyConfig::parse_optional(&value))
+        .transpose()?
+        .flatten();
 
     if command.as_deref() == Some("trust") {
-        return cmd_trust(&port, &trust, &cmd_args, out);
+        return cmd_trust(&port, &trust, &cmd_args, proxy.as_ref(), out);
     }
 
     let Some(command) = command else {
@@ -259,7 +266,7 @@ fn real_main(
 
     let outcome = {
         let mut ui = CliUi::new(&mut *out, &mut *err);
-        Session::open(&cfg, &mut ui)?.run(func, &server_args)?
+        Session::open_with_proxy(&cfg, &mut ui, proxy.as_ref())?.run(func, &server_args)?
     };
     if let Some(data) = outcome.spec {
         // A specification form ends with one blank line. Raw `client-OutputData`
@@ -306,6 +313,7 @@ struct Options {
     password: Option<String>,
     insecure: bool,
     ca_file: Option<String>,
+    proxy: Option<String>,
     verbose: bool,
     help: bool,
     version: bool,
@@ -346,6 +354,9 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                 }
                 "ca-file" => {
                     opts.ca_file = Some(option_value(argv, &mut i, "--ca-file", inline)?)
+                }
+                "proxy" => {
+                    opts.proxy = Some(option_value(argv, &mut i, "--proxy", inline)?)
                 }
                 "verbose" => {
                     require_no_value("--verbose", &inline)?;
@@ -665,6 +676,7 @@ fn cmd_trust(
     port: &str,
     trust: &Path,
     args: &[String],
+    proxy: Option<&ProxyConfig>,
     out: &mut impl Write,
 ) -> Result<u8, String> {
     let addr = ServerAddr::parse(port)?;
@@ -692,7 +704,7 @@ fn cmd_trust(
             addr.key()
         ));
     }
-    let link = net::connect(&addr, net::TrustPolicy::AcceptAny)?;
+    let link = net::connect_with_proxy(&addr, net::TrustPolicy::AcceptAny, None, proxy)?;
     let Some(cert) = link.cert else {
         return Err("the server did not present a certificate".to_string());
     };
@@ -924,6 +936,10 @@ fn help_text(topic: Option<&str>) -> String {
         text,
         "      --ca-file PATH    validate the server chain and name against a CA PEM file"
     );
+    let _ = writeln!(
+        text,
+        "      --proxy URL       HTTP CONNECT or SOCKS5 proxy (env FORCECRAFT_PROXY)"
+    );
     let _ = writeln!(text, "  -v, --verbose         show wire message names on stderr");
     let _ = writeln!(text, "  -h, --help            this help");
     let _ = writeln!(text, "  -V, --version         client version");
@@ -993,7 +1009,11 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "             FORCECRAFT_CA_FILE (CA-chain validation)"
+        "             FORCECRAFT_CA_FILE (CA-chain validation),"
+    );
+    let _ = writeln!(
+        text,
+        "             FORCECRAFT_PROXY (HTTP CONNECT or SOCKS5 proxy)"
     );
     let _ = writeln!(text);
     let _ = writeln!(
@@ -1331,6 +1351,15 @@ mod tests {
             parse_args(&strings(&["--ca-file=/tmp/ca.pem", "info"])).unwrap();
         assert_eq!(opts.ca_file.as_deref(), Some("/tmp/ca.pem"));
 
+        let (opts, command, _) =
+            parse_args(&strings(&["--proxy", "socks5://127.0.0.1:1080", "info"])).unwrap();
+        assert_eq!(opts.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(command.as_deref(), Some("info"));
+
+        let (opts, _, _) =
+            parse_args(&strings(&["--proxy=http://127.0.0.1:8080", "info"])).unwrap();
+        assert_eq!(opts.proxy.as_deref(), Some("http://127.0.0.1:8080"));
+
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_and_report(
@@ -1368,6 +1397,7 @@ mod tests {
             (&["--port"][..], "--port"),
             (&["--user"][..], "--user"),
             (&["--ca-file"][..], "--ca-file"),
+            (&["--proxy"][..], "--proxy"),
             (&["-vp"][..], "-p"),
             (&["-kvP"][..], "-P"),
         ] {
@@ -1409,7 +1439,7 @@ mod tests {
         std::fs::write(&path, format!("example:1666 {pin}\n")).unwrap();
 
         let mut out = Vec::new();
-        let code = cmd_trust("ssl:example:1666", &path, &strings(&["-l"]), &mut out).unwrap();
+        let code = cmd_trust("ssl:example:1666", &path, &strings(&["-l"]), None, &mut out).unwrap();
         assert_eq!(code, 0);
         assert_eq!(
             String::from_utf8_lossy(&out),
@@ -1417,21 +1447,21 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        cmd_trust("ssl:example:1666", &path, &strings(&["-d"]), &mut out).unwrap();
+        cmd_trust("ssl:example:1666", &path, &strings(&["-d"]), None, &mut out).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out),
             "Removed trust for example:1666.\n"
         );
 
         let mut out = Vec::new();
-        cmd_trust("ssl:example:1666", &path, &strings(&["-d"]), &mut out).unwrap();
+        cmd_trust("ssl:example:1666", &path, &strings(&["-d"]), None, &mut out).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out),
             "No trust entry for example:1666.\n"
         );
 
         let mut out = Vec::new();
-        let error = cmd_trust("127.0.0.1:1666", &path, &strings(&[]), &mut out).unwrap_err();
+        let error = cmd_trust("127.0.0.1:1666", &path, &strings(&[]), None, &mut out).unwrap_err();
         assert!(error.contains("not a TLS address"), "{error}");
         assert!(out.is_empty(), "an error wrote to stdout");
 

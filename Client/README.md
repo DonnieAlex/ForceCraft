@@ -57,12 +57,13 @@ Global options go **before** the command, so command flags such as
 | `-d, --cwd PATH` | working directory reported to the server |
 | `-P, --password PASS` | password for `login`/`passwd` (env `P4PASSWD`) |
 | `--insecure` | accept any TLS certificate (testing only) |
+| `--proxy URL` | HTTP CONNECT or SOCKS5 proxy for the p4 connection (env `FORCECRAFT_PROXY`) |
 | `-v, --verbose` | print wire message names to stderr |
 | `-h, --help` | help; `fcc help <command>` for one command |
 | `-V, --version` | version |
 
 Environment: `P4PORT`, `P4USER`, `P4CLIENT`, `P4PASSWD`, `P4TICKETS`,
-`FORCECRAFT_TRUST`.
+`FORCECRAFT_TRUST`, `FORCECRAFT_CA_FILE`, `FORCECRAFT_PROXY`.
 
 ## Commands
 
@@ -178,6 +179,28 @@ IPv4, hostnames, and bracketed IPv6 literals are accepted:
 ```sh
 fcc -p '[2001:db8::10]:1666' info
 fcc -p 'ssl:[2001:db8::10]:1666' trust -y
+```
+
+## Proxy connections
+
+Set `--proxy` or `FORCECRAFT_PROXY` to route the p4 TCP connection through a
+proxy. Accepted forms are:
+
+- `http://host:port` or a bare `host:port` for HTTP CONNECT,
+- `socks5://host:port` or `socks5h://host:port` for SOCKS5 without
+  authentication.
+
+The proxy is only a transport hop. `--port` still names the p4 server, so the
+TLS server name, certificate pin, and `--ca-file` chain check all apply to the
+server address rather than to the proxy. If the proxy rejects the tunnel or its
+reply is malformed, the command fails; `fcc` does not fall back to a direct
+connection. `--proxy none` (or `FORCECRAFT_PROXY=none`) cancels a proxy
+inherited from the environment or a settings file. The setting is read only by
+`fcc`; other front ends keep their direct connection.
+
+```sh
+fcc --proxy http://proxy.example:8080 -p ssl:p4.example.com:1666 info
+FORCECRAFT_PROXY=socks5://proxy.example:1080 fcc -p p4.example.com:1666 info
 ```
 
 ## Tickets
