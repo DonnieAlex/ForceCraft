@@ -67360,6 +67360,19 @@ fn draw_square_button(
         .on_hover_text(tooltip);
 }
 
+/// Two line segments that draw a check mark inside `box`. The mark is painted
+/// with lines rather than a Unicode glyph because the bundled proportional
+/// font does not cover U+2713, so a text glyph rendered as an empty box while
+/// the filter state was still active.
+fn check_mark_segments(box_rect: Rect) -> [(Pos2, Pos2); 2] {
+    let x = |fraction: f32| box_rect.left() + box_rect.width() * fraction;
+    let y = |fraction: f32| box_rect.top() + box_rect.height() * fraction;
+    [
+        (Pos2::new(x(0.22), y(0.52)), Pos2::new(x(0.42), y(0.74))),
+        (Pos2::new(x(0.42), y(0.74)), Pos2::new(x(0.78), y(0.26))),
+    ]
+}
+
 fn checkbox(ui: &mut egui::Ui, rect: Rect, checked: bool, label: &str) -> bool {
     let painter = ui.painter();
     let box_rect = Rect::from_center_size(
@@ -67369,13 +67382,9 @@ fn checkbox(ui: &mut egui::Ui, rect: Rect, checked: bool, label: &str) -> bool {
     painter.rect_filled(box_rect, 0.0, BG_ALT);
     painter.rect_stroke(box_rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0x6A, 0x6B, 0x6D)));
     if checked {
-        painter.text(
-            box_rect.center(),
-            Align2::CENTER_CENTER,
-            "✓",
-            FontId::proportional(11.0),
-            TEXT_SOFT,
-        );
+        for (start, end) in check_mark_segments(box_rect) {
+            painter.line_segment([start, end], Stroke::new(1.6_f32, TEXT_SOFT));
+        }
     }
     painter.text(
         Pos2::new(rect.left() + 22.0, rect.center().y),
@@ -74008,6 +74017,23 @@ mod saved_filter_tests {
             stored.get(&format!("{prefix}last")).map(String::as_str),
             Some("Keep")
         );
+    }
+
+    #[test]
+    fn check_mark_segments_stay_inside_the_box_and_are_visible() {
+        let box_rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::splat(13.0));
+        let segments = check_mark_segments(box_rect);
+        for (start, end) in segments {
+            assert!(
+                box_rect.contains(start),
+                "start {start:?} outside {box_rect:?}"
+            );
+            assert!(box_rect.contains(end), "end {end:?} outside {box_rect:?}");
+            assert!(
+                start.distance(end) >= 2.0,
+                "check-mark segment is too short to see: {start:?}..{end:?}"
+            );
+        }
     }
 }
 
