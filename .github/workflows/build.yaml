@@ -131,11 +131,22 @@ jobs:
         run: |
           dnf install -y --setopt=install_weak_deps=False --nobest \
             ca-certificates git tar gzip xz \
-            gcc gcc-c++ make pkgconf-pkg-config perl
+            gcc gcc-c++ make pkgconf-pkg-config perl python3
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
       - name: Build
         run: cargo build --release
+      # The SBOM reads the local Cargo cache only. Fetching the full locked
+      # graph first keeps the generator offline even when the build target did
+      # not need every platform-specific crate.
+      - name: Generate SBOM
+        run: |
+          bash -n scripts/generate-sbom.sh
+          scripts/generate-sbom.sh --check
+          scripts/generate-sbom.sh --output forcecraft-sbom.cdx.json
+          python3 -c 'import json; document = json.load(open("forcecraft-sbom.cdx.json", encoding="utf-8")); assert document["bomFormat"] == "CycloneDX"; assert document["components"]; print("sbom ok", len(document["components"]), "components")'
       - name: Download desktop client
         uses: actions/download-artifact@v4
         with:
@@ -148,10 +159,12 @@ jobs:
           cp target/release/forcecraft target/release/forcecraft-proxy target/release/forcecraft-broker target/release/fcc dist/
           cp scripts/install-server-linux.sh dist/
           cp Server/INSTALLATION_INSTRUCTIONS.md dist/
+          cp forcecraft-sbom.cdx.json dist/
           chmod +x dist/forcecraft dist/forcecraft-proxy dist/forcecraft-broker dist/fcc dist/forcecraft-gui
           tar -czf forcecraft-linux-x86_64.tar.gz -C dist \
             forcecraft forcecraft-proxy forcecraft-broker fcc forcecraft-gui \
-            install-server-linux.sh INSTALLATION_INSTRUCTIONS.md
+            install-server-linux.sh INSTALLATION_INSTRUCTIONS.md \
+            forcecraft-sbom.cdx.json
       # Integrity data published beside the tarball. The checksum line uses the
       # archive name exactly as uploaded, so `sha256sum -c` works from the
       # directory holding both downloaded files. The optional release signature
@@ -164,6 +177,7 @@ jobs:
           path: |
             forcecraft-linux-x86_64.tar.gz
             forcecraft-linux-x86_64.tar.gz.sha256
+            forcecraft-sbom.cdx.json
 
   # Scheduled and manual runs both publish. A rerun on the same version updates
   # the release and overwrites its assets instead of failing on an existing tag.
@@ -171,6 +185,9 @@ jobs:
   # Integrity: the packaging job publishes the tarball together with
   # `forcecraft-linux-x86_64.tar.gz.sha256`. Consumers verify the download with
   #   sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256
+  #
+  # The same job generates `forcecraft-sbom.cdx.json` from the locked Cargo
+  # graph, puts it inside the tarball and uploads it as a separate asset.
   #
   # Signing is OPT-IN. Set the repository secret FORCECRAFT_SIGNING_KEY to an
   # ASCII-armored private release key (a dedicated, unprotected CI key is
@@ -230,14 +247,18 @@ jobs:
             from commit ${{ github.sha }}.
 
             Built and tested in Rocky Linux 9. The tarball contains the server,
-            proxy, broker, fcc and the desktop client.
+            proxy, broker, fcc and the desktop client, plus the SBOM.
+
+            `forcecraft-sbom.cdx.json` is also published beside the tarball:
+            a CycloneDX 1.5 SBOM generated from the locked Cargo graph.
 
             Verify the download with
             `sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256`. When a signing
             key is configured, `forcecraft-linux-x86_64.tar.gz.sha256.asc` is a
             detached signature over that checksum file.
-          # forcecraft-* matches the tarball, its .sha256 and, when signing is
-          # enabled, the optional .asc. gui-bin.tar.gz is deliberately excluded.
+          # forcecraft-* matches the tarball, its .sha256, the SBOM and, when
+          # signing is enabled, the optional .asc. gui-bin.tar.gz is
+          # deliberately excluded.
           files: forcecraft-*
           target_commitish: ${{ github.sha }}
           fail_on_unmatched_files: true
