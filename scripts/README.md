@@ -109,6 +109,16 @@ FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
   manifest covers the references, and requires private files to be owner-only.
   Missing or corrupt entries are listed and the script exits nonzero. Use
   `--quiet` for exit status only.
+- `upgrade-drill.sh` proves the upgrade/rollback procedure on a disposable
+  install layout: seed a server, checkpoint and verify a bundle, save the
+  pre-upgrade binary/environment/root, replace the staged binary and
+  environment, serve old and new data, then restore the saved pair and confirm
+  the pre-upgrade state is back. It runs the Linux installer only with
+  `--dry-run` and never touches systemd or system paths. Without `--new-binary`
+  the replacement is the same build, so it proves the procedure rather than a
+  schema upgrade. See
+  [`docs/upgrade-rollback.md`](../docs/upgrade-rollback.md) and
+  [`docs/gui-parity/evidence/EV-010/136-upgrade-drill.txt`](../docs/gui-parity/evidence/EV-010/136-upgrade-drill.txt).
 - `prune-checkpoints.sh` is the dry-run-first retention helper. It scans
   `--dir` for checkpoint pairs and bundle directories, verifies bundles with
   `verify-backup.sh` at removal time, and keeps at least three verified bundles
