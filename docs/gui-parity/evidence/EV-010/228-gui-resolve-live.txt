@@ -110,12 +110,12 @@ Residual notes
     fallback was not needed.
 
 Artifacts
-  200-gui-resolve-dialog-source-target-merged.png
-  201-gui-resolve-accept-target-confirm.png
-  202-gui-resolve-target-result.png
-  203-gui-resolve-accept-source-confirm.png
-  204-gui-resolve-source-result.png
-  205-gui-resolve-merged-edited.png
-  206-gui-resolve-accept-merged-confirm.png
-  207-gui-resolve-merged-result.png
-  208-gui-resolve-am-before-fix.png
+  219-gui-resolve-dialog-source-target-merged.png
+  220-gui-resolve-accept-target-confirm.png
+  221-gui-resolve-target-result.png
+  222-gui-resolve-accept-source-confirm.png
+  223-gui-resolve-source-result.png
+  224-gui-resolve-merged-edited.png
+  225-gui-resolve-accept-merged-confirm.png
+  226-gui-resolve-merged-result.png
+  227-gui-resolve-am-before-fix.png
