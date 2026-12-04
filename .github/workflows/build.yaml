@@ -202,7 +202,8 @@ jobs:
           merge-multiple: true
       # Optional detached signature over the checksum file. The key exists only
       # in this step's environment and this runner's GNUPGHOME; both are
-      # discarded with the runner. Enable by setting FORCECRAFT_SIGNING_KEY; see
+      # discarded with the runner. Enable by setting FORCECRAFT_SIGNING_KEY; the
+      # key lifecycle is in docs/release-signing.md and the release gate is in
       # docs/release-clean-room.md. With the secret unset the step exits before
       # signing, so the default release stays checksum-only.
       - name: Sign checksum (optional)
