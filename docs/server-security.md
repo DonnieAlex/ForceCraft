@@ -77,8 +77,15 @@ For remote clients without the override:
 - `-at` (accept source/theirs) streams the source revision to a client that
   advertises `resolveCallback=1` (fcc/GUI), which writes it inside its own
   workspace; the server never touches the path. `-ay` and `-am` record the
-  decision only. Safe resolve (`-as`) is refused remotely because it must compare
-  the workspace body; sync/fetch and resolve locally instead.
+  decision only.
+- Safe resolve (`-as`) works remotely when the incoming revision equals the
+  recorded base: the decision is provable from depot metadata alone, so the
+  workspace is kept and nothing is streamed. Otherwise the server asks a
+  `resolveSafeCallback=1` client to hash its own copy of the file against the
+  base digest. `same` streams the source through the normal callback; any other
+  answer (or no capability) leaves the record unresolved and reports why. The
+  server still never opens a remote workspace path, and the client applies its
+  own canonical confinement before writing.
 
 For trusted shared-filesystem deployments (client and server on the same host,
 or a shared root), set `FORCECRAFT_ALLOW_REMOTE_WORKSPACE_IO=1` to restore the
@@ -306,8 +313,10 @@ or shared snapshot; it never decides locks locally.
   chain and SAN check to rustls' normal server verifier. It is separate from
   pinning and never falls back to a stored pin when the chain is invalid. It
   does not fetch CRLs, OCSP responses or certificate-transparency data.
-- Remote clients lose server-side resolve/fstat convenience (see above) because
-  the clean-room server does not implement the reference client's local
-  workspace callbacks for those paths.
+- Remote clients lose server-side fstat convenience (see above) because the
+  server does not inspect their workspace. Remote accept-source and safe
+  resolve are available only through the client callback; safe resolve also
+  depends on the client's own base-revision hash. A client that does not
+  advertise the capability keeps the fail-closed refusal.
 - The server is single-node. It is not a hardened multi-tenant sandbox; run it
   under a dedicated account and restrict filesystem access to its root.

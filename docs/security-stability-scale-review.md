@@ -123,8 +123,11 @@ what remains.
 - Client certificate mappings reload on new connections every few seconds when
   the map file changes, and a bad reload keeps the last good map. Revocation is
   removing the fingerprint; there is no CRL/OCSP workflow.
-- Remote safe resolve (`-as`) still requires local workspace access; source
-  resolve (`-at`) is supported through the callback.
+- Remote safe resolve (`-as`) is supported through the callback when the client
+  can prove its workspace still matches the base revision; a source-is-base
+  decision needs no workspace comparison. A client without the capability is
+  still refused, and the exact reference merge chunk counts are unavailable
+  because the workspace body stays client-side.
 - Remote `-at` is two-phase: `fcc`/GUI acknowledge the local write, and the
   server marks the record resolved only on a successful acknowledgement. A
   client-side write failure leaves the conflict unresolved and submit blocked.

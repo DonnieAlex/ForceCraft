@@ -398,8 +398,12 @@ impl<'a> Session<'a> {
             // Ask the server to stream accepted-source content back as a
             // normal download instead of writing a local path server-side, and
             // confirm the local write so the server only marks the record
-            // resolved after the file is on disk.
-            cmd.put("resolveCallback", "1").put("resolveAck", "1");
+            // resolved after the file is on disk. The safe callback lets the
+            // server ask whether this workspace still matches the base before
+            // it allows `-as`.
+            cmd.put("resolveCallback", "1")
+                .put("resolveAck", "1")
+                .put("resolveSafeCallback", "1");
         }
         self.send(&cmd)?;
         self.drive()?;
@@ -1016,6 +1020,23 @@ impl<'a> Session<'a> {
                 .put("path", path.as_str())
                 .put("type", msg.get_str("type").unwrap_or("000"))
                 .put("handle", msg.get_str("handle").unwrap_or("revert"))
+                .put("digest", digest.as_str())
+                .put("status", status)
+                .put("func2", msg.get_str("func2").unwrap_or(""))
+                .put("confirm", confirm.as_str())
+                .put("func", confirm.as_str());
+        } else if confirm == "server-ResolveSafe" {
+            // The server cannot inspect a remote workspace; hash the copy here
+            // and report whether it still equals the recorded base revision.
+            let digest = msg.get_str("digest").unwrap_or("").to_string();
+            let status = match self.safe_workspace_path(&path) {
+                Some(safe) => reconcile_status(&safe, &digest),
+                None => "missing",
+            };
+            reply
+                .put("path", path.as_str())
+                .put("type", msg.get_str("type").unwrap_or("000"))
+                .put("handle", msg.get_str("handle").unwrap_or("resolve"))
                 .put("digest", digest.as_str())
                 .put("status", status)
                 .put("func2", msg.get_str("func2").unwrap_or(""))

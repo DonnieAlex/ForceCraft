@@ -207,3 +207,4 @@ without updating its references.
 | `133-mixed-300-load.txt` | Mixed read/add 300-session storm after M1-M7; zero errors, default and store+lazy p50/p99 and peak RSS. |
 | `134-m8-10m.txt` | M8 10M store+lazy acceptance: 7.7 MiB startup RSS, full 10,000,001-line listing, restart and restore. |
 | `135-64-client-load.txt` | 64-client full profile after M1-M7; default and store+lazy, reference and clean-room clients, medians of three runs. |
+| `136-remote-safe-resolve.txt` | Remote safe resolve callback: base-revision proof, source streaming, fail-closed legacy and changed-workspace paths. |

@@ -308,8 +308,10 @@ Targets:
       localhost does not count as local. Initial-password bootstrap is likewise
       opt-in. See [`server-security.md`](server-security.md).
 - [x] Remote integrate/merge force an explicit resolve; remote `revert -a`
-      keeps files open; remote accept-source/safe resolve is refused.
+      keeps files open.
 - [x] Remote accept-source resolve callback (fcc/GUI downloads the source revision and writes it client-side).
+- [x] Remote safe resolve callback: the client proves its workspace matches the
+      base, or the record stays unresolved with the documented refusal.
 - [x] Optional mutual TLS with a client-certificate fingerprint→user map (fcc/GUI client certs supported).
 - [x] Local per-command JSON audit log (`FORCECRAFT_AUDIT_LOG`); external shipping is a collector concern.
 
