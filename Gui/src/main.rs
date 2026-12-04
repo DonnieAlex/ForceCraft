@@ -490,7 +490,7 @@ const HELP_WHATS_NEW_ENTRIES: &[&str] = &[
 // refresh instead of issuing a command per widget per frame, and keeps its own
 // counts so it cannot disturb the main tables' selection or filters.
 const DASH_WIDGET_COUNT: usize = 9;
-const DASH_STEP_COUNT: usize = 7;
+const DASH_STEP_COUNT: usize = 8;
 const DASH_RECENT_DEFAULT: usize = 20;
 const DASH_RECENT_MAX: usize = 100;
 const DASH_COLUMNS_DEFAULT: usize = 5;
@@ -498,7 +498,6 @@ const DASH_COLUMNS_MIN: usize = 2;
 const DASH_COLUMNS_MAX: usize = 5;
 const DASH_TILE_HEIGHT: f32 = 52.0;
 const DASH_TILE_GAP: f32 = 6.0;
-const DASH_RESOLVE_NOTE: &str = "No unresolved files were reported.";
 const DASH_MOTD_NOTE: &str = "Unavailable: this core exposes no Message of the Day command.";
 const DASH_WHATS_NEW_NOTE: &str =
     "Local only: opens the non-authoritative notes shipped with this build. No release-notes or \
@@ -1156,6 +1155,7 @@ enum Job {
     DashSubmitted,
     DashJobs,
     DashFixes,
+    DashResolve,
     Sync,
     Login,
     Logout,
@@ -3092,7 +3092,7 @@ impl DashWidget {
 
     fn source(self) -> &'static str {
         match self {
-            DashWidget::PendingChanges => "user-changes -s pending",
+            DashWidget::PendingChanges => "user-changes -s pending + -s shelved",
             DashWidget::OpenFiles => "user-opened",
             DashWidget::Shelved => "user-changes -s shelved (changelists; no separate file count)",
             DashWidget::Submitted => "user-changes -m <limit>",
@@ -3100,7 +3100,7 @@ impl DashWidget {
             DashWidget::Fixes => "user-fixes",
             DashWidget::Have => "user-have",
             DashWidget::OutOfSync => "user-have + user-files",
-            DashWidget::Resolve => "user-resolve",
+            DashWidget::Resolve => "user-resolve -n",
         }
     }
 
@@ -3148,6 +3148,18 @@ struct Dashboard {
     /// Chain-level error (offline, start failure, aborted probe).
     error: Option<String>,
     metrics: [DashMetric; DASH_WIDGET_COUNT],
+    /// Numbered pending changes returned by `changes -s pending`.
+    pending_changes: BTreeSet<u32>,
+    /// Numbered changes returned by `changes -s shelved`. A shelf flips the
+    /// change status on the server, so these must be merged into the Pending
+    /// widget or it would report fewer changelists than the Pending view.
+    shelved_changes: BTreeSet<u32>,
+    /// Files returned by `resolve -n`, keyed by path so repeated preview lines
+    /// for one file count once.
+    unresolved: BTreeSet<String>,
+    /// The core reports "No file(s) to resolve." as a command error. For the
+    /// dashboard that is the normal empty result, not a failed probe.
+    resolve_empty: bool,
     recent: Vec<ChangeEntry>,
     recent_state: DashState,
     recent_note: String,
@@ -3167,6 +3179,10 @@ impl Default for Dashboard {
             updated: None,
             error: None,
             metrics: std::array::from_fn(|_| DashMetric::default()),
+            pending_changes: BTreeSet::new(),
+            shelved_changes: BTreeSet::new(),
+            unresolved: BTreeSet::new(),
+            resolve_empty: false,
             recent: Vec::new(),
             recent_state: DashState::Idle,
             recent_note: String::new(),
@@ -3185,8 +3201,30 @@ fn dashboard_job_widget(job: Job) -> Option<DashWidget> {
         Job::DashSubmitted => Some(DashWidget::Submitted),
         Job::DashJobs => Some(DashWidget::Jobs),
         Job::DashFixes => Some(DashWidget::Fixes),
+        Job::DashResolve => Some(DashWidget::Resolve),
         _ => None,
     }
+}
+
+/// Number of distinct numbered changelists that are still open. The server
+/// moves a change to the `shelved` status when its files are shelved, so the
+/// pending probe alone misses shelf-only changes that the Pending view keeps.
+fn dashboard_pending_count(pending: &BTreeSet<u32>, shelved: &BTreeSet<u32>) -> usize {
+    pending.union(shelved).copied().filter(|number| *number > 0).count()
+}
+
+/// Offline copy for the dashboard. A probe chain that starts and then loses the
+/// link clears the metric values, so the banner must not claim that the last
+/// successful counts are still on screen.
+fn dashboard_offline_note() -> &'static str {
+    "Not connected to a server; no counts are available until the connection returns."
+}
+
+/// The core signals an empty `resolve -n` result as a command error. The
+/// dashboard converts that one message into a successful zero count.
+fn is_empty_resolve_message(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.contains("no file(s) to resolve") || lower.contains("no files to resolve")
 }
 
 fn parse_dashboard_widgets(raw: &str) -> Option<[bool; DASH_WIDGET_COUNT]> {
@@ -21670,6 +21708,7 @@ impl App {
             Job::DashSubmitted => "Reading dashboard submitted changes…",
             Job::DashJobs => "Reading dashboard jobs…",
             Job::DashFixes => "Reading dashboard fixes…",
+            Job::DashResolve => "Reading dashboard unresolved files…",
             Job::Sync => "Synchronizing…",
             Job::Login => "Logging in…",
             Job::Logout => "Logging out…",
@@ -21792,6 +21831,11 @@ impl App {
             }
             Job::DashFixes => {
                 self.dashboard.metrics[DashWidget::Fixes.index()].value = 0;
+            }
+            Job::DashResolve => {
+                self.dashboard.unresolved.clear();
+                self.dashboard.resolve_empty = false;
+                self.dashboard.metrics[DashWidget::Resolve.index()].value = 0;
             }
             Job::PendingChanges => {
                 self.pending_changes.clear();
@@ -22168,6 +22212,7 @@ impl App {
             Job::DashSubmitted => Some(self.dashboard.recent.len()),
             Job::DashJobs => Some(self.dashboard.metrics[DashWidget::Jobs.index()].value),
             Job::DashFixes => Some(self.dashboard.metrics[DashWidget::Fixes.index()].value),
+            Job::DashResolve => Some(self.dashboard.metrics[DashWidget::Resolve.index()].value),
             _ => None,
         }
     }
@@ -22612,7 +22657,7 @@ impl App {
             self.dashboard.loading = false;
             self.dashboard.refresh_again = false;
             self.dashboard.error = Some(if self.dashboard.updated.is_some() {
-                "Not connected to a server; showing the last successful counts.".to_string()
+                dashboard_offline_note().to_string()
             } else {
                 "Not connected to a server; the dashboard stays unloaded.".to_string()
             });
@@ -22646,17 +22691,15 @@ impl App {
         self.dashboard.recent_state = DashState::Loading;
         self.dashboard.recent_note = "Refreshing…".to_string();
         self.dashboard.have.clear();
+        self.dashboard.pending_changes.clear();
+        self.dashboard.shelved_changes.clear();
+        self.dashboard.unresolved.clear();
+        self.dashboard.resolve_empty = false;
         for widget in DashWidget::ALL {
             let metric = &mut self.dashboard.metrics[widget.index()];
-            if widget == DashWidget::Resolve {
-                metric.state = DashState::Unsupported;
-                metric.value = 0;
-                metric.note = DASH_RESOLVE_NOTE.to_string();
-            } else {
-                metric.state = DashState::Loading;
-                metric.value = 0;
-                metric.note = "Refreshing…".to_string();
-            }
+            metric.state = DashState::Loading;
+            metric.value = 0;
+            metric.note = "Refreshing…".to_string();
         }
         self.start_dashboard_step(0);
         if self.busy.is_none() {
@@ -22694,6 +22737,7 @@ impl App {
             ),
             5 => self.start(Job::DashJobs, "user-jobs", vec![]),
             6 => self.start(Job::DashFixes, "user-fixes", vec![]),
+            7 => self.start(Job::DashResolve, "user-resolve", vec!["-n".to_string()]),
             _ => {}
         }
     }
@@ -22708,6 +22752,9 @@ impl App {
         if !self.dashboard.loading {
             return;
         }
+        // The empty resolve preview arrives with error set; treat it as a
+        // completed probe with zero unresolved files.
+        let error = error && !(widget == DashWidget::Resolve && self.dashboard.resolve_empty);
         if error {
             let note = format!("{} failed; see the Log.", widget.source());
             let metric = &mut self.dashboard.metrics[widget.index()];
@@ -22918,7 +22965,11 @@ impl App {
                         self.help_info_at = Some(Instant::now());
                     }
                     let severity = classify_line_severity(&text, error);
-                    if severity != LogSeverity::Info {
+                    // An empty resolve preview is a normal dashboard result,
+                    // even though the core marks the message as an error.
+                    let benign_dashboard_resolve =
+                        self.busy == Some(Job::DashResolve) && is_empty_resolve_message(&text);
+                    if severity != LogSeverity::Info && !benign_dashboard_resolve {
                         let command = match self.busy {
                             Some(job) => self.active_activity_command(job),
                             None => "fcc".to_string(),
@@ -22929,7 +22980,14 @@ impl App {
                             severity == LogSeverity::Warning,
                         );
                     }
-                    self.note_activity_line(&text, severity);
+                    self.note_activity_line(
+                        &text,
+                        if benign_dashboard_resolve {
+                            LogSeverity::Info
+                        } else {
+                            severity
+                        },
+                    );
                     if error && self.submit_stage != SubmitStage::Idle && self.submit.is_some() {
                         self.submit_errors.push(text.clone());
                     }
@@ -23048,16 +23106,28 @@ impl App {
                         Some(Job::DashPendingChanges) => {
                             if let Some(entry) = parse_change_entry(&text) {
                                 if entry.number > 0 {
+                                    self.dashboard.pending_changes.insert(entry.number);
                                     self.dashboard.metrics
                                         [DashWidget::PendingChanges.index()]
-                                    .value += 1;
+                                    .value = dashboard_pending_count(
+                                        &self.dashboard.pending_changes,
+                                        &self.dashboard.shelved_changes,
+                                    );
                                 }
                             }
                         }
                         Some(Job::DashShelves) => {
                             if let Some(entry) = parse_change_entry(&text) {
                                 if entry.number > 0 {
-                                    self.dashboard.metrics[DashWidget::Shelved.index()].value += 1;
+                                    self.dashboard.shelved_changes.insert(entry.number);
+                                    self.dashboard.metrics[DashWidget::Shelved.index()].value =
+                                        self.dashboard.shelved_changes.len();
+                                    self.dashboard.metrics
+                                        [DashWidget::PendingChanges.index()]
+                                    .value = dashboard_pending_count(
+                                        &self.dashboard.pending_changes,
+                                        &self.dashboard.shelved_changes,
+                                    );
                                 }
                             }
                         }
@@ -23085,6 +23155,15 @@ impl App {
                         Some(Job::DashFixes) => {
                             if parse_fixed_job(&text).is_some() {
                                 self.dashboard.metrics[DashWidget::Fixes.index()].value += 1;
+                            }
+                        }
+                        Some(Job::DashResolve) => {
+                            if is_empty_resolve_message(&text) {
+                                self.dashboard.resolve_empty = true;
+                            } else if let Some(record) = parse_resolve_record_line(&text) {
+                                self.dashboard.unresolved.insert(record.depot);
+                                self.dashboard.metrics[DashWidget::Resolve.index()].value =
+                                    self.dashboard.unresolved.len();
                             }
                         }
                         Some(Job::PendingChanges) => {
@@ -76639,6 +76718,63 @@ mod date_display_tests {
             format_date_time("2026-12-04T19:32:25 UTC", os),
             "04/12/2026 19:32:25"
         );
+    }
+}
+
+#[cfg(test)]
+mod dashboard_tests {
+    use super::*;
+
+    #[test]
+    fn pending_count_merges_shelf_only_changes_without_double_counting() {
+        let mut pending = BTreeSet::new();
+        let mut shelved = BTreeSet::new();
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 0);
+
+        pending.insert(7);
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 1);
+
+        // Shelving flips the change to the shelved status, so the pending probe
+        // no longer reports it; the union must still count it once.
+        pending.clear();
+        shelved.insert(7);
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 1);
+
+        pending.insert(8);
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 2);
+
+        // A change reported by both probes is one changelist, not two.
+        pending.insert(7);
+        assert_eq!(dashboard_pending_count(&pending, &shelved), 2);
+    }
+
+    #[test]
+    fn empty_resolve_message_is_recognised_as_a_zero_result() {
+        assert!(is_empty_resolve_message("No file(s) to resolve."));
+        assert!(is_empty_resolve_message("no files to resolve"));
+        assert!(!is_empty_resolve_message(
+            "/ws/tgt.txt - merging //depot/src_a.txt#2"
+        ));
+    }
+
+    #[test]
+    fn offline_note_does_not_claim_stale_counts_are_visible() {
+        let note = dashboard_offline_note();
+        assert!(note.contains("no counts"));
+        assert!(!note.contains("last successful"));
+    }
+
+    #[test]
+    fn resolve_preview_collapses_repeated_lines_for_one_file() {
+        let capture = "\
+/ws/src/tgt.txt - merging //depot/src/tgt.txt#2
+/ws/src/tgt.txt - merging //depot/src/tgt.txt#3
+/ws/src/other.txt - merging //depot/src/other.txt#2
+";
+        let records = parse_resolve_preview(capture);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].depot, "/ws/src/tgt.txt");
+        assert_eq!(records[0].preview_lines.len(), 2);
     }
 }
 

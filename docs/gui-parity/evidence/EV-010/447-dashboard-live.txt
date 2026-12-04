@@ -1,0 +1,133 @@
+Live GUI dashboard widget check — 2026-12-04
+
+Environment
+  worktree: ../fc-wt-278, branch issue/278-gui-dashboard
+  base: origin/master 0cfcb74
+  server: target/debug/forcecraft (sha256 10f275de343033a76c23c1961e640733229da20a68e81d0a2b067f6901d88a28)
+          FORCECRAFT_PORT=18778, FORCECRAFT_ROOT=/tmp/opencode/fc-278/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=dash
+  empty server: same binary, FORCECRAFT_PORT=18779,
+                FORCECRAFT_ROOT=/tmp/opencode/fc-278/root-empty
+  client: target/debug/fcc 0.1.0, user dash, workspace dash-ws,
+          root /tmp/opencode/fc-278/ws, view //depot/... //dash-ws/...
+  second client for the conflict seed: dash-src, root /tmp/opencode/fc-278/ws-src
+  GUI: target/debug/forcecraft-gui (sha256 46e181d4376493badf58d6c639196ba2093d6ac57758e78caa27f3e84768becb)
+       rebuilt from this branch; private kwin_wayland virtual Xwayland display :3,
+       X11 backend (WINIT_UNIX_BACKEND=x11), isolated FORCECRAFT_GUI_SETTINGS and
+       instance socket. Frames were captured from the rendered window; no frame
+       was edited. FORCECRAFT_GUI_TAB=dashboard and FORCECRAFT_GUI_SCREENSHOT
+       were used for the two hook captures (438 and 439); the remaining frames
+       are XGetImage captures of the same live window.
+
+Seed
+  change 2  "Initial seed": four files added (src/hello.txt, src/util.rs,
+            docs/readme.md, assets/pixel.png).
+  change 3  "Resolve base": src_a.txt and tgt_a.txt added.
+  change 4  "Second seed": hello.txt and util.rs edited to #2.
+  change 5  "Target side": tgt_a.txt edited to #2 in dash-ws.
+  change 6  "Source side": src_a.txt edited to #2 in dash-src.
+  change 7  "Pending dashboard work": hello.txt and util.rs opened, moved into
+            the numbered change and shelved; JOB-001 fixed to change 7.
+            The server reports change 7 with status shelved and still lists its
+            two open files.
+  change 8  "Advance hello head": hello.txt edited to #3 in dash-src.
+  change 9  "Timed refresh change": pixel.png opened and moved into change 9
+            after the first full dashboard frame, for the timer check.
+  In dash-ws: fcc integrate //depot/src_a.txt //depot/tgt_a.txt leaves
+  tgt_a.txt unresolved; fcc resolve -n reports the merging record.
+  JOB-002 exists without a fix.
+
+Server state after the seed (fcc queries against 127.0.0.1:18778)
+  changes -s pending                 change 9 only
+  changes -s shelved                 change 7 (still *pending* in the row)
+  changes -s submitted -m 100        6 rows (changes 2-8)
+  opened                             5 files (pixel.png in 9, readme.md and
+                                     tgt_a.txt in default, hello.txt and
+                                     util.rs in 7)
+  have                               6 rows
+  jobs                               2 rows
+  fixes                              1 row (JOB-001 fixed by change 7)
+  resolve -n                         1 row (/ws/tgt_a.txt - merging ...)
+  files //depot/...                  6 rows
+  Derived out-of-sync: hello.txt have #2 vs head #3, src_a.txt have #1 vs
+  head #2, the other four match -> 2.
+
+Defects found before the fix
+  1. Pending widget used only `changes -s pending`. Shelving flips change 7 to
+     the shelved status, so the widget showed 0 pending changelists while the
+     Pending view and `opened` still had change 7. 438 shows the pre-fix frame:
+     Pending 0, Shelved 1, Open 4. Fixed by merging the pending and shelved
+     change numbers into the Pending count, without double counting.
+  2. The Resolve widget never sent a command. It was forced to Unsupported and
+     painted "No unresolved files were reported." even though `resolve -n`
+     reported one file. 438 shows "—" for Resolve needed. Fixed by adding an
+     eighth probe, `user-resolve -n`, and counting distinct preview paths.
+  3. On an empty workspace the core reports "No file(s) to resolve." as a
+     command error. The new probe treated that as a failed source, stopped the
+     chain and raised an error toast. Fixed by accepting that message as a
+     successful zero result for the dashboard only. The Resolve workflow's own
+     handling is unchanged.
+  4. The offline banner said "showing the last successful counts" after a probe
+     chain had already reset the metric values to dashes. 444 is the pre-fix
+     frame. The copy now says that no counts are available until the connection
+     returns (445).
+
+Live observations
+  438  Pre-fix full dashboard on the seeded server: Pending 0 (wrong),
+       Open 4, Shelved 1, Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2,
+       Resolve "—" (wrong).
+  439  Post-fix full dashboard on the same seed: Pending 1, Open 4, Shelved 1,
+       Submitted 6, Jobs 2, Fixes 1, Have 6, Out of sync 2, Resolve 1 with the
+       note "user-resolve -n"; the recent table lists six submitted changes.
+  440  Widgets menu with all nine checkboxes selected.
+  441  After unchecking Jobs, Fixes and Have revisions and setting Columns to 3
+       from the live DragValue: six tiles in three columns; the persisted keys
+       are ui.dashboard.widgets=pending_changes,open_files,shelved,submitted,
+       out_of_sync,resolve, ui.dashboard.columns=3, ui.dashboard.recent_limit=20.
+  442  No input after change 9 was created outside the GUI: the 5-second timer
+       refreshed the open dashboard to Pending 2 and Open 5; Last updated read
+       "just now". No Update now click and no F5.
+  443  After SIGKILL and relaunch with the same settings: the six-widget,
+       three-column layout and the five open files returned; the timer refreshed
+       to the current counts.
+  444  Server stopped while the GUI was connected: the tiles changed to explicit
+       dashes and "Not connected; no refresh was attempted.", while the layout
+       keys stayed at six widgets and three columns. The old banner claimed the
+       last successful counts were on screen.
+  445  Same failure after the copy fix: "Not connected to a server; no counts
+       are available until the connection returns." with the six-widget,
+       three-column layout unchanged.
+  446  Empty dashboard against the second disposable server: Pending 0, Open 0,
+       Shelved 0, Submitted 0, Jobs 0, Fixes 0, Have 0, Resolve 0; Out of sync
+       is "—" with the note that the Files view must be open for the revision
+       comparison. The summary is all zeros. The unrelated "user-files" empty
+       workspace toast was dismissed before this frame.
+
+Checks
+  cargo test -p forcecraft-gui dashboard_tests   4 passed
+    dashboard_tests::pending_count_merges_shelf_only_changes_without_double_counting
+    dashboard_tests::resolve_preview_collapses_repeated_lines_for_one_file
+    dashboard_tests::empty_resolve_message_is_recognised_as_a_zero_result
+    dashboard_tests::offline_note_does_not_claim_stale_counts_are_visible
+  cargo test -p forcecraft-gui                   184 passed, 0 failed
+  scripts/check-original-prose.sh                pass
+  scripts/check-evidence-index.sh                see the PR note: 408-437 are
+                                                 reserved for parallel agents
+
+Residual
+  - There is still no "potential conflicts" widget: the submitted-changes reply
+    has no conflict field, so the recent table keeps that column empty instead of
+    inventing a count.
+  - "Pending changelists" counts numbered changes only; the default changelist
+    is not a row in `changes -s pending` and is not counted. This matches the
+    earlier dashboard contract and the numbered-change list.
+  - The summary line still names hidden widgets (Jobs/Fixes/Have) after they
+    are unchecked; only the tile grid and the Pending/Submitted counts follow
+    the visible set.
+  - The refresh check used the 5-second persisted interval. A zero interval
+    correctly reports "Auto-refresh off" and was not used for the timer frame.
+  - The failing-source check stopped the server; a server that stays reachable
+    but rejects only one probe was not produced.
+  - Only the X11/Xwayland backend was exercised.
+  - Frames 438 and 439 come from the built-in PPM hook at 2560x1391; the rest
+    are 1500x977 window captures from the private display.
