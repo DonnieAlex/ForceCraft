@@ -409,3 +409,13 @@ without updating its references.
 | `197-pending-submitted.png` | Change 2 submitted; the two files are at `#2` and only the default remains pending. |
 | `198-pending-submitted-view.png` | Submitted Changelists lists change 2. |
 | `199-pending-changelist-live.txt` | Environment, hashes, defects and server verification for the pending-changelist run. |
+| `200-gui-resolve-dialog-source-target-merged.png` | Interactive Resolve page for `tgt_b.txt`: unresolved record, Source vs Target diff, editable merged pane, Accept Source/Target/Merged. |
+| `201-gui-resolve-accept-target-confirm.png` | Accept Target confirmation for `tgt_a.txt`, naming the workspace path. |
+| `202-gui-resolve-target-result.png` | `tgt_a.txt` resolved (Target); the log shows `user-resolve -ay` and the resolved list shows one file. |
+| `203-gui-resolve-accept-source-confirm.png` | Accept Source confirmation for `tgt_b.txt`. |
+| `204-gui-resolve-source-result.png` | `tgt_b.txt` resolved (Source); the log shows the source print, `user-resolve -at`, and the source content in the merged pane. |
+| `205-gui-resolve-merged-edited.png` | Merged pane edited in-app with both sides for `tgt_c.txt`. |
+| `206-gui-resolve-accept-merged-confirm.png` | Accept Merged confirmation for the edited `tgt_c.txt` buffer. |
+| `207-gui-resolve-merged-result.png` | `tgt_c.txt` resolved (Merged) after the fix; the log shows `user-resolve -af` and the server reports "- edit from //depot/src_c.txt". |
+| `208-gui-resolve-am-before-fix.png` | Pre-fix defect frame: `user-resolve -am` returned "automatic merge needs local workspace access"; the record stayed unresolved. |
+| `209-gui-resolve-live.txt` | Environment, seed, three accept paths, the `-am` defect and fix, server content checks and residual notes. |

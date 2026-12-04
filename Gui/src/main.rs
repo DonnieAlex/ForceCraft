@@ -7808,9 +7808,12 @@ impl ResolveAccept {
     fn flag(self) -> &'static str {
         match self {
             // `yours` is the workspace/target, `theirs` is the source side.
+            // The merged editor writes the result before accepting, so use the
+            // force form: `-am` would ask the server to merge again and skip a
+            // manual conflict resolution.
             ResolveAccept::Source => "-at",
             ResolveAccept::Target => "-ay",
-            ResolveAccept::Merged => "-am",
+            ResolveAccept::Merged => "-af",
         }
     }
 }

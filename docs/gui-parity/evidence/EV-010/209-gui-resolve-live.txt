@@ -1,0 +1,121 @@
+Live GUI resolve workflow — 2026-12-04
+
+Environment
+  worktree: ../fc-wt-258, branch issue/258-gui-resolve-live
+  base commit: c2d6da9 (origin/master when the worktree was created)
+  server: target/release/forcecraft (release build from this branch),
+          FORCECRAFT_PORT=17794, FORCECRAFT_ROOT=/tmp/opencode/fc-258/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=tester
+  client: target/release/fcc 0.1.0, user tester
+  target workspace: gui258, root /tmp/opencode/fc-258/ws,
+                    view //depot/... //gui258/...
+  source workspace: gui258src, root /tmp/opencode/fc-258/ws-src
+  GUI: target/debug/forcecraft-gui rebuilt from this branch, X11 display :0,
+       window 2560x1391 at root y=49; settings file contained only
+       server, user, client, cwd, insecure and ui.version.
+  The GUI was started with the test-only hooks FORCECRAFT_GUI_SELECT (a depot
+  path) and FORCECRAFT_GUI_OPEN=resolve; the hook opened the Interactive
+  resolve page for that file. The visible window was captured with
+  `import -window <id>`; no frame was recreated or edited.
+
+Seed
+  Change 1 submitted src_a/src_b/src_c and tgt_a/tgt_b/tgt_c at #1. The target
+  files were then opened for edit and changed in gui258:
+    tgt_a: "target side a", tgt_b: "target side b", tgt_c: "target side c".
+  In gui258src the matching src files were edited to "source side a/b/c" and
+  submitted as change 2, so each source file reached #2.
+  In gui258:
+    fcc integrate //depot/src_a.txt //depot/tgt_a.txt
+    fcc integrate //depot/src_b.txt //depot/tgt_b.txt
+    fcc integrate //depot/src_c.txt //depot/tgt_c.txt
+  The preview reported:
+    /tmp/opencode/fc-258/ws/tgt_a.txt - merging //depot/src_a.txt#2
+    /tmp/opencode/fc-258/ws/tgt_b.txt - merging //depot/src_b.txt#2
+    /tmp/opencode/fc-258/ws/tgt_c.txt - merging //depot/src_c.txt#2
+
+Interactive page
+  200 shows tgt_b in the Interactive page: the unresolved record, the reported
+  source revision, the Source (depot) vs Target (workspace) diff, the editable
+  Merged content pane, and the Accept Source / Accept Target / Accept Merged
+  buttons. The Log records `user-resolve -n` and the `user-diff -du` preview.
+  201-202: tgt_a was resolved with Accept Target and its confirmation. The Log
+  records `user-resolve -ay`; the row shows "resolved (Target)", the resolved
+  list shows "Resolved (1)", and the workspace file still contains the target
+  side.
+  203-204: tgt_b was resolved with Accept Source and its confirmation. The GUI
+  fetched the source content and then accepted it; the Log records
+  `user-print -q //depot/src_b.txt#2`, `user-resolve -at`, and
+  "resolved (Source)". The workspace file now contains "source side b".
+  205-207: tgt_c used the editable merged pane. 205 shows the edited buffer
+  with both sides:
+    line 1 c
+    source side c
+    target side c
+    tail c
+  206-207 show Accept Merged and the confirmation. The Log records
+  `user-resolve -af` and "resolved (Merged)". The server report line is
+  `//gui258/tgt_c.txt - edit from //depot/src_c.txt`.
+
+Defect found and fixed
+  Before the fix the merged accept sent `user-resolve -am` (the auto-merge
+  choice). With a client-owned merge result the server replied:
+    //depot/tgt_c.txt - automatic merge needs local workspace access to
+    compare the target side; use -at or -ay.
+  208 is the pre-fix error frame: the row stayed unresolved and the merged
+  buffer was written but not accepted. The reference semantics for a manually
+  edited merge are the force form, not `-am`.
+  Fix in this branch:
+    - Gui/src/main.rs: ResolveAccept::Merged now sends `-af`.
+    - Server/src/main.rs: a remote `-af` records the client-owned merge result
+      ("edit") without opening the workspace path; the local `-af` path still
+      runs the merge analysis and writes the result.
+    - Server test `remote_force_resolve_trusts_the_client_merge_result` covers
+      the remote path and asserts the server does not touch the local file.
+
+Server checks after the three accepts and submits
+  fcc resolve -n
+    No file(s) to resolve.
+  fcc print //depot/tgt_a.txt
+    //depot/tgt_a.txt#2 - branch change 3 (text)
+    line 1 a
+    target side a
+    tail a
+  fcc print //depot/tgt_b.txt
+    //depot/tgt_b.txt#2 - branch change 4 (text)
+    line 1 b
+    source side b
+    tail b
+  fcc print //depot/tgt_c.txt
+    //depot/tgt_c.txt#2 - branch change 5 (text)
+    line 1 c
+    source side c
+    target side c
+    tail c
+  fcc opened
+    File(s) not opened on this client.
+  Submits were ordinary client commands from the same workspace:
+    change 3 "Resolve tgt_a keeping target"
+    change 4 "Resolve tgt_b accepting source"
+    change 5 "Resolve tgt_c with merged content"
+
+Residual notes
+  - The Auto Resolve page was opened once for a screenshot during the run, but
+    its Do Auto Resolve flow is not part of this acceptance check and was not
+    used to accept a file.
+  - The merged buffer was typed without a trailing newline, so tgt_c#2 ends at
+    "tail c"; the content is otherwise exactly the edited buffer shown in 205.
+  - The remote `-am` path remains conservative: it still only records the
+    decision when the incoming side is unchanged. A manual conflict uses `-af`.
+  - No display blocker: the host had a working X11 display, so the headless
+    fallback was not needed.
+
+Artifacts
+  200-gui-resolve-dialog-source-target-merged.png
+  201-gui-resolve-accept-target-confirm.png
+  202-gui-resolve-target-result.png
+  203-gui-resolve-accept-source-confirm.png
+  204-gui-resolve-source-result.png
+  205-gui-resolve-merged-edited.png
+  206-gui-resolve-accept-merged-confirm.png
+  207-gui-resolve-merged-result.png
+  208-gui-resolve-am-before-fix.png
