@@ -133,6 +133,25 @@ the routes were exercised.
 | `153-pending-context-edit-result.png` | P0-0.2 | The context item opens the same changelist editor for change 2. |
 | `154-pending-edit-routing.txt` | P0-0.2 | Environment, seed, input/capture method, server state before/after, and evidence that change 2 stayed pending and only change 1 was submitted. |
 
+## Delete routing live check (2026-12-04)
+
+A disposable loopback server held three depot files and a two-stream hierarchy.
+The Streams context menu deleted `//streams/dev` while the depot file list and
+opened list stayed unchanged. The same live GUI confirmed an untracked local
+file before removing it, and refused the local delete of the tracked
+`src/hello.txt`. The pre-fix frame is included to identify the defect; the
+post-fix frames and the text log are the acceptance record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `159-gui-delete-stream-dialog.png` | P0-0.1 | Stream Spec editor for `//streams/dev` with the "Delete stream … This cannot be undone." confirmation. |
+| `160-gui-delete-stream-result.png` | P0-0.1 | After Delete, Streams lists only `//streams/main`; the log reports the stream deleted and the workspace still reports 3/3 files. |
+| `161-gui-delete-local-tracked-before-fix.png` | P0-0.1 | Baseline defect: a tracked `src/hello.txt` (`#1`) gets the local delete confirmation. The dialog was cancelled. |
+| `162-gui-delete-local-tracked-refused.png` | P0-0.1 | After the fix, Actions shows Delete Local File disabled for the same tracked selection. |
+| `163-gui-delete-local-confirm.png` | P0-0.1 | Untracked `scratch.txt` gets the explicit local delete confirmation. |
+| `164-gui-delete-local-result.png` | P0-0.1 | After Delete and Refresh, `scratch.txt` is gone from the tree while tracked `src/hello.txt` remains. |
+| `165-gui-delete-routing.txt` | P0-0.1 | Builds and hashes, seed, server before/after output, checks and residual notes. |
+
 ## Filter builder facade live check (2026-12-04)
 
 A disposable server and workspace held four streams (two of them development),
@@ -145,13 +164,13 @@ filter bar, keeps its filter commands visibly disabled.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| `159-gui-filter-streams-initial.png` | P0-0.5 | Streams with no filter: "4 matches" and four rows (dev, feat, main, rel); summary says "none applied". |
-| `160-gui-filter-streams-applied.png` | P0-0.5 | Streams with Type is "development": "2 matches" and only dev and feat are drawn. |
-| `161-gui-filter-field-ignored.png` | P0-0.5 | Streams with the unsupported Depot field: summary says "(ignored: no data)" and all four rows return; the count agrees. |
-| `162-gui-filter-pending-bug.png` | P0-0.5 | Before the fix: Pending "Files is 1" reported "2 matches" but still drew the default, 4 and 5 changelists. |
-| `163-gui-filter-pending-fixed.png` | P0-0.5 | After the fix: the same filter reports "2 matches" and draws only changes 4 and 5. |
-| `164-gui-filter-disabled-files.png` | P0-0.5 | Files in Folder has no filter bar; Save Filter…, Clear Filter and Refresh Filter are greyed out in the menu. |
-| `165-gui-filter-builder.txt` | P0-0.5 | Environment, seed, input/capture method, the two defects and fixes, targeted checks and residual notes. |
+| `174-gui-filter-streams-initial.png` | P0-0.5 | Streams with no filter: "4 matches" and four rows (dev, feat, main, rel); summary says "none applied". |
+| `175-gui-filter-streams-applied.png` | P0-0.5 | Streams with Type is "development": "2 matches" and only dev and feat are drawn. |
+| `176-gui-filter-field-ignored.png` | P0-0.5 | Streams with the unsupported Depot field: summary says "(ignored: no data)" and all four rows return; the count agrees. |
+| `177-gui-filter-pending-bug.png` | P0-0.5 | Before the fix: Pending "Files is 1" reported "2 matches" but still drew the default, 4 and 5 changelists. |
+| `178-gui-filter-pending-fixed.png` | P0-0.5 | After the fix: the same filter reports "2 matches" and draws only changes 4 and 5. |
+| `179-gui-filter-disabled-files.png` | P0-0.5 | Files in Folder has no filter bar; Save Filter…, Clear Filter and Refresh Filter are greyed out in the menu. |
+| `180-gui-filter-builder.txt` | P0-0.5 | Environment, seed, input/capture method, the two defects and fixes, targeted checks and residual notes. |
 
 ## Not covered by this run
 
@@ -286,10 +305,21 @@ without updating its references.
 | `156-gui-settings-after-restart.png` | SIGKILL/relaunch restored the saved window size, tab set, History tab and splitters. |
 | `157-gui-settings-pending-filter.png` | Pending view restored the saved filter rows and column order. |
 | `158-gui-settings-persistence.txt` | Settings persistence run: seed, two save paths, kill/relaunch and residual notes. |
-| `159-gui-filter-streams-initial.png` | Streams with no filter: 4 matches and four rows. |
-| `160-gui-filter-streams-applied.png` | Streams filtered to Type is "development": 2 matches and two rows. |
-| `161-gui-filter-field-ignored.png` | Streams unsupported Depot field labelled ignored; all four rows remain. |
-| `162-gui-filter-pending-bug.png` | Pending "Files is 1" before the fix: 2 matches but three rows. |
-| `163-gui-filter-pending-fixed.png` | Pending "Files is 1" after the fix: 2 matches and two rows. |
-| `164-gui-filter-disabled-files.png` | Files view with the filter commands visibly disabled. |
-| `165-gui-filter-builder.txt` | Filter facade run: environment, seed, method, defects, checks and residual. |
+| `159-gui-delete-stream-dialog.png` | Stream Spec delete confirmation for `//streams/dev`. |
+| `160-gui-delete-stream-result.png` | Streams view and log after the stream spec delete. |
+| `161-gui-delete-local-tracked-before-fix.png` | Baseline defect frame: tracked file receives the local delete confirmation. |
+| `162-gui-delete-local-tracked-refused.png` | Tracked file refuses Delete Local File after the fix. |
+| `163-gui-delete-local-confirm.png` | Untracked file local delete confirmation. |
+| `164-gui-delete-local-result.png` | Untracked file removed while the tracked file remains. |
+| `165-gui-delete-routing.txt` | Environment, server state, checks and residual notes for the delete routing run. |
+| `166-gui-layout-before-kill.png` | Pending view before SIGKILL: 1416x842 window, User is "accept" filter, Description descending sort, hidden Files column and a widened Change column. |
+| `167-gui-layout-after-relaunch.png` | Same window size, tab, filter, column order/width/visibility and sort after SIGKILL and relaunch. |
+| `168-gui-layout-columns-after-relaunch.png` | Columns chooser after relaunch showing the persisted order Change, Description, User with Files unchecked. |
+| `169-gui-layout-persistence.txt` | Environment, seed, GUI-set state, saved keys, kill/relaunch observations and residual notes for the layout persistence run. |
+| `174-gui-filter-streams-initial.png` | Streams with no filter: 4 matches and four rows. |
+| `175-gui-filter-streams-applied.png` | Streams filtered to Type is "development": 2 matches and two rows. |
+| `176-gui-filter-field-ignored.png` | Streams unsupported Depot field labelled ignored; all four rows remain. |
+| `177-gui-filter-pending-bug.png` | Pending "Files is 1" before the fix: 2 matches but three rows. |
+| `178-gui-filter-pending-fixed.png` | Pending "Files is 1" after the fix: 2 matches and two rows. |
+| `179-gui-filter-disabled-files.png` | Files view with the filter commands visibly disabled. |
+| `180-gui-filter-builder.txt` | Filter facade run: environment, seed, method, defects, checks and residual. |

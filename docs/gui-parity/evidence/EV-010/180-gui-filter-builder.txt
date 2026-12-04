@@ -39,24 +39,24 @@ Method
   two fixes differ between them.
 
 Observed results
-  159 Initial Streams view after Clear Filter: field "Stream Root", operator
+  174 Initial Streams view after Clear Filter: field "Stream Root", operator
       "contains", empty value, summary "Filter: none applied", and 4 matches
       for the four rows dev, feat, main and rel. Summary and table agree.
-  160 After clicking the field control four times, the operator twice, and
+  175 After clicking the field control four times, the operator twice, and
       typing a value: field "Type", operator "is", value "development",
       summary "Filter: Type is "development"", 2 matches, and exactly the two
       development rows (dev, feat). The predicate is applied to the table.
-  161 After one more field click: field "Depot" (the sixth Streams field), same
+  176 After one more field click: field "Depot" (the sixth Streams field), same
       operator and value. The summary reads
       "Filter: Depot is "development" (ignored: no data)"; the view returns to
       4 matches and four rows, so an unsupported field is visibly ignored and
       does not silently hide rows. The Owner field behaves the same way.
-  162 Before the fix, Pending with "Files is "1"" reported "2 matches" while
+  177 Before the fix, Pending with "Files is "1"" reported "2 matches" while
       the table still drew three changelists: the default changelist with 0
       files, plus changes 4 and 5. The count and the visible rows disagreed.
-  163 After the fix, the same Pending filter reports "2 matches" and draws only
+  178 After the fix, the same Pending filter reports "2 matches" and draws only
       changes 4 and 5; the empty default changelist is gone.
-  164 Files in Folder has no filter bar. Its Search menu shows "Save Filter...",
+  179 Files in Folder has no filter bar. Its Search menu shows "Save Filter...",
       "Clear Filter" and "Refresh Filter" greyed out; the menu model records
       the reason "This view has no filter bar" for the two filter commands.
 
@@ -91,11 +91,11 @@ Residual
   parity).
 
 Artifacts
-  159-gui-filter-streams-initial.png   Streams, no filter, 4 matches / 4 rows
-  160-gui-filter-streams-applied.png   Streams, Type is "development",
+  174-gui-filter-streams-initial.png   Streams, no filter, 4 matches / 4 rows
+  175-gui-filter-streams-applied.png   Streams, Type is "development",
                                        2 matches / 2 rows
-  161-gui-filter-field-ignored.png     Streams, Depot labelled ignored,
+  176-gui-filter-field-ignored.png     Streams, Depot labelled ignored,
                                        4 matches / 4 rows
-  162-gui-filter-pending-bug.png       Pending, before fix: 2 matches / 3 rows
-  163-gui-filter-pending-fixed.png     Pending, after fix: 2 matches / 2 rows
-  164-gui-filter-disabled-files.png    Files, filter commands disabled
+  177-gui-filter-pending-bug.png       Pending, before fix: 2 matches / 3 rows
+  178-gui-filter-pending-fixed.png     Pending, after fix: 2 matches / 2 rows
+  179-gui-filter-disabled-files.png    Files, filter commands disabled
