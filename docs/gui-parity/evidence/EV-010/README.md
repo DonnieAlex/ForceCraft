@@ -307,6 +307,97 @@ reply.
 | `217-shelve-failed-retained.png` | P0-5 | After closing the failed dialog, change 3 remains pending with its file, the shelf list is empty and the error notification names the path. |
 | `218-live-shelve-unshelve.txt` | P0-5 | Build hashes, seed, GUI steps, server before/after output, the two fixes, checks and residual notes. |
 
+## Background refresh, activity and error window live check (2026-12-04)
+
+A disposable loopback server and a private X11/Xwayland display carried the
+live GUI through timed refresh, a server stop, the error window, reconnect and a
+cancelled command. A file submitted outside the GUI appeared in the Files table
+and tree after the timer without F5. Stopping the server left the rows visible
+but marked the link lost and showed the elapsed refresh age, so stale rows were
+not presented as fresh. The error list recorded three distinct failing commands
+and Previous/Next moved through them. Reconnect returned the client to
+"Connected" and refreshed the active view. The run also exposed a copy defect:
+Preferences said cancellation was unavailable even though the Activity window
+could stop a running command. The page now describes the wired client-boundary
+cancel path, with a regression test.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `249-gui-files-before-refresh.png` | P0-10 | Files with three seeded rows, status "Connected" and "Refreshed just now". |
+| `250-gui-files-after-auto-refresh.png` | P0-10 | A file submitted outside the GUI appears after the timed refresh; hello.txt also moved to #3. No F5 or Refresh was pressed. |
+| `251-gui-activity-popup.png` | P0-10 | Activity lists 12 commands with state, duration and item counts; footer shows the last refresh age. |
+| `252-gui-before-server-stop.png` | P0-10 | Last connected frame before the server is stopped. |
+| `253-gui-server-stopped.png` | P0-10 | "Connection lost", "Refreshed 25.2s ago", red error badge and a reconnect banner naming the 30-second retry. |
+| `254-gui-error-window.png` | P0-10 | Errors: "1 of 1", command user-files, connection refused; Copy/Clear enabled and Previous/Next disabled for one entry. |
+| `255-gui-second-error-pending.png` | P0-10 | Pending tab after the timer adds a second failing command. |
+| `256-gui-error-window-three.png` | P0-10 | Three distinct errors (user-files, user-info, user-opened); "3 of 3". |
+| `257-gui-error-previous.png` | P0-10 | Previous moves to "2 of 3" (user-info) with Next enabled. |
+| `258-gui-error-first.png` | P0-10 | Previous reaches "1 of 3" (user-files); Next enabled and Previous disabled at the oldest entry. |
+| `259-gui-reconnect-menu.png` | P0-10 | Connection menu offers Reconnect while the link is down. |
+| `260-gui-reconnected.png` | P0-10 | After Reconnect: "Connected" and "Refreshed 2.3s ago"; the old errors remain reviewable. |
+| `261-gui-activity-after-reconnect.png` | P0-10 | The empty-open reply after reconnect is recorded as completed user-opened, not failed. |
+| `262-gui-cancel-running.png` | P0-10 | Blocked command shown as running with elapsed time and an enabled Cancel button. |
+| `263-gui-cancelling.png` | P0-10 | Cancel logs "cancellation requested" and "Operation cancelled"; the entry is marked cancelled. |
+| `264-gui-cancelled.png` | P0-10 | Final cancelled state with duration and no running command. |
+| `265-gui-preferences-stale-cancel-text.png` | P0-10 | Defect frame: Performance page wrongly says Cancel stays disabled because the core has no cancellation hook. |
+| `266-gui-preferences-cancel-text-fixed.png` | P0-10 | Fixed copy describes client-boundary cancellation and the server-side completion caveat. |
+| `267-live-refresh-activity-errors.txt` | P0-10 | Build, seed, steps, exact observations, the copy defect and fix, checks and residual limits. |
+## Saved filters live check (2026-12-04)
+
+A fresh disposable server and workspace held three Pending rows: the default
+changelist, change 2 from `accept-ws` with a shelved file, and change 4 from
+`accept-ws` without a shelf. A numbered change from another workspace/user was
+seeded as well, but the Pending shelf fetch is scoped to the current user and
+workspace, so it was not drawn. The debug GUI ran on a private nested
+`kwin_wayland` Xwayland display with an isolated settings file and instance
+socket.
+
+The run applied the built-in "My workspace with shelved files" filter, saved it
+as "Workspace shelf view", killed and relaunched the app, cleared the restored
+filter, and re-applied the saved filter from the Search submenu. The visible
+list went from three rows to the single change 2 row in both directions, and
+the persisted keys were:
+
+```text
+ui.filters.pending.Workspace%20shelf%20view=1;5;1;1;1:0:Current workspace
+ui.filters.pending.last=Workspace shelf view
+ui.view.pending.filter=1;5;1;1;1:0:Current workspace
+```
+
+`flags=5` is the shelved-only bit plus the default stream-contains bit; the
+row is `Workspace is "Current workspace"`. Renaming the filter to "Workspace
+shelf v2" replaced the key and the last-used marker, and deleting it through
+the confirmation removed both the row and the key. An empty name leaves Save
+disabled, and typing an existing name switches the action to Replace with the
+note that saving replaces the filter.
+
+The run exposed one real UI defect: the custom checkbox painter drew the
+`U+2713` character from a font that does not provide it, so a checked
+`shelved files only` box looked empty even while the list was filtered. The
+mark is now drawn as two painter line segments, and
+`saved_filter_tests::check_mark_segments_stay_inside_the_box_and_are_visible`
+covers the geometry.
+
+A malformed-settings pass injected an invalid encoded name, a non-state value,
+an empty name and out-of-range field/operator indices. On relaunch the malformed
+entries were dropped, the out-of-range row was clamped to the last Pending
+field/operator, and the valid rows loaded without a panic. Deleting the clamped
+row removed its key and left only the valid entry. `ui.filters.version=2`
+read-only loading was not exercised.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `278-gui-saved-filter-pending-unfiltered.png` | P0-11 | Pending with no filter: 3 matches and the default, change 2 and change 4 rows. |
+| `279-gui-saved-filter-builtin-applied.png` | P0-11 | Built-in "My workspace with shelved files": summary names the workspace and shelved-only conditions, 1 match, only change 2, and the checked shelved box is visible after the fix. |
+| `280-gui-saved-filter-save-dialog.png` | P0-11 | Save Filter with the name "Workspace shelf view" and Save enabled. |
+| `281-gui-saved-filter-menu-after-relaunch.png` | P0-11 | After a kill/relaunch and Clear Filter: 3 matches and the saved "Workspace shelf view" entry under Pending Changelist Filters. |
+| `282-gui-saved-filter-reapplied.png` | P0-11 | Applying the saved filter again returns 1 match and the same change 2 row. |
+| `283-gui-saved-filter-manage.png` | P0-11 | Manage Filters lists the filter, its two conditions, Apply/Duplicate/Delete and the rename controls. |
+| `284-gui-saved-filter-renamed.png` | P0-11 | Renamed to "Workspace shelf v2"; the list, last-applied line, settings key and message all use the new name. |
+| `285-gui-saved-filter-duplicate-name.png` | P0-11 | Reusing an existing name shows the replace note and changes the action to Replace. |
+| `286-gui-saved-filter-empty-name.png` | P0-11 | Empty name: Save is disabled and the hint remains visible. |
+| `287-gui-saved-filter-invalid-settings.png` | P0-11 | Malformed settings: only the valid `Good` and clamped `Clamped` filters load; the invalid name, non-state value and empty-name entry are absent. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -321,7 +412,8 @@ supervised acceptance run:
 - bookmarks/Go To, custom tools and HTML, print/export dialogs (submit is
   covered by the 2026-12-04 submit check above; shelve/unshelve by the
   2026-12-04 shelve check; resolve by the earlier workflow smoke);
-- connection loss/reconnect and dismissal persistence across restarts.
+- dismissal persistence across restarts (connection loss, timed refresh and
+  reconnect are covered by the 2026-12-04 refresh/activity/error check).
 
 Statuses therefore remain `Implemented (live verification pending)` until each
 task’s own acceptance check is exercised and recorded.
@@ -500,6 +592,16 @@ without updating its references.
 | `216-shelve-failed.png` | Unreadable working copy: the shelf dialog keeps the file and shows the error. |
 | `217-shelve-failed-retained.png` | Pending row and content retained after the rejected shelf; no shelf published. |
 | `218-live-shelve-unshelve.txt` | Environment, seed, steps, two fixes, server checks and residual notes for the shelve run. |
+| `219-gui-resolve-dialog-source-target-merged.png` | Interactive Resolve page for `tgt_b.txt`: unresolved record, Source vs Target diff, editable merged pane, Accept Source/Target/Merged. |
+| `220-gui-resolve-accept-target-confirm.png` | Accept Target confirmation for `tgt_a.txt`, naming the workspace path. |
+| `221-gui-resolve-target-result.png` | `tgt_a.txt` resolved (Target); the log shows `user-resolve -ay` and the resolved list shows one file. |
+| `222-gui-resolve-accept-source-confirm.png` | Accept Source confirmation for `tgt_b.txt`. |
+| `223-gui-resolve-source-result.png` | `tgt_b.txt` resolved (Source); the log shows the source print, `user-resolve -at`, and the source content in the merged pane. |
+| `224-gui-resolve-merged-edited.png` | Merged pane edited in-app with both sides for `tgt_c.txt`. |
+| `225-gui-resolve-accept-merged-confirm.png` | Accept Merged confirmation for the edited `tgt_c.txt` buffer. |
+| `226-gui-resolve-merged-result.png` | `tgt_c.txt` resolved (Merged) after the fix; the log shows `user-resolve -af` and the server reports "- edit from //depot/src_c.txt". |
+| `227-gui-resolve-am-before-fix.png` | Pre-fix defect frame: `user-resolve -am` returned "automatic merge needs local workspace access"; the record stayed unresolved. |
+| `228-gui-resolve-live.txt` | Environment, seed, three accept paths, the `-am` defect and fix, server content checks and residual notes. |
 | `229-gui-rename-dialog.png` | Rename/Move for the unopened `hello.txt` with the same-path validation and disabled Apply. |
 | `230-gui-rename-destination-exists.png` | Rename to an existing `util.rs`: destination-exists message and overwrite checkbox. |
 | `231-gui-rename-ready.png` | Rename ready: `//depot/src/greeting.txt` and its workspace path preview. |
@@ -530,6 +632,55 @@ without updating its references.
 | `226-gui-resolve-merged-result.png` | `tgt_c.txt` resolved (Merged) after the fix; the log shows `user-resolve -af` and the server reports "- edit from //depot/src_c.txt". |
 | `227-gui-resolve-am-before-fix.png` | Pre-fix defect frame: `user-resolve -am` returned "automatic merge needs local workspace access"; the record stayed unresolved. |
 | `228-gui-resolve-live.txt` | Environment, seed, three accept paths, the `-am` defect and fix, server content checks and residual notes. |
+| `249-gui-files-before-refresh.png` | Initial Files view with three live rows, "Connected" and "Refreshed just now". |
+| `250-gui-files-after-auto-refresh.png` | Timed refresh adds later.txt and hello.txt #3 without F5. |
+| `251-gui-activity-popup.png` | Activity popup with 12 completed commands, durations, item counts and refresh age. |
+| `252-gui-before-server-stop.png` | Connected frame immediately before the server is stopped. |
+| `253-gui-server-stopped.png` | Link lost: stale rows, "Refreshed 25.2s ago", error badge and reconnect banner. |
+| `254-gui-error-window.png` | One-entry Errors window with command, message and disabled Previous/Next. |
+| `255-gui-second-error-pending.png` | Pending view after the timer records a second failing command. |
+| `256-gui-error-window-three.png` | Errors window with three distinct failing commands, "3 of 3". |
+| `257-gui-error-previous.png` | Previous moves to "2 of 3" and enables Next. |
+| `258-gui-error-first.png` | Previous reaches the oldest entry; Next enabled, Previous disabled. |
+| `259-gui-reconnect-menu.png` | Connection menu with Reconnect available while the link is down. |
+| `260-gui-reconnected.png` | Manual reconnect returns "Connected" and "Refreshed 2.3s ago". |
+| `261-gui-activity-after-reconnect.png` | Empty-open reply after reconnect is completed, not failed. |
+| `262-gui-cancel-running.png` | Running command with elapsed time and enabled Cancel. |
+| `263-gui-cancelling.png` | Cancellation requested and the command marked cancelled. |
+| `264-gui-cancelled.png` | Final cancelled state with duration and no running command. |
+| `265-gui-preferences-stale-cancel-text.png` | Defect frame: Performance page claims Cancel stays disabled. |
+| `266-gui-preferences-cancel-text-fixed.png` | Corrected cancellation copy after the fix. |
+| `267-live-refresh-activity-errors.txt` | Environment, seed, steps, defect/fix, checks and residual limits for the P0-10 run. |
+| `268-gui-selection-shift-range.png` | Click file01 then Shift-click file10: 10 contiguous rows selected, 15/15 files, scope unchanged. |
+| `269-gui-selection-ctrl-toggle.png` | Ctrl-click adds file12 and removes file04 from the range, leaving 10 rows selected. |
+| `270-gui-selection-ctrl-a.png` | Ctrl-A selects all 15 visible rows with the focused selection colour. |
+| `271-gui-selection-keyboard-nav.png` | End/PageUp/PageDown/Home/arrows move the lead and leave notes.md selected. |
+| `272-gui-selection-shift-arrows.png` | Home plus nine Shift-ArrowDown presses extend the range to file01..file10. |
+| `273-gui-selection-refresh.png` | Refresh keeps all 15 rows and the same 10-row selection. |
+| `274-gui-selection-copy.png` | Edit > Copy with 10 rows selected; the clipboard holds exactly those 10 depot paths. |
+| `275-gui-selection-mark-delete.png` | Delete acts on the 10-row selection; Pending and the Log list only file01..file10. |
+| `276-gui-selection-revert.png` | GUI Revert of the bulk delete returns Pending to Files 0 and clears the opens. |
+| `277-live-selection-keyboard.txt` | Environment, seed, steps, two defects with fixes/tests, server checks and residuals for the P0-9 run. |
+| `278-gui-saved-filter-pending-unfiltered.png` | P0-11 | Pending, no filter: 3 matches and default/change 2/change 4 rows. |
+| `279-gui-saved-filter-builtin-applied.png` | P0-11 | Built-in my-workspace-plus-shelved filter: 1 match, only change 2, checked box visible. |
+| `280-gui-saved-filter-save-dialog.png` | P0-11 | Save Filter dialog with the name entered and Save enabled. |
+| `281-gui-saved-filter-menu-after-relaunch.png` | P0-11 | After relaunch and Clear Filter: saved filter is still listed under Pending Changelist Filters. |
+| `282-gui-saved-filter-reapplied.png` | P0-11 | Saved filter re-applied: 1 match and the same change 2 row. |
+| `283-gui-saved-filter-manage.png` | P0-11 | Manage Filters: conditions, Apply/Duplicate/Delete and rename controls. |
+| `284-gui-saved-filter-renamed.png` | P0-11 | Rename to "Workspace shelf v2" updates the row, last-applied line and settings key. |
+| `285-gui-saved-filter-duplicate-name.png` | P0-11 | Existing name shows the replace note and a Replace action. |
+| `286-gui-saved-filter-empty-name.png` | P0-11 | Empty name leaves Save disabled. |
+| `287-gui-saved-filter-invalid-settings.png` | P0-11 | Malformed settings are dropped or clamped; only valid filters load. |
+| `288-gui-workspace-new-fields.png` | New Workspace with mapws details: root, alt root, description and custom option/line-ending fields. |
+| `289-gui-workspace-test-mapping.png` | Non-default view rows and Test Mapping for `//depot/src/hello.txt` -> `//mapws/proj/src/hello.txt` with its local path. |
+| `290-gui-workspace-validate.png` | Validate reports "Validation passed. Nothing was sent to the server." and Create stays enabled. |
+| `291-gui-workspace-created.png` | After Create: the workspace list includes mapws and the Log reports "Workspace 'mapws' saved." |
+| `292-gui-workspace-reloaded.png` | Reopened mapws editor: saved Root, AltRoots, Options, SubmitOptions and LineEnd are loaded in the structured form. |
+| `293-gui-workspace-spec.txt` | Server read-back of mapws with the include/exclude view, alt root, options and description. |
+| `294-gui-workspace-sync.png` | Selected mapws row and Get Latest; the Log shows the recursive sync into `/tmp/opencode/fc-259/ws/proj/...`. |
+| `295-gui-workspace-synced-files.txt` | Files, sizes and SHA-256 values created through the mapping, plus the exclude residual. |
+| `296-gui-workspace-stream-editor.png` | streamws editor with Stream `//streams/main`, Root and option fields loaded from the server. |
+| `297-gui-workspace-live.txt` | Environment, build hashes, seed, steps, the Get Latest routing fix and residual notes for the P0-7 run. |
 | `298-tab-strip-labels.png` | Agreed tab labels and the custom Pending filter/column/sort fixture. |
 | `299-pending-closed-neighbor.png` | Closing the active Pending tab selects the left neighbour and writes the reduced tab set. |
 | `300-add-view-menu.png` | The "+" menu lists only unopened views. |

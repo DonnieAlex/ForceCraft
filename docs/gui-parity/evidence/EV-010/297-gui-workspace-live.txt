@@ -1,0 +1,97 @@
+Workspace editor live check — 2026-12-04
+
+Task
+  P0-7 (issue #259): create a workspace with a non-default mapping in the live
+  editor, exercise the test-mapping and validate paths, check options, alt
+  roots and stream association round-trips, and sync a file through the new
+  mapping.
+
+Build and environment
+  Host: alinux-pc. Private kwin_wayland virtual session, Xwayland display :2,
+        1400x900. The shared host display was not used.
+  Branch: issue/259-gui-workspace-editor; worktree ../fc-wt-259.
+  Base: 37643039493f84a6ad3189ab6c75f0abc720c25b (origin/master merged in).
+  GUI: target/debug/forcecraft-gui, SHA-256
+       06a60fc499bfb3318a5a6ac4a1cc8414847d12cbaf5cd3dad0b202915ca9cd34.
+  Client: target/debug/fcc, SHA-256
+       75ad3bbcf577602b5cf5c8a91fb068d88cb72abb72925491087b3312caf3f4e8.
+  Server process: target/debug/forcecraft, SHA-256
+       1cd4f4aa652ef4de5bdb321be5904f428c625cd1ff1ce90e5716ca6f9c2a8bac,
+       started from the disposable tree before the proxy-only master merges;
+       FORCECRAFT_PORT=18140, FORCECRAFT_BIND=127.0.0.1,
+       FORCECRAFT_ROOT=/tmp/opencode/fc-259/root,
+       FORCECRAFT_SUPERUSER=accept.
+  Settings: an isolated FORCECRAFT_GUI_SETTINGS file and a private
+       FORCECRAFT_GUI_SOCKET. No user settings file, production server or
+       system service was touched.
+  Input/capture: XTest pointer and key events; ImageMagick `import` of the
+       live X11 window; tesseract used only to locate controls.
+
+Seed
+  //depot/src/hello.txt#1, //depot/docs/readme.md#1 and
+  //depot/src/private/secret.txt#1 were submitted in change 1 through bootws.
+  Stream depot `streams` with mainline stream `//streams/main`.
+  A stream workspace `streamws` (root /tmp/opencode/fc-259/ws-stream,
+  Stream //streams/main) existed for the association round-trip.
+
+Procedure and observations
+  1. New Workspace opened empty (no assumed //depot/... mapping). Client was
+     mapws, Root /tmp/opencode/fc-259/ws, AltRoots
+     /tmp/opencode/fc-259/alt, Description "Mapping-created workspace for
+     the live check", Options
+     "noallwrite noclobber nocompress unlocked nomodtime rmdir noaltsync",
+     LineEnd unix. Two view rows were added: an include
+     //depot/... -> //mapws/proj/... and an exclude
+     -//depot/src/private/... -> //mapws/proj/src/private/...
+     Capture 288 shows the structured details and option fields.
+  2. Test depot path //depot/src/hello.txt with Test Mapping. The inline
+     result was "Maps to //mapws/proj/src/hello.txt" with local path
+     /tmp/opencode/fc-259/ws/proj/src/hello.txt (289). The test ran locally
+     from the edited, unsaved view, as the dialog states.
+  3. Validate reported "Validation passed. Nothing was sent to the server."
+     and the Create button stayed enabled (290).
+  4. Create saved the workspace, switched to it and logged "Workspace 'mapws'
+     saved." (291). The server read-back (293) contains the non-default
+     mapping, the exclude row, AltRoots, the custom Options, LineEnd unix and
+     the description.
+  5. The editor was reopened for mapws. The structured form loaded the saved
+     Root, AltRoots, Options, SubmitOptions and LineEnd values (292).
+  6. Workspaces tab, mapws row selected, toolbar Get Latest. The log shows the
+     recursive sync through the view, and the files appeared at
+     /tmp/opencode/fc-259/ws/proj/src/hello.txt and
+     /tmp/opencode/fc-259/ws/proj/docs/readme.md (294, 295). Before the run the
+     whole proj directory was absent, so the files were created by this sync.
+  7. Workspace streamws was opened in the editor. The Stream field showed
+     //streams/main; Save was pressed without edits, and the stored spec was
+     identical to the pre-save text apart from Update/Access timestamps (296).
+     The workspace's derived view is supplied by the server, so no explicit
+     View rows were expected.
+
+Defect found and fixed
+  Get Latest on the Workspaces tab passed the local workspace root to
+  `user-sync`, so the server answered
+  "//depot/tmp/opencode/fc-259/ws - no such file(s)" and nothing was written.
+  It now runs `user-sync -f ...` with the selected workspace root as the
+  command directory, which resolves through the current client view. The fix
+  is commit 5b9eb33 on this branch; the failing command and the successful
+  result are described here and in 294.
+
+Checks
+  cargo build -p forcecraft-gui -> clean.
+  scripts/check-evidence-index.sh -> see the PR note; the local branch has a
+    numbering gap because blocks 249-287 are owned by other in-flight issues
+    that are not in origin/master yet.
+  ./scripts/check-original-prose.sh -> ok.
+
+Residual
+  [PENDING] The exclude row is stored and round-trips, but the server's
+  client-view parser ignores '-' lines, so //depot/src/private/secret.txt was
+  still synced. The one-line cause is in `refresh_view_ctx`
+  (Server/src/main.rs): include rules are collected only when the depot side
+  does not start with '-', and no exclude entry is pushed. This file is a
+  server hotspot outside the GUI task, so it was not edited here.
+  [PENDING] Get Latest is disabled until a row is selected, so the Workspaces
+  root sync requires selecting the workspace first.
+  [PENDING] Only one AltRoots line, one include/exclude pair and an empty
+  StreamAtChange were exercised. The pre-existing empty `user-opened` refresh
+  error was visible during the run and is unrelated to this task.
