@@ -222,6 +222,14 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   to that user and satisfies the ticket challenge. An unmapped certificate falls
   back to tickets. Clients send a certificate with
   `FORCECRAFT_TLS_CLIENT_CERT` and `FORCECRAFT_TLS_CLIENT_KEY`.
+- The broker accepts the same inbound policy through `--ssl-client-ca` /
+  `FORCECRAFT_TLS_CLIENT_CA` and `--ssl-client-cert-map` /
+  `FORCECRAFT_TLS_CLIENT_CERT_MAP` (or the `ssl-client-ca` and
+  `ssl-client-cert-map` configuration settings). A configured CA makes the TLS
+  handshake mandatory and fail closed; a mapped certificate binds every command
+  to its user and cannot claim another account. An unmapped certificate keeps
+  the normal relayed ticket path. The broker still relays target challenges, so
+  target and broker identities must agree.
 - `FORCECRAFT_TLS_CLIENT_CRL=<crl.pem>` adds a local CRL check after the client
   CA chain is accepted. The CRL issuer must match the leaf issuer and its
   `thisUpdate`/`nextUpdate` window must cover the handshake time; a listed serial

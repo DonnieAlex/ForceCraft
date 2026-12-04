@@ -170,6 +170,20 @@ FORCECRAFT_TLS_CLIENT_CA=/etc/forcecraft/client-ca.pem
 FORCECRAFT_TLS_CLIENT_CRL=/etc/forcecraft/client-revocations.crl.pem
 ```
 
+Broker-side client certificates use the same CA and mapping formats:
+
+```sh
+forcecraft-broker -c /etc/forcecraft/broker.cfg \
+  --ssl-cert /etc/forcecraft/broker.pem \
+  --ssl-key /etc/forcecraft/broker-key.pem \
+  --ssl-client-ca /etc/forcecraft/client-ca.pem \
+  --ssl-client-cert-map /etc/forcecraft/client-users.txt
+```
+
+A broker with a client CA requires a valid certificate before it reads the
+protocol handshake; a mapped fingerprint binds the connection to the named user
+and an unmapped certificate uses the broker's normal ticket relay.
+
 Proxy or broker upstream certificates:
 
 ```sh

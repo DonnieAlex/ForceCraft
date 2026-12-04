@@ -62,10 +62,11 @@ def wait_for_port(port, deadline=15.0):
     raise HarnessError(f"server did not listen on 127.0.0.1:{port}")
 
 
-def run(cmd, env, timeout=60, stdout=subprocess.DEVNULL):
+def run(cmd, env, timeout=60, stdout=subprocess.DEVNULL, cwd=None):
     return subprocess.run(
         cmd,
         env=env,
+        cwd=cwd,
         stdout=stdout,
         stderr=subprocess.PIPE,
         timeout=timeout,
@@ -168,9 +169,10 @@ def run_parallel(tasks, concurrency, timeout):
 
     def measure(task):
         start = time.perf_counter()
-        cmd, env = task
+        cmd, env, *rest = task
+        cwd = rest[0] if rest else None
         try:
-            result = run(cmd, env, timeout=timeout)
+            result = run(cmd, env, timeout=timeout, cwd=cwd)
             elapsed = time.perf_counter() - start
             if result.returncode != 0:
                 errors.append(
@@ -413,8 +415,8 @@ def main():
             path.write_bytes(f"load submit {index}\n".encode())
             script = (
                 f"cd {shlex.quote(str(ws))} && "
-                f"{shlex.quote(p4)} add {shlex.quote(path.name)} && "
-                f"{shlex.quote(p4)} submit -d {shlex.quote(f'load-{index}')}"
+                f"{shlex.quote(load_client)} add {shlex.quote(path.name)} && "
+                f"{shlex.quote(load_client)} submit -d {shlex.quote(f'load-{index}')}"
             )
             submit_tasks.append((["bash", "-c", script], env))
         phase = run_parallel(submit_tasks, settings["submit_concurrency"], args.timeout)
@@ -423,10 +425,17 @@ def main():
 
         sync_tasks = []
         for index in range(settings["syncs"]):
-            _, _, _, env = clients[index % len(clients)]
+            _, _, ws, env = clients[index % len(clients)]
             seed = index % max(1, settings["seed_files"])
+            # Run the load client inside its workspace. The reference client
+            # resolves downloads from the client spec root; the clean-room
+            # client confines writes to the invocation directory.
             sync_tasks.append(
-                ([load_client, "sync", "-f", f"//depot/seed/f{seed}.bin"], env)
+                (
+                    [load_client, "sync", "-f", f"//depot/seed/f{seed}.bin"],
+                    env,
+                    str(ws),
+                )
             )
         phase = run_parallel(sync_tasks, settings["sync_concurrency"], args.timeout)
         phase["name"] = "sync"

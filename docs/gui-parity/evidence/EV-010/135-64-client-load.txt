@@ -1,0 +1,141 @@
+64-client full load profile after M1-M7 — 2026-12-04
+
+Issue #221. Rerun of the published 64-client / 8-user / 1 MiB-seed full profile
+on current master after the M1-M7 metadata work, on the default path and on the
+M7 store+lazy path, with the reference and clean-room clients.
+
+Claim
+  The full profile still completes read, submit and sync with zero errors after
+  M1-M7. On the default path the median of three runs is 5,629 reads/s,
+  574 submits/s and 2,217 syncs/s with 52.05 MiB peak server RSS. Store+lazy
+  records 5,114 reads/s, 552 submits/s and 2,038 syncs/s at 57.05 MiB. Submit
+  throughput is within the host's run-to-run spread of the earlier ~596/s
+  record; the commits since that record change only stream-creation code.
+
+Environment
+  host          Linux 6.12.0-264.22.1.el10_3.x86_64 x86_64, 32 logical CPUs
+  commit        a3c90bdd2acd1e1151c2d8f16836d5b056d76464 (origin/master)
+  server        target/release/forcecraft, SHA-256
+                a159ab472edd118b688f2bee7aad42f53c603400c4981f4801807e4c62e421d0
+  load client   target/release/fcc, SHA-256
+                92b403593be365d6ff7e119172b79bcf55208210945e607ab39d49de78468312
+  reference cli p4 2025.2/2882317 (workspace setup and the p4 load runs)
+  binaries      built in this worktree with
+                cargo build --release -p forcecraft -p forcecraft-client
+  sandbox       one disposable root per run under
+                /tmp/opencode/forcecraft-load-*, random loopback port, removed
+                after the report
+
+Profile and seed
+  scripts/load-server.py --profile full:
+    64 clients, 8 users, 128 seed files x 1,048,576 bytes,
+    2,000 reads at 128 concurrency, 64 submits at 64 concurrency,
+    128 syncs at 64 concurrency.
+
+  Each seed file is the byte string
+
+    forcecraft load seed\n
+
+  repeated to fill the requested size, then truncated to exactly 1,048,576
+  bytes and padded with 'x'. The seed change description is "load seed". Each
+  submit writes "load submit <index>\n" and uses description "load-<index>".
+  Read rotation: files //depot/..., fstat and print and filelog of
+  //depot/seed/f0.bin, changes -m 20. Sync re-transfers
+  //depot/seed/f<N>.bin with -f.
+
+Harness change
+  The first clean-room run exposed that the harness started fcc outside the
+  client workspace. fcc confines downloads to the invocation directory, so all
+  128 sync tasks exited immediately with
+
+    fcc: refusing unsafe download path '<workspace>/seed/f<N>.bin'
+
+  That is the client's path-confinement check, not a server error. The harness
+  now runs sync with its workspace as the process working directory (the same
+  confinement the GUI satisfies by construction). Submit now uses the selected
+  load client instead of always using the reference client, so a --client fcc
+  run drives add/submit with fcc too. No Server, Client or Gui source changed.
+  The change is in scripts/load-server.py only.
+
+Commands
+  Default metadata path, reference client (three runs):
+
+    ./scripts/load-server.py --profile full --out <run-dir>
+
+  Default metadata path, clean-room client (three runs):
+
+    ./scripts/load-server.py --profile full --client fcc --out <run-dir>
+
+  Store+lazy path, reference client (three runs):
+
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      ./scripts/load-server.py --profile full --out <run-dir>
+
+  Store+lazy path, clean-room client (three runs):
+
+    FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+      ./scripts/load-server.py --profile full --client fcc --out <run-dir>
+
+Results (median of three runs per row)
+  Path        Client  Reads/s  Submits/s  Syncs/s  Read p50/p99  Submit p50/p99  Sync p50/p99  Peak RSS  CPU
+  default     p4      5,629    574        2,217    12.83/40.91   66.65/100.58    20.15/31.23   52.05 MiB 1.53 s
+  default     fcc     6,359    537        2,315    10.78/33.49   82.48/104.36    16.20/28.47   59.64 MiB 1.54 s
+  store+lazy  p4      5,114    552        2,038    14.49/44.46   81.06/103.09    19.08/30.62   57.05 MiB 2.35 s
+  store+lazy  fcc     5,353    519        2,127    13.77/40.36   80.53/110.27    16.02/30.68   57.20 MiB 2.51 s
+
+  Counts are 2,000 read, 64 submit and 128 sync in every row, with zero errors.
+  Percentiles are milliseconds. Throughput is successful operations per
+  second. Peak RSS is the server process sampled every 50 ms; CPU is server
+  user+system time for the run.
+
+Individual runs
+  Path        Client Run  Reads/s  Submits/s  Syncs/s  Read p99  Submit p99  Sync p99  Peak RSS
+  default     p4     1    5,409    574        2,128    42.26     100.58      32.03     50.33 MiB
+  default     p4     2    5,681    545        2,217    40.61     105.89      31.23     56.00 MiB
+  default     p4     3    5,629    582        2,281    40.91     100.36      27.58     52.05 MiB
+  default     fcc    1    6,359    579        2,114    34.31     101.70      26.91     59.77 MiB
+  default     fcc    2    6,577    537        2,355    32.65     104.36      28.47     58.72 MiB
+  default     fcc    3    6,358    515        2,315    33.49     115.92      28.65     59.64 MiB
+  store+lazy  p4     1    5,114    562        2,054    42.09     101.63      27.42     53.48 MiB
+  store+lazy  p4     2    5,118    552        2,038    46.64     103.09      31.96     57.05 MiB
+  store+lazy  p4     3    4,988    528        2,025    44.46     108.57      30.62     59.54 MiB
+  store+lazy  fcc    1    5,484    519        2,439    40.36     110.27      25.13     60.57 MiB
+  store+lazy  fcc    2    5,353    526        2,111    39.21     110.05      36.04     55.34 MiB
+  store+lazy  fcc    3    5,069    506        2,127    42.28     110.57      30.68     57.20 MiB
+
+Regression check
+  The 596 submits/s group-commit record is from commit 93b2188. Between that
+  commit and this HEAD, `git diff --stat 93b2188..HEAD` shows only
+  Server/src/main.rs stream-creation code (372 lines), the #220 evidence and
+  load-doc update, and the session-storm harness override. No submit,
+  persistence, group-commit, store or CLI load path changed. The default-p4
+  submit median of 574/s is 3.7% below the record and inside this session's
+  own run-to-run spread (545-582/s), so it is host variance rather than a code
+  regression. Submit p50 is also lower than the earlier durable-submit record
+  (66.65 ms here), and every row stays well above the pre-group-commit ~328/s
+  baseline.
+
+  The fcc submit rows are now driven by fcc rather than by the reference
+  client, which explains why they sit slightly below the p4 rows (537/s and
+  519/s). Earlier fcc tables used the reference client for the submit phase.
+
+Metadata after every run
+  files 192, revisions 192, changes 65, opened 0, have 381.
+
+Server log
+  No "panic" or "fatal" lines in any run. The JSON log_tail (lines containing
+  "error") is empty for all 12 recorded runs.
+
+Reproduction
+  Use the exact commands above. Each run creates a fresh root and port; the
+  harness prints the Markdown and JSON report and removes the sandbox unless
+  --keep is passed.
+
+Limits
+  - Loopback and one host only; no TLS, proxy, network RTT or real disk.
+  - Every operation forks a client process, so process startup and the host
+    scheduler bound the CLI throughput; server CPU stays near 1.5-2.5 s.
+  - The submitted files are small text files; the 1 MiB seed is read and
+    re-synced, so bulk write bandwidth is not the target here.
+  - The store+lazy path is an M7 feature flag that remains off by default; it
+    is recorded here for comparison at this scale, not as the default.
