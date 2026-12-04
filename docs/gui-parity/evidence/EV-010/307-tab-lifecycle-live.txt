@@ -139,9 +139,8 @@ Unsaved edits and close prompts
 Checks
   cargo test -p forcecraft-gui: 160 passed, 0 failed.
   ./scripts/check-original-prose.sh: see the PR check log.
-  scripts/check-evidence-index.sh: numbers 298-306 are unique and named here;
-    the branch intentionally leaves 249-297 to the concurrent GUI evidence
-    owners, so the read-only gap test can only pass after the round merge.
+  scripts/check-evidence-index.sh: contiguous 1..307 and every numbered file
+    is named in the EV-010 index.
 
 Residual
   - Overflow is now operable with the mouse wheel and auto-reveal, but there
