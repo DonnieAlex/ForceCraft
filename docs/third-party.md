@@ -27,6 +27,23 @@ distribution. It uses the local Cargo cache; if a target-specific crate has not
 been downloaded yet, Cargo may fetch it. Run the audit again whenever
 `Cargo.lock` changes.
 
+`scripts/generate-sbom.sh` turns the same locked graph into a CycloneDX 1.5 JSON
+SBOM. It lists every resolved crate and workspace package with its version and
+declared licence, records the dependency edges, and sorts the components,
+references and keys so a rerun over an unchanged lockfile is byte-identical. It
+reads the local Cargo cache with `cargo metadata --locked --offline` and does
+not contact a registry or a hosted service; run `cargo fetch --locked` once on a
+cold checkout.
+
+```sh
+scripts/generate-sbom.sh
+scripts/generate-sbom.sh --output forcecraft-sbom.cdx.json
+scripts/generate-sbom.sh --check
+```
+
+The release publishes `forcecraft-sbom.cdx.json` beside the tarball and also
+places it inside the tarball. Regenerate it whenever `Cargo.lock` changes.
+
 ## 2. Direct dependencies
 
 ### Server (`forcecraft`)
@@ -109,7 +126,16 @@ Before publishing a binary or source snapshot:
 
 1. Run `scripts/audit-third-party.sh` and confirm it reports no incompatible
    licence.
-2. Include `NOTICE`, `LICENSE` and this page in the release material.
-3. Add the MPL-2.0 and font notices to the release notes when the GUI binary
+2. Generate the SBOM from the locked graph and confirm a deterministic rerun:
+
+   ```sh
+   scripts/generate-sbom.sh --output forcecraft-sbom.cdx.json
+   scripts/generate-sbom.sh --check
+   ```
+
+3. Include `NOTICE`, `LICENSE`, this page and `forcecraft-sbom.cdx.json` in the
+   release material.
+4. Add the MPL-2.0 and font notices to the release notes when the GUI binary
    ships, with links to the corresponding crate sources.
-4. Re-run the audit after any `Cargo.lock` or manifest change.
+5. Re-run the audit and the SBOM generator after any `Cargo.lock` or manifest
+   change.

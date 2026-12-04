@@ -239,4 +239,5 @@ without updating its references.
 | `144-gui-resolve-dialog.png` | Live GUI resolve preview for the src/tgt branch conflict. |
 | `145-gui-resolve-result.png` | Resolve result after accepting the source side. |
 | `146-gui-submit-shelve-resolve.txt` | Environment, checks and residual notes for the live workflow smoke. |
-| `147-restore-drill-gate.txt` | Opt-in round-gate wrapper for the restore drill: bounded run, explicit skip, dry run and smoke test. |
+| `147-print-resume.txt` | fcc-only file-backed print resume: capability negotiation, exact size/digest, stale-offset restart and non-resume terminal path. |
+| `148-restore-drill-gate.txt` | Opt-in round-gate wrapper for the restore drill: bounded run, explicit skip, dry run and smoke test. |
