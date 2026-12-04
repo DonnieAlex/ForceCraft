@@ -86,6 +86,6 @@ Residual
   hook was not needed and no headless fallback was used.
 
 Artifacts
-  150-pending-details-edit.png
-  151-pending-context-menu.png
-  152-pending-context-edit-result.png
+  151-pending-details-edit.png
+  152-pending-context-menu.png
+  153-pending-context-edit-result.png

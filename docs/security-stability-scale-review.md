@@ -152,10 +152,12 @@ what remains.
   first, then sorted client roots, and logs ambiguous choices. Unattributable
   opens are dropped with per-entry logging; normalized opens are persisted at
   load.
-- Replication is signed with a bounded timestamp window; replay inside the
-  window remains possible, and legacy mode transmits the plain secret.
-  `p4 pull` and `p4 push` hydrate missing blobs; push requires the master's
-  advertised address to be reachable from the edge.
+- Replication is signed with a bounded timestamp window, and the receiver
+  records the newest applied timestamp so a strictly older snapshot is
+  rejected even inside that window; equal-timestamp re-sends are idempotent.
+  Legacy mode transmits the plain secret. `p4 pull` and `p4 push` hydrate
+  missing blobs; push requires the master's advertised address to be reachable
+  from the edge.
 
 ### Stability / availability
 

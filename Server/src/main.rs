@@ -2038,6 +2038,16 @@ where
         self.inner.iter_mut()
     }
 
+    /// Queue a delete for a key that is no longer present in the map.
+    ///
+    /// Replacing a whole snapshot needs this: the absent key is not in
+    /// `inner`, so [`DirtyMap::remove`] cannot record it, yet the persisted
+    /// row must be deleted or it reappears after a restart.
+    fn drop_missing(&mut self, key: K) {
+        self.dirty.remove(&key);
+        self.removed.insert(key);
+    }
+
     /// Mark every loaded entry for a full rewrite (startup migration or a
     /// format transition). Pending removals stay queued so a later save still
     /// deletes those rows.
@@ -2257,6 +2267,12 @@ where
     /// format transition). Pending removals stay queued.
     fn mark_all_dirty(&mut self) {
         self.dirty.extend(self.inner.iter().cloned());
+    }
+
+    /// Queue a delete for a member that is no longer present in the set.
+    fn drop_missing(&mut self, value: T) {
+        self.dirty.remove(&value);
+        self.removed.insert(value);
     }
 }
 
@@ -5107,6 +5123,166 @@ fn mark_metadata_dirty(state: &mut State) {
     state.undo_delete.mark_all_dirty();
 }
 
+/// Queue deletes for rows that existed in the previous snapshot but are absent
+/// from an incoming replication snapshot.
+///
+/// A replicated state is a full replacement, not a merge. The incoming
+/// `DirtyMap`s are clean, so without this step a file, change, open, have or
+/// spec deleted on the source would survive in `metadata.db` and reappear on
+/// the next restart even though the live state no longer has it.
+fn mark_replicated_removals(previous: &State, incoming: &mut State) {
+    macro_rules! drop_absent_map {
+        ($field:ident) => {
+            for key in previous.$field.keys() {
+                if !incoming.$field.contains_key(key) {
+                    incoming.$field.drop_missing(key.clone());
+                }
+            }
+        };
+    }
+    macro_rules! drop_absent_set {
+        ($field:ident) => {
+            for member in previous.$field.iter() {
+                if !incoming.$field.contains(member) {
+                    incoming.$field.drop_missing(member.clone());
+                }
+            }
+        };
+    }
+
+    drop_absent_map!(files);
+    drop_absent_map!(changes);
+    drop_absent_map!(opened);
+    // `have` and `have_rev` share one persisted row keyed by (client, depot);
+    // queue the delete in both halves so the save-time union stays consistent.
+    for key in previous.have.keys() {
+        if !incoming.have.contains_key(key) {
+            incoming.have.drop_missing(key.clone());
+            incoming.have_rev.drop_missing(key.clone());
+        }
+    }
+    for key in previous.have_rev.keys() {
+        if !incoming.have_rev.contains_key(key) {
+            incoming.have.drop_missing(key.clone());
+            incoming.have_rev.drop_missing(key.clone());
+        }
+    }
+    drop_absent_map!(resolves);
+    drop_absent_map!(clients);
+    drop_absent_map!(users);
+    drop_absent_set!(provisioned_users);
+    drop_absent_map!(counters);
+    drop_absent_map!(passwords);
+    drop_absent_map!(labels);
+    drop_absent_map!(jobs);
+    drop_absent_map!(fixes);
+    drop_absent_map!(branches);
+    drop_absent_map!(label_specs);
+    drop_absent_map!(user_specs);
+    drop_absent_map!(groups);
+    drop_absent_map!(config);
+    drop_absent_map!(tickets);
+    drop_absent_map!(ticket_checks);
+    drop_absent_map!(ticket_expiry);
+    drop_absent_map!(depots);
+    drop_absent_map!(streams);
+    drop_absent_map!(servers);
+    drop_absent_map!(repos);
+    drop_absent_map!(keys);
+    drop_absent_map!(label_revs);
+    drop_absent_map!(archived_clients);
+    drop_absent_map!(archived_labels);
+    drop_absent_map!(archived_streams);
+    drop_absent_map!(attributes);
+    drop_absent_map!(undo_blobs);
+    drop_absent_set!(undo_delete);
+}
+
+/// File that records the newest signed replication timestamp applied to this
+/// root. It is intentionally not part of `State`: it belongs to the local
+/// receiver and must never be replicated back to a peer.
+const REPLICATION_STAMP_FILE: &str = "replication.stamp";
+
+fn replication_stamp_path(root: &str) -> std::path::PathBuf {
+    std::path::Path::new(root).join(REPLICATION_STAMP_FILE)
+}
+
+fn last_applied_replication_ts(root: &str) -> u64 {
+    std::fs::read_to_string(replication_stamp_path(root))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// True when a signed snapshot predates the newest one already applied here.
+///
+/// Equal timestamps are accepted: that is the idempotent re-send case (and,
+/// for two snapshots in the same wall-clock second, last write wins). A
+/// strictly older timestamp is a stale replay and must not roll the root back.
+fn replication_snapshot_is_stale(root: &str, timestamp: u64) -> bool {
+    timestamp < last_applied_replication_ts(root)
+}
+
+fn record_replication_timestamp(root: &str, timestamp: u64) {
+    let path = replication_stamp_path(root);
+    let tmp = path.with_extension("tmp");
+    let write = || -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        writeln!(file, "{timestamp}")?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    };
+    if let Err(error) = write() {
+        eprintln!("forcecraft: failed to record replication timestamp: {error}");
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Apply one authenticated full-state replication snapshot.
+///
+/// The snapshot replaces the previous state instead of merging into it:
+/// present rows are rewritten, missing rows are deleted, counters are copied
+/// verbatim, and content already in the CAS is never rewritten. The signed
+/// timestamp is recorded only after the state committed, so a later snapshot
+/// with an older timestamp can be rejected.
+fn install_replicated_state(
+    root: &str,
+    state: &Arc<RwLock<State>>,
+    mut incoming: State,
+    frame_ts: Option<u64>,
+) -> std::io::Result<()> {
+    // A flag-on load may have deferred the old file map. Materialize it so the
+    // removal comparison can see every row the incoming snapshot replaces.
+    ensure_snapshot_files(state, root);
+    mark_metadata_dirty(&mut incoming);
+    hydrate_blobs(root, &mut incoming);
+    let archive_snapshot = {
+        let mut current = state.write_ok();
+        mark_replicated_removals(&current, &mut incoming);
+        let snapshot = incoming.files.clone_inner();
+        *current = incoming;
+        note_state_mutation();
+        snapshot
+    };
+    metadata::invalidate_cache();
+    for (depot, record) in archive_snapshot {
+        let _ = write_archive_record(root, &depot, &record.content, &record.content_id);
+    }
+    save_state_to(root, "state.json", state)?;
+    if let Some(timestamp) = frame_ts {
+        record_replication_timestamp(root, timestamp);
+    }
+    Ok(())
+}
+
 /// Load persisted state, or a fresh one. The SQLite metadata store is
 /// authoritative once it exists; otherwise the legacy `state.json` snapshot is
 /// loaded and migrated in place (the JSON files are left as read-only backup).
@@ -6450,8 +6626,15 @@ fn peer_stream(addr: &str) -> Result<PeerStream, String> {
     }
 }
 
+/// A state snapshot returned by a master, plus the signed frame timestamp it
+/// arrived with.
+struct PulledSnapshot {
+    state: State,
+    frame_ts: Option<u64>,
+}
+
 /// Pull a state snapshot from a master ForceCraft server.
-fn pull_remote_state(addr: &str, root: &str) -> Result<State, String> {
+fn pull_remote_state(addr: &str, root: &str) -> Result<PulledSnapshot, String> {
     let mut stream = peer_stream(addr)?;
     let mut hello = Message::new();
     hello.put("func", "protocol");
@@ -6471,7 +6654,7 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<State, String> {
                 let secret = std::env::var("FORCECRAFT_REPL_SECRET").unwrap_or_default();
                 let ts = m.get_str("ts").unwrap_or_default();
                 let mac = m.get_str("mac").unwrap_or_default();
-                match forcecraft::repl::verify_frame(
+                let frame_ts = match forcecraft::repl::verify_frame(
                     &secret,
                     ts,
                     mac,
@@ -6479,15 +6662,28 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<State, String> {
                     forcecraft::repl::window_seconds_from_env(),
                     env_flag("FORCECRAFT_REPL_ALLOW_LEGACY"),
                 ) {
-                    Ok(forcecraft::repl::FrameAuth::Signed) => {}
+                    Ok(forcecraft::repl::FrameAuth::Signed) => {
+                        Some(ts.trim().parse::<u64>().map_err(|_| {
+                            "master returned an unparsable replication timestamp".to_string()
+                        })?)
+                    }
                     Ok(forcecraft::repl::FrameAuth::LegacyUnsigned) => {
                         eprintln!(
                             "forcecraft: WARNING: accepted an unsigned fc-state from {addr} because \
                              FORCECRAFT_REPL_ALLOW_LEGACY=1; replay protection is disabled"
                         );
+                        None
                     }
                     Err(error) => {
                         return Err(format!("rejected state from {addr}: {error}"));
+                    }
+                };
+                if let Some(timestamp) = frame_ts {
+                    if replication_snapshot_is_stale(root, timestamp) {
+                        return Err(
+                            "master returned a snapshot older than the state already applied here"
+                                .to_string(),
+                        );
                     }
                 }
                 let state: State =
@@ -6499,7 +6695,7 @@ fn pull_remote_state(addr: &str, root: &str) -> Result<State, String> {
                 if !missing.is_empty() {
                     fetch_remote_blobs(addr, root, &missing)?;
                 }
-                return Ok(state);
+                return Ok(PulledSnapshot { state, frame_ts });
             }
             "release" => return Err("master did not return state".to_string()),
             _ => {}
@@ -6549,7 +6745,10 @@ fn fetch_remote_blobs(addr: &str, root: &str, ids: &[String]) -> Result<(), Stri
             match frame.func().unwrap_or("") {
                 "release" => break,
                 "client-Message" => {
-                    let line = frame.get_str("line").unwrap_or("blob transfer rejected");
+                    let line = frame
+                        .get_str("fmt0")
+                        .or_else(|| frame.get_str("line"))
+                        .unwrap_or("blob transfer rejected");
                     return Err(format!("fetch blob {id}: {line}"));
                 }
                 _ => {}
@@ -6591,8 +6790,16 @@ fn push_remote_state(
         let Some(m) = decode(&mut stream).map_err(|e| e.to_string())? else {
             return Ok(());
         };
-        if m.func() == Some("release") {
-            return Ok(());
+        match m.func().unwrap_or("") {
+            "release" => return Ok(()),
+            "client-Message" => {
+                let line = m
+                    .get_str("fmt0")
+                    .or_else(|| m.get_str("line"))
+                    .unwrap_or("peer rejected the replicated state");
+                return Err(line.to_string());
+            }
+            _ => {}
         }
     }
 }
@@ -7365,9 +7572,24 @@ fn handle_client<S: ClientIo + Send>(
                         continue;
                     }
                 }
-                if let Ok(mut new_state) = serde_json::from_str::<State>(data) {
-                    mark_metadata_dirty(&mut new_state);
-                    hydrate_blobs(root, &mut new_state);
+                let frame_ts = ts.trim().parse::<u64>().ok();
+                if let Some(timestamp) = frame_ts {
+                    if replication_snapshot_is_stale(root, timestamp) {
+                        eprintln!(
+                            "forcecraft: rejected fc-loadstate: snapshot timestamp {timestamp} \
+                             is older than the state already applied here"
+                        );
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "Replication snapshot is older than the state already applied here.",
+                            &[],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
+                    }
+                }
+                if let Ok(new_state) = serde_json::from_str::<State>(data) {
                     // A push may also carry content. The edge fetches any
                     // missing blobs from the master's advertised listener
                     // before the snapshot is applied, so a successful push
@@ -7398,31 +7620,31 @@ fn handle_client<S: ClientIo + Send>(
                             }
                         }
                     }
-                    let snapshot = new_state.files.clone_inner();
-                    *state.write_ok() = new_state;
-                    // The replacement came from another server; any cached
-                    // store rows for this root describe the old snapshot.
-                    metadata::invalidate_cache();
-                    for (depot, rec) in snapshot {
-                        let _ = write_archive_record(
-                            root,
-                            &depot,
-                            &rec.content,
-                            &rec.content_id,
-                        );
+                    match install_replicated_state(root, state, new_state, frame_ts) {
+                        Ok(()) => {
+                            // Replacing the whole snapshot is a state change by
+                            // definition; this direct record is not covered by
+                            // the request guard (fc-loadstate is an auth
+                            // handshake).
+                            audit_command(
+                                &user,
+                                &client,
+                                "fc-loadstate",
+                                &Message::new(),
+                                peer,
+                                AUDIT_STATE_CHANGED,
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("forcecraft: fc-loadstate could not be applied: {error}");
+                            send_message_line(
+                                &mut stream,
+                                "822220069",
+                                "%path% - replication failed: %error%",
+                                &[("path", "state"), ("error", &error.to_string())],
+                            )?;
+                        }
                     }
-                    save_state(root, state);
-                    // Replacing the whole snapshot is a state change by
-                    // definition; this direct record is not covered by the
-                    // request guard (fc-loadstate is an auth handshake).
-                    audit_command(
-                        &user,
-                        &client,
-                        "fc-loadstate",
-                        &Message::new(),
-                        peer,
-                        AUDIT_STATE_CHANGED,
-                    );
                 }
                 send_release(&mut stream)?;
             }
@@ -13091,18 +13313,26 @@ fn handle_client<S: ClientIo + Send>(
                 if let Ok(master) = std::env::var("FORCECRAFT_MASTER") {
                     if !master.is_empty() && !msg.args().iter().any(|a| *a == b"-l".as_slice()) {
                         match pull_remote_state(&master, root) {
-                            Ok(mut new_state) => {
-                                mark_metadata_dirty(&mut new_state);
-                                let change = new_state
+                            Ok(pulled) => {
+                                let change = pulled
+                                    .state
                                     .counters
                                     .get("change")
                                     .cloned()
                                     .unwrap_or_else(|| "0".to_string());
-                                *state.write_ok() = new_state;
-                                metadata::invalidate_cache();
-                                note_state_mutation();
-                                save_state(root, state);
-                                send_message_line(&mut stream, "285219968", "Pulled change %change%.", &[("change", &change)])?;
+                                match install_replicated_state(
+                                    root,
+                                    state,
+                                    pulled.state,
+                                    pulled.frame_ts,
+                                ) {
+                                    Ok(()) => {
+                                        send_message_line(&mut stream, "285219968", "Pulled change %change%.", &[("change", &change)])?;
+                                    }
+                                    Err(error) => {
+                                        send_message_line(&mut stream, "822220069", "%path% - replication failed: %error%", &[("path", &master), ("error", &error.to_string())])?;
+                                    }
+                                }
                             }
                             Err(e) => {
                                 send_message_line(&mut stream, "822220069", "%path% - replication failed: %error%", &[("path", &master), ("error", &e)])?;
@@ -27354,6 +27584,483 @@ mod audit_tests {
         );
 
         stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod replication_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    const SECRET: &str = "replica-idempotency-secret";
+
+    struct ReplicaEnv;
+
+    impl ReplicaEnv {
+        fn install() -> Self {
+            std::env::set_var("FORCECRAFT_ALLOW_PLAIN_REPLICATION", "1");
+            std::env::set_var("FORCECRAFT_REPL_SECRET", SECRET);
+            std::env::remove_var("FORCECRAFT_REPL_ALLOW_LEGACY");
+            std::env::remove_var("FORCECRAFT_REPL_WINDOW_SECONDS");
+            Self
+        }
+    }
+
+    impl Drop for ReplicaEnv {
+        fn drop(&mut self) {
+            std::env::remove_var("FORCECRAFT_ALLOW_PLAIN_REPLICATION");
+            std::env::remove_var("FORCECRAFT_REPL_SECRET");
+            std::env::remove_var("FORCECRAFT_REPL_ALLOW_LEGACY");
+            std::env::remove_var("FORCECRAFT_REPL_WINDOW_SECONDS");
+        }
+    }
+
+    struct MemStream {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-replica-{tag}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = std::io::Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn run(
+        root: &Path,
+        state: &Arc<RwLock<State>>,
+        messages: &[Message],
+    ) -> Vec<Message> {
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: std::io::Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream, None, None, &root, state, &monitors, 1, &persist, false, None,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        decode_all(&bytes)
+    }
+
+    fn load_frame(payload: &str, timestamp: u64) -> Message {
+        let mut message = Message::new();
+        message
+            .put("func", "fc-loadstate")
+            .put("data", payload)
+            .put("ts", timestamp.to_string())
+            .put("mac", forcecraft::repl::compute_mac(SECRET, timestamp, payload));
+        message
+    }
+
+    fn change_record(number: u32, depot: &str) -> ChangeRecord {
+        ChangeRecord {
+            number,
+            user: "alice".to_string(),
+            client: "ws".to_string(),
+            time: 1,
+            description: format!("change {number}"),
+            files: vec![depot.to_string()],
+            status: "submitted".to_string(),
+            shelved: Vec::new(),
+            unsubmitted: false,
+        }
+    }
+
+    fn file_record(content_id: &str, change: u32) -> FileRecord {
+        let revision = Revision {
+            rev: 1,
+            action: "add".to_string(),
+            change,
+            time: 1,
+            content_id: content_id.to_string(),
+            content_size: 1,
+            content_digest: "D41D8CD98F00B204E9800998ECF8427E".to_string(),
+            ..Default::default()
+        };
+        FileRecord {
+            head_rev: 1,
+            head_action: "add".to_string(),
+            head_type: "text".to_string(),
+            head_time: 1,
+            head_change: change,
+            client_file: "/ws/file".to_string(),
+            content_id: content_id.to_string(),
+            content_size: 1,
+            content_digest: "D41D8CD98F00B204E9800998ECF8427E".to_string(),
+            revisions: vec![revision],
+            ..Default::default()
+        }
+    }
+
+    fn opened_record(depot: &str) -> OpenedFile {
+        OpenedFile {
+            depot_file: depot.to_string(),
+            action: "edit".to_string(),
+            local_file: format!("/ws/{}", depot.trim_start_matches("//depot/")),
+            change: 0,
+            locked: false,
+            client: "ws".to_string(),
+            file_type: "text".to_string(),
+        }
+    }
+
+    /// First snapshot: two files, two changes, two opens/haves and a client
+    /// spec. The second snapshot keeps only one of each so replacement can be
+    /// told apart from an append.
+    fn snapshot_v1(root: &str) -> State {
+        let alpha = write_blob(root, b"alpha").unwrap();
+        let beta = write_blob(root, b"beta").unwrap();
+        let mut snapshot = default_state();
+        snapshot
+            .files
+            .insert("//depot/a.txt".to_string(), file_record(&alpha, 5));
+        snapshot
+            .files
+            .insert("//depot/b.txt".to_string(), file_record(&beta, 6));
+        snapshot
+            .changes
+            .insert(5, change_record(5, "//depot/a.txt"));
+        snapshot
+            .changes
+            .insert(6, change_record(6, "//depot/b.txt"));
+        snapshot
+            .opened
+            .insert(have_key("ws", "//depot/a.txt"), opened_record("//depot/a.txt"));
+        snapshot
+            .opened
+            .insert(have_key("ws", "//depot/b.txt"), opened_record("//depot/b.txt"));
+        snapshot
+            .have
+            .insert(have_key("ws", "//depot/a.txt"), "/ws/a.txt".to_string());
+        snapshot
+            .have
+            .insert(have_key("ws", "//depot/b.txt"), "/ws/b.txt".to_string());
+        snapshot
+            .have_rev
+            .insert(have_key("ws", "//depot/a.txt"), 1);
+        snapshot
+            .have_rev
+            .insert(have_key("ws", "//depot/b.txt"), 1);
+        snapshot.resolves.insert(
+            have_key("ws", "//depot/a.txt"),
+            ResolveRecord::default(),
+        );
+        snapshot
+            .clients
+            .insert("ws".to_string(), "Client:\tws\n".to_string());
+        snapshot
+            .counters
+            .insert("change".to_string(), "6".to_string());
+        snapshot.next_change = 7;
+        snapshot
+    }
+
+    fn snapshot_v2(root: &str) -> State {
+        let alpha = write_blob(root, b"alpha").unwrap();
+        let gamma = write_blob(root, b"gamma").unwrap();
+        let mut snapshot = default_state();
+        snapshot
+            .files
+            .insert("//depot/a.txt".to_string(), file_record(&alpha, 5));
+        snapshot
+            .files
+            .insert("//depot/c.txt".to_string(), file_record(&gamma, 7));
+        snapshot
+            .changes
+            .insert(5, change_record(5, "//depot/a.txt"));
+        snapshot
+            .changes
+            .insert(7, change_record(7, "//depot/c.txt"));
+        snapshot
+            .opened
+            .insert(have_key("ws", "//depot/a.txt"), opened_record("//depot/a.txt"));
+        snapshot
+            .have
+            .insert(have_key("ws", "//depot/a.txt"), "/ws/a.txt".to_string());
+        snapshot
+            .have_rev
+            .insert(have_key("ws", "//depot/a.txt"), 1);
+        snapshot
+            .counters
+            .insert("change".to_string(), "7".to_string());
+        snapshot.next_change = 8;
+        snapshot
+    }
+
+    fn message_text(message: &Message) -> &str {
+        message
+            .get_str("fmt0")
+            .or_else(|| message.get_str("line"))
+            .unwrap_or("")
+    }
+
+    fn apply(root: &Path, state: &Arc<RwLock<State>>, snapshot: &State, timestamp: u64) -> Vec<Message> {
+        let payload = serde_json::to_string(snapshot).unwrap();
+        run(root, state, &[load_frame(&payload, timestamp)])
+    }
+
+    fn reload(root: &Path) -> State {
+        metadata::load(root.to_str().unwrap()).expect("metadata store reload")
+    }
+
+    fn blob_files(root: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.is_file() {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&root.join("blobs"), &mut files);
+        files.sort();
+        files
+    }
+
+    fn assert_v1(state: &State) {
+        assert_eq!(state.files.len(), 2);
+        assert!(state.files.contains_key("//depot/a.txt"));
+        assert!(state.files.contains_key("//depot/b.txt"));
+        assert_eq!(state.changes.len(), 2);
+        assert!(state.changes.contains_key(&5));
+        assert!(state.changes.contains_key(&6));
+        assert_eq!(state.opened.len(), 2);
+        assert_eq!(state.have.len(), 2);
+        assert_eq!(state.have_rev.len(), 2);
+        assert_eq!(state.resolves.len(), 1);
+        assert!(state.clients.contains_key("ws"));
+        assert_eq!(state.counters.get("change").map(String::as_str), Some("6"));
+        assert_eq!(state.next_change, 7);
+    }
+
+    fn assert_v2(state: &State) {
+        assert_eq!(state.files.len(), 2);
+        assert!(state.files.contains_key("//depot/a.txt"));
+        assert!(state.files.contains_key("//depot/c.txt"));
+        assert!(!state.files.contains_key("//depot/b.txt"));
+        assert_eq!(state.changes.len(), 2);
+        assert!(state.changes.contains_key(&5));
+        assert!(state.changes.contains_key(&7));
+        assert!(!state.changes.contains_key(&6));
+        assert_eq!(state.opened.len(), 1);
+        assert!(state.opened.contains_key(&have_key("ws", "//depot/a.txt")));
+        assert_eq!(state.have.len(), 1);
+        assert_eq!(state.have_rev.len(), 1);
+        assert!(state.resolves.is_empty());
+        assert!(state.clients.is_empty());
+        assert_eq!(state.counters.get("change").map(String::as_str), Some("7"));
+        assert_eq!(state.next_change, 8);
+    }
+
+    #[test]
+    fn reapplying_a_replica_snapshot_is_idempotent() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install();
+        let root = temp_root("idempotent");
+        let state = Arc::new(RwLock::new(default_state()));
+        let snapshot = snapshot_v1(root.to_str().unwrap());
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(2);
+        let payload = serde_json::to_string(&snapshot).unwrap();
+        let frame = load_frame(&payload, timestamp);
+
+        run(&root, &state, &[frame.clone()]);
+        assert_v1(&state.read_ok());
+        assert_eq!(last_applied_replication_ts(root.to_str().unwrap()), timestamp);
+
+        // The exact same signed body again must not append rows, increment a
+        // counter, or create a second CAS object.
+        run(&root, &state, &[frame]);
+        assert_v1(&state.read_ok());
+
+        let reloaded = reload(&root);
+        assert_v1(&reloaded);
+        assert_eq!(blob_files(&root).len(), 2);
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            timestamp,
+            "an idempotent re-send must not move the applied timestamp"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_newer_replica_snapshot_replaces_previous_rows() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install();
+        let root = temp_root("replace");
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(2);
+        apply(&root, &state, &snapshot_v1(root.to_str().unwrap()), timestamp);
+        assert_v1(&state.read_ok());
+
+        apply(
+            &root,
+            &state,
+            &snapshot_v2(root.to_str().unwrap()),
+            timestamp + 1,
+        );
+        assert_v2(&state.read_ok());
+
+        // A row removed by the new snapshot must also be gone after restart,
+        // not only from the live map.
+        let reloaded = reload(&root);
+        assert_v2(&reloaded);
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            timestamp + 1
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_older_replica_snapshot_is_rejected() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install();
+        let root = temp_root("stale");
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(2);
+        apply(&root, &state, &snapshot_v1(root.to_str().unwrap()), timestamp);
+        assert_v1(&state.read_ok());
+
+        // Newer content, but signed with a timestamp older than the snapshot
+        // already applied. It is inside the HMAC window, so only the ordering
+        // guard can reject it.
+        let output = apply(
+            &root,
+            &state,
+            &snapshot_v2(root.to_str().unwrap()),
+            timestamp - 1,
+        );
+        assert!(
+            output.iter().any(|message| {
+                message_text(message).contains("older than the state already applied")
+            }),
+            "the receiver did not report a stale snapshot: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+        assert_v1(&reload(&root));
+        assert_eq!(
+            last_applied_replication_ts(root.to_str().unwrap()),
+            timestamp
+        );
+
+        // Outside the signed window the HMAC verifier rejects it even before
+        // ordering, with the same non-destructive outcome.
+        let outside = timestamp.saturating_sub(forcecraft::repl::DEFAULT_WINDOW_SECONDS + 5);
+        let output = apply(
+            &root,
+            &state,
+            &snapshot_v2(root.to_str().unwrap()),
+            outside,
+        );
+        assert!(
+            output.iter().any(|message| {
+                message_text(message).contains("permission")
+            }),
+            "an out-of-window snapshot was not rejected: {output:?}"
+        );
+        assert_v1(&state.read_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replaying_a_superseded_replica_snapshot_does_not_roll_back() {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _env = ReplicaEnv::install();
+        let root = temp_root("replay");
+        let state = Arc::new(RwLock::new(default_state()));
+        let timestamp = forcecraft::repl::now_unix().saturating_sub(2);
+        let v1_payload = serde_json::to_string(&snapshot_v1(root.to_str().unwrap())).unwrap();
+        let v1_frame = load_frame(&v1_payload, timestamp);
+
+        run(&root, &state, &[v1_frame.clone()]);
+        assert_v1(&state.read_ok());
+        apply(
+            &root,
+            &state,
+            &snapshot_v2(root.to_str().unwrap()),
+            timestamp + 1,
+        );
+        assert_v2(&state.read_ok());
+
+        // Replaying the captured v1 frame is still inside the signature window
+        // but is strictly older than v2, so it must be ignored.
+        let output = run(&root, &state, &[v1_frame]);
+        assert!(
+            output.iter().any(|message| {
+                message_text(message).contains("older than the state already applied")
+            }),
+            "the replayed snapshot was not rejected: {output:?}"
+        );
+        assert_v2(&state.read_ok());
+        assert_v2(&reload(&root));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
