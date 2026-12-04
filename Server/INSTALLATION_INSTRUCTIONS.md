@@ -36,7 +36,10 @@ gpg --verify forcecraft-linux-x86_64.tar.gz.sha256.asc \
 
 Do not unpack or install a tarball whose checksum fails. The release checklist
 in [`docs/release-clean-room.md`](../docs/release-clean-room.md) explains the
-optional signing and key handling.
+optional signing and key handling. The full procedure for obtaining the public
+key, checking a fingerprint across a key rotation and re-verifying an older
+release is in
+[`docs/release-signing.md`](../docs/release-signing.md).
 
 Linux (from a checkout; a release tarball puts the script at the archive root):
 

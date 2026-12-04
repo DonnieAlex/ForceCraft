@@ -115,6 +115,12 @@ assurance.
 ### 5c. Optional signing and key handling
 
 Signing is opt-in. The default build publishes the checksum and no signature.
+The complete key lifecycle — generation, offline backup, public-key
+distribution, rotation with an overlap window, revocation, verification of
+archives signed by an older key and emergency response — is in
+[`release-signing.md`](release-signing.md). The summary below is the release
+gate; the runbook is authoritative for the procedure.
+
 Enabling it is a deliberate repository setting, not a per-release step:
 
 1. Create a dedicated release key or signing subkey. Do not use a personal key.
@@ -213,3 +219,6 @@ Record the release version, commit, reviewer, date and any accepted exception:
 - `scripts/scan-release-strings.sh` — shipped-binary marker scan.
 - `.github/workflows/build.yaml` — checksum generation and optional signing
   step; the release comment block names the opt-in secret.
+- [`release-signing.md`](release-signing.md) — full release-key runbook:
+  creation, storage, publication, rotation, revocation, old-signature
+  verification and incident response.

@@ -96,6 +96,10 @@ the portable recovery artifact.
 
    A `.asc` beside the checksum is an optional detached signature; verify it as
    described in [`release-clean-room.md`](release-clean-room.md) when present.
+   Compare the signing fingerprint with the value published for that release,
+   not with a keyserver lookup. When a release crosses a key rotation, or an
+   older archive is being re-verified, use the procedure in
+   [`release-signing.md`](release-signing.md).
 2. Stop the service if it is still running.
 3. Replace the binary atomically:
 
