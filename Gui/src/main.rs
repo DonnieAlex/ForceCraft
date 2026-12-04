@@ -12671,6 +12671,32 @@ fn resolve_row_click(
     None
 }
 
+/// The table body is the keyboard focus target for row navigation. It must
+/// register as focusable: egui surrenders focus for a widget whose sense is
+/// `hover()` only, so the `request_focus` made by a row click never survived
+/// to the next frame and arrows/Ctrl+A were ignored. The body does not need to
+/// sense clicks; each row handles its own.
+fn table_body_sense() -> egui::Sense {
+    egui::Sense::focusable_noninteractive()
+}
+
+/// Keep arrow/Home/End/Page and Escape on the focused table. Without a focus
+/// lock egui treats the first arrow as focus navigation and moves focus to the
+/// next widget, so a held Shift+arrow only ever extends by one row.
+fn lock_table_focus(ui: &egui::Ui, id: egui::Id) {
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                tab: false,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        );
+    });
+}
+
 fn empty_items_row(columns: usize) -> Vec<TableRow> {
     let mut cells = vec![cell_colored("No Items Available", TEXT_DIM)];
     for _ in 1..columns.max(1) {
@@ -40672,7 +40698,8 @@ impl App {
             |ui| {
                 ui.set_clip_rect(rect);
                 ui.set_width(rect.width());
-                let _ = ui.interact(rect, body_focus_id, Sense::hover());
+                let _ = ui.interact(rect, body_focus_id, table_body_sense());
+                lock_table_focus(ui, body_focus_id);
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt(("fc-files-thumbs", tab.index(), mode_key))
                     .auto_shrink([false, false]);
@@ -40984,7 +41011,8 @@ impl App {
                 ui.set_width(body_rect.width());
                 // Register a stable id for the table body so row-click focus
                 // survives egui's per-frame focus validation.
-                let _ = ui.interact(body_rect, table_focus_id, Sense::hover());
+                let _ = ui.interact(body_rect, table_focus_id, table_body_sense());
+                lock_table_focus(ui, table_focus_id);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -42035,11 +42063,13 @@ impl App {
                 }
             }
             MainTab::Files => {
-                if !self.demo_mode() {
-                    if let Some(entry) = self.files.get(index) {
-                        self.address = entry.depot.clone();
-                    }
-                }
+                // The address bar is the Files view's query scope, not a
+                // display of the selected row. Writing the clicked path here
+                // made the next timed/manual refresh re-query that one file,
+                // collapsing a Shift-range or Ctrl+A selection to a single
+                // row (and, before this fix, mapping the visual row through
+                // the unsorted `self.files` vector). Selection and actions
+                // already read the row itself; leave the scope untouched.
             }
             _ => {}
         }
@@ -75406,6 +75436,69 @@ mod selection_keyboard_tests {
             app.expanded_changes.contains(&7),
             "double-click runs the same primary action"
         );
+    }
+
+    #[test]
+    fn table_body_focus_survives_to_the_next_pass() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("table-body-focus-test");
+
+        ctx.begin_pass(egui::RawInput::default());
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            let response = ui.interact(ui.max_rect(), id, table_body_sense());
+            response.request_focus();
+        });
+        let _ = ctx.end_pass();
+
+        // The first arrow press must not move focus to the next widget.
+        ctx.begin_pass(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        });
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            let _ = ui.interact(ui.max_rect(), id, table_body_sense());
+            lock_table_focus(ui, id);
+        });
+        let _ = ctx.end_pass();
+
+        ctx.begin_pass(egui::RawInput::default());
+        assert!(
+            ctx.memory(|memory| memory.has_focus(id)),
+            "a focusable, focus-locked table body keeps the row-navigation focus"
+        );
+        let _ = ctx.end_pass();
+    }
+
+    #[test]
+    fn files_row_selection_keeps_the_query_scope() {
+        let (mut app, _settings) = test_app("selection-files-scope");
+        let tab = MainTab::Files;
+        app.active_tab = tab;
+        app.address = "//...".to_string();
+
+        // The address bar is the query scope for the Files view. Selecting a
+        // row must not replace it with the file path, or the next refresh
+        // re-queries one path and drops a multi-row selection.
+        let row = TableRow::new(vec![cell("file01.txt")], Some("file"))
+            .with_path("//depot/sub/file01.txt");
+        app.on_row_selected(tab, 0, &row);
+        assert_eq!(app.address, "//...");
+        assert_eq!(app.selected_row[tab.index()], Some(0));
+
+        // The same holds when the row order is sorted and does not match the
+        // unsorted `self.files` vector.
+        app.address = "//depot/...".to_string();
+        let sorted_row = TableRow::new(vec![cell("file02.txt")], Some("file"))
+            .with_path("//depot/file02.txt");
+        app.on_row_selected(tab, 7, &sorted_row);
+        assert_eq!(app.address, "//depot/...");
+        assert_eq!(app.selected_row[tab.index()], Some(7));
     }
 
     #[test]
