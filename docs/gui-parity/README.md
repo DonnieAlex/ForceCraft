@@ -266,6 +266,8 @@ None recorded at baseline.
 
 - 2026-11-26: P0-6 implemented at the UI level: unified resolve entry points, auto page (resolve -n preview, strategies, save-default), interactive page with embedded diff and accept source/target/merged, warnings, persisted state. Blocker: the client/server core's user-resolve is a stub (no preview records/state), so server-backed conflict resolution cannot be verified yet.
 
+- 2026-12-04: live GUI workflow smoke on a disposable server: submitted change 2, shelved and unshelved change 3, resolved a src/tgt branch conflict by accepting the source and submitted the result. Screenshots and server checks are EV-010 `132`-`140`. The remaining P0-3/P0-5 acceptance subflows (changelist create/move/jobs, delete-shelf/revert) and the P0-6 auto-resolve page still need their own checks.
+
 - 2026-11-26: P0-10 implemented: timed auto-refresh with coalescing/queueing, real activity list with durations/items/empty/clear, unread-error badge and error window (next/prev/clear/copy), persisted interval/geometry. Cancellation is disabled with a reason because the core exposes no cancel hook; severity is inferred from text. Build clean; live check pending.
 
 - 2026-11-26: P0-7 implemented: structured workspace editor (fields + mapping table, include/exclude, validation, stream warning, raw escape hatch), shared New Workspace path, workspace-row editing, per-command client override, persisted dialog state. Mapping test is local; server-side exclusion handling remains a core limitation. Build clean; live check pending.
