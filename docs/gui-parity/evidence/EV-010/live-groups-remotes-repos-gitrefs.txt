@@ -1,0 +1,121 @@
+GUI groups, remotes, repos and Git refs live check — 2026-12-04
+
+Task
+  P1-4 (issue #270): each of the Groups, Remote Mappings, Repos and Git
+  References views must list live server data, and the primary
+  create/edit/delete action must work or be explicitly disabled with a reason.
+  The run also covers the empty state, group membership, an empty required
+  name and a name the editor must reject.
+
+Build and environment
+  Host: alinux-pc. Private kwin_wayland virtual session with Xwayland on
+        DISPLAY=:1. The shared host display was not used.
+  Branch: issue/270-gui-groups-remotes; worktree ../fc-wt-270.
+  Base: ec2e2277aa5ec162e20e4ba232ec16abe08d47c1 (origin/master).
+  Server: target/debug/forcecraft, 127.0.0.1:18470,
+          FORCECRAFT_ROOT=/tmp/opencode/fc-270/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept,
+          SHA-256
+          b5590130f73bf07a390a882da6add1468133ba23ff5578850631c356d62a863f.
+  Client: target/debug/fcc, user accept, workspace accept-ws,
+          root /tmp/opencode/fc-270/ws, view //depot/... //accept-ws/...,
+          SHA-256
+          b717bef0c729c536c9c7cfaf51969e73ca42dd1234fa1c5db8e5f639eb2321a3.
+  GUI:    target/debug/forcecraft-gui debug build from this branch, SHA-256
+          ee487a7446d70fc9bed1d99a6c8ef1ba5220821c89d1b3e16bc8b036777f92cd.
+  Settings: isolated FORCECRAFT_GUI_SETTINGS files and a private
+          FORCECRAFT_GUI_SOCKET. No user settings file, production server or
+          system service was used.
+  Input/capture: XTest pointer/keyboard events into the private Xwayland
+          display and ImageMagick import of the live window. No screenshot
+          composition was used except the two-panel 367 summary.
+
+Seed
+  Change 1 "Seed for groups/remotes/repos/git refs" added
+  //depot/src/hello.txt in workspace accept-ws.
+  Users tester and tester2 existed. Groups were seeded through `fcc group -i`
+  and repositories through `fcc repo -i`:
+    checkers      owners accept, users tester, subgroup sub-checkers,
+                  description "Code review group for the live check"
+    sub-checkers  owners accept, users tester2,
+                  description "Nested group for membership check"
+    //depot/repo/alpha  owner accept, options lfs, default branch main,
+                  description "Alpha repository for live check"
+  The server was the authority for every row; no demo data was shown.
+
+Results
+  358 Groups with no group on the server: the table is empty, the summary says
+      "no matches" and the Log shows only the live seed file. No placeholder row
+      is presented as a group.
+  359 Groups lists checkers and sub-checkers after the live group specs are
+      fetched. Owners, Users, Subgroups and Description cells match the server:
+      checkers = accept / tester / sub-checkers; sub-checkers = accept / tester2.
+  360 File > New > Group... loaded the server template, the name was changed to
+      gui-created and Create saved it. The Log reports "Group gui-created
+      created." and "Group 'gui-created' saved."; the refreshed table shows the
+      new row and the server `groups` command lists gui-created.
+  361 Edit Group 'checkers' loaded the existing spec. The description was
+      changed to "Code review group updated live" and Save wrote it. The server
+      `group -o checkers` reports the new description while Owners, Users and
+      Subgroups are unchanged.
+  362 Delete Group 'gui-created' opened the explicit "Delete group
+      'gui-created'? This cannot be undone." confirmation. Confirming removed
+      the row; the server `groups` command then listed only checkers and
+      sub-checkers.
+  363 An empty Group name was rejected without a write: the inline and footer
+      messages read "Group is required." and the group count stayed unchanged.
+  364 A group name containing a space ("bad group") was rejected without a
+      write: "Group name cannot contain whitespace." appeared inline and in the
+      footer. The server still had three groups at that point.
+  365 Repos lists //depot/repo/alpha with owner accept, created date, Options
+      lfs and Default Branch main from the live `user-repos` plus `user-repo`
+      spec fetch.
+  366 Repo Spec: //depot/repo/alpha was edited in the structured form: Default
+      Branch was changed from main to develop and Save succeeded. The Log
+      reports "Repo '//depot/repo/alpha' saved." and the refreshed row shows
+      develop; `repo -o //depot/repo/alpha` reports DefaultBranch develop,
+      Options lfs. A New Repo default template was also saved as
+      //depot/repo/newrepo and then deleted through the same editor, leaving
+      only alpha.
+  367 Remote Mappings and Git References show explicit non-authoritative
+      states rather than fake rows. Remote Mappings says "Remote Mappings are
+      not supported: this client core exposes no remote mapping command." and
+      File > New > Remote Mapping... is disabled. Git References says "Git
+      References are not supported: this core exposes graph log/rev-list/
+      cat-file but no ref listing command." No local rows are invented and no
+      command is sent for either view.
+
+Server state at the end of the run
+  groups: checkers, sub-checkers
+  checkers: description "Code review group updated live"; owners accept;
+            users tester; subgroups sub-checkers
+  sub-checkers: description "Nested group for membership check"; owners
+            accept; users tester2
+  repos: //depot/repo/alpha accept 2026/12/04 20:22:13
+  repo alpha: DefaultBranch develop, Options lfs, description "Alpha
+            repository for live check"
+  The temporary gui-created group and //depot/repo/newrepo repository are
+  absent.
+
+Checks
+  cargo build -p forcecraft -p forcecraft-gui --bins: clean.
+  cargo build -p forcecraft-client: clean.
+  cargo test -p forcecraft-gui: 164 passed, 0 failed.
+  ./scripts/check-original-prose.sh: ok.
+  scripts/check-evidence-index.sh: the numbered files 358-367 are contiguous
+    inside this branch, but the local branch still reports the expected gap
+    from the parallel evidence blocks owned by other in-flight issues that are
+    not in origin/master yet.
+  No source change was needed for this task: the run exposed no product
+    defect in the four views. The only friction was synthetic-input coordinate
+    offsets in the private display while locating fields in the spec editor;
+    that is a test-harness issue, not UI behaviour, and no capture was faked.
+
+Residual
+  [PENDING] Remote Mappings and Git References remain unavailable by design
+  because the client core exposes no listing command. The views document that
+  limit and provide no create/edit/sync action, so the P1-4 row's "basic
+  actions" are intentionally absent for those two views.
+  [PENDING] The remote-mapping and Git-ref unavailable row is a single spanning
+  message, not a filterable result set; that matches the core capability.
+  [PENDING] Only the X11/Xwayland backend was exercised.

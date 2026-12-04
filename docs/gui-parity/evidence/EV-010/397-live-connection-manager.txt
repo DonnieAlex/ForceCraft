@@ -14,7 +14,8 @@ Server: target/debug/forcecraft,
      SHA-256 d2082044e21ea065f17b7e11549bb3fb5c18f0d3f1181eb7c7cbdbb11c67bf5c.
 Client: target/debug/fcc,
      SHA-256 0c54168084ad573935b830103b59551c7845374f28e217326eaa03cdade6bf08.
-Tests: cargo test -p forcecraft-gui -> 177 passed, 0 failed (after the fix).
+Tests: cargo test -p forcecraft-gui -> 177 passed, 0 failed at the run
+       (180 after merging the P1-4/P1-5/P1-6 mainline work).
 Display: private nested kwin_wayland virtual output with Xwayland on :3,
          1500x1000. The server and GUI were disposable; no user settings,
          production server or real workspace was touched.
@@ -117,6 +118,6 @@ Residual notes
   root from the current cwd. B-side therefore records wsA while its workspace
   mapping is conn-b. The connected Files view uses the server-side workspace
   root, but local operations still see the stored cwd.
-- Evidence numbers 358-387 belong to parallel agents; this run uses 388-397.
+- Evidence numbers 358-387 are the parallel P1-4/P1-5/P1-6 work now merged from master; this run uses 388-397.
 - Only the X11/Xwayland backend was exercised. The disposable servers and the
   private display were stopped afterwards.

@@ -4,7 +4,7 @@ Status: release input. This page records the licences that the Rust dependency
 graph declares for the crates ForceCraft builds. It is an inventory, not legal
 advice; a distribution or commercial decision still needs counsel.
 
-ForceCraft itself is licensed under Apache-2.0 (`LICENSE`). All registry
+ForceCraft itself is licensed under AGPL-3.0-only (`LICENSE`). All registry
 dependencies below are consumed unmodified from crates.io. Their source and
 licence metadata remain available from the crate registry, so this project does
 not duplicate their licence texts. The notes record the obligation that applies
@@ -22,7 +22,7 @@ scripts/audit-third-party.sh
 ```
 
 `scripts/audit-third-party.sh` prints the direct dependencies and fails when a
-resolved crate offers no licence that can be satisfied by an Apache-2.0
+resolved crate offers no licence that can be satisfied by an AGPL-3.0-only
 distribution. It uses the local Cargo cache; if a target-specific crate has not
 been downloaded yet, Cargo may fetch it. Run the audit again whenever
 `Cargo.lock` changes.
@@ -82,7 +82,7 @@ places it inside the tarball. Regenerate it whenever `Cargo.lock` changes.
 |---|---|---|---|
 | `eframe` | 0.29.1 | MIT OR Apache-2.0 | Windowing and renderer |
 | `egui_extras` | 0.29.1 | MIT OR Apache-2.0 | `svg` and `image` features pull the transitive crates below |
-| `forcecraft-client` | 0.1.0 | Apache-2.0 | Workspace path dependency, same project licence |
+| `forcecraft-client` | 0.1.0 | AGPL-3.0-only | Workspace path dependency, same project licence |
 
 ## 3. Transitive licences that need review
 
@@ -116,17 +116,18 @@ would fail on an incompatible addition.
 
 ## 4. Compatibility decision
 
-- Apache-2.0, MIT, ISC, BSD-2/3-Clause, Zlib, BSL-1.0, Unicode-3.0, CC0-1.0,
-  0BSD and Unlicense are compatible with distributing ForceCraft under
-  Apache-2.0. Attribution is preserved through the crate metadata and upstream
-  licence files.
-- MPL-2.0 is compatible with an Apache-2.0 work when the MPL-covered files stay
-  under MPL-2.0. ForceCraft does not modify them. A release that includes the
-  GUI must include an MPL-2.0 notice with the source location.
+- MIT, ISC, BSD-2/3-Clause, Zlib, BSL-1.0, Unicode-3.0, CC0-1.0, 0BSD and
+  Unlicense are compatible with distributing ForceCraft under AGPL-3.0-only.
+  Apache-2.0 is also inbound-compatible with this release; attribution is
+  preserved through the crate metadata and upstream licence files.
+- MPL-2.0 is compatible with an AGPL-3.0-only work when the MPL-covered files
+  stay under MPL-2.0. ForceCraft does not modify them. A release that includes
+  the GUI must include an MPL-2.0 notice with the source location.
 - OFL-1.1/UFL-1.0 apply to embedded font data, not to the ForceCraft code. The
   release notice must identify the fonts and their licence.
-- No GPL, AGPL, SSPL or other copyleft-only dependency is present. The only
-  LGPL mention is an unused alternative in `r-efi`'s triple licence.
+- No GPL, AGPL, SSPL or other copyleft-only third-party dependency is present.
+  The only LGPL mention is an unused alternative in `r-efi`'s triple licence.
+  The project's own AGPL-3.0-only choice is separate from the dependency set.
 
 ## 5. Release actions
 
@@ -143,6 +144,9 @@ Before publishing a binary or source snapshot:
 
 3. Include `NOTICE`, `LICENSE`, this page and `forcecraft-sbom.cdx.json` in the
    release material. In the tarball this page is copied as `THIRD-PARTY.md`.
+   Publish the matching source at the same version: ForceCraft is
+   AGPL-3.0-only, and `docs/licensing.md` records the distribution and
+   network-service obligations.
 4. Add the MPL-2.0 and font notices to `THIRD-PARTY-NOTICES.md` when the GUI
    binary ships, with links to the corresponding crate sources, and include
    that file in the tarball. `THIRD-PARTY-NOTICES.md` is the reviewable project
