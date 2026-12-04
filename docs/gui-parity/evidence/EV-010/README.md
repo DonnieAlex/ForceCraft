@@ -761,7 +761,6 @@ visible failures instead of closing as success.
 | `316-open-label-unknown-name.png` | P0-13 | Unknown label name opens a new-spec template with empty fields, not a fabricated existing label. |
 | `317-live-command-dispatch.txt` | P0-13 | Environment, build hashes, seed, step log, audit excerpt, server state and residual notes. |
 
-
 ## Primary-view columns live check (2026-12-04)
 
 A third live run used a disposable server and workspace to verify the six
@@ -780,6 +779,109 @@ visibility, sort and a kill/relaunch cycle.
 | `325-gui-workspaces-columns-sorted.png` | P0-14 | Workspaces order with live owner/date/host/root cells; missing hosts are empty. |
 | `326-gui-columns-reset.png` | P0-14 | Pending column chooser after Reset to defaults: all columns checked in schema order. |
 | `327-primary-view-columns-live.txt` | P0-14 | Build, seed, server values, defects/fixes, persistence, empty/unknown-column checks and residual gaps. |
+
+## Time-lapse view live check (2026-12-04)
+
+A disposable loopback server and private virtual display held five revisions of
+`//depot/alpha.txt` from two users, a single-revision file and the refusal
+cases. The GUI was launched at fixed revision bounds for the state frames and
+driven with XTest for the Previous/Next and slider steps. Numbers 308-337 are
+the earlier command-dispatch, primary-view and revision-graph checks.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `338-tlv-head-rev5.png` | P1-2 | Head #5: bounds #1-#5, 5 loaded, line attribution 1/3/5 matching server annotate, line numbers, whitespace and LF markers, Age legend and revision #5 details (change 5, alice). |
+| `339-tlv-rev4.png` | P1-2 | Revision #4: bounds #1-#4, 4 loaded, attribution 1/3/1 and change 4 by tester. |
+| `340-tlv-rev3.png` | P1-2 | Revision #3: bounds #1-#3, attribution 1/3/1/2 and change 3 by tester. |
+| `341-tlv-rev1.png` | P1-2 | Revision #1: bounds #1-#1, every line #1, change 1 add by tester. |
+| `342-tlv-step-previous.png` | P1-2 | Previous clicked at head: the view moved to #4 with the expected attribution and metadata. |
+| `343-tlv-slider-scrub.png` | P1-2 | Slider scrubbed to #1 with whitespace markers off; frame 338 shows them on. |
+| `344-tlv-bounds-lower.png` | P1-2 | Bounds #3-#5: three revisions loaded, all lines attributed to #3 and the attribution-start note shown. |
+| `345-tlv-single-revision.png` | P1-2 | One-revision file: bounds #1-#1, Previous and Next disabled, one revision loaded. |
+| `346-tlv-out-of-range.png` | P1-2 | Persisted bounds 9000-9500 fall back to #1-#5 and load all five revisions. |
+| `347-tlv-live-check.txt` | P1-2 | Environment, seed, server annotate/filelog checks, all observations, the message fix and residual notes. |
+| `tlv-user-mode.png` | P1-2 | User colour mode legend lists tester and alice; the gamma line uses alice's colour. |
+| `tlv-lifetime-mode.png` | P1-2 | Lifetime colour mode legend and per-line colours. |
+| `tlv-line-details.png` | P1-2 | Selected-line details: line 1, revision #1, change 1, tester, date, add, age and lifetime. |
+| `tlv-no-history-fixed.png` | P1-2 | Missing path: server error plus "Revision #1 is unavailable; see the error above." after the fix. |
+| `tlv-nul-refusal.png` | P1-2 | NUL-byte text refusal with the corrected error sentence. |
+| `tlv-large-limit.png` | P1-2 | 11.7 MB revision refused at the 8 MiB cap with the corrected error sentence. |
+
+## Preview pane live check (2026-12-04)
+
+A disposable loopback server held a text file, a Markdown file, a 96x64 PNG, a
+binary blob, an archive-named payload and two oversized text files. The live
+debug GUI opened the Preview tab from a selection, exercised the empty and
+over-cap states, and populated the pending Diff Summary. The run also exposed
+one date-formatting defect in the file metadata, fixed with two targeted tests.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `348-gui-preview-text.png` | P1-3 | Workspace text with a line-number gutter, preserved tabs and the `hello.txt workspace` source label. |
+| `349-gui-preview-image.png` | P1-3 | 96x64 PNG rendered in Fit mode with 1:1/zoom controls and the image dimensions. |
+| `350-gui-preview-markdown.png` | P1-3 | Markdown headings, emphasis, inline code, list, link label and fenced code render in the safe local renderer. |
+| `351-gui-preview-binary.png` | P1-3 | NUL-containing binary shows the explicit `Binary file: no text preview is available` message. |
+| `352-gui-preview-no-selection.png` | P1-3 | No selection: `Select a single file to preview.` with no stale content. |
+| `353-gui-preview-over-cap-default.png` | P1-3 | 9.1 MiB text refused by the default 8 MiB cap with the size and limit in the reason. |
+| `354-gui-preview-over-cap-env-1mib.png` | P1-3 | `FORCECRAFT_GUI_PREVIEW_MAX_MB=1` refuses a 1.5 MiB file at the 1.0 MiB limit. |
+| `355-gui-preview-over-cap-invalid-env.png` | P1-3 | `FORCECRAFT_GUI_PREVIEW_MAX_MB=0` falls back to the 8 MiB default instead of disabling the cap. |
+| `356-gui-preview-diff-summary.png` | P1-3 | Pending Diff Summary for `hello.txt` shows `+3 -1 (workspace vs head)` and the whitespace/context controls. |
+| `357-gui-preview-live.txt` | P1-3 | Environment, seed, per-frame observations, the UTC date fix and residual notes. |
+
+## Groups, remotes, repos and Git refs live check (2026-12-04)
+
+A disposable loopback server held two groups with nested membership and one
+repository with a non-default branch after the edit. The live debug GUI showed
+the empty Groups table, then listed the live groups and repo, created and
+updated a group, edited the repo branch, and deleted the temporary group and
+repo through their confirmation dialogs. Remote Mappings and Git References
+rendered their explicit unsupported states because this client core exposes no
+listing command for either. Empty and whitespace-containing group names were
+rejected inline without a server write.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `358-gui-groups-empty.png` | P1-4 | Groups with no server group: empty table, `no matches`, and no fake row. |
+| `359-gui-groups-live.png` | P1-4 | Groups lists checkers (accept / tester / sub-checkers) and sub-checkers (accept / tester2) from the live group specs. |
+| `360-gui-group-created.png` | P1-4 | New Group `gui-created` saved from the editor; the Log reports the create and the refreshed row is listed. |
+| `361-gui-group-updated.png` | P1-4 | Edit Group `checkers`; the description is saved as "Code review group updated live" and the membership columns are unchanged. |
+| `362-gui-group-deleted.png` | P1-4 | Delete Group `gui-created` after the explicit confirmation; the row is gone and the server lists only checkers and sub-checkers. |
+| `363-gui-group-empty-name.png` | P1-4 | Empty Group name: `Group is required.` inline and in the footer; no write. |
+| `364-gui-group-invalid-name.png` | P1-4 | Name `bad group`: `Group name cannot contain whitespace.` inline and in the footer; no write. |
+| `365-gui-repos-live.png` | P1-4 | Repos lists `//depot/repo/alpha` with owner, created date, Options lfs and Default Branch main from the live spec fetch. |
+| `366-gui-repo-edited.png` | P1-4 | Repo `//depot/repo/alpha` saved with Default Branch develop; the refreshed row and the server both show develop, Options lfs. |
+| `367-gui-remotes-gitrefs-unsupported.png` | P1-4 | Remote Mappings and Git References show explicit unsupported messages and no invented rows; New > Remote Mapping is disabled. |
+| [`live-groups-remotes-repos-gitrefs.txt`](live-groups-remotes-repos-gitrefs.txt) | P1-4 | Environment, build hashes, seed, step log, server state, validation cases and residual notes. |
+
+
+## Generic spec editor live round-trip (2026-12-04)
+
+A disposable loopback server and the live debug GUI opened, edited and saved
+label, job, branch, stream, depot, user and group specs. Validation was checked
+against a deliberately invalid label View line and against a stream parent the
+core rejects. The advanced tab was used to add an unknown field and a comment.
+A layout defect found by the run (action rows falling under the bottom Log
+panel and receiving no clicks) was fixed in this branch.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `368-spec-label-editor.png` | P1-5 | Label Spec: LAB-1 loaded through `user-label -o`; descriptor fields, required marker, read-only Update/Access and the List section are populated from the server. |
+| `369-spec-label-validation.png` | P1-5 | A three-token View line is rejected inline with "View line 1 must be a depot path or a source/target pair."; Create stays open and no command is sent. |
+| `370-spec-label-roundtrip.png` | P1-5 | Reopened LAB-1 after Save: the edited description and server timestamps are present, proving the text round-tripped through `user-label -i`/`-o`. |
+| `371-spec-job-roundtrip.png` | P1-5 | JOB-001 with Status changed to suspended and a new description; the saved server form is recorded in the run log. |
+| `372-spec-branch-roundtrip.png` | P1-5 | Reopened BR-1 with the edited description and refreshed Update/Access values. |
+| `373-spec-stream-server-error.png` | P1-5 | A locally valid Parent (`//streams/missing`) is refused by the core; the exact server message is shown inline in red and in the Log. |
+| `374-spec-stream-roundtrip.png` | P1-5 | Reopened //streams/dev with the corrected parent, edited description and refreshed timestamps. |
+| `375-spec-unknown-field.png` | P1-5 | Advanced raw mode with a user comment and `X-Acceptance-Field: keep-me` before Save; the editor preserved both lines, while the core dropped them on save. |
+| `376-spec-user-roundtrip.png` | P1-5 | Reopened tester with FullName "Live User Roundtrip" and refreshed timestamps. |
+| `377-spec-live-roundtrip.txt` | P1-5 | Environment, validation and unknown-field results, the layout fix and test, server read-back for every spec, and residual limits. |
+
+The live run also exposed and fixed the action-row/layout defect: spec windows
+could extend below the bottom Log panel, where the panel swallowed pointer
+input, leaving Save/Delete/Cancel visible but inert. `clamp_spec_window_rect`
+now keeps the window inside the screen area above the panel, and the fields
+ScrollArea reserves room for the action row. The regression test is
+`spec_window_geometry_tests::spec_window_is_clamped_above_the_log_panel`.
 
 ## Stream-actions live check (2026-12-04)
 

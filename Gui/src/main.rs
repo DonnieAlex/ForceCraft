@@ -705,6 +705,25 @@ fn default_spec_geometry(spec: SpecType) -> Rect {
     )
 }
 
+/// Keep a spec window's remembered rectangle inside the area that is actually
+/// interactive. The bottom log panel owns the region below the central area;
+/// a spec window that extends under it still paints, but its action row stops
+/// receiving clicks. Shrinking and moving the rectangle keeps Save/Cancel
+/// reachable on short screens and after the log panel is enlarged.
+fn clamp_spec_window_rect(rect: Rect, bounds: Rect) -> Rect {
+    let width = rect.width().min(bounds.width()).max(1.0);
+    let height = rect.height().min(bounds.height()).max(1.0);
+    let min_x = rect
+        .min
+        .x
+        .clamp(bounds.min.x, (bounds.max.x - width).max(bounds.min.x));
+    let min_y = rect
+        .min
+        .y
+        .clamp(bounds.min.y, (bounds.max.y - height).max(bounds.min.y));
+    Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(width, height))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpecFieldKind {
     Scalar,
@@ -9560,6 +9579,26 @@ fn tlv_text_lines(text: &str) -> (Vec<String>, Vec<bool>) {
         }
     }
     (lines, crlf)
+}
+
+/// Message for the document pane when the selected revision has no cached
+/// content. A server or decode error takes precedence: claiming that a
+/// configured limit stopped the load would hide the actual reason.
+fn tlv_missing_content_message(
+    has_error: bool,
+    stopped: bool,
+    selected_rev: u32,
+    cached: usize,
+) -> String {
+    if has_error {
+        format!("Revision #{selected_rev} is unavailable; see the error above.")
+    } else if stopped {
+        format!(
+            "Revision #{selected_rev} is not cached; loading stopped at a configured limit."
+        )
+    } else {
+        format!("Loading revision #{selected_rev}… {cached} of the bound range cached.")
+    }
 }
 
 fn sanitize_graph_text(value: &str, max: usize) -> String {
@@ -49198,16 +49237,12 @@ impl App {
                         if self.tlv.loading {
                             ui.spinner();
                         }
-                        let message = if self.tlv.stopped {
-                            format!(
-                                "Revision #{selected_rev} is not cached; loading stopped at a configured limit."
-                            )
-                        } else {
-                            format!(
-                                "Loading revision #{selected_rev}… {} of the bound range cached.",
-                                self.tlv.contents.len()
-                            )
-                        };
+                        let message = tlv_missing_content_message(
+                            self.tlv.error.is_some(),
+                            self.tlv.stopped,
+                            selected_rev,
+                            self.tlv.contents.len(),
+                        );
                         ui.label(RichText::new(message).color(TEXT_DIM));
                     });
                 }
@@ -60965,6 +61000,20 @@ impl App {
             .get(&spec_type)
             .copied()
             .unwrap_or_else(|| default_spec_geometry(spec_type));
+        // The log panel is drawn below the central area and captures pointer
+        // input there even when a spec window paints over it. Clamp the window
+        // to the screen area above that panel so its action row stays
+        // reachable. `available_rect` is not used here: after the side panels
+        // it can name only the table strip, which would push the dialog aside.
+        let mut bounds = ctx.screen_rect().shrink(4.0);
+        // Keep dialogs below the menu/toolbar/address strip even though the
+        // side-panel split can make `available_rect` narrower than the screen.
+        bounds.min.y = bounds.min.y.max(ctx.available_rect().min.y + 4.0);
+        if self.show_log || self.dashboard_open {
+            bounds.max.y =
+                (bounds.max.y - self.bottom_height - 8.0).max(bounds.min.y + 120.0);
+        }
+        let geometry = clamp_spec_window_rect(geometry, bounds);
         if !editor.loading && !editor.saving && !editor.deleting && !editor.advanced {
             let existing = self.existing_spec_names(spec_type);
             validate_spec_form(spec_type, &mut editor.form, editor.is_new, &existing);
@@ -60986,7 +61035,12 @@ impl App {
             .open(&mut open)
             .default_pos(geometry.min)
             .default_size([geometry.width(), geometry.height()])
-            .min_size([560.0, 420.0])
+            .min_size([
+                560.0_f32.min(bounds.width()),
+                420.0_f32.min(bounds.height()),
+            ])
+            .max_size(bounds.size())
+            .constrain_to(bounds)
             .resizable(true)
             .collapsible(false)
             .frame(dialog_frame(ctx))
@@ -61048,9 +61102,17 @@ impl App {
                         });
                 }
                 ui.add_space(4.0);
+                // Leave room for the action row (and a possible error or
+                // delete-confirmation block) so it cannot be laid out below a
+                // height-constrained window where the log panel swallows it.
+                let scroll_height = (ui.available_height() - 120.0).clamp(160.0, 430.0);
                 egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(430.0)
+                    // Shrink to the fields, not to the window's remaining
+                    // height: a full-height scroll area leaves no space for
+                    // the action row in short forms, so the row is laid out
+                    // below the window's interactive rect.
+                    .auto_shrink([false, true])
+                    .max_height(scroll_height)
                     .show(ui, |ui| {
                         ui.add_enabled_ui(enabled, |ui| {
                             collapsed_section(
@@ -67984,9 +68046,20 @@ fn parse_timestamp(value: &str) -> Option<ParsedTimestamp> {
     if text.is_empty() {
         return None;
     }
-    let (date_part, time_part) = if let Some((date, time)) = text.split_once('T') {
-        (date, Some(time))
-    } else if let Some((date, time)) = text.split_once(' ') {
+    // Prefer a space separator when the part before it is a date. Splitting on
+    // the first `T` unconditionally turns the `T` inside `UTC` into a date/time
+    // separator ("2026/12/04 19:32:25 U" + "C"), which leaves the raw string
+    // unparsed and makes formatted dates append a second zone marker. A real
+    // ISO separator still wins when the space-separated date is not a date.
+    let (date_part, time_part) = if let Some((date, time)) = text.split_once(' ') {
+        if parse_date_part(date).is_some() {
+            (date, Some(time))
+        } else if let Some((date, time)) = text.split_once('T') {
+            (date, Some(time))
+        } else {
+            (text, None)
+        }
+    } else if let Some((date, time)) = text.split_once('T') {
         (date, Some(time))
     } else {
         (text, None)
@@ -72872,6 +72945,27 @@ mod delete_routing_tests {
 }
 
 #[cfg(test)]
+mod spec_window_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn spec_window_is_clamped_above_the_log_panel() {
+        let bounds = Rect::from_min_max(Pos2::new(0.0, 90.0), Pos2::new(1500.0, 650.0));
+        let tall = Rect::from_min_size(Pos2::new(294.0, 184.0), Vec2::new(800.0, 660.0));
+        let clamped = clamp_spec_window_rect(tall, bounds);
+        assert_eq!(clamped.min, Pos2::new(294.0, 90.0));
+        assert_eq!(clamped.size(), Vec2::new(800.0, 560.0));
+        assert!(clamped.max.y <= bounds.max.y);
+
+        let small = Rect::from_min_size(Pos2::new(210.0, 100.0), Vec2::new(640.0, 420.0));
+        assert_eq!(clamp_spec_window_rect(small, bounds), small);
+
+        let oversized = Rect::from_min_size(Pos2::new(-50.0, 400.0), Vec2::new(2000.0, 900.0));
+        assert_eq!(clamp_spec_window_rect(oversized, bounds), bounds);
+    }
+}
+
+#[cfg(test)]
 mod activity_cancel_tests {
     use super::*;
 
@@ -76481,5 +76575,72 @@ mod tab_lifecycle_tests {
             reloaded.torn_tabs,
             vec![MainTab::History, MainTab::Pending]
         );
+    }
+}
+
+#[cfg(test)]
+mod date_display_tests {
+    use super::*;
+
+    fn display(date: DateFormat) -> DateTimeDisplay {
+        DateTimeDisplay {
+            date,
+            time: TimeFormat::Hour24,
+            seconds: true,
+            zone: TimeZoneMode::Server,
+        }
+    }
+
+    #[test]
+    fn dates_with_utc_zone_keep_one_marker_and_honour_the_layout() {
+        let os = display(DateFormat::Os);
+        assert_eq!(
+            format_date_time("2026/12/04 19:32:25 UTC", os),
+            "04/12/2026 19:32:25"
+        );
+        let unix = format_unix_timestamp("1796412745", os);
+        assert_eq!(unix, "04/12/2026 19:32:25 UTC");
+        assert_eq!(unix.matches("UTC").count(), 1, "{unix}");
+
+        let iso = display(DateFormat::Iso);
+        assert_eq!(
+            format_date_time("2026/12/04 19:32:25 UTC", iso),
+            "2026-12-04 19:32:25"
+        );
+    }
+
+    #[test]
+    fn iso_t_separator_still_parses() {
+        let os = display(DateFormat::Os);
+        assert_eq!(
+            format_date_time("2026-12-04T19:32:25Z", os),
+            "04/12/2026 19:32:25"
+        );
+        assert_eq!(
+            format_date_time("2026-12-04T19:32:25 UTC", os),
+            "04/12/2026 19:32:25"
+        );
+    }
+}
+
+#[cfg(test)]
+mod timelapse_tests {
+    use super::*;
+
+    #[test]
+    fn missing_content_message_prefers_the_error_over_the_limit_note() {
+        let message = tlv_missing_content_message(true, true, 1, 0);
+        assert!(message.contains("unavailable"));
+        assert!(!message.contains("configured limit"));
+    }
+
+    #[test]
+    fn missing_content_message_distinguishes_limit_and_loading() {
+        let stopped = tlv_missing_content_message(false, true, 3, 2);
+        assert!(stopped.contains("configured limit"));
+
+        let loading = tlv_missing_content_message(false, false, 5, 4);
+        assert!(loading.starts_with("Loading revision #5"));
+        assert!(loading.contains("4 of the bound range cached"));
     }
 }

@@ -1,0 +1,159 @@
+Time-lapse view (P1-2) live acceptance run — 2026-12-04
+================================================================
+
+Task:          #268 [GUI P1-2] Live-verify Time-lapse view
+Branch:        issue/268-gui-timelapse
+Base:          47d2124 (origin/master)
+Fix commit:    e631215 ("Show the real time-lapse reason when no revision loads")
+Build:         target/debug/forcecraft-gui (debug), target/debug/forcecraft server,
+               target/debug/fcc client
+Host:          Linux, private kwin_wayland virtual output, Xwayland display :2
+Server:        FORCECRAFT_BIND=127.0.0.1 FORCECRAFT_PORT=18468
+               FORCECRAFT_ROOT=/tmp/opencode/fc-268/root
+               FORCECRAFT_SUPERUSER=tester
+Workspace:     accept-ws, user tester, root /tmp/opencode/fc-268/ws,
+               view //depot/... //accept-ws/...
+Second writer: alice-ws, user alice, root /tmp/opencode/fc-268/ws-alice
+Settings:      isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET
+Input/capture: FORCECRAFT_GUI_SCREENSHOT/…_DELAY=420/…_EXIT=1 for the fixed-state
+               frames; X11/XTest clicks plus `import -window` for the stepping and
+               line-detail frames. The TLV window content was 1500x927 at (0,23).
+
+Seed (ordinary fcc commands, disposable server)
+------------------------------------------------
+//depot/alpha.txt
+  #1 change 1 add    tester  alpha one / beta one / gamma one
+  #2 change 2 edit   tester  adds delta one
+  #3 change 3 edit   tester  beta one becomes beta two
+  #4 change 4 edit   tester  deletes delta one
+  #5 change 5 edit   alice   gamma one becomes gamma three
+//depot/single.txt    #1 add tester, two lines, no later revision
+//depot/nul.txt       #1 add tester, text with embedded NUL bytes
+//depot/large.txt     #1 add tester, 11,700,000 bytes (above the 8 MiB revision cap)
+
+Seed commands (representative; the file content is written between the edit and
+submit steps and matches the revision table above)
+-------------------------------------------------------------------------------
+# accept-ws client: root /tmp/opencode/fc-268/ws, view //depot/... //accept-ws/...
+$ fcc client -i
+$ fcc add alpha.txt single.txt docs/readme.md
+$ fcc submit -d "Seed revision 1"
+$ fcc edit alpha.txt && fcc submit -d "Add delta line"
+$ fcc edit alpha.txt && fcc submit -d "Change beta line"
+$ fcc edit alpha.txt && fcc submit -d "Delete delta line"
+$ fcc add nul.txt && fcc submit -d "Add NUL text"
+$ fcc add large.txt && fcc submit -d "Add large text"
+
+# alice-ws client: root /tmp/opencode/fc-268/ws-alice, same view
+$ fcc -u alice -c alice-ws sync -f //depot/...
+$ fcc -u alice -c alice-ws edit alpha.txt
+$ fcc -u alice -c alice-ws submit -d "Alice changes gamma"
+
+Server-side checks
+------------------
+$ fcc filelog -m 20 //depot/alpha.txt
+  #5 change 5 edit on 2026/12/04 by alice@alice-ws  'Alice changes gamma'
+  #4 change 4 edit on 2026/12/04 by tester@accept-ws 'Delete delta line'
+  #3 change 3 edit on 2026/12/04 by tester@accept-ws 'Change beta line'
+  #2 change 2 edit on 2026/12/04 by tester@accept-ws 'Add delta line'
+  #1 change 1 add  on 2026/12/04 by tester@accept-ws 'Seed revision 1'
+
+$ fcc annotate //depot/alpha.txt
+  //depot/alpha.txt#5 - edit change 5 (text)
+  1: alpha one
+  3: beta two
+  5: gamma three
+
+The server annotate command reports head only. For intermediate revisions the
+observed TLV attribution was compared with the line alignment implied by the
+printed revision contents: rev 4 -> 1,3,1; rev 3 -> 1,3,1,2; rev 1 -> 1,1,1.
+
+Numbered frames
+---------------
+338-tlv-head-rev5.png
+  Open //depot/alpha.txt at head. Bounds #1-#5, "5 revision(s) · 5 loaded",
+  slider #5, Previous enabled, Next disabled. Lines render 1 #1 / 2 #3 /
+  3 #5, matching the server annotate. Line numbers, whitespace dots, LF
+  markers, Age legend and the revision #5 (change 5, alice, 04/12/2026, edit)
+  details are visible.
+
+339-tlv-rev4.png
+  Bounds #1-#4, 4 loaded. Lines render 1 #1 / 2 #3 / 3 #1; details show
+  change 4 by tester ("Delete delta line").
+
+340-tlv-rev3.png
+  Bounds #1-#3, 3 loaded. Lines render 1 #1 / 2 #3 / 3 #1 / 4 #2; details show
+  change 3 by tester.
+
+341-tlv-rev1.png
+  Bounds #1-#1, 1 loaded. Every line renders #1; details show change 1 add by
+  tester. The file still reports 5 revisions overall.
+
+342-tlv-step-previous.png
+  Live GUI opened at head and the Previous button was clicked once. The view
+  moved to revision #4 with the same attribution and metadata as frame 339,
+  proving revision stepping, not just the restored bound.
+
+343-tlv-slider-scrub.png
+  The revision slider was clicked at its low end and moved to #1; the
+  Whitespace toggle is off in this frame, so the same lines render with
+  ordinary spaces instead of middle dots. Combining frames 338 and 343
+  covers the whitespace and line-ending toggles.
+
+344-tlv-bounds-lower.png
+  Bounds set to #3-#5. The view loads 3 revisions, attributes every line to
+  #3, and shows "Attribution starts at revision #3; lower the bound to cover
+  older lines." The bound really controls the attribution range.
+
+345-tlv-single-revision.png
+  //depot/single.txt has one revision. Bounds #1-#1, "1 revision(s) · 1
+  loaded"; Previous and Next are both disabled and the slider sits at #1. No
+  panic or empty-range artefact.
+
+346-tlv-out-of-range.png
+  Persisted ui.tlv.bounds_low=9000 and ui.tlv.bounds_high=9500 against a
+  five-revision file. The view falls back to #1-#5 and loads all five
+  revisions; out-of-range bounds are clamped/discarded rather than used.
+
+Supporting frames (un-numbered, cited from this log and EVIDENCE.md)
+--------------------------------------------------------------------
+tlv-user-mode.png        User colour mode; legend lists tester and alice and
+                         the #5 line uses alice's colour.
+tlv-lifetime-mode.png    Lifetime colour mode; legend now shows now / <=5 /
+                         <=20 / >20 revisions.
+tlv-line-details.png     A document line is selected; details show line 1,
+                         #1, change 1, tester, date, add, age 0d, lifetime 4
+                         revisions, and the line text.
+tlv-no-history-fixed.png Missing //depot/ghost.txt (no revision history). The
+                         server error is shown and the document pane now says
+                         "Revision #1 is unavailable; see the error above."
+tlv-nul-refusal.png      Text-named file with embedded NUL bytes. The view
+                         refuses with "Revision #1 contains NUL bytes; binary
+                         content has no line provenance." and the same error
+                         sentence, not the old configured-limit text.
+tlv-large-limit.png      11.7 MB revision. The view refuses with "Revision #1 is
+                         larger than 8 MiB; the time-lapse view was not loaded."
+                         and the same error sentence.
+
+Defect found and fixed
+----------------------
+The no-history and decode-refusal paths left the document pane claiming
+"Revision #N is not cached; loading stopped at a configured limit." even when
+the real reason was a server error, a NUL refusal or the 8 MiB cap. The
+missing-content message now prefers the error; the limit text is used only
+when no error exists. Fix commit e631215.
+Tests: cargo test -p forcecraft-gui → 166 passed, including the two new
+timelapse_tests cases for error/limit/loading precedence.
+
+Residual notes
+--------------
+- scripts/check-evidence-index.sh passes on the merged tree: 347 numbered
+  files, contiguous 1..347. The earlier 308-337 ranges are present after
+  merging origin/master. No placeholder files were created.
+- The server annotate command only annotates head, so intermediate-revision
+  attribution was checked against the client's line alignment of the printed
+  revision contents rather than against server annotate output.
+- PNG image TLV, renamed/deleted-file histories and >200-revision truncation
+  were not exercised in this run; they are not part of the P1-2 row check.
+- Age mode had all revisions on the same calendar day, so the age colour was
+  a single band; User and Lifetime modes demonstrate colour variation.
