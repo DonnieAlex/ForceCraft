@@ -20729,6 +20729,10 @@ impl App {
         self.server = profile.server.clone();
         self.user = profile.user.clone();
         self.client = profile.client.clone();
+        // The workspace selector is a view of the active client, not a separate
+        // setting; keep it in step or the navigation combo keeps naming the
+        // workspace from the previous connection.
+        self.workspace_choice = profile.client.trim().to_string();
         self.client_root = None;
         self.client_spec_root = None;
         self.client_view.clear();
@@ -20756,6 +20760,7 @@ impl App {
             return false;
         }
         self.connection_error = None;
+        self.workspace_choice = self.client.trim().to_string();
         self.persist_settings();
         if self.job_view_connection_key() != self.job_views_connection {
             let settings = load_settings();
@@ -73958,6 +73963,20 @@ mod connection_tests {
             );
             assert_eq!(saved_favorites.len(), 1);
             assert_eq!(saved_favorites[0].name, "Other");
+        });
+    }
+
+    #[test]
+    fn applying_a_profile_syncs_the_workspace_selector() {
+        app_with_settings("workspace-choice", |app, _path| {
+            app.workspace_choice = "previous-ws".to_string();
+            let selected = profile("Selected", "saved.example.com:1666", "alice", "ws-new");
+            app.apply_connection_profile(&selected);
+            assert_eq!(app.client, "ws-new");
+            assert_eq!(
+                app.workspace_choice, "ws-new",
+                "the workspace combo must name the workspace of the active profile"
+            );
         });
     }
 
