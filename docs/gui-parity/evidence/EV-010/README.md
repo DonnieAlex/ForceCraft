@@ -713,3 +713,32 @@ visible failures instead of closing as success.
 | `316-open-label-unknown-name.png` | P0-13 | Unknown label name opens a new-spec template with empty fields, not a fabricated existing label. |
 | `317-live-command-dispatch.txt` | P0-13 | Environment, build hashes, seed, step log, audit excerpt, server state and residual notes. |
 
+
+## Generic spec editor live round-trip (2026-12-04)
+
+A disposable loopback server and the live debug GUI opened, edited and saved
+label, job, branch, stream, depot, user and group specs. Validation was checked
+against a deliberately invalid label View line and against a stream parent the
+core rejects. The advanced tab was used to add an unknown field and a comment.
+A layout defect found by the run (action rows falling under the bottom Log
+panel and receiving no clicks) was fixed in this branch.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `368-spec-label-editor.png` | P1-5 | Label Spec: LAB-1 loaded through `user-label -o`; descriptor fields, required marker, read-only Update/Access and the List section are populated from the server. |
+| `369-spec-label-validation.png` | P1-5 | A three-token View line is rejected inline with "View line 1 must be a depot path or a source/target pair."; Create stays open and no command is sent. |
+| `370-spec-label-roundtrip.png` | P1-5 | Reopened LAB-1 after Save: the edited description and server timestamps are present, proving the text round-tripped through `user-label -i`/`-o`. |
+| `371-spec-job-roundtrip.png` | P1-5 | JOB-001 with Status changed to suspended and a new description; the saved server form is recorded in the run log. |
+| `372-spec-branch-roundtrip.png` | P1-5 | Reopened BR-1 with the edited description and refreshed Update/Access values. |
+| `373-spec-stream-server-error.png` | P1-5 | A locally valid Parent (`//streams/missing`) is refused by the core; the exact server message is shown inline in red and in the Log. |
+| `374-spec-stream-roundtrip.png` | P1-5 | Reopened //streams/dev with the corrected parent, edited description and refreshed timestamps. |
+| `375-spec-unknown-field.png` | P1-5 | Advanced raw mode with a user comment and `X-Acceptance-Field: keep-me` before Save; the editor preserved both lines, while the core dropped them on save. |
+| `376-spec-user-roundtrip.png` | P1-5 | Reopened tester with FullName "Live User Roundtrip" and refreshed timestamps. |
+| `377-spec-live-roundtrip.txt` | P1-5 | Environment, validation and unknown-field results, the layout fix and test, server read-back for every spec, and residual limits. |
+
+The live run also exposed and fixed the action-row/layout defect: spec windows
+could extend below the bottom Log panel, where the panel swallowed pointer
+input, leaving Save/Delete/Cancel visible but inert. `clamp_spec_window_rect`
+now keeps the window inside the screen area above the panel, and the fields
+ScrollArea reserves room for the action row. The regression test is
+`spec_window_geometry_tests::spec_window_is_clamped_above_the_log_panel`.
