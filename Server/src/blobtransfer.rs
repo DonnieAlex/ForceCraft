@@ -764,6 +764,50 @@ mod tests {
     }
 
     #[test]
+    fn receive_does_not_rewrite_an_existing_valid_object() {
+        let root = TempRoot::new("idempotent");
+        let data = pattern(8_193);
+        let id = store_blob(root.root(), &data);
+        let wire = send_to_vec(root.root(), &id);
+
+        assert_eq!(receive(&wire, root.root(), &id).unwrap(), data.len() as u64);
+        let path = blob_path(root.root(), &id).expect("received blob path");
+        let first = fs::metadata(&path).expect("first receive metadata");
+        #[cfg(unix)]
+        let first_inode = {
+            use std::os::unix::fs::MetadataExt;
+            first.ino()
+        };
+        let first_modified = first.modified().expect("first receive mtime");
+
+        // A second identical body is fully consumed and verified, then
+        // discarded: the immutable object keeps its bytes and inode.
+        assert_eq!(receive(&wire, root.root(), &id).unwrap(), data.len() as u64);
+        let second = fs::metadata(&path).expect("second receive metadata");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(second.ino(), first_inode, "valid object was rewritten");
+        }
+        assert_eq!(
+            second.modified().expect("second receive mtime"),
+            first_modified,
+            "valid object was rewritten"
+        );
+        assert_eq!(fs::read(&path).expect("read received blob"), data);
+        assert_no_temp_files(root.root(), &id);
+
+        // Exactly one CAS object exists for the shard, not a duplicate.
+        let shard = path.parent().expect("shard directory");
+        let objects: Vec<_> = fs::read_dir(shard)
+            .expect("read shard")
+            .flatten()
+            .filter(|entry| entry.file_type().map(|kind| kind.is_file()).unwrap_or(false))
+            .collect();
+        assert_eq!(objects.len(), 1, "duplicate blob objects were created");
+    }
+
+    #[test]
     fn roundtrips_a_multi_chunk_body() {
         let root = TempRoot::new("multi-chunk");
         let data = pattern(CHUNK_SIZE * 3 + 17);

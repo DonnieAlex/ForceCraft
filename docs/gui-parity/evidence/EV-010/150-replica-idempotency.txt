@@ -1,0 +1,40 @@
+Replica idempotency and snapshot ordering — 2026-12-04
+
+What changed
+- `fc-loadstate` and `p4 pull` now apply through one install path.
+- An incoming snapshot is a full replacement: present rows are rewritten,
+  rows absent from it are deleted from `metadata.db`, and counters are copied
+  without incrementing.
+- The receiver records the newest applied signed timestamp in
+  `<root>/replication.stamp`; a strictly older signed snapshot is rejected
+  before it can roll back local state. Equal timestamps remain idempotent
+  re-sends.
+- `p4 push` surfaces a `client-Message` rejection instead of always reporting
+  success; blob-fetch error text now reads the actual message frame.
+- `receive_blob` was already content-addressed and skips an existing valid
+  object; a regression test now pins that behavior.
+
+Focused tests
+- `replication_tests::reapplying_a_replica_snapshot_is_idempotent` applies the
+  same signed body twice, checks in-memory and reloaded row counts, counters,
+  applied timestamp and that the CAS still has exactly two objects.
+- `replication_tests::a_newer_replica_snapshot_replaces_previous_rows` removes
+  a file, change, open, have, resolve and client spec, then reloads the store.
+- `replication_tests::an_older_replica_snapshot_is_rejected` sends newer
+  content with an older in-window timestamp, then an out-of-window timestamp.
+- `replication_tests::replaying_a_superseded_replica_snapshot_does_not_roll_back`
+  replays a captured v1 frame after v2 and confirms v2 survives a reload.
+- `blobtransfer::tests::receive_does_not_rewrite_an_existing_valid_object`
+  checks the inode, mtime, bytes and shard entry count after a second receive.
+
+Commands
+- `CARGO_TARGET_DIR=... cargo test -p forcecraft replica`: 4 passed.
+- `CARGO_TARGET_DIR=... cargo test -p forcecraft --bin forcecraft`: 251 passed.
+- `CARGO_TARGET_DIR=... cargo check -p forcecraft`: clean.
+- `./scripts/check-original-prose.sh`: clean.
+
+Residual
+- Two different snapshots signed in the same wall-clock second are ordered by
+  last write; the wire timestamp has one-second resolution.
+- Re-seeding a root from a different snapshot source requires deleting
+  `replication.stamp` once.

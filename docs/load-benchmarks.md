@@ -1,6 +1,6 @@
 # Server load benchmarks
 
-Status: repeatable harness + published numbers · 2026-12-04
+Status: repeatable harness + current baseline · 2026-12-04
 
 The harness is [`scripts/load-server.py`](../scripts/load-server.py). It starts
 a fresh server, creates real client workspaces, seeds content, and runs
@@ -18,12 +18,21 @@ operations), so the client process scheduler is usually the limiter.
 
 - Linux x86_64, 32 logical CPUs, release build, tmpfs server root.
 - One user per `--users`, one dedicated workspace per client.
+- `--profile full` creates 128 seed files of exactly 1,048,576 bytes. Each file
+  is `forcecraft load seed\n` repeated to the target size, then padded with `x`;
+  the seed change description is `load seed`. Each submit writes
+  `load submit <index>\n` with description `load-<index>`. `sync -f`
+  re-transfers `//depot/seed/f<N>.bin`.
 - `read` rotates `files`, `fstat`, `print`, `changes -m 20` and `filelog`.
 - `submit` runs `add` + `submit` for a distinct file per task.
 - `sync -f` re-transfers a seeded file.
 - `--client fcc` drives read, submit and sync with the clean-room client;
   workspace setup and seeding always use the reference client. Each load client
   runs inside its own workspace so downloads resolve under the client root.
+- `default` means `FORCECRAFT_METADATA_STORE` and
+  `FORCECRAFT_METADATA_LAZY_REVISIONS` are unset, so both paths are off.
+  `store+lazy` sets both to `1`. `FORCECRAFT_GROUP_COMMIT_MS` stays at its
+  default 2 ms unless a row says otherwise.
 - Percentiles are nearest-rank over successful command wall times.
 - `--profile quick` is a smoke run; `--profile full` is the published profile.
 - Metadata rows are read from `metadata.db` after the phases.
@@ -36,9 +45,40 @@ scripts/load-server.py --profile full --out /tmp/load-p4
 scripts/load-server.py --profile full --client fcc --out /tmp/load-fcc
 ```
 
-## Full profile — 64 clients / 8 users / 1 MiB seed files
+## Current baseline (2026-12-04)
 
-### Official `p4` client
+These rows replace the pre-M1-M7 full-profile numbers. Historical tables are
+kept below and labelled with their date and flags. Unless a row says otherwise,
+the CLI rows use the 64-client / 8-user / 1 MiB seed described under Method;
+`store+lazy` means both metadata flags are `1`, and `default` means both are
+off.
+
+| Baseline | Client | Path | Headline result | Peak RSS / HWM | Evidence |
+|---|---|---|---|---:|---|
+| 64-client full profile | `p4` | default | 5,629 reads/s · 574 submits/s · 2,217 syncs/s | 52.05 MiB | [`135`](gui-parity/evidence/EV-010/135-64-client-load.txt) |
+| 64-client full profile | `fcc` | default | 6,359 reads/s · 537 submits/s · 2,315 syncs/s | 59.64 MiB | [`135`](gui-parity/evidence/EV-010/135-64-client-load.txt) |
+| 64-client full profile | `p4` | store+lazy | 5,114 reads/s · 552 submits/s · 2,038 syncs/s | 57.05 MiB | [`135`](gui-parity/evidence/EV-010/135-64-client-load.txt) |
+| 64-client full profile | `fcc` | store+lazy | 5,353 reads/s · 519 submits/s · 2,127 syncs/s | 57.20 MiB | [`135`](gui-parity/evidence/EV-010/135-64-client-load.txt) |
+| Mixed 300-session storm | `fccload` | default | p50 2.70 ms · p99 31.13 ms · 2,877 req/s | 22 MiB | [`133`](gui-parity/evidence/EV-010/133-mixed-300-load.txt) |
+| Mixed 300-session storm | `fccload` | store+lazy | p50 33.30 ms · p99 70.20 ms · 2,041 req/s | 57 MiB | [`133`](gui-parity/evidence/EV-010/133-mixed-300-load.txt) |
+| 1,000,000 metadata rows | `fcc` | store+lazy | 389 ms startup · 7.4 MiB RSS · 4.1 s full listing | 8.9 MiB listing HWM | [`124`](gui-parity/evidence/EV-010/124-m7-1m.txt) |
+| 10,000,000 metadata rows | `fcc` | store+lazy | 3,919 ms startup · 7.7 MiB RSS · 38.1 s full listing | 9.1 MiB listing HWM | [`134`](gui-parity/evidence/EV-010/134-m8-10m.txt) |
+| 1,000-session `user-files` storm | `fccload` | default | p99 0.39 ms · 0 errors | 42 MiB · 990 threads | [`78`](gui-parity/evidence/EV-010/78-session-storm.txt) |
+| 4.6 GiB large asset | `fcc` | default | submit 14 s · sync 1 s · print 2 s | 15.2 MiB | [`95`](gui-parity/evidence/EV-010/95-current-large-asset.txt) |
+
+The 64-client rows are medians of three fresh-root runs on commit `a3c90bd` and
+have zero errors. The 1M row is the 2026-12-03 M7 run; the 10M row is the
+2026-12-04 M8 run. Store+lazy is an opt-in metadata path; it remains off by
+default. The 4.6 GiB row predates M1-M7 and has no resume-specific throughput
+rerun; see [Transfer and resume](#transfer-and-resume).
+
+## Historical full profile — 64 clients / 8 users / 1 MiB seed (2026-11-28, default)
+
+These are the pre-M1-M7 published rows, kept for comparison. Both metadata paths
+are off. The `fcc` table drove read and sync with `fcc` but used the reference
+client for the submit phase, unlike the 2026-12-04 rerun.
+
+### Reference `p4` client
 
 | Phase | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Req/s |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -59,10 +99,10 @@ changes 65, have 381.
 
 Peak RSS **53.7 MiB** · server CPU **2.28 s**.
 
-### Durable submit
+### Durable submit (2026-11-28, default)
 
-A submit is now acknowledged only after the committed state is written. On the
-same full profile this costs about 6 ms p50 and ~14% submit throughput:
+A submit is acknowledged only after the committed state is written. On the same
+full profile this cost about 6 ms p50 and ~14% submit throughput:
 
 | Phase | Count | Errors | p50 ms | p95 ms | p99 ms | Req/s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -73,10 +113,11 @@ same full profile this costs about 6 ms p50 and ~14% submit throughput:
 Peak RSS **55.3 MiB**. A SIGKILL immediately after a successful submit and a
 restart still lists the change and prints its content.
 
-### Final run after security hardening
+### Final pre-M1-M7 run after security hardening (2026-11-28, default)
 
-The last full run (same 64 clients / 1 MiB seed, after ownership checks, read
-gates, the 16 MiB frame cap and the spool/login limits) produced:
+This was the last full run before the M1-M7 store/lazy rerun. The same 64
+clients / 1 MiB seed, after ownership checks, read gates, the 16 MiB frame cap
+and the spool/login limits, produced:
 
 | Phase | Count | Errors | p50 ms | p95 ms | p99 ms | Req/s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -87,14 +128,17 @@ gates, the 16 MiB frame cap and the spool/login limits) produced:
 Peak RSS **63.6 MiB**, server CPU **1.82 s**. A final 1,000-session storm peaked
 at **992 threads / 46 MiB**, zero errors, p99 **0.19 ms**.
 
-## Small-file profile — 4 KiB seed files
+## Small-file profile — 4 KiB seed files (2026-11-28, default)
+
+The `p4` row is the full profile; the `fcc` row is the quick 8-client profile.
+Both metadata paths are off.
 
 | Client | Read concurrency | Read Req/s | Read p50 / p99 ms | Submit Req/s | Sync Req/s | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|
 | `p4` | 256 | 5,308 | 39.6 / 107.8 | 187 | 319 | 38.2 MiB |
 | `fcc` (quick, 8 clients) | 16 | 4,042 | 2.1 / 3.6 | 457 | 1,572 | 7.6 MiB |
 
-## What the first run exposed, and what changed
+## What the first run exposed, and what changed (2026-11-28)
 
 The first full run peaked at **23 GiB** and 72 read req/s:
 
@@ -119,13 +163,13 @@ coalescing persistence thread now saves within ~20 ms of each mutating command,
 and the final connection-end save remains. Upload/shelve transfer frames are
 classified as non-mutating so chunks do not trigger saves.
 
-## Connection storm — 1,000 simultaneous sessions
+## Connection storm — 1,000 simultaneous sessions (2026-11-28, default)
 
-The CLI profiles above start a process per command. `fccload` (in the client
-crate) instead opens many protocol connections from one process, holds all of
-them open until every peer has connected, then runs one command per connection.
-`scripts/session-storm.sh` starts a fresh server, creates a workspace, seeds a
-file, and reports the storm results.
+Both metadata paths are off. The CLI profiles above start a process per command.
+`fccload` (in the client crate) instead opens many protocol connections from one
+process, holds all of them open until every peer has connected, then runs one
+command per connection. `scripts/session-storm.sh` starts a fresh server, creates
+a workspace, seeds one file, and reports the storm results.
 
 | Command | Sessions | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Peak threads | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -151,12 +195,13 @@ in the p4 sense is a long-lived **connection** only for the duration of a
 command. `fccload` therefore validates the 1,000-simultaneous-connection target,
 not 1,000 commands multiplexed on one socket.
 
-## Mixed read/write storm — 300 sessions
+## Mixed read/write storm — 300 sessions (2026-12-04, commit `93b2188`)
 
-`session-storm.sh --mixed` keeps the connection barrier and makes odd sessions
-run `user-add` on a distinct local file while even sessions run `user-files`.
-This exercises the write lock, SQLite save and persistence writer under the
-same connection storm.
+The run seeds one file containing `session storm seed\n`. `session-storm.sh
+--mixed` keeps the connection barrier and makes odd sessions run `user-add` on
+a distinct local file while even sessions run `user-files`. This exercises the
+write lock, SQLite save and persistence writer under the same connection storm.
+The `default` row leaves both metadata flags off; `store+lazy` sets both to `1`.
 
 All sessions come from the loopback address, so the harness disables the
 per-source-address admission cap for its disposable benchmark server
@@ -185,7 +230,7 @@ FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
   PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
 ```
 
-### Historical 1,000-session mixed run (2026-11-28, before the per-IP cap)
+### Historical 1,000-session mixed run (2026-11-28, default, before the per-IP cap)
 
 | Mode | Sessions | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Peak threads | Peak RSS |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -198,10 +243,12 @@ The script reverts the created opens after the report. This is a write-open
 storm, not 300 concurrent submits; submit durability and throughput are covered
 by the full CLI profile.
 
-## Metadata scale — 1,000,000 files
+## Metadata scale — 1,000,000 files (2026-11-28, default)
 
-A direct 1M-row metadata test (empty bodies) measured the per-command scaling
-fixes:
+A direct 1M-row metadata-only test (empty bodies) measured the per-command
+scaling fixes. The rows are synthetic clones of one seeded revision: every row
+shares the blob and digest and only the depot path changes; both metadata flags
+are off.
 
 | Operation | Before | After |
 |---|---:|---:|
@@ -214,13 +261,20 @@ The save path now processes dirty files/changes only and no longer rewrites the
 full blob manifest per command. `blobs.manifest` is produced by
 `admin checkpoint` and on-demand by `admin verifyblobs`; run a checkpoint
 immediately before a backup. Targeted read commands clone only matching records.
-Full 1M-line `files //depot/...` output remains inherently large (~3 s) because
-it emits every row.
+On this default path a full 1M-line `files //depot/...` output still takes about
+3 s because it emits every row. A later realistic-body seed at the same row
+count started at 1,313 MiB RSS; that linear in-memory map is what the store+lazy
+path replaced
+([`102`](gui-parity/evidence/EV-010/102-1m-realistic-metadata.txt),
+[`94`](gui-parity/evidence/EV-010/94-metadata-scale.txt)).
 
-## Metadata scale — 10,000,000 files (store+lazy)
+## Metadata scale — 10,000,000 files (2026-12-04, store+lazy, commit `a3c90bd`)
 
-The store+lazy path was run at 10,000,000 synthetic rows with
-`scripts/acceptance-1m.sh --files 10000000 --timeout 1800 --keep`:
+The store+lazy path was run at 10,000,000 synthetic rows with both metadata
+flags set and `scripts/acceptance-1m.sh --files 10000000 --timeout 1800
+--keep`. The rows are clones of one real seeded file: all share its blob and
+revision body, and only the depot path changes. The 1M column is the 2026-12-03
+M7 run with the same flags; the 10M column is the 2026-12-04 M8 run.
 
 | Measurement | 1M store+lazy | 10M store+lazy |
 |---|---:|---:|
@@ -253,11 +307,11 @@ FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
 The full record is
 [`134-m8-10m.txt`](gui-parity/evidence/EV-010/134-m8-10m.txt).
 
-## Group-commit write path
+## Group-commit write path (2026-11-29, metadata flags off, commit `93b2188`)
 
 `FORCECRAFT_GROUP_COMMIT_MS` (default 2 ms, 0 disables the artificial window)
 batches concurrent releases into one SQLite commit; the release waits for the
-commit result.
+commit result. These rows predate M1-M7 and leave both metadata flags off.
 
 | Profile | Reads/s | Submits/s | Syncs/s | Peak RSS |
 |---|---:|---:|---:|---:|
@@ -270,8 +324,11 @@ that ends without a release persists at connection end.
 
 ### Full profile rerun after M1-M7 (2026-12-04)
 
-Rerun of the same 64-client / 8-user / 1 MiB-seed profile on commit `a3c90bd`,
-with the default path and the M7 store+lazy path. Values are the median of
+Rerun of the same 64-client / 8-user / 128 × 1,048,576-byte seed profile on
+commit `a3c90bd`, with the default path and the M7 store+lazy path. The default
+rows leave both metadata flags off; the store+lazy rows set
+`FORCECRAFT_METADATA_STORE=1` and `FORCECRAFT_METADATA_LAZY_REVISIONS=1`.
+`FORCECRAFT_GROUP_COMMIT_MS` stayed at the 2 ms default. Values are the median of
 three fresh-root runs per row; every phase had zero errors and the server log
 had no error lines.
 
@@ -310,10 +367,11 @@ FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
   scripts/load-server.py --profile full --client fcc
 ```
 
-## Current large-asset re-test
+## Large-asset transfer (2026-11-28, default)
 
-After the frame caps, streaming client downloads and dirty-save changes, a
-4,608 MiB binary was submitted, synced and printed with `fcc`:
+Both metadata paths are off. After the frame caps, streaming client downloads
+and dirty-save changes, a 4,608 MiB sparse binary was set up with the reference
+client and submitted, synced and printed with `fcc`:
 
 | Operation | Time | Notes |
 |---|---:|---|
@@ -324,15 +382,30 @@ After the frame caps, streaming client downloads and dirty-save changes, a
 
 No temporary spool files remained; the MD5 matched before and after.
 
-## Targeted sync at 200k files
+### Transfer and resume
 
-With 200,001 file rows seeded (all bodies tiny and lazily stored), a targeted
+Resumable `sync` downloads (2026-12-03) and single-revision `fcc print -o`
+(2026-12-04) are fcc-only protocol extensions; reference clients send none of
+the new fields and keep the original full stream. Both stream the CAS blob in
+64 KiB frames and never buffer a whole asset on the server. Their committed
+evidence is functional and loopback-scale, not a new throughput run: the
+download check used a 1 MiB asset and the print resume check a 36-byte revision
+([`131`](gui-parity/evidence/EV-010/131-download-resume.txt),
+[`147`](gui-parity/evidence/EV-010/147-print-resume.txt)). No interrupted
+large-transfer throughput measurement is committed; treat the 4.6 GiB table
+above as the transfer baseline.
+
+## Targeted sync at 200k files (2026-11-28, default)
+
+Both metadata paths are off; the 200,001 file rows are synthetic clones of one
+seed and all bodies are tiny and lazily stored. A targeted
 `p4 sync //depot/dir0/f0.txt` and a 100-line `p4 files //depot/dir0/...` each
 took ~23 ms once startup hydration finished; `p4 files` for one path was
 ~18 ms. Startup reads every body <=64 KiB, so the first command issued during
 startup carries that cost. The sync path now filters metadata under the lock
 and never overwrites a file the client has open: it records a resolve conflict
-against the opened base revision and advances the have record to the new head.
+against the opened base revision and advances the have record to the new head
+([`96`](gui-parity/evidence/EV-010/96-sync-open-protection.txt)).
 
 ## Limits of these numbers
 
@@ -341,9 +414,14 @@ against the opened base revision and advances the have record to the new head.
 - The mixed storm is profiled at 300 sessions on loopback; TLS, multi-host
   networking and storms above the default 256-connection per-address cap are
   not part of the published mixed numbers.
+- The current baseline includes the default and opt-in store+lazy paths at 64
+  clients and at 300 mixed sessions. Store+lazy remains off by default and the
+  small-root mixed run is not a claim about 1M-row latency.
 - Every operation forks a client process; server CPU is ~2 s, so the client
   scheduler and process startup bound the published throughput.
 - Metrics are single-host loopback; network RTT, TLS and real disk are not
   included.
+- Transfer resume is checked for correctness; interrupted large-transfer
+  throughput and soak behaviour are not measured.
 - The harness covers read, submit and sync. Diff, resolve, integrate, shelve
   storms and administrative bursts are not yet profiled.
