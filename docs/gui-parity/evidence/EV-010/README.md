@@ -939,3 +939,28 @@ A disposable loopback server held five pending changelists across one workspace.
 | `405-gui-streamgraph-tearoff-disabled.png` | P1-8 | Stream Graph active: Tear Off Current Tab stays disabled because that view is not tearable. |
 | `406-gui-docked-from-window-menu.png` | P1-8 | Window > Dock Window > Pending Changelists returns Pending to the main strip with its five rows and filter state. |
 | `407-gui-docking-live.txt` | P1-8 | Environment, build hashes, seed, step log, independent close results, the [PENDING] child-refresh limit and residual notes. |
+
+## Bookmarks and Go To live check (2026-12-04)
+
+A disposable loopback server held two submitted changes, a three-file depot, a
+stream depot with mainline and development streams, and a label. The live debug
+GUI added depot and workspace bookmarks, renamed one, reopened both, exercised
+Go To for a depot file, a change and a stream, checked empty and stale targets,
+removed a bookmark, and kept the remaining records across a kill/relaunch. The
+run exposed one defect in Go To change: the Submitted listing was not loaded
+and its rows did not carry the changelist number, so the tab opened empty and
+unselected. The row model, the load request and the post-load reselection were
+fixed and covered by a GUI test.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `408-add-bookmark-dialog.png` | P1-9 | Add Bookmark for the depot folder `//depot/src`; the label is edited to `Source files` and the connection scope is `127.0.0.1:18701 / tester / bookmark-ws`. |
+| `409-manage-bookmarks-renamed.png` | P1-9 | Manage Bookmarks lists the depot folder and the workspace folder `/tmp/opencode/fc-275/ws/src`; the second entry was renamed to `WS source` and its details are shown. |
+| `410-bookmark-open-depot.png` | P1-9 | Opening `Source files` switches to Depot, reveals and selects `//depot/src`, sets the address and lists `app.txt #2/2` and `util.txt #1/1`. |
+| `411-goto-depot-file.png` | P1-9 | Go To Depot `//depot/src/app.txt` expands the tree, selects `app.txt`, lists 1/1 file and shows the path in the status bar. |
+| `412-goto-change.png` | P1-9 | Go To Change 2 after the fix: Submitted Changelists shows five matches, change 2 is selected, and the editor reports submitted with the live description. |
+| `413-goto-stream.png` | P1-9 | Go To Stream `//main/dev` opens the Streams view and `Stream Spec: //main/dev` with owner, parent, type and options from the server. |
+| `414-goto-empty-target.png` | P1-9 | An empty Change name stays in the dialog with `Enter a change name.`; the selected change row is unchanged behind it. |
+| `415-bookmark-removed.png` | P1-9 | After Remove, the list holds only `WS source`; the removed depot entry is gone from the settings store. |
+| `416-bookmarks-after-relaunch.png` | P1-9 | After a kill/relaunch both bookmarks return with the same labels, targets, server, user and workspace. |
+| `417-bookmarks-goto-live.txt` | P1-9 | Environment, seed, per-step observations, empty/stale target checks, the Go To change fix and test, persistence/removal settings excerpts and residual limits. |
