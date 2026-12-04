@@ -32,11 +32,11 @@ Seed
 Delete Stream
   Step 1: in the Streams view select //streams/dev, right-click and choose
           "Delete Stream '//streams/dev'…".
-          Capture 151 is the resulting Stream Spec editor for //streams/dev
+          Capture 159 is the resulting Stream Spec editor for //streams/dev
           with the confirmation "Delete stream '//streams/dev'? This cannot be
           undone." and Delete/Keep buttons.
   Step 2: press Delete.
-          Capture 152 shows the Streams view listing only //streams/main, the
+          Capture 160 shows the Streams view listing only //streams/main, the
           log line "Stream '//streams/dev' deleted." and the workspace status
           still reporting 3/3 files.
   Server before (fcc streams, files, opened):
@@ -59,13 +59,13 @@ Delete Stream
 Delete Local File — tracked
   Before-fix reproduction: with the baseline GUI select the tracked workspace
           file src/hello.txt (#1), open Actions and choose Delete Local File.
-          Capture 153 shows the "Delete Local File" confirmation for
+          Capture 161 shows the "Delete Local File" confirmation for
           /tmp/opencode/fc-248/ws/src/hello.txt headed "Delete this untracked
           local file?" even though the file has depot revision #1. Confirming
           would have removed the workspace file. The dialog was cancelled and
           no file was lost.
   After-fix result: with the same tracked selection, Actions shows
-          "Delete Local File" disabled. Capture 154 records that state. The
+          "Delete Local File" disabled. Capture 162 records that state. The
           menu reason is "Tracked files must be reverted, not removed
           locally." and the shared action handler also refuses the path, so a
           stale or programmatic dispatch cannot delete it. Selecting an
@@ -74,10 +74,10 @@ Delete Local File — tracked
 Delete Local File — untracked
   Step 1: select scratch.txt (workspace tree row marked local) and choose
           Actions > Delete Local File.
-          Capture 155 is the confirmation "Delete Local File" showing
+          Capture 163 is the confirmation "Delete Local File" showing
           /tmp/opencode/fc-248/ws/scratch.txt.
   Step 2: press Delete, then Refresh.
-          Capture 156 shows the workspace tree without scratch.txt while
+          Capture 164 shows the workspace tree without scratch.txt while
           src/hello.txt (#1) remains.
           Local check before: scratch.txt existed (18 bytes) and
           src/hello.txt existed (12 bytes).

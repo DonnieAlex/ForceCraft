@@ -73170,6 +73170,117 @@ mod connection_tests {
 }
 
 #[cfg(test)]
+mod settings_persistence_tests {
+    use super::*;
+
+    /// P0-0.3 acceptance: a synthetic key plus saved layout/tab/filter state
+    /// must survive both the five-key connection save and the additive UI
+    /// snapshot save. The guard redirects the process-wide settings path.
+    #[test]
+    fn five_key_and_ui_saves_keep_unknown_keys_and_ui_state() {
+        let guard = SettingsTestGuard::new("persist-unknown");
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("synthetic.p0_0_3".to_string(), "keep-me".to_string());
+        seeded.insert(
+            "server".to_string(),
+            "old.example.com:1666".to_string(),
+        );
+        seeded.insert("ui.version".to_string(), UI_VERSION.to_string());
+        seeded.insert(
+            "ui.tabs".to_string(),
+            "files,pending,history".to_string(),
+        );
+        seeded.insert("ui.current_tab".to_string(), "history".to_string());
+        seeded.insert("ui.window_w".to_string(), "1500".to_string());
+        seeded.insert("ui.window_h".to_string(), "900".to_string());
+        seeded.insert("ui.left_width".to_string(), "321.0".to_string());
+        seeded.insert("ui.bottom_height".to_string(), "210.0".to_string());
+        seeded.insert(
+            "ui.view.pending.filter".to_string(),
+            "1;4;1;1;0:2:EvidenceFilter|1:0:Acceptance".to_string(),
+        );
+        save_settings(&seeded).expect("seed settings");
+
+        let mut app = App::new(egui::Context::default(), None);
+        app.server = "new.example.com:1666".to_string();
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.cwd = "/tmp/ws".to_string();
+        app.insecure = true;
+        app.workspace_choice = "ws".to_string();
+
+        // Five-key connection save: existing values update in place and the
+        // synthetic key is preserved.
+        app.persist_settings();
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("synthetic.p0_0_3").map(String::as_str),
+            Some("keep-me")
+        );
+        assert_eq!(
+            stored.get("server").map(String::as_str),
+            Some("new.example.com:1666")
+        );
+        assert_eq!(stored.get("user").map(String::as_str), Some("alice"));
+        assert_eq!(stored.get("client").map(String::as_str), Some("ws"));
+        assert_eq!(stored.get("cwd").map(String::as_str), Some("/tmp/ws"));
+        assert_eq!(stored.get("insecure").map(String::as_str), Some("1"));
+
+        // Additive UI snapshot save: the synthetic key and the restored
+        // layout/tab/filter state still round-trip.
+        app.persist_ui_state();
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("synthetic.p0_0_3").map(String::as_str),
+            Some("keep-me")
+        );
+        assert_eq!(
+            stored.get("server").map(String::as_str),
+            Some("new.example.com:1666")
+        );
+        assert_eq!(
+            stored.get("ui.tabs").map(String::as_str),
+            Some("files,pending,history")
+        );
+        assert_eq!(
+            stored.get("ui.current_tab").map(String::as_str),
+            Some("history")
+        );
+        assert_eq!(
+            stored.get("ui.window_w").map(String::as_str),
+            Some("1500")
+        );
+        assert_eq!(
+            stored.get("ui.window_h").map(String::as_str),
+            Some("900")
+        );
+        assert_eq!(
+            stored.get("ui.left_width").map(String::as_str),
+            Some("321.0")
+        );
+        assert_eq!(
+            stored.get("ui.bottom_height").map(String::as_str),
+            Some("210.0")
+        );
+        assert_eq!(
+            stored.get("ui.view.pending.filter").map(String::as_str),
+            Some("1;4;1;1;0:2:EvidenceFilter|1:0:Acceptance")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(guard.path())
+                .expect("settings file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "settings file must stay owner-only");
+        }
+    }
+}
+
+#[cfg(test)]
 mod saved_filter_tests {
     use super::*;
     use std::collections::HashMap;

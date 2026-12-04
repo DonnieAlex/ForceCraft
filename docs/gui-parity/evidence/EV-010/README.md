@@ -118,6 +118,21 @@ run.
 | `145-gui-resolve-result.png` | P0-6 | Accept Source marks the record resolved (Source) and shows the merged workspace content. |
 | `146-gui-submit-shelve-resolve.txt` | P0-3, P0-5, P0-6 | Environment, setup, server checks and residual notes for the workflow run. |
 
+## Pending Edit routing live check (2026-12-04)
+
+A disposable loopback server and workspace held two opened files in numbered
+pending changelist 2. On the live debug GUI, the details-strip Edit button and
+the pending-changelist context item both opened the changelist editor. No
+Submit dialog appeared and the server still listed change 2 as pending after
+the routes were exercised.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `151-pending-details-edit.png` | P0-0.2 | Details Edit opens "Pending Changelist: 2" with the description, files, jobs, and Save/New/Delete/Cancel; no Submit control. |
+| `152-pending-context-menu.png` | P0-0.2 | Pending changelist context menu shows "Edit Pending Changelist '2'" and no submit action is invoked by opening the menu. |
+| `153-pending-context-edit-result.png` | P0-0.2 | The context item opens the same changelist editor for change 2. |
+| `154-pending-edit-routing.txt` | P0-0.2 | Environment, seed, input/capture method, server state before/after, and evidence that change 2 stayed pending and only change 1 was submitted. |
+
 ## Delete routing live check (2026-12-04)
 
 A disposable loopback server held three depot files and a two-stream hierarchy.
@@ -129,13 +144,13 @@ post-fix frames and the text log are the acceptance record.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| `151-gui-delete-stream-dialog.png` | P0-0.1 | Stream Spec editor for `//streams/dev` with the "Delete stream … This cannot be undone." confirmation. |
-| `152-gui-delete-stream-result.png` | P0-0.1 | After Delete, Streams lists only `//streams/main`; the log reports the stream deleted and the workspace still reports 3/3 files. |
-| `153-gui-delete-local-tracked-before-fix.png` | P0-0.1 | Baseline defect: a tracked `src/hello.txt` (`#1`) gets the local delete confirmation. The dialog was cancelled. |
-| `154-gui-delete-local-tracked-refused.png` | P0-0.1 | After the fix, Actions shows Delete Local File disabled for the same tracked selection. |
-| `155-gui-delete-local-confirm.png` | P0-0.1 | Untracked `scratch.txt` gets the explicit local delete confirmation. |
-| `156-gui-delete-local-result.png` | P0-0.1 | After Delete and Refresh, `scratch.txt` is gone from the tree while tracked `src/hello.txt` remains. |
-| `157-gui-delete-routing.txt` | P0-0.1 | Builds and hashes, seed, server before/after output, checks and residual notes. |
+| `159-gui-delete-stream-dialog.png` | P0-0.1 | Stream Spec editor for `//streams/dev` with the "Delete stream … This cannot be undone." confirmation. |
+| `160-gui-delete-stream-result.png` | P0-0.1 | After Delete, Streams lists only `//streams/main`; the log reports the stream deleted and the workspace still reports 3/3 files. |
+| `161-gui-delete-local-tracked-before-fix.png` | P0-0.1 | Baseline defect: a tracked `src/hello.txt` (`#1`) gets the local delete confirmation. The dialog was cancelled. |
+| `162-gui-delete-local-tracked-refused.png` | P0-0.1 | After the fix, Actions shows Delete Local File disabled for the same tracked selection. |
+| `163-gui-delete-local-confirm.png` | P0-0.1 | Untracked `scratch.txt` gets the explicit local delete confirmation. |
+| `164-gui-delete-local-result.png` | P0-0.1 | After Delete and Refresh, `scratch.txt` is gone from the tree while tracked `src/hello.txt` remains. |
+| `165-gui-delete-routing.txt` | P0-0.1 | Builds and hashes, seed, server before/after output, checks and residual notes. |
 
 ## Not covered by this run
 
@@ -262,10 +277,18 @@ without updating its references.
 | `148-restore-drill-gate.txt` | Opt-in round-gate wrapper for the restore drill: bounded run, explicit skip, dry run and smoke test. |
 | `149-audit-chain.txt` | Optional tamper-evident audit hash chain, genesis/rotation rules, verifier and disabled-mode schema. |
 | `150-replica-idempotency.txt` | Replica snapshot replay, replacement, row deletion and idempotent blob hydration. |
-| `151-gui-delete-stream-dialog.png` | Stream Spec delete confirmation for `//streams/dev`. |
-| `152-gui-delete-stream-result.png` | Streams view and log after the stream spec delete. |
-| `153-gui-delete-local-tracked-before-fix.png` | Baseline defect frame: tracked file receives the local delete confirmation. |
-| `154-gui-delete-local-tracked-refused.png` | Tracked file refuses Delete Local File after the fix. |
-| `155-gui-delete-local-confirm.png` | Untracked file local delete confirmation. |
-| `156-gui-delete-local-result.png` | Untracked file removed while the tracked file remains. |
-| `157-gui-delete-routing.txt` | Environment, server state, checks and residual notes for the delete routing run. |
+| `151-pending-details-edit.png` | Details Edit opens the pending changelist editor for change 2. |
+| `152-pending-context-menu.png` | Pending changelist context menu with "Edit Pending Changelist '2'". |
+| `153-pending-context-edit-result.png` | Context Edit opens the same changelist editor. |
+| `154-pending-edit-routing.txt` | Environment, server state and no-submit checks for the Pending Edit routing run. |
+| `155-gui-settings-before-save.png` | Seeded settings loaded into the live GUI before the unrelated save. |
+| `156-gui-settings-after-restart.png` | SIGKILL/relaunch restored the saved window size, tab set, History tab and splitters. |
+| `157-gui-settings-pending-filter.png` | Pending view restored the saved filter rows and column order. |
+| `158-gui-settings-persistence.txt` | Settings persistence run: seed, two save paths, kill/relaunch and residual notes. |
+| `159-gui-delete-stream-dialog.png` | Stream Spec delete confirmation for `//streams/dev`. |
+| `160-gui-delete-stream-result.png` | Streams view and log after the stream spec delete. |
+| `161-gui-delete-local-tracked-before-fix.png` | Baseline defect frame: tracked file receives the local delete confirmation. |
+| `162-gui-delete-local-tracked-refused.png` | Tracked file refuses Delete Local File after the fix. |
+| `163-gui-delete-local-confirm.png` | Untracked file local delete confirmation. |
+| `164-gui-delete-local-result.png` | Untracked file removed while the tracked file remains. |
+| `165-gui-delete-routing.txt` | Environment, server state, checks and residual notes for the delete routing run. |
