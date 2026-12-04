@@ -319,6 +319,61 @@ cancel path, with a regression test.
 | `265-gui-preferences-stale-cancel-text.png` | P0-10 | Defect frame: Performance page wrongly says Cancel stays disabled because the core has no cancellation hook. |
 | `266-gui-preferences-cancel-text-fixed.png` | P0-10 | Fixed copy describes client-boundary cancellation and the server-side completion caveat. |
 | `267-live-refresh-activity-errors.txt` | P0-10 | Build, seed, steps, exact observations, the copy defect and fix, checks and residual limits. |
+## Saved filters live check (2026-12-04)
+
+A fresh disposable server and workspace held three Pending rows: the default
+changelist, change 2 from `accept-ws` with a shelved file, and change 4 from
+`accept-ws` without a shelf. A numbered change from another workspace/user was
+seeded as well, but the Pending shelf fetch is scoped to the current user and
+workspace, so it was not drawn. The debug GUI ran on a private nested
+`kwin_wayland` Xwayland display with an isolated settings file and instance
+socket.
+
+The run applied the built-in "My workspace with shelved files" filter, saved it
+as "Workspace shelf view", killed and relaunched the app, cleared the restored
+filter, and re-applied the saved filter from the Search submenu. The visible
+list went from three rows to the single change 2 row in both directions, and
+the persisted keys were:
+
+```text
+ui.filters.pending.Workspace%20shelf%20view=1;5;1;1;1:0:Current workspace
+ui.filters.pending.last=Workspace shelf view
+ui.view.pending.filter=1;5;1;1;1:0:Current workspace
+```
+
+`flags=5` is the shelved-only bit plus the default stream-contains bit; the
+row is `Workspace is "Current workspace"`. Renaming the filter to "Workspace
+shelf v2" replaced the key and the last-used marker, and deleting it through
+the confirmation removed both the row and the key. An empty name leaves Save
+disabled, and typing an existing name switches the action to Replace with the
+note that saving replaces the filter.
+
+The run exposed one real UI defect: the custom checkbox painter drew the
+`U+2713` character from a font that does not provide it, so a checked
+`shelved files only` box looked empty even while the list was filtered. The
+mark is now drawn as two painter line segments, and
+`saved_filter_tests::check_mark_segments_stay_inside_the_box_and_are_visible`
+covers the geometry.
+
+A malformed-settings pass injected an invalid encoded name, a non-state value,
+an empty name and out-of-range field/operator indices. On relaunch the malformed
+entries were dropped, the out-of-range row was clamped to the last Pending
+field/operator, and the valid rows loaded without a panic. Deleting the clamped
+row removed its key and left only the valid entry. `ui.filters.version=2`
+read-only loading was not exercised.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `278-gui-saved-filter-pending-unfiltered.png` | P0-11 | Pending with no filter: 3 matches and the default, change 2 and change 4 rows. |
+| `279-gui-saved-filter-builtin-applied.png` | P0-11 | Built-in "My workspace with shelved files": summary names the workspace and shelved-only conditions, 1 match, only change 2, and the checked shelved box is visible after the fix. |
+| `280-gui-saved-filter-save-dialog.png` | P0-11 | Save Filter with the name "Workspace shelf view" and Save enabled. |
+| `281-gui-saved-filter-menu-after-relaunch.png` | P0-11 | After a kill/relaunch and Clear Filter: 3 matches and the saved "Workspace shelf view" entry under Pending Changelist Filters. |
+| `282-gui-saved-filter-reapplied.png` | P0-11 | Applying the saved filter again returns 1 match and the same change 2 row. |
+| `283-gui-saved-filter-manage.png` | P0-11 | Manage Filters lists the filter, its two conditions, Apply/Duplicate/Delete and the rename controls. |
+| `284-gui-saved-filter-renamed.png` | P0-11 | Renamed to "Workspace shelf v2"; the list, last-applied line, settings key and message all use the new name. |
+| `285-gui-saved-filter-duplicate-name.png` | P0-11 | Reusing an existing name shows the replace note and changes the action to Replace. |
+| `286-gui-saved-filter-empty-name.png` | P0-11 | Empty name: Save is disabled and the hint remains visible. |
+| `287-gui-saved-filter-invalid-settings.png` | P0-11 | Malformed settings: only the valid `Good` and clamped `Clamped` filters load; the invalid name, non-state value and empty-name entry are absent. |
 
 ## Not covered by this run
 
@@ -564,6 +619,16 @@ without updating its references.
 | `295-gui-workspace-synced-files.txt` | Files, sizes and SHA-256 values created through the mapping, plus the exclude residual. |
 | `296-gui-workspace-stream-editor.png` | streamws editor with Stream `//streams/main`, Root and option fields loaded from the server. |
 | `297-gui-workspace-live.txt` | Environment, build hashes, seed, steps, the Get Latest routing fix and residual notes for the P0-7 run. |
+| `278-gui-saved-filter-pending-unfiltered.png` | P0-11 | Pending, no filter: 3 matches and default/change 2/change 4 rows. |
+| `279-gui-saved-filter-builtin-applied.png` | P0-11 | Built-in my-workspace-plus-shelved filter: 1 match, only change 2, checked box visible. |
+| `280-gui-saved-filter-save-dialog.png` | P0-11 | Save Filter dialog with the name entered and Save enabled. |
+| `281-gui-saved-filter-menu-after-relaunch.png` | P0-11 | After relaunch and Clear Filter: saved filter is still listed under Pending Changelist Filters. |
+| `282-gui-saved-filter-reapplied.png` | P0-11 | Saved filter re-applied: 1 match and the same change 2 row. |
+| `283-gui-saved-filter-manage.png` | P0-11 | Manage Filters: conditions, Apply/Duplicate/Delete and rename controls. |
+| `284-gui-saved-filter-renamed.png` | P0-11 | Rename to "Workspace shelf v2" updates the row, last-applied line and settings key. |
+| `285-gui-saved-filter-duplicate-name.png` | P0-11 | Existing name shows the replace note and a Replace action. |
+| `286-gui-saved-filter-empty-name.png` | P0-11 | Empty name leaves Save disabled. |
+| `287-gui-saved-filter-invalid-settings.png` | P0-11 | Malformed settings are dropped or clamped; only valid filters load. |
 | `249-gui-files-before-refresh.png` | Initial Files view with three live rows, "Connected" and "Refreshed just now". |
 | `250-gui-files-after-auto-refresh.png` | Timed refresh adds later.txt and hello.txt #3 without F5. |
 | `251-gui-activity-popup.png` | Activity popup with 12 completed commands, durations, item counts and refresh age. |
