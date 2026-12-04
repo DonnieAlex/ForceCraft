@@ -152,6 +152,25 @@ post-fix frames and the text log are the acceptance record.
 | `164-gui-delete-local-result.png` | P0-0.1 | After Delete and Refresh, `scratch.txt` is gone from the tree while tracked `src/hello.txt` remains. |
 | `165-gui-delete-routing.txt` | P0-0.1 | Builds and hashes, seed, server before/after output, checks and residual notes. |
 
+## Submit window live check (2026-12-04)
+
+A disposable loopback server held two edited files in numbered changelist 2 and
+an open job. The live debug GUI selected that changelist, opened the Submit
+window, excluded and re-included one file, cleared the description to expose
+the validation blocker, added `job-001`, survived a server-side job rejection,
+and then submitted. Server `change -o`, `files`, `opened`, `changes` and
+`fixes` output match the final dialog.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `170-submit-dialog-two-files.png` | P0-2 | "Submit Changelist: 2" lists both depot files as included, the description, validation notes, Jobs/Options sections and Save/Submit/Cancel. |
+| `171-submit-file-excluded.png` | P0-2 | Clearing the `//depot/docs/readme.md` checkbox changes the header to "Files (1 of 2 included)" and leaves only `//depot/src/hello.txt` checked. |
+| `172-submit-validation-empty-description.png` | P0-2 | An empty description produces "Description is empty; a description is required before submit." and disables Submit. |
+| `173-submit-failed-retained.png` | P0-2 | After the server rejects the job sync, the dialog keeps the description, the `job-001` row, both included files and shows the error. |
+| `174-submit-progress.png` | P0-2 | Submit shows a spinner and "Submitting…" with the log reporting `job-001 fixed by change 2`, "Submitting change 2." and "Locking 2 files ...". |
+| `175-submit-result.png` | P0-2 | The dialog reports "Change 2 was submitted." and Pending drops to one match (the default changelist). |
+| `176-submit-live.txt` | P0-2 | Build hashes, seed, GUI steps, server before/after output, checks and residual notes. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -163,9 +182,9 @@ supervised acceptance run:
   actions (Get Rev/Diff/Annotate);
 - tree toggles (hidden/ignored/deleted/type) and expansion-survives-refresh;
 - stream create/edit/populate/unload, spec create/edit/delete round-trips;
-- bookmarks/Go To, custom tools and HTML, print/export dialogs (submit,
-  shelve/unshelve and resolve are covered by the 2026-12-04 workflow smoke
-  above);
+- bookmarks/Go To, custom tools and HTML, print/export dialogs (submit is
+  covered by the 2026-12-04 submit check above; shelve/unshelve and resolve by
+  the 2026-12-04 workflow smoke);
 - connection loss/reconnect and dismissal persistence across restarts.
 
 Statuses therefore remain `Implemented (live verification pending)` until each
@@ -296,3 +315,10 @@ without updating its references.
 | `167-gui-layout-after-relaunch.png` | Same window size, tab, filter, column order/width/visibility and sort after SIGKILL and relaunch. |
 | `168-gui-layout-columns-after-relaunch.png` | Columns chooser after relaunch showing the persisted order Change, Description, User with Files unchecked. |
 | `169-gui-layout-persistence.txt` | Environment, seed, GUI-set state, saved keys, kill/relaunch observations and residual notes for the layout persistence run. |
+| `170-submit-dialog-two-files.png` | Submit window for change 2 with both files included and the description. |
+| `171-submit-file-excluded.png` | Per-file exclusion: "Files (1 of 2 included)" after clearing one checkbox. |
+| `172-submit-validation-empty-description.png` | Empty-description blocker and disabled Submit button. |
+| `173-submit-failed-retained.png` | Server-rejected job sync with the working copy retained. |
+| `174-submit-progress.png` | Spinner and "Submitting…" stage while both files are locked and sent. |
+| `175-submit-result.png` | "Change 2 was submitted." and the pending list reduced to the default changelist. |
+| `176-submit-live.txt` | Environment, seed, steps, server before/after, checks and residual notes for the submit run. |

@@ -1,0 +1,111 @@
+Submit window live acceptance — 2026-12-04
+
+Task
+  P0-2 (issue #254): submit two files with a description and one job, confirm
+  that the server changelist matches the dialog and that progress is shown;
+  also exercise per-file inclusion, validation and a failed submit.
+
+Environment
+  host: alinux-pc, X11/Xwayland session on DISPLAY=:0, loopback only.
+  base: origin/master d177a313fa5826ea76cf5fe1d194bdbd71c10cdd.
+  server: target/debug/forcecraft from that commit,
+          FORCECRAFT_PORT=18054, FORCECRAFT_ROOT=/tmp/opencode/fc-254/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept.
+          binary sha256 bf863be93101edace5d708fb0bdf544f2b439354b21440189547c01e6dd8a696
+  client: target/debug/fcc from the same source, user accept,
+          workspace accept-ws, root /tmp/opencode/fc-254/ws,
+          view //depot/... //accept-ws/...
+          binary sha256 2a823e9273fc74da692797b49fc880512decb3e8728549d17ab954674473f939
+  GUI:    target/debug/forcecraft-gui from the same source,
+          binary sha256 bbe4d4172d2e15d6b637a345736a535c48462dda2f6b5e5811b4258c24cd09df
+  settings: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-254/gui.conf with only
+          server=127.0.0.1:18054, user=accept, client=accept-ws,
+          cwd=/tmp/opencode/fc-254/ws, insecure=0 and window size.
+          FORCECRAFT_GUI_SOCKET kept this run separate from other GUI windows.
+          No production server or real user settings file was touched.
+  input/capture: XTest key and pointer events, ImageMagick `import` window
+          captures and tesseract OCR to locate controls. Screens are the full
+          2560x1391 window frame.
+
+Seed
+  Change 1 was submitted with //depot/src/hello.txt#1 and
+  //depot/docs/readme.md#1. Job spec `job-001` existed as open.
+  Both files were edited and moved into numbered change 2 with the description
+  "Live submit: two files and one job". Before the final submit
+  /tmp/opencode/fc-254/ws/src/hello.txt held 128 MiB of local content so the
+  Submitting stage stayed visible long enough to capture; docs/readme.md held
+  23 bytes.
+  Server before the GUI steps (fcc opened / change -o 2):
+    //depot/docs/readme.md#1 - edit change 2 (text)
+    //depot/src/hello.txt#1 - edit change 2 (text)
+    Change 2, status pending, description "Live submit: two files and one job"
+
+Steps and observations
+  1. In Pending, the change 2 row was selected and the toolbar Submit button
+     opened "Submit Changelist: 2".
+     Capture 170: description field, validation notes, "Files (2 of 2
+     included)" with //depot/docs/readme.md and //depot/src/hello.txt both
+     checked, Jobs (0), Options and Save/Submit/Cancel.
+  2. The docs/readme.md checkbox was cleared.
+     Capture 171: the Files header changed to "Files (1 of 2 included)" and
+     only the hello.txt checkbox remained checked. Rechecking it restored
+     "Files (2 of 2 included)".
+  3. The description was selected and deleted.
+     Capture 172: validation showed "Description is empty; a description is
+     required before submit." and the Submit button was disabled. The text was
+     then retyped as "Live submit window check".
+  4. Job `job-001` was entered in the Job field and added (Add). The Jobs
+     section then listed job-001 with a Remove control.
+  5. Failure and state retention: the job spec was deleted on the server after
+     it had been added to the dialog. Submit first saved the changelist
+     description, then the job sync was rejected:
+       Job 'job-001' unknown - use 'job' to create it.
+     Capture 173: the dialog stayed open with the same description, the
+     job-001 row, 2 of 2 included and the server error in red.
+  6. The job spec was recreated in fcc and Submit was pressed again.
+     Capture 174: spinner and "Submitting…" stage text, with the log showing
+     "job-001 fixed by change 2 (open)." then "Submitting change 2." and
+     "Locking 2 files ...".
+     Capture 175: "Change 2 was submitted." in the dialog (Keep this window
+     open was checked) and the Pending view count dropped from 2 matches to
+     1 match (only the default changelist remained).
+
+Server after (fcc, same user/client)
+  change -o 2:
+    Change:     2
+    Client:     accept-ws
+    User:       accept
+    Status:     submitted
+    Description:
+        Live submit window check
+  files //depot/...:
+    //depot/docs/readme.md#2 - edit change 2 (text)
+    //depot/src/hello.txt#2 - edit change 2 (text)
+  opened:
+    File(s) not opened on this client.
+  changes -s submitted -m 1:
+    Change 2 on 2026/12/04 by accept@accept-ws 'Live submit window check'
+  fixes -c 2:
+    job-001 fixed by change 2 on 2026/12/04 by accept@accept-ws (closed)
+  Result: the submitted changelist number, description, both file paths,
+  both revisions (#2) and the single job match what the dialog sent; the
+  client has no files left open and the job was closed by the submit.
+
+Checks
+  cargo test -p forcecraft-gui submit: 7 passed, 0 failed.
+  scripts/check-evidence-index.sh: ok.
+  ./scripts/check-original-prose.sh: ok.
+
+Residual
+  - The Shelved section remains an explicit unsupported note because the
+    client core exposes no shelved-file list; the acceptance condition does
+    not require shelved items, but that part of P0-2 is still [PENDING].
+  - The "Submitting…" state has a spinner and stage label but no percentage;
+    the 128 MiB file made the stage observable. The same stage is much shorter
+    for ordinary files.
+  - The failed-submit path used a server-side job removal, so the rejection was
+    a real server error; transport loss and permission-denied rejects were not
+    exercised.
+  - The "Files at head" check uses the fstat pass plus the have list; resolve
+    and lock pre-checks remain explicit notes because the core has no query.
+  - No product defect was exposed and no source change was made.
