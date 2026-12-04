@@ -1,0 +1,127 @@
+Command dispatch live check — 2026-12-04
+Task: #265 / P0-13
+
+Environment
+  Host: almalinux-pc, private KWin virtual output with Xwayland DISPLAY=:6
+        (1500x927 client area), isolated from the user's :0 session.
+  Server: debug build from this tree (commit at HEAD before docs),
+          FORCECRAFT_PORT=18308, FORCECRAFT_ROOT=/tmp/opencode/fc-265/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=tester,
+          FORCECRAFT_AUDIT_LOG=/tmp/opencode/fc-265/audit.jsonl.
+          sha256 44c8602846f4c6abc3c91336bc5b0b16d39d7790b8654d5ff4342764a643bc67
+  Client: fcc 0.1.0, debug build, user tester, workspace dispatch-ws,
+          root /tmp/opencode/fc-265/ws, view //depot/... //dispatch-ws/...
+          sha256 b27678bdf4ad8a283ade03db02beb20fe74955c824aa7e1d1c2f0243bbb302bb
+  GUI:    forcecraft-gui debug build from this tree,
+          sha256 ad14f3f948db8ba6a6e6075b4dd1155c60114703e518d8a6336f63230cf96f28
+  Settings: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-265/gui.conf containing
+          only server, user, client, cwd and insecure. No production server,
+          real workspace or user settings file was touched.
+  Input:  XTest pointer/keyboard events into the private Xwayland display;
+          frames read from the live window with ImageMagick import.
+          No acceptance screenshot hook was needed.
+
+Seed
+  Change 1 "Dispatch seed import" added //depot/src/hello.txt,
+  //depot/docs/readme.md and //depot/src/util.rs. Label LAB-1 existed and
+  //depot/src/util.rs was open for edit or delete during the run as noted.
+  The workspace held the three matching local files.
+
+Observed dispatch
+  308  Toolbar Refresh was clicked once. The command name shown in Activity
+       was `fcc user-files //...`; it completed in 1 ms with 3 item(s). The
+       same refresh then ran user-have and user-opened. The Log listed the
+       three depot paths, and the Files view stayed at 3/3 files. Server
+       `fcc files` returned the same three paths.
+
+  309  Activity listed the refresh chain with the exact command text:
+       `fcc user-files //...` (3 items), `fcc user-have` (3 items),
+       `fcc user-opened` and the dashboard/shelf probes. The visible command
+       text therefore names what the server answered, not a generic label.
+
+  310  Actions > Check Out... was chosen for the selected tracked
+       //depot/src/util.rs row. Activity recorded `fcc user-edit
+       //depot/src/util.rs` completed with 1 item. The Log showed
+       `//depot/src/util.rs#1 - opened for edit` and `edit default change`.
+       The Pending view changed to Files 1. The server audit log recorded
+       {"func":"user-edit","args":"//depot/src/util.rs","result":"state-changed"}
+       at the same step.
+
+  311  Right-clicking the //depot/src/util.rs row opened the shared context
+       menu. It listed the enabled commands (Open, Get Latest Revision,
+       Check Out..., Mark for Delete..., Revert Files, File Properties,
+       Diff, Resolution, Bookkeeping) and the grayed items (Mark for Add...,
+       Delete Local File, Change Filetype..., Shelve Files...). No silent
+       placeholder entry was present.
+
+  312  The same context menu's Mark for Delete... was chosen.
+       Activity showed `fcc user-delete //depot/src/util.rs`. The Log showed
+       `//depot/src/util.rs#1 - opened for delete` and
+       `delete default change (text)`; the Pending view reported one open
+       file. The audit log recorded the same command and args with
+       result state-changed.
+
+  313  The context menu was reopened on the tracked //depot/src/hello.txt row
+       and the grayed Mark for Add... was clicked. The menu stayed open and
+       no command appeared in Activity. The audit file line count was
+       unchanged (12 before, 12 after), so a disabled entry cannot dispatch
+       a silent user-add. Delete Local File was grayed on the same tracked
+       row for the same reason.
+
+  314  Refusal path: the workspace copy of //depot/src/hello.txt was modified
+       locally while the file was not open on the client. Context >
+       Revert Files sent `fcc user-revert //depot/src/hello.txt`; the server
+       answered `//depot/src/hello.txt - file(s) not opened on this client.`
+       The GUI showed the red command-error banner naming fcc user-revert and
+       the same line in the Log. The audit log recorded the command with
+       result no-state-change. This is visibly a failure, not a success.
+
+  315  Invalid argument: File > Open Spec > Label..., empty name, Open.
+       The dialog stayed open with the inline message `Enter a name.`; no
+       command was sent (audit line count unchanged). The dialog does not
+       close or present an editor on an empty target.
+
+  316  Unknown argument: the same dialog was reopened and the name
+       NO-SUCH-LABEL was entered. Open loaded a new label spec template
+       (title `Label Spec: NO-SUCH-LABEL`, owner tester, "Created by tester.",
+       empty View list). This matches the core's `user-label -o` behaviour
+       for an unknown name: it returns a new-spec form, not an existing
+       record. The GUI did not claim an existing label was found; it showed
+       the empty template and left Save/Delete to the user.
+
+Server state after the run
+  fcc files
+    //depot/docs/readme.md#1 - add change 1 (text)
+    //depot/src/hello.txt#1 - add change 1 (text)
+    //depot/src/util.rs#1 - add change 1 (text)
+  fcc opened
+    //depot/src/util.rs#1 - delete default change (text)
+  fcc changes -m 5
+    Change 1 on 2026/12/04 by tester@dispatch-ws 'Dispatch seed import'
+  fcc labels
+    Label LAB-1 2026/12/04 'Dispatch label '
+
+Audit excerpt for the dispatched mutations
+  {"func":"user-edit","args":"//depot/src/util.rs","result":"state-changed"}
+  {"func":"user-delete","args":"//depot/src/util.rs","result":"state-changed"}
+  {"func":"user-revert","args":"//depot/src/hello.txt","result":"no-state-change"}
+  The GUI command text matched these three server records, including the
+  command name, the argument order and the refusal result.
+
+Defects and fixes
+  No product defect was exposed by this run, so no source change or
+  regression test was added. The only surprise was operational: the first
+  click on a just-typed spec-name field removes its focus, so the Open button
+  needs a second click; this is normal focus handling and was not changed.
+
+Residual
+  - The audit sink records mutating commands only, so read commands such as
+    user-files/user-have/user-opened are matched through the visible Activity
+    entry, the Log output and a direct fcc query rather than through audit.
+  - The check exercised one representative item per path (toolbar, menu,
+    context) and one disabled entry, not every menu item. EV-011's action
+    inventory remains the full coverage list.
+  - The unknown-spec case resolves to a new-spec template by protocol design;
+    it is recorded as such rather than as a server error.
+  - Evidence numbers 298-307 are owned by the parallel tab-lifecycle branch;
+    this run uses 308-317 only.
