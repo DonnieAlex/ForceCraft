@@ -3215,9 +3215,18 @@ fn dashboard_pending_count(pending: &BTreeSet<u32>, shelved: &BTreeSet<u32>) -> 
 
 /// Offline copy for the dashboard. A probe chain that starts and then loses the
 /// link clears the metric values, so the banner must not claim that the last
-/// successful counts are still on screen.
+/// successful counts are still on screen. Every tile is reset to this explicit
+/// state so a stale count cannot survive the disconnect.
 fn dashboard_offline_note() -> &'static str {
     "Not connected to a server; no counts are available until the connection returns."
+}
+
+fn reset_dashboard_offline(metrics: &mut [DashMetric; DASH_WIDGET_COUNT]) {
+    for metric in metrics {
+        metric.state = DashState::Idle;
+        metric.value = 0;
+        metric.note = "Not connected; no refresh was attempted.".to_string();
+    }
 }
 
 /// The core signals an empty `resolve -n` result as a command error. The
@@ -22656,23 +22665,10 @@ impl App {
         if !self.connected {
             self.dashboard.loading = false;
             self.dashboard.refresh_again = false;
-            self.dashboard.error = Some(if self.dashboard.updated.is_some() {
-                dashboard_offline_note().to_string()
-            } else {
-                "Not connected to a server; the dashboard stays unloaded.".to_string()
-            });
-            for widget in DashWidget::ALL {
-                let metric = &mut self.dashboard.metrics[widget.index()];
-                if metric.state == DashState::Loading {
-                    metric.state = DashState::Idle;
-                    metric.value = 0;
-                    metric.note = "Not connected; no refresh was attempted.".to_string();
-                }
-            }
-            if self.dashboard.recent_state == DashState::Loading {
-                self.dashboard.recent_state = DashState::Idle;
-                self.dashboard.recent_note = "Not connected; no refresh was attempted.".to_string();
-            }
+            self.dashboard.error = Some(dashboard_offline_note().to_string());
+            reset_dashboard_offline(&mut self.dashboard.metrics);
+            self.dashboard.recent_state = DashState::Idle;
+            self.dashboard.recent_note = "Not connected; no refresh was attempted.".to_string();
             return;
         }
         if self.dashboard.loading {
@@ -76762,6 +76758,22 @@ mod dashboard_tests {
         let note = dashboard_offline_note();
         assert!(note.contains("no counts"));
         assert!(!note.contains("last successful"));
+    }
+
+    #[test]
+    fn offline_reset_clears_ready_widget_values_and_notes() {
+        let mut metrics: [DashMetric; DASH_WIDGET_COUNT] =
+            std::array::from_fn(|_| DashMetric {
+                state: DashState::Ready,
+                value: 7,
+                note: "user-files".to_string(),
+            });
+        reset_dashboard_offline(&mut metrics);
+        assert!(metrics.iter().all(|metric| metric.state == DashState::Idle));
+        assert!(metrics.iter().all(|metric| metric.value == 0));
+        assert!(metrics
+            .iter()
+            .all(|metric| metric.note.contains("no refresh was attempted")));
     }
 
     #[test]

@@ -69,8 +69,9 @@ Defects found before the fix
      handling is unchanged.
   4. The offline banner said "showing the last successful counts" after a probe
      chain had already reset the metric values to dashes. 444 is the pre-fix
-     frame. The copy now says that no counts are available until the connection
-     returns (445).
+     frame. The banner now says that no counts are available until the
+     connection returns, and every tile and the recent table are reset to their
+     explicit unavailable state so no stale value survives the disconnect (445).
 
 Live observations
   438  Pre-fix full dashboard on the seeded server: Pending 0 (wrong),
