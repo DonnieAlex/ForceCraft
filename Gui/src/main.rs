@@ -1563,6 +1563,51 @@ impl MainTab {
     }
 }
 
+/// Width of one tab in the strip. The active tab reserves room for its close
+/// control. The draw path may widen this further when the label is longer than
+/// the base width; the helper is the conservative layout used for scrolling.
+fn tab_strip_tab_width(tab: MainTab, active: bool) -> f32 {
+    tab.width() + if active { 28.0 } else { 0.0 }
+}
+
+fn tab_strip_total_width(tabs: &[MainTab], active: MainTab) -> f32 {
+    tabs.iter()
+        .map(|tab| tab_strip_tab_width(*tab, *tab == active))
+        .sum()
+}
+
+/// Horizontal offset that keeps `active` inside a viewport of `viewport`
+/// width, starting from `current`. The result is clamped to the scroll range,
+/// so an active tab that already fits does not move the strip.
+fn tab_scroll_for_visibility(
+    tabs: &[MainTab],
+    active: MainTab,
+    viewport: f32,
+    current: f32,
+) -> f32 {
+    if tabs.is_empty() || viewport <= 0.0 {
+        return 0.0;
+    }
+    let viewport = viewport.max(1.0);
+    let total = tab_strip_total_width(tabs, active);
+    let max_scroll = (total - viewport).max(0.0);
+    let mut left = 0.0;
+    for tab in tabs {
+        let width = tab_strip_tab_width(*tab, *tab == active);
+        if *tab == active {
+            if left < current {
+                return left.clamp(0.0, max_scroll);
+            }
+            if left + width > current + viewport {
+                return (left + width - viewport).clamp(0.0, max_scroll);
+            }
+            return current.clamp(0.0, max_scroll);
+        }
+        left += width;
+    }
+    current.clamp(0.0, max_scroll)
+}
+
 #[derive(Clone, Copy)]
 struct Column {
     /// Stable persistence/sort key. Never derive this from the title or index.
@@ -15373,6 +15418,13 @@ struct App {
 
     active_tab: MainTab,
     open_tabs: Vec<MainTab>,
+    /// Horizontal offset of the tab strip when the open views do not fit. The
+    /// strip never draws under the view-mode control: wheel scrolling and an
+    /// active-tab reveal keep every tab reachable on a narrow window.
+    tab_scroll: f32,
+    /// Width measured for the tab strip on the last frame; `reveal_tab` uses
+    /// it to bring a newly selected tab into view before the next draw.
+    tab_strip_viewport: f32,
     /// Tabs rendered in their own immediate viewport (P1-8). Always disjoint
     /// from `open_tabs`: the registry is the single source of truth for which
     /// window owns a view. Bounded by `MAX_TORN_TABS`.
@@ -17510,6 +17562,8 @@ impl App {
             selected_tree: None,
             active_tab: initial,
             open_tabs,
+            tab_scroll: 0.0,
+            tab_strip_viewport: 0.0,
             torn_tabs: Vec::new(),
             torn_sizes: BTreeMap::new(),
             torn_dock_queue: Vec::new(),
@@ -27557,6 +27611,21 @@ impl App {
         dock_clicked
     }
 
+    /// Bring a tab into the visible strip. Called before the next frame so a
+    /// view restored from the "+" menu or the Window menu is never selected
+    /// off-screen.
+    fn reveal_tab(&mut self, tab: MainTab) {
+        if self.tab_strip_viewport <= 0.0 {
+            return;
+        }
+        self.tab_scroll = tab_scroll_for_visibility(
+            &self.open_tabs,
+            tab,
+            self.tab_strip_viewport,
+            self.tab_scroll,
+        );
+    }
+
     fn select_tab(&mut self, tab: MainTab) {
         // A torn tab already has a window. Focusing it is the only meaningful
         // answer to "open" and prevents the same view appearing twice.
@@ -27571,6 +27640,7 @@ impl App {
         }
         self.active_tab = tab;
         self.detail_tab = 0;
+        self.reveal_tab(tab);
         if changed {
             self.mark_ui_dirty();
         }
@@ -27619,6 +27689,7 @@ impl App {
             self.active_tab = self.open_tabs[neighbour];
             self.detail_tab = 0;
         }
+        self.reveal_tab(self.active_tab);
         self.mark_ui_dirty();
         // The reference writes the tab set on change; do the same so a close
         // survives an abrupt exit instead of waiting for the debounce.
@@ -33126,16 +33197,27 @@ impl App {
             Action::ErrorWindow => self.open_error_window(),
             Action::GetLatest => {
                 if self.active_tab == MainTab::Workspaces {
-                    let root = self
-                        .client_root
-                        .clone()
-                        .or_else(|| self.client_spec_root.clone())
-                        .unwrap_or_else(|| self.cwd.clone());
+                    let (root, source) = self.workspace_root();
                     if root.trim().is_empty() {
                         self.status =
                             "No workspace root; open or create a workspace first.".to_string();
                     } else {
-                        self.start(Job::Sync, "user-sync", vec!["-f".to_string(), root]);
+                        // `user-sync` addresses depot paths, not the local root.
+                        // Run the recursive sync with the workspace root as the
+                        // command directory so `...` resolves through the
+                        // current client view.
+                        self.push(
+                            format!("fcc: user-sync -f ... in {root} ({source})"),
+                            false,
+                        );
+                        self.start_with_client_cwd(
+                            Job::Sync,
+                            "user-sync",
+                            vec!["-f".to_string(), "...".to_string()],
+                            None,
+                            None,
+                            Some(root),
+                        );
                     }
                 } else {
                     let paths = self.selection_paths(self.active_tab);
@@ -36847,7 +36929,7 @@ impl App {
     }
 
     fn draw_tab_strip(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let painter = ui.painter();
+        let painter = ui.painter().clone();
         painter.rect_filled(rect, 0.0, BG);
         painter.line_segment(
             [
@@ -36856,6 +36938,30 @@ impl App {
             ],
             Stroke::new(1.0_f32, HAIRLINE),
         );
+        // Keep tabs out from under the view-mode control. Reserve the exact
+        // width of the control this frame so the default tab set still fits
+        // while a long thumbnail label leaves room by scrolling.
+        let view_label = if self.active_tab == MainTab::Streams {
+            if self.stream_view_tree { "Tree" } else { "List" }
+        } else if self.active_tab == MainTab::StreamGraph {
+            "Picker"
+        } else if self.active_tab == MainTab::Files {
+            self.file_view_mode.short_label()
+        } else {
+            "List"
+        };
+        let control_reserve = if rect.width() > 320.0 {
+            text_width(ctx(ui), view_label, 13.0) + 45.0 + 24.0 + 8.0
+        } else {
+            0.0
+        };
+        let tab_area_right = rect.right() - control_reserve;
+        let tab_area = Rect::from_min_max(
+            Pos2::new(rect.left() + 26.0, rect.top()),
+            Pos2::new(tab_area_right.max(rect.left() + 120.0), rect.bottom()),
+        );
+        let viewport = (tab_area.right() - (rect.left() + 26.0)).max(40.0);
+        self.tab_strip_viewport = viewport;
         // The "+" stays reachable at all times. It is disabled (with a
         // tooltip) when every view is already open, matching the reference
         // menu that only lists views which are not currently open.
@@ -36899,26 +37005,49 @@ impl App {
             self.add_tab_open = false;
             let _ = add_response.on_hover_text("All views are open");
         }
-        let mut x = rect.left() + 26.0;
+        let open_tabs = self.open_tabs.clone();
+        let tab_widths: Vec<f32> = open_tabs
+            .iter()
+            .map(|tab| {
+                (tab_strip_tab_width(*tab, self.active_tab == *tab))
+                    .max(26.0 + text_width(ctx(ui), tab.label(), 13.0))
+            })
+            .collect();
+        let total_width: f32 = tab_widths.iter().sum();
+        let max_scroll = (total_width - viewport).max(0.0);
+        self.tab_scroll = self.tab_scroll.clamp(0.0, max_scroll);
+        if ui.rect_contains_pointer(rect) && max_scroll > 0.0 {
+            let delta = ui.input(|input| input.raw_scroll_delta.y);
+            if delta.abs() > 0.0 {
+                self.tab_scroll = (self.tab_scroll - delta).clamp(0.0, max_scroll);
+            }
+        }
+        let tab_painter = ui.painter().with_clip_rect(tab_area);
+        let previous_clip = ui.clip_rect();
+        ui.set_clip_rect(tab_area);
+        let mut x = rect.left() + 26.0 - self.tab_scroll;
         let mut clicked_tab = None;
         let mut close_tab = None;
         let mut context_tab = None;
         let mut tear_off_clicked = false;
-        let open_tabs = self.open_tabs.clone();
-        for tab in open_tabs {
+        for (index, tab) in open_tabs.iter().copied().enumerate() {
             let active = self.active_tab == tab;
-            let tab_width = (tab.width() + if active { 28.0 } else { 0.0 })
-                .max(26.0 + text_width(ctx(ui), tab.label(), 13.0));
+            let tab_width = tab_widths[index];
             let tab_rect =
                 Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(tab_width, 39.0));
+            let hit_rect = if tab_rect.intersects(tab_area) {
+                tab_rect.intersect(tab_area)
+            } else {
+                Rect::NOTHING
+            };
             let response = ui.interact(
-                tab_rect,
+                hit_rect,
                 Id::new(("main-tab", tab.index())),
                 Sense::click(),
             );
             if active {
-                painter.rect_filled(tab_rect, 0.0, BG_RAISED);
-                painter.rect_filled(
+                tab_painter.rect_filled(tab_rect, 0.0, BG_RAISED);
+                tab_painter.rect_filled(
                     Rect::from_min_size(
                         Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
                         Vec2::new(tab_rect.width(), 2.0),
@@ -36927,7 +37056,7 @@ impl App {
                     ACCENT,
                 );
             }
-            painter.line_segment(
+            tab_painter.line_segment(
                 [
                     Pos2::new(tab_rect.right() - 0.5, tab_rect.top() + 6.0),
                     Pos2::new(tab_rect.right() - 0.5, tab_rect.bottom() - 6.0),
@@ -36941,7 +37070,7 @@ impl App {
                     Vec2::splat(16.0),
                 ),
             );
-            painter.text(
+            tab_painter.text(
                 Pos2::new(tab_rect.left() + 32.0, tab_rect.center().y - 1.0),
                 Align2::LEFT_CENTER,
                 tab.label(),
@@ -36953,8 +37082,13 @@ impl App {
                     Pos2::new(tab_rect.right() - 16.0, tab_rect.center().y - 1.0),
                     Vec2::splat(16.0),
                 );
-                painter.circle_filled(close_rect.center(), 7.0, DIVIDER);
-                painter.text(
+                let close_hit = if close_rect.intersects(tab_area) {
+                    close_rect.intersect(tab_area)
+                } else {
+                    Rect::NOTHING
+                };
+                tab_painter.circle_filled(close_rect.center(), 7.0, DIVIDER);
+                tab_painter.text(
                     close_rect.center(),
                     Align2::CENTER_CENTER,
                     "×",
@@ -36962,7 +37096,7 @@ impl App {
                     TEXT_SOFT,
                 );
                 let close_response = ui.interact(
-                    close_rect,
+                    close_hit,
                     Id::new(("main-tab-close", tab.index())),
                     Sense::click(),
                 );
@@ -36978,6 +37112,7 @@ impl App {
             }
             x += tab_width;
         }
+        ui.set_clip_rect(previous_clip);
         if rect.width() > 320.0 {
             let (icon, label) = if self.active_tab == MainTab::Streams {
                 (
@@ -75945,6 +76080,39 @@ mod tab_lifecycle_tests {
         assert_eq!(column_text(&reloaded, tab), columns);
         assert_eq!(filter_text(&reloaded, tab), filters);
         assert_eq!(reloaded.sort_state(tab), sort);
+    }
+
+    #[test]
+    fn tab_scroll_reveals_offscreen_tabs_and_clamps() {
+        let tabs = MainTab::ALL_TABS.to_vec();
+
+        // Selecting the last view scrolls just enough to show its right edge.
+        let viewport = 500.0;
+        let scroll = tab_scroll_for_visibility(&tabs, MainTab::Html, viewport, 0.0);
+        assert!(scroll > 0.0, "the last tab needs a scroll offset");
+        let total = tab_strip_total_width(&tabs, MainTab::Html);
+        assert!(
+            scroll + viewport >= total - 0.01,
+            "the active last tab must be inside the viewport"
+        );
+        assert!(
+            scroll <= (total - viewport).max(0.0) + 0.01,
+            "the offset is clamped to the scroll range"
+        );
+
+        // Selecting the first view returns the strip to the start.
+        assert_eq!(
+            tab_scroll_for_visibility(&tabs, MainTab::Files, viewport, scroll),
+            0.0
+        );
+
+        // A tab that already fits leaves the offset untouched.
+        assert_eq!(
+            tab_scroll_for_visibility(&tabs, MainTab::Files, viewport, 0.0),
+            0.0
+        );
+        assert_eq!(tab_scroll_for_visibility(&[], MainTab::Files, viewport, 12.0), 0.0);
+        assert_eq!(tab_scroll_for_visibility(&tabs, MainTab::Files, 0.0, 12.0), 0.0);
     }
 
     #[test]
