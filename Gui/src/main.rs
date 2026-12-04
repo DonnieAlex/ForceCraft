@@ -27553,7 +27553,11 @@ impl App {
         if tab == MainTab::History {
             self.history_rows()
         } else if tab == MainTab::Pending {
-            self.pending_rows()
+            // Pending is grouped, so it bypasses `sorted_rows`, but it must
+            // still go through `table_rows`: the filter summary and match count
+            // are derived from the same filtered model, and showing the raw
+            // `pending_rows()` here let the count and the list disagree.
+            self.table_rows(tab)
         } else {
             self.sorted_rows(tab)
         }
@@ -67778,7 +67782,7 @@ impl App {
             MainTab::Branches | MainTab::Labels => {
                 [Some(2), Some(0)].get(field).copied().flatten()
             }
-            MainTab::Streams => [Some(1), None, Some(0), Some(2), Some(3), Some(1)]
+            MainTab::Streams => [Some(1), None, Some(0), Some(2), Some(3), None]
                 .get(field)
                 .copied()
                 .flatten(),
@@ -70142,6 +70146,37 @@ mod pending_changelist_tests {
             jobs: jobs.iter().map(|job| job.to_string()).collect(),
             ..PendingEditor::default()
         }
+    }
+
+    #[test]
+    fn pending_filter_count_matches_visible_rows() {
+        let (mut app, _settings) = test_app("pending-filter-visible");
+        app.connected = true;
+        app.pending = vec![
+            file_entry("//depot/a.txt", 4),
+            file_entry("//depot/b.txt", 5),
+        ];
+        app.pending_changes = vec![
+            change_entry(4, "alice", "one file"),
+            change_entry(5, "bob", "one file"),
+        ];
+        app.filters[MainTab::Pending.index()].rows = vec![FilterRow {
+            field: 2,
+            op: 0,
+            value: "1".to_string(),
+        }];
+
+        let visible = app.visible_rows(MainTab::Pending);
+        let top_level = visible
+            .iter()
+            .filter(|row| row.depth == 0 && !row.span_all)
+            .count();
+        assert_eq!(
+            app.filter_count(MainTab::Pending),
+            Some(top_level),
+            "the match count must describe the rows the table draws"
+        );
+        assert_eq!(top_level, 2, "only the two changelists with one file match");
     }
 
     #[test]
@@ -73681,6 +73716,17 @@ mod saved_filter_tests {
             stored.get("server").map(String::as_str),
             Some("saved.example.com:1666")
         );
+    }
+
+    #[test]
+    fn streams_filter_support_matches_the_applied_columns() {
+        for field in 0..fields_for(MainTab::Streams).len() {
+            assert_eq!(
+                App::filter_column(MainTab::Streams, field).is_some(),
+                filter_field_supported(MainTab::Streams, field),
+                "field {field} must either filter a real column or be labelled ignored"
+            );
+        }
     }
 
     #[test]

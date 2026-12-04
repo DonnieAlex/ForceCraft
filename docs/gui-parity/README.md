@@ -159,7 +159,7 @@ decision in §5. These are small, high-severity fixes, not re-scoping of P0-1..1
 | P0-0.2 | A | Pending Edit routing: Edit must open a changelist editor, never Submit | Verified (live, 2026-12-04) | unassigned (A) | Details Edit and `Edit Pending Changelist` open the changelist surface; no submit command is invoked. | EV-010 `151-pending-details-edit.png`–`154-pending-edit-routing.txt`; EV-011 §11.2; EV-002 `draw_pending_details`, `apply_context_action` | `shell/actions.rs`; now `main.rs:6239`, `main.rs:7457` | — |
 | P0-0.3 | A | Persistence trap: `save_settings` rewrites from a fixed five-key slice | Implemented (live verification pending) | unassigned (A) | Adding a synthetic key survives an unrelated five-key save; unknown keys are preserved; P0-1 can add state without loss. | EV-011 §7.3; EV-002 `save_settings`, `persist_settings` | `state/settings.rs`; now `main.rs:509`, `main.rs:1800` | — |
 | P0-0.4 | C | New Workspace overwrite: fixed `//depot/...` mapping + fixed options via `user-client -i` | Implemented (live verification pending) | unassigned (C) | Open an existing spec with mappings, save unchanged, and every mapping/option round-trips byte-identically; no silent overwrite. | EV-011 §11.5; EV-002 `new_workspace_dialog` | `workflows/specs.rs`; now `main.rs:8679` | — |
-| P0-0.5 | B | Filter builder facade: combos cannot open; predicates are never applied to rows | Implemented (live verification pending) | unassigned (B) | Field/operator combos open and either filter rows or the filter UI is visibly disabled with an explanation; the match count never contradicts visible rows. | EV-011 §6; EV-002 `draw_condition_rows`, `filter_count` | `views/filters.rs`; now `main.rs:4507`, `main.rs:4800` | — |
+| P0-0.5 | B | Filter builder facade: combos cannot open; predicates are never applied to rows | Verified (live, 2026-12-04) | unassigned (B) | Field/operator combos open and either filter rows or the filter UI is visibly disabled with an explanation; the match count never contradicts visible rows. | EV-010 `159`-`165`; EV-011 §6; EV-002 `draw_condition_rows`, `filter_count` | `views/filters.rs`; now `main.rs:4507`, `main.rs:4800` | — |
 
 ### P0 — credible daily-use client (after the safety gate)
 
@@ -249,6 +249,8 @@ None recorded at baseline.
 | 2026-11-26 | Filter builder must either filter rows or be visibly disabled; P0-11 cannot start on a facade | P0-11 | B | Closed: P0-0.5 and P0-11 implemented (`8584a1f`, `c244e80`) |
 
 - 2026-11-26: P0-1 implemented in `Gui/src/main.rs`: tabs/current tab, window size, splitter sizes, per-view column widths, sort and filter state, details state; debounced save and exit flush; malformed values fall back. Settings write-back verified; visual relaunch check pending.
+
+- 2026-12-04: P0-0.5 live-verified on a disposable server: Streams filters reduced the table to the matching rows, unsupported fields stayed labelled ignored, and Files kept its filter commands disabled. The run exposed two real defects, both fixed: Pending filters changed the count but not the drawn rows, and the unsupported Streams Depot field filtered rows despite being labelled ignored. Regression tests cover both; controls still cycle on click rather than opening a popup (recorded as P0-11 polish).
 
 - 2026-11-26: P0-9 implemented: per-view anchors, Shift-range, Ctrl-toggle, Ctrl+A, arrows/Home/End/PageUp/Down, Space/Enter/Escape, selection survives refresh; bulk actions carry all selected paths. Build clean; live acceptance check pending.
 
