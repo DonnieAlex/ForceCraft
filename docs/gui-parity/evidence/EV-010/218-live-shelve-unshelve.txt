@@ -1,0 +1,150 @@
+Shelve and unshelve live acceptance — 2026-12-04
+
+Task
+  P0-5 (issue #257): shelve an edited file, revert it, unshelve it, confirm the
+  restored bytes are identical, delete the shelf through the confirmation
+  dialog, and check that a rejected shelf leaves the pending row and local
+  content intact.
+
+Environment
+  host: alinux-pc, X11/Xwayland session on DISPLAY=:0, loopback only.
+  base: origin/master 8fac0bca903794fd437dce851c71821a68a7a11e.
+  fixes: the two changes in this branch, built into the binaries below.
+  server: target/debug/forcecraft,
+          FORCECRAFT_PORT=18157, FORCECRAFT_ROOT=/tmp/opencode/fc-257/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept,
+          binary sha256 e758cf607d92f63a602f99f94c480c03d0ca34df51a15359eb84000536b05cbf
+  client: target/debug/fcc, user accept, workspace accept-ws,
+          root /tmp/opencode/fc-257/ws,
+          view //depot/... //accept-ws/...,
+          binary sha256 afdde6b85f1e13a9f304d569682db3845d04a2bed4389d61700a5f106bd73d1f
+  GUI:    target/debug/forcecraft-gui,
+          binary sha256 fb4e198f7f8e1b0c7e8aa4f5b68476005c229ca25133b928d1e95be1fbbf7b09
+  settings: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-257/gui.conf with the
+          connection profile, an isolated socket, normal window/tab keys and
+          ui.shelve.revert_after=1. FORCECRAFT_GUI_SOCKET kept this run separate
+          from other GUI windows. No production server or user settings file was
+          touched.
+  input/capture: XTest key and pointer events, ImageMagick `import` window
+          captures and tesseract OCR to locate controls. Screens are the full
+          1500x900 window frame.
+
+Seed
+  Change 1 was submitted with //depot/src/hello.txt#1 and
+  //depot/docs/readme.md#1 ("Initial import").
+  Numbered change 2 ("Live shelf acceptance edit") held a working edit of
+  src/hello.txt. Before the GUI steps the file contained:
+    workspace edit before shelve
+    line two for hash
+    sha256 2e6fd2c25ae0aa9f00fa6f2cec63e223a8f54df3566c1eb0a29a5f42072217c9
+  The head revision of the same file was:
+    first revision
+    second line
+    sha256 0617fe3a84b261f8bfd6c828eee18bb9473529f88de43b616faed65fec610a11
+
+Observed defects and fixes
+  1. Unshelve wrote the restored content to a basename at the workspace root.
+     The unshelve path in Server/src/main.rs built "{cwd}/{basename}" instead of
+     resolving the depot path through the workspace view. A nested file such as
+     //depot/src/hello.txt therefore came back as ws/hello.txt and was opened at
+     that wrong local path.
+     Fix: resolve the local file with local_for(cwd, depot_file), the same mapping
+     the other file commands use.
+     Pre-fix observation: after unshelving change 2, ws/hello.txt held the edited
+     bytes and ws/src/hello.txt still held the reverted head bytes. Post-fix:
+     ws/src/hello.txt holds the edited bytes and ws/hello.txt does not exist.
+  2. A successful shelve with revert showed a false command error. The open list
+     becomes empty after the revert, the core sends its canonical empty-open
+     message with the warning/error flag raised, and the GUI classified it as an
+     error. The toast read "Command error: fcc user-opened File(s) not opened on
+     this client." and also appeared on a normal startup with nothing open.
+     Fix: classify the two canonical empty-open messages as informational in
+     Gui/src/main.rs. The log still shows the line; it no longer creates an error
+     entry or toast.
+
+GUI steps and observations
+  1. Pending listed the default changelist and change 2 (one file). The change 2
+     context menu opened "Shelve Files: 2".
+     Capture 210: target change 2, description "Live shelf acceptance edit",
+     Files (1 of 1 included) with //depot/src/hello.txt checked, the revert
+     checkbox on, and Shelve/Cancel.
+  2. Shelve. The log reported "Shelving files for change 2.", then
+     "Change 2 files shelved." and "//depot/src/hello.txt#1 - was edit, reverted".
+     Capture 211: Pending shows change 2 with "Shelved Items (1)" and
+     "//depot/src/hello.txt (shelved)"; no error toast appears.
+     Local file after the revert:
+       first revision
+       second line
+       sha256 0617fe3a84b261f8bfd6c828eee18bb9473529f88de43b616faed65fec610a11
+     Server after the shelve (fcc):
+       changes -s shelved -> Change 2 ... *pending* 'Live shelf acceptance edit'
+       change -o 2 -> Status: shelved, Files: //depot/src/hello.txt # edit
+       opened -> File(s) not opened on this client.
+  3. The change 2 context menu opened "Unshelve: default".
+     Capture 212: shelf 2, source change 2 by accept@accept-ws, target default,
+     Files (1 of 1 included) with //depot/src/hello.txt, and the limitation note
+     that the core has no shelf-revision query.
+  4. Unshelve. The log reported
+     "//depot/src/hello.txt#1 - unshelved, opened for edit" and
+     "//depot/src/hello.txt#1 - edit default change (text)".
+     Capture 213: the default changelist has one open file and change 2 still
+     shows its shelved item.
+     Local file after the unshelve:
+       workspace edit before shelve
+       line two for hash
+       sha256 2e6fd2c25ae0aa9f00fa6f2cec63e223a8f54df3566c1eb0a29a5f42072217c9
+     The hash equals the pre-shelve file, and /tmp/opencode/fc-257/ws/hello.txt
+     does not exist. Server `opened` lists //depot/src/hello.txt in the default
+     changelist; `changes -s shelved` still lists change 2.
+  5. Delete Shelved. The change 2 context menu opened "Delete Shelved Files".
+     Capture 214: "Delete the shelved files in change 2? This cannot be undone."
+     with "1 shelved file(s) will be removed." and Delete/Cancel.
+  6. Delete. The log reported "Change 2 shelved files deleted." and the shelf
+     row disappeared.
+     Capture 215: change 2 shows "Shelved Items (0)"; the default changelist
+     still has the unshelved file. Local content still has sha256 2e6fd2c2...
+     Server after the delete:
+       changes -s shelved -> no rows
+       change -o 2 -> Status: pending, no shelved files
+       opened -> //depot/src/hello.txt#1 - edit default change (text)
+
+Rejected shelf path
+  Numbered change 3 ("Rejected shelf path check") held an edit of
+  //depot/docs/readme.md. The file was readable while the "Shelve Files: 3"
+  dialog opened, then its mode was set to 000 before pressing Shelve, so the
+  client could not read the working copy during the shelf transfer.
+  Observed:
+    - the dialog stayed open with "Files (1 of 1 included)" and the checked
+      //depot/docs/readme.md row;
+    - the error area and log showed
+      "fcc: cannot read /tmp/opencode/fc-257/ws/docs/readme.md: Permission denied (os error 13)";
+    - Pending still listed change 3 with one file, and the default changelist
+      still listed its own open file;
+    - `changes -s shelved` stayed empty, so no partial shelf was published;
+    - the working copy was unchanged:
+      sha256 b7e9a7e4bb917a2d29fbdce6e1c2a46499097925f3bb60b046c734804bf2d21a
+  Capture 216 is the dialog with the error and the retained file row. Capture
+  217 is the same state after closing the dialog: the Pending row for change 3
+  is still present with one file and the command-error notification names the
+  unreadable path. The file mode was restored to 644 after the check.
+
+Checks
+  cargo test -p forcecraft-gui shelf: 10 passed, 0 failed.
+  cargo test -p forcecraft unshelve: 1 passed (the new mapped-path test), 0 failed.
+  cargo test -p forcecraft shelve: 2 passed, 0 failed.
+  scripts/check-evidence-index.sh: ok.
+  ./scripts/check-original-prose.sh: ok.
+
+Residual
+  - Global shelf promotion remains unsupported by the client core and is shown
+    as an explicit limitation, not a silent no-op.
+  - The core shelves every open file in a changelist and unshelves every file
+    in a shelf; per-file subsets, skip-unchanged and revert-before-unshelve
+    remain documented limitations.
+  - Shelf file lists are only known while the shelf is created. After a
+    restart the GUI lists the shelf but not its files, so the unshelve dialog
+    says the server will unshelve every shelved file.
+  - The rejected-transfer check used a local read failure. A server-side
+    permission rejection or transport loss was not exercised.
+  - The failed shelf transfer keeps the dialog and row, but the worker can take
+    a few seconds to settle before the dialog closes; no data was lost.
