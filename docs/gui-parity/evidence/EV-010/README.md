@@ -922,3 +922,20 @@ fixed with a focused regression test.
 | `395-gui-connection-settings.txt` | P1-7 | Persisted active fields, `conn.favorites.v1` and `conn.recent.v1`, field order and surviving-list checks. |
 | `396-gui-connection-relaunch.png` | P1-7 | After a stop/relaunch the GUI restored the A connection and the two favourites; workspace combo conn-a. |
 | `397-live-connection-manager.txt` | P1-7 | Environment, server seed, per-frame observations, the workspace-selector fix, tests and residual limits. |
+
+## Multi-window and docking live check (2026-12-04)
+
+A disposable loopback server held five pending changelists across one workspace. The live debug GUI tore Pending into its own window, docked it from its Dock control, the Window menu and the native title-bar close, raised it from the Window menu without duplicating it, restored it with its saved 1100x700 size after a kill/relaunch, and refused tear-off for the last remaining tab and for Stream Graph. The X11 registry and `_NET_ACTIVE_WINDOW` confirm two real toplevels and independent focus.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `398-gui-torn-pending-two-windows.png` | P1-8 | Pending in its own titled window with the live 3-match list, filter bar, details strip and Dock control; Files remains in the main window. |
+| `399-gui-torn-window-menu.png` | P1-8 | Window menu lists the main window and the checked "Pending Changelists — torn-off window" with Close Tab, Dock Window and Errors. |
+| `400-gui-docking-window-registry.txt` | P1-8 | Two ForceCraft toplevels with one PID, their geometry/titles, `_NET_ACTIVE_WINDOW` changes for Window-menu focus, the View-menu duplicate guard and the main-close result. |
+| `401-gui-docked-after-dock-button.png` | P1-8 | After the child Dock control: one window, Pending active and "4 matches" after Refresh for a change created outside the GUI. |
+| `402-gui-docked-after-native-close.png` | P1-8 | Native title-bar close docked Pending and left the main window running; Refresh showed the fifth pending change. |
+| `403-gui-torn-restored-after-restart.png` | P1-8 | After SIGKILL and relaunch the saved torn window returned at 1100x700 and loaded the current five pending rows. |
+| `404-gui-last-tab-tearoff-disabled.png` | P1-8 | With only Files open, Tear Off Current Tab and Dock Window are disabled and the menu says "No torn-off windows". |
+| `405-gui-streamgraph-tearoff-disabled.png` | P1-8 | Stream Graph active: Tear Off Current Tab stays disabled because that view is not tearable. |
+| `406-gui-docked-from-window-menu.png` | P1-8 | Window > Dock Window > Pending Changelists returns Pending to the main strip with its five rows and filter state. |
+| `407-gui-docking-live.txt` | P1-8 | Environment, build hashes, seed, step log, independent close results, the [PENDING] child-refresh limit and residual notes. |
