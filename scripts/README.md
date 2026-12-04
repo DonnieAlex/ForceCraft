@@ -118,7 +118,7 @@ FORCECRAFT_REPL_SECRET=... scripts/repl-sign.py sign --payload fc-dumpstate
   the replacement is the same build, so it proves the procedure rather than a
   schema upgrade. See
   [`docs/upgrade-rollback.md`](../docs/upgrade-rollback.md) and
-  [`docs/gui-parity/evidence/EV-010/136-upgrade-drill.txt`](../docs/gui-parity/evidence/EV-010/136-upgrade-drill.txt).
+  [`docs/gui-parity/evidence/EV-010/137-upgrade-drill.txt`](../docs/gui-parity/evidence/EV-010/137-upgrade-drill.txt).
 - `prune-checkpoints.sh` is the dry-run-first retention helper. It scans
   `--dir` for checkpoint pairs and bundle directories, verifies bundles with
   `verify-backup.sh` at removal time, and keeps at least three verified bundles

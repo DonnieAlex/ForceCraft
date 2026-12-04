@@ -27,7 +27,7 @@ writes are gone. It runs the installer only with `--dry-run` and never touches
 systemd, service accounts, `/etc`, `/var` or `/usr`. Without `--new-binary` the
 replacement is a copy of the same build, so the run proves the procedure and
 rollback pairing, not a metadata-schema upgrade. A recorded smoke run is in
-[`gui-parity/evidence/EV-010/136-upgrade-drill.txt`](gui-parity/evidence/EV-010/136-upgrade-drill.txt).
+[`gui-parity/evidence/EV-010/137-upgrade-drill.txt`](gui-parity/evidence/EV-010/137-upgrade-drill.txt).
 
 ## 1. Before the upgrade window
 
