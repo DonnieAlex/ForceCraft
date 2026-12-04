@@ -1,0 +1,49 @@
+EV-010 / issue #206 — explicit client CA-chain validation
+
+Date: 2026-12-04
+Scope: forcecraft-client TLS verification (no server change)
+
+Modes
+- Default unchanged: trust-on-first-use fingerprint pinning in the trust store
+  (`fcc trust -y`), with `--insecure` still bypassing the pin for test servers.
+- New explicit mode: `--ca-file PATH` or `FORCECRAFT_CA_FILE=PATH`.
+  It verifies the normal X.509 chain and hostname/SAN against the PEM trust
+  anchors. `--insecure` is rejected when a CA file is set.
+- The CA mode never reads the pin store. A leaf from the wrong CA is rejected
+  even when its fingerprint has a stored pin.
+
+Boundary
+- rustls `WebPkiServerVerifier` performs the chain and name check. The client
+  adds only anchor loading, a small error-mapping wrapper and the explicit
+  policy selector. No CRL/OCSP/CT fetch is added by this mode.
+
+Local test matrix (throwaway CA/leaf generated with openssl in a temp dir at
+test time; no key material is committed)
+- valid chain + matching SAN -> accepted.
+- leaf signed by a different CA -> rejected with
+  "CA chain validation failed for <host> against <ca-file>: ...".
+- leaf with SAN localhost checked as other.example -> rejected; the message
+  names the validated host.
+- wrong-CA leaf whose fingerprint exists as a pin -> still rejected; policy
+  selection reports CA mode for a set CA file even with a pin and --insecure.
+- missing CA file -> "open CA file ..." before the handshake.
+- private-key file passed as CA -> "contains no certificates"; errors contain
+  no PEM body or private-key text.
+
+Targeted checks
+- CARGO_TARGET_DIR=.../ForceCraft/target cargo test -p forcecraft-client
+  - net tests: 65 passed, 0 failed
+  - fcc binary tests: 18 passed, 0 failed
+  - 5 new CA-mode tests; all existing pinning tests still pass.
+- CARGO_TARGET_DIR=.../ForceCraft/target cargo check -p forcecraft-client
+  - Finished successfully.
+- CARGO_TARGET_DIR=.../ForceCraft/target cargo check -p forcecraft-gui
+  - Finished successfully (Config gained `ca_file: None`; GUI behavior
+    unchanged).
+- ./scripts/check-original-prose.sh
+  - original-prose: ok
+
+Residual
+- The GUI does not expose a CA-file picker in this issue; it keeps pinning.
+- Revocation for the new mode is not implemented (same as the existing pinning
+  default; no CRL/OCSP fetch).

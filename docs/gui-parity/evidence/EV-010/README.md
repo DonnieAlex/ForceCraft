@@ -203,3 +203,4 @@ without updating its references.
 | `129-evidence-index-check.txt` | Read-only evidence-index gate; before/after output for issue #130. |
 | `130-crl-revocation.txt` | Local CRL revocation checks for client certificates and proxy/broker upstream TLS; OCSP remains unimplemented. |
 | `131-download-resume.txt` | fcc-only download resume capability, offset request and whole-file verification. |
+| `132-client-ca-chain.txt` | Explicit client CA-chain validation mode; local CA/leaf accept and wrong-CA/hostname rejection, with pinning unchanged. |

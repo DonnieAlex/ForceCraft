@@ -171,6 +171,7 @@ fn main() {
                 cwd: cwd.clone(),
                 host: host.clone(),
                 insecure: true,
+                ca_file: None,
                 password: None,
                 input_spec: None,
                 verbose: false,

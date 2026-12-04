@@ -235,6 +235,9 @@ pub struct Config {
     pub cwd: String,
     pub host: String,
     pub insecure: bool,
+    /// Validate the server chain and name against this CA PEM file instead of
+    /// using the pin store. `--insecure` cannot be combined with it.
+    pub ca_file: Option<PathBuf>,
     pub password: Option<String>,
     pub input_spec: Option<String>,
     pub verbose: bool,
@@ -318,15 +321,12 @@ impl<'a> Session<'a> {
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             return Err(net::cancelled_message());
         }
-        let pinned = if cfg.addr.tls {
+        let pinned = if cfg.addr.tls && cfg.ca_file.is_none() {
             TrustStore::load_from(&cfg.trust).get(&cfg.addr.key())
         } else {
             None
         };
-        let policy = net::TrustPolicy::Verify {
-            pinned,
-            insecure: cfg.insecure,
-        };
+        let policy = net::trust_policy(cfg.ca_file.as_deref(), pinned, cfg.insecure);
         let mut link = net::connect_with_cancel(&cfg.addr, policy, cancel.as_ref())?;
         let greeted = net::greet(&mut link.conn, &cfg.addr, &cfg.user, &cfg.client, &cfg.cwd);
         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
@@ -2210,6 +2210,7 @@ mod tests {
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             host: "test-host".to_string(),
             insecure: false,
+            ca_file: None,
             password: None,
             input_spec: None,
             verbose: false,
