@@ -150,6 +150,7 @@ state "none" with a justification.
 | 2026-11-26 | P0-0.3 | implementation | `save_settings` truncates/rewrites from the caller's fixed five-key slice, so any other key is lost | EV-011 §7.3; `save_settings`, `persist_settings` | Confirmed | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md) | High (static) | No crash/torn-write test in this pass |
 | 2026-11-26 | P0-0.4 | implementation | New Workspace always posts `//depot/... //name/...` plus fixed options via `user-client -i` | EV-011 §11.5; `new_workspace_dialog` | Confirmed | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md) | High (static) | No live spec overwrite reproduced |
 | 2026-11-26 | P0-0.5 | implementation | Filter UI is a facade: combos never open, no list applies the predicate, count can contradict rows | EV-011 §6; `draw_condition_rows`, `filter_count` | Confirmed | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md) | High (static) | Runtime interaction not exercised |
+| 2026-12-04 | P0-0.3 | acceptance | Synthetic key and saved layout/tab/column/filter state survive an unrelated UI save, a five-key connection save, and a SIGKILL/relaunch | Live GUI debug build at `d81fbe1` against a disposable server on 127.0.0.1:17888; isolated `FORCECRAFT_GUI_SETTINGS`; server stopped to force `begin_reconnect` -> `persist_settings` | Pass; file mode 0600; focused regression test passed | [`evidence/EV-010/154-gui-settings-persistence.txt`](evidence/EV-010/154-gui-settings-persistence.txt), screens 151-153 | High | Mid-write power loss and the stricter atomic-write item were not exercised |
 
 ---
 

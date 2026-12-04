@@ -243,3 +243,7 @@ without updating its references.
 | `148-restore-drill-gate.txt` | Opt-in round-gate wrapper for the restore drill: bounded run, explicit skip, dry run and smoke test. |
 | `149-audit-chain.txt` | Optional tamper-evident audit hash chain, genesis/rotation rules, verifier and disabled-mode schema. |
 | `150-replica-idempotency.txt` | Replica snapshot replay, replacement, row deletion and idempotent blob hydration. |
+| `151-gui-settings-before-save.png` | Seeded settings loaded into the live GUI before the unrelated save. |
+| `152-gui-settings-after-restart.png` | SIGKILL/relaunch restored the saved window size, tab set, History tab and splitters. |
+| `153-gui-settings-pending-filter.png` | Pending view restored the saved filter rows and column order. |
+| `154-gui-settings-persistence.txt` | Settings persistence run: seed, two save paths, kill/relaunch and residual notes. |
