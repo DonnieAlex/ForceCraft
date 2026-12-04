@@ -3657,6 +3657,17 @@ fn submit_job_name_is_valid(job: &str) -> bool {
     job.split_whitespace().count() == 1
 }
 
+/// Whether the pending editor may write to the changelist. A creation form is
+/// writable even though it has no number or owner yet; the server allocates the
+/// number on save. An existing numbered change is writable only by its owner.
+fn pending_editor_editable(editor: &PendingEditor, owned: bool) -> bool {
+    if editor.create {
+        true
+    } else {
+        editor.target > 0 && owned
+    }
+}
+
 /// Why a job cannot be attached in the Pending changelist editor, or `None`
 /// when the attach may run. The default changelist cannot hold fixes, a job
 /// name is one argument, and a duplicate would issue a redundant command.
@@ -25572,11 +25583,19 @@ impl App {
                     .map(|number| number.to_string())
             })
             .unwrap_or_else(|| "0".to_string());
+        // Prefill an existing target's description so an untouched Move does
+        // not write an empty description back through change -i.
+        let description = target
+            .parse::<u32>()
+            .ok()
+            .filter(|number| *number > 0)
+            .map(|number| self.pending_change_meta(number).1)
+            .unwrap_or_default();
         self.pending_move = Some(PendingMove {
             paths,
             source,
             target,
-            description: String::new(),
+            description,
         });
     }
 
@@ -57314,7 +57333,10 @@ impl App {
         let idle = self.busy.is_none();
         let can_delete = self.can_delete_pending_change(editor.target);
         let owned = self.pending_change_owned(editor.target);
-        let editable = editor.target > 0 && owned;
+        // A creation form has no numbered target yet, so ownership is not
+        // known until the server allocates the number. Save must still be
+        // reachable or a numbered changelist can never be created from here.
+        let editable = pending_editor_editable(&editor, owned);
         let title = if editor.create {
             "Pending Changelist: New".to_string()
         } else if editor.target == 0 {
@@ -57562,7 +57584,7 @@ impl App {
                             .color(TEXT_DIM),
                     );
                 }
-                if editor.target == 0 {
+                if editor.target == 0 && !editor.create {
                     ui.label(
                         RichText::new(
                             "The default changelist is read-only; create a numbered changelist to submit files.",
@@ -70245,6 +70267,27 @@ mod pending_changelist_tests {
     }
 
     #[test]
+    fn creation_form_can_save_before_a_number_exists() {
+        let (mut app, _settings) = test_app("pending-create-save");
+        app.client = "ws".to_string();
+        app.user = "alice".to_string();
+
+        app.open_pending_editor(None);
+        let editor = app.pending_editor.as_ref().expect("creation form is open");
+        assert!(
+            pending_editor_editable(editor, false),
+            "a creation form has no owner yet and must still save"
+        );
+
+        let existing = editor_with(7, &[]);
+        assert!(!pending_editor_editable(&existing, false));
+        assert!(pending_editor_editable(&existing, true));
+
+        let default = editor_with(0, &[]);
+        assert!(!pending_editor_editable(&default, true));
+    }
+
+    #[test]
     fn new_change_spec_marks_new_and_indents_the_description() {
         let spec = pending_new_change_spec("ws", "alice", " first line\nsecond line \n");
         assert!(spec.starts_with("Change:\tnew\n"));
@@ -70312,9 +70355,15 @@ mod pending_changelist_tests {
 
         app.open_move_dialog(vec!["//depot/a.txt".to_string()], 5, None);
         assert_eq!(app.pending_move.as_ref().unwrap().target, "7");
+        assert_eq!(
+            app.pending_move.as_ref().unwrap().description,
+            "second",
+            "an untouched move keeps the existing description"
+        );
 
         app.open_move_dialog(vec!["//depot/a.txt".to_string()], 5, Some(0));
         assert_eq!(app.pending_move.as_ref().unwrap().target, "0");
+        assert!(app.pending_move.as_ref().unwrap().description.is_empty());
 
         app.pending_move = None;
         app.open_move_dialog(Vec::new(), 5, None);

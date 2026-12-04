@@ -208,6 +208,33 @@ and then submitted. Server `change -o`, `files`, `opened`, `changes` and
 | `186-submit-result.png` | P0-2 | The dialog reports "Change 2 was submitted." and Pending drops to one match (the default changelist). |
 | `187-submit-live.txt` | P0-2 | Build hashes, seed, GUI steps, server before/after output, checks and residual notes. |
 
+## Pending changelist editing live check (2026-12-04)
+
+A disposable loopback server held three files opened for edit in the default
+changelist and one job. The live GUI created a numbered changelist, moved the
+open files into it, removed one back to the default, attached the job, and
+submitted the remaining two files. The server describe, opened list and job
+fix list match the dialog state. The check exposed three real defects: the
+New form's Save was disabled, an untouched move into an existing changelist
+cleared its description, and the server rejected a reopen to the default
+changelist. All three are fixed in this branch and the frames below are the
+acceptance record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `188-pending-create-before-fix.png` | P0-3 | Baseline defect: the New form shows a filled description but Save is disabled, and the read-only note describes the default changelist. |
+| `189-pending-create-form.png` | P0-3 | Fixed creation form: Save is enabled and the default-changelist note is absent. |
+| `190-pending-created.png` | P0-3 | After Save, change 2 exists with the entered description; the editor now edits change 2 and the log reports "Change 2 created." |
+| `191-pending-move-before-fix.png` | P0-3 | Baseline defect: the move form targets change 2 but its description field is empty instead of showing the existing description. |
+| `192-pending-move-dialog.png` | P0-3 | Fixed move form: the target description is loaded, so an untouched move preserves it. |
+| `193-pending-moved.png` | P0-3 | All three default-changelist files moved into change 2; the server lists them in change 2. |
+| `194-pending-removed.png` | P0-3 | `readme.md` removed back to the default changelist; change 2 now has the two acceptance files and the log reports the reopen to the default change. |
+| `195-pending-job-added.png` | P0-3 | JOB-001 attached in the editor; Jobs (1) shows the job and the server reports the fix as open. |
+| `196-pending-submit-dialog.png` | P0-3 | Submit Changelist: 2 shows two included files and the attached job. |
+| `197-pending-submitted.png` | P0-3 | After Submit, change 2 is submitted, the two files are at `#2`, and only the default changelist remains pending. |
+| `198-pending-submitted-view.png` | P0-3 | Submitted Changelists lists change 2 "GUI pending changelist check". |
+| `199-pending-changelist-live.txt` | P0-3 | Environment, build hashes, seed, step log, defect descriptions and server describe/opened/fixes output. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -363,7 +390,6 @@ without updating its references.
 | `178-gui-filter-pending-fixed.png` | Pending "Files is 1" after the fix: 2 matches and two rows. |
 | `179-gui-filter-disabled-files.png` | Files view with the filter commands visibly disabled. |
 | `180-gui-filter-builder.txt` | Filter facade run: environment, seed, method, defects, checks and residual. |
-
 | `181-submit-dialog-two-files.png` | Submit window for change 2 with both files included and the description. |
 | `182-submit-file-excluded.png` | Per-file exclusion: "Files (1 of 2 included)" after clearing one checkbox. |
 | `183-submit-validation-empty-description.png` | Empty-description blocker and disabled Submit button. |
@@ -371,3 +397,15 @@ without updating its references.
 | `185-submit-progress.png` | Spinner and "Submitting…" stage while both files are locked and sent. |
 | `186-submit-result.png` | "Change 2 was submitted." and the pending list reduced to the default changelist. |
 | `187-submit-live.txt` | Environment, seed, steps, server before/after, checks and residual notes for the submit run. |
+| `188-pending-create-before-fix.png` | Baseline defect: the New pending-changelist form cannot save. |
+| `189-pending-create-form.png` | New pending-changelist form after the fix with Save enabled. |
+| `190-pending-created.png` | Change 2 created with the entered description. |
+| `191-pending-move-before-fix.png` | Baseline defect: the move form targets change 2 with an empty description. |
+| `192-pending-move-dialog.png` | Move form with the existing target description loaded. |
+| `193-pending-moved.png` | Three default-changelist files moved into change 2. |
+| `194-pending-removed.png` | `readme.md` removed from change 2 back to the default changelist. |
+| `195-pending-job-added.png` | JOB-001 attached to change 2 in the editor. |
+| `196-pending-submit-dialog.png` | Submit Changelist: 2 with two files and the attached job. |
+| `197-pending-submitted.png` | Change 2 submitted; the two files are at `#2` and only the default remains pending. |
+| `198-pending-submitted-view.png` | Submitted Changelists lists change 2. |
+| `199-pending-changelist-live.txt` | Environment, hashes, defects and server verification for the pending-changelist run. |
