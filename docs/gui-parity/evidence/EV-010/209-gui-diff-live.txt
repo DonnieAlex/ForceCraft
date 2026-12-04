@@ -45,25 +45,25 @@ Method
   The server and workspace are disposable; no system service was created.
 
 Observed results
-  181 demo.txt diff opens in Combined mode: Left Head Revision #1, Right
+  200 demo.txt diff opens in Combined mode: Left Head Revision #1, Right
       Workspace, +3 / -3, three chunks and "Difference 1 of 3".
-  182 Side-by-side switches the body to two aligned columns while keeping the
+  201 Side-by-side switches the body to two aligned columns while keeping the
       same revision pair, counts and chunk list.
-  183 Whitespace "Ignore Whitespace" reduces the summary to +2 / -2 and
+  202 Whitespace "Ignore Whitespace" reduces the summary to +2 / -2 and
       "Difference 1 of 2"; the trailing-space-only change at line 40 is gone
       while the two real edits remain.
-  184 Next advances to "Difference 2 of 2", selects the second chunk and
+  203 Next advances to "Difference 2 of 2", selects the second chunk and
       scrolls the body to that region.
-  185 Close removes the Diff window and returns to the Files view. The GUI
+  204 Close removes the Diff window and returns to the Files view. The GUI
       process stayed alive with no child process, so no external viewer was
       launched.
-  186 clean.txt before the parser fix: the window said "The diff output did not
+  205 clean.txt before the parser fix: the window said "The diff output did not
       contain any hunks that could be read." next to "No differences to show."
       A header-only payload is a normal no-change result, not malformed output.
-  187 the same clean.txt after the fix: +0 / -0, "No differences." and
+  206 the same clean.txt after the fix: +0 / -0, "No differences." and
       "No differences to show.", with Previous and Next disabled.
-  188 long.txt Combined diff: two chunks separated by about 100 lines.
-  189 Next on long.txt selects "Difference 2 of 2" and scrolls the body from
+  207 long.txt Combined diff: two chunks separated by about 100 lines.
+  208 Next on long.txt selects "Difference 2 of 2" and scrolls the body from
       the top of the file to the second change.
 
 Defect found and fixed
@@ -79,7 +79,7 @@ Checks
   cargo test -p forcecraft-gui diff_parse_tests
     -> 9 passed, 0 failed.
   scripts/check-evidence-index.sh
-    -> evidence-index: ok: 190 numbered files, contiguous 1..190, all indexed.
+    -> evidence-index: ok: 209 numbered files, contiguous 1..209, all indexed.
   ./scripts/check-original-prose.sh
     -> original-prose: ok.
 
@@ -92,12 +92,12 @@ Residual
   had another issue's live GUI; it is not a product limitation.
 
 Artifacts
-  181-gui-diff-open.png
-  182-gui-diff-side-by-side.png
-  183-gui-diff-whitespace-ignored.png
-  184-gui-diff-chunk-next.png
-  185-gui-diff-closed.png
-  186-gui-diff-no-differences-before-fix.png
-  187-gui-diff-no-differences.png
-  188-gui-diff-long-open.png
-  189-gui-diff-long-chunk-next.png
+  200-gui-diff-open.png
+  201-gui-diff-side-by-side.png
+  202-gui-diff-whitespace-ignored.png
+  203-gui-diff-chunk-next.png
+  204-gui-diff-closed.png
+  205-gui-diff-no-differences-before-fix.png
+  206-gui-diff-no-differences.png
+  207-gui-diff-long-open.png
+  208-gui-diff-long-chunk-next.png
