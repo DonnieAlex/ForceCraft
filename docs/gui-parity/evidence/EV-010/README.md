@@ -292,3 +292,7 @@ without updating its references.
 | `163-gui-delete-local-confirm.png` | Untracked file local delete confirmation. |
 | `164-gui-delete-local-result.png` | Untracked file removed while the tracked file remains. |
 | `165-gui-delete-routing.txt` | Environment, server state, checks and residual notes for the delete routing run. |
+| `166-gui-layout-before-kill.png` | Pending view before SIGKILL: 1416x842 window, User is "accept" filter, Description descending sort, hidden Files column and a widened Change column. |
+| `167-gui-layout-after-relaunch.png` | Same window size, tab, filter, column order/width/visibility and sort after SIGKILL and relaunch. |
+| `168-gui-layout-columns-after-relaunch.png` | Columns chooser after relaunch showing the persisted order Change, Description, User with Files unchecked. |
+| `169-gui-layout-persistence.txt` | Environment, seed, GUI-set state, saved keys, kill/relaunch observations and residual notes for the layout persistence run. |
