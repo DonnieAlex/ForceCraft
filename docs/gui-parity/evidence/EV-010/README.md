@@ -235,6 +235,29 @@ acceptance record.
 | `198-pending-submitted-view.png` | P0-3 | Submitted Changelists lists change 2 "GUI pending changelist check". |
 | `199-pending-changelist-live.txt` | P0-3 | Environment, build hashes, seed, step log, defect descriptions and server describe/opened/fixes output. |
 
+## Integrated diff viewer live check (2026-12-04)
+
+A disposable loopback server and workspace held a modified `demo.txt` with two
+text edits and one trailing-space-only edit, an unchanged `clean.txt`, and a
+120-line `long.txt` with two distant edits. On a private virtual X display the
+debug GUI opened the in-app diff, switched combined/side-by-side, changed the
+whitespace mode, stepped chunks and closed the window. The no-difference case
+exposed a misleading malformed-output note for a header-only payload; the
+parser now treats that payload as an empty comparison.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `200-gui-diff-open.png` | P0-4 | Combined head-vs-workspace diff for the modified `demo.txt`: +3/-3, three chunks and "Difference 1 of 3". |
+| `201-gui-diff-side-by-side.png` | P0-4 | Side-by-side mode keeps the pair, counts and chunk list and renders two aligned columns. |
+| `202-gui-diff-whitespace-ignored.png` | P0-4 | "Ignore Whitespace" drops the trailing-space-only change: +2/-2 and two chunks. |
+| `203-gui-diff-chunk-next.png` | P0-4 | Next selects "Difference 2 of 2" and scrolls to the second change. |
+| `204-gui-diff-closed.png` | P0-4 | Close returns to the Files view; the GUI process stayed alive with no child process, so no external viewer ran. |
+| `205-gui-diff-no-differences-before-fix.png` | P0-4 | Baseline defect: an unchanged file shows the misleading "did not contain any hunks" note next to "No differences to show." |
+| `206-gui-diff-no-differences.png` | P0-4 | After the fix: +0/-0, "No differences." and disabled Previous/Next. |
+| `207-gui-diff-long-open.png` | P0-4 | `long.txt` in Combined mode with two chunks about 100 lines apart. |
+| `208-gui-diff-long-chunk-next.png` | P0-4 | Next scrolls the long diff from the top of the file to "Difference 2 of 2". |
+| `209-gui-diff-live.txt` | P0-4 | Environment, build hashes, seed, method, defect and residual notes. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -409,3 +432,13 @@ without updating its references.
 | `197-pending-submitted.png` | Change 2 submitted; the two files are at `#2` and only the default remains pending. |
 | `198-pending-submitted-view.png` | Submitted Changelists lists change 2. |
 | `199-pending-changelist-live.txt` | Environment, hashes, defects and server verification for the pending-changelist run. |
+| `200-gui-diff-open.png` | Combined head-vs-workspace diff for the modified demo.txt: +3/-3 and three chunks. |
+| `201-gui-diff-side-by-side.png` | Side-by-side mode with the same pair, counts and chunk list. |
+| `202-gui-diff-whitespace-ignored.png` | Ignore Whitespace drops the trailing-space-only change: +2/-2 and two chunks. |
+| `203-gui-diff-chunk-next.png` | Next selects "Difference 2 of 2" and scrolls to the second change. |
+| `204-gui-diff-closed.png` | Close returns to Files with the GUI still running and no external viewer. |
+| `205-gui-diff-no-differences-before-fix.png` | Baseline no-change defect: misleading "did not contain any hunks" note. |
+| `206-gui-diff-no-differences.png` | Fixed no-change result: "No differences." and disabled navigation. |
+| `207-gui-diff-long-open.png` | Long-file diff with two chunks about 100 lines apart. |
+| `208-gui-diff-long-chunk-next.png` | Next scrolls the long diff to "Difference 2 of 2". |
+| `209-gui-diff-live.txt` | Diff viewer run: environment, hashes, seed, method, defect and residual. |

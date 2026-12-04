@@ -11788,6 +11788,7 @@ fn parse_diff_text_body(raw: &str) -> DiffParse {
         && !parsed.truncated
         && parsed.note.is_none()
         && !raw.trim().is_empty()
+        && !diff_payload_is_only_file_headers(raw)
     {
         parsed.note = Some(
             "The diff output did not contain any hunks that could be read.".to_string(),
@@ -11795,6 +11796,20 @@ fn parse_diff_text_body(raw: &str) -> DiffParse {
     }
 
     parsed
+}
+
+/// A comparison with no changes still prints the `====`, `---` and `+++` file
+/// headers. Those lines are not evidence of unreadable output, so a payload
+/// made only of headers is left to the caller's "No differences." note
+/// instead of the malformed-output warning.
+fn diff_payload_is_only_file_headers(raw: &str) -> bool {
+    raw.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty()
+            || line.starts_with("==== ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+    })
 }
 
 fn normalize_diff_line(text: &str, mode: DiffWhitespace) -> String {
@@ -72830,6 +72845,26 @@ mod diff_parse_tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(diff_chunk_index(0, chunks.len()), Some(0));
         assert_eq!(parsed.rows.len(), 6, "raw rows keep every hunk");
+    }
+
+    #[test]
+    fn no_change_file_headers_are_not_malformed_output() {
+        let parsed = parse_diff_text(concat!(
+            "==== //depot/docs/clean.txt#1 - /tmp/ws/docs/clean.txt ====\n",
+            "--- //depot/docs/clean.txt\t2026-12-04 16:32:20.000000000 0000\n",
+            "+++ //tmp/ws/docs/clean.txt\t2026-12-04 16:32:20.000000000 0000\n",
+        ));
+        assert!(parsed.rows.is_empty());
+        assert!(!parsed.binary);
+        assert!(
+            parsed.note.is_none(),
+            "a header-only payload is an empty result, not a malformed one"
+        );
+        let (rows, chunks, added, removed) =
+            build_diff_view(&parsed.rows, DiffWhitespace::ShowAll);
+        assert!(rows.is_empty());
+        assert!(chunks.is_empty());
+        assert_eq!((added, removed), (0, 0));
     }
 
     #[test]
