@@ -118,6 +118,25 @@ run.
 | `145-gui-resolve-result.png` | P0-6 | Accept Source marks the record resolved (Source) and shows the merged workspace content. |
 | `146-gui-submit-shelve-resolve.txt` | P0-3, P0-5, P0-6 | Environment, setup, server checks and residual notes for the workflow run. |
 
+## Delete routing live check (2026-12-04)
+
+A disposable loopback server held three depot files and a two-stream hierarchy.
+The Streams context menu deleted `//streams/dev` while the depot file list and
+opened list stayed unchanged. The same live GUI confirmed an untracked local
+file before removing it, and refused the local delete of the tracked
+`src/hello.txt`. The pre-fix frame is included to identify the defect; the
+post-fix frames and the text log are the acceptance record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `151-gui-delete-stream-dialog.png` | P0-0.1 | Stream Spec editor for `//streams/dev` with the "Delete stream … This cannot be undone." confirmation. |
+| `152-gui-delete-stream-result.png` | P0-0.1 | After Delete, Streams lists only `//streams/main`; the log reports the stream deleted and the workspace still reports 3/3 files. |
+| `153-gui-delete-local-tracked-before-fix.png` | P0-0.1 | Baseline defect: a tracked `src/hello.txt` (`#1`) gets the local delete confirmation. The dialog was cancelled. |
+| `154-gui-delete-local-tracked-refused.png` | P0-0.1 | After the fix, Actions shows Delete Local File disabled for the same tracked selection. |
+| `155-gui-delete-local-confirm.png` | P0-0.1 | Untracked `scratch.txt` gets the explicit local delete confirmation. |
+| `156-gui-delete-local-result.png` | P0-0.1 | After Delete and Refresh, `scratch.txt` is gone from the tree while tracked `src/hello.txt` remains. |
+| `157-gui-delete-routing.txt` | P0-0.1 | Builds and hashes, seed, server before/after output, checks and residual notes. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -243,3 +262,10 @@ without updating its references.
 | `148-restore-drill-gate.txt` | Opt-in round-gate wrapper for the restore drill: bounded run, explicit skip, dry run and smoke test. |
 | `149-audit-chain.txt` | Optional tamper-evident audit hash chain, genesis/rotation rules, verifier and disabled-mode schema. |
 | `150-replica-idempotency.txt` | Replica snapshot replay, replacement, row deletion and idempotent blob hydration. |
+| `151-gui-delete-stream-dialog.png` | Stream Spec delete confirmation for `//streams/dev`. |
+| `152-gui-delete-stream-result.png` | Streams view and log after the stream spec delete. |
+| `153-gui-delete-local-tracked-before-fix.png` | Baseline defect frame: tracked file receives the local delete confirmation. |
+| `154-gui-delete-local-tracked-refused.png` | Tracked file refuses Delete Local File after the fix. |
+| `155-gui-delete-local-confirm.png` | Untracked file local delete confirmation. |
+| `156-gui-delete-local-result.png` | Untracked file removed while the tracked file remains. |
+| `157-gui-delete-routing.txt` | Environment, server state, checks and residual notes for the delete routing run. |
