@@ -67,6 +67,7 @@ places it inside the tarball. Regenerate it whenever `Cargo.lock` changes.
 
 | Crate | Version | Declared licence | Notes |
 |---|---|---|---|
+| `keyring` | 3.6.3 | MIT OR Apache-2.0 | Optional OS-keyring ticket store; target-specific native store features |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | Platform calls |
 | `md5` | 0.7.0 | Apache-2.0/MIT | Legacy slash form means either licence |
 | `rpassword` | 7.5.5 | Apache-2.0 | Password prompt |
@@ -101,6 +102,13 @@ the first two carry a redistribution notice.
 | `memchr`, `aho-corasick`, `walkdir`, `same-file`, `termcolor`, `byteorder-lite` | Unlicense OR MIT (some slash form) | Server regex, GUI | Permissive. |
 | `r-efi` | MIT OR Apache-2.0 OR LGPL-2.1-or-later | GUI, through `getrandom` | Triple-licensed; ForceCraft uses the MIT/Apache option, so the LGPL alternative does not apply. |
 | `hexf-parse` | CC0-1.0 | GUI, through `naga` | Public-domain dedication. |
+
+The optional client keyring store adds `linux-keyutils` 0.2.6
+(Apache-2.0 OR MIT) on Linux, together with `bitflags` and `log`, which the
+workspace graph already contains elsewhere. On macOS it uses the system
+Keychain through `security-framework` and on Windows the Credential Store
+through `windows-sys`; both are permissive and are only resolved on those
+targets.
 
 Remaining transitive crates are MIT, Apache-2.0, dual MIT/Apache-2.0, BSD-2/3,
 0BSD, Zlib or ISC. The audit script recomputes the set from the lockfile and
