@@ -126,10 +126,28 @@ p4 -p ssl:p4.example.com:1666 trust -y
 p4 -p ssl:p4.example.com:1666 -u admin info
 ```
 
-If the certificate is signed by a private CA, import `ca.pem` into the client
-trust store or use `p4 trust` with the fingerprint. For `fcc` and the GUI, use
-the same trust file or connect with `--insecure` only for a disposable test.
-The GUI exposes the TLS/trust state in the connection dialog and System Info.
+If the certificate is signed by a private CA, the reference client uses its own
+trust import. For `fcc` and the GUI, the default is still fingerprint pinning:
+run `fcc trust -y` once and later connections require that exact certificate.
+Use `--insecure` only for a disposable test.
+
+`fcc` also has an explicit CA-chain mode. Point it at a PEM bundle of the
+trusted CA certificates:
+
+```sh
+fcc --ca-file /etc/forcecraft/client-ca.pem \
+  -p ssl:p4.example.com:1666 -u admin info
+```
+
+The same path can come from `FORCECRAFT_CA_FILE` (or a `FORCECRAFT_CA_FILE`
+line in the settings file). This mode validates the normal X.509 chain and the
+host name/SAN against those anchors and is mutually exclusive with
+`--insecure`. It never consults the pin store: a leaf signed by the wrong CA,
+or one whose SAN does not match the connection name, is rejected even when its
+fingerprint has a stored pin. An absent, unreadable or empty CA file fails
+closed before the handshake, and the error names the file without printing
+certificate or key bytes. The GUI exposes the TLS/trust state in the connection
+dialog and System Info.
 
 ## 4.1 Certificate revocation with a CRL
 
@@ -203,7 +221,9 @@ reload: stopping and starting the server is the supported rotation action.
    upgraded or closed by the rotation.
 5. Re-trust on every client if the certificate fingerprint changed. A client
    that pinned the old fingerprint will reject the new certificate until an
-   operator accepts it again.
+   operator accepts it again. A client in CA-chain mode instead needs the new
+   chain to reach a configured anchor and match the connection name; it does
+   not use the pin store.
 
 On a layout-A proxy, rotate the proxy's certificate and reload the proxy
 instead; the loopback server stays plain TCP. On a layout-B proxy the

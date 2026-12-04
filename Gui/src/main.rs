@@ -17626,6 +17626,7 @@ impl App {
             cwd: self.cwd.clone(),
             host: net::hostname(),
             insecure: self.insecure,
+            ca_file: None,
             password: if self.password.is_empty() {
                 None
             } else {

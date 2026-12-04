@@ -293,6 +293,11 @@ or shared snapshot; it never decides locks locally.
   request, no CRL distribution-point fetch and no certificate-transparency check.
 - Trust-on-first-use pins a certificate, but the first connection is trust on
   first use by definition. Distribute the expected fingerprint out of band.
+- The client defaults to fingerprint pinning. CA-chain validation is an
+  explicit opt-in (`--ca-file` / `FORCECRAFT_CA_FILE`) that delegates the
+  chain and SAN check to rustls' normal server verifier. It is separate from
+  pinning and never falls back to a stored pin when the chain is invalid. It
+  does not fetch CRLs, OCSP responses or certificate-transparency data.
 - Remote clients lose server-side resolve/fstat convenience (see above) because
   the clean-room server does not implement the reference client's local
   workspace callbacks for those paths.

@@ -162,6 +162,18 @@ fn real_main(
         .or_else(|| lookup("P4TRUST"))
         .map(PathBuf::from)
         .unwrap_or_else(net::trust_path);
+    let ca_file = opts
+        .ca_file
+        .clone()
+        .or_else(|| lookup("FORCECRAFT_CA_FILE"))
+        .map(PathBuf::from);
+    if ca_file.is_some() && opts.insecure {
+        return Err(
+            "--insecure cannot be combined with a CA file; choose certificate pinning or \
+             CA-chain validation, not both"
+                .to_string(),
+        );
+    }
 
     if command.as_deref() == Some("trust") {
         return cmd_trust(&port, &trust, &cmd_args, out);
@@ -237,6 +249,7 @@ fn real_main(
         cwd,
         host: net::hostname(),
         insecure: opts.insecure,
+        ca_file,
         password,
         input_spec,
         verbose: opts.verbose,
@@ -292,6 +305,7 @@ struct Options {
     cwd: Option<String>,
     password: Option<String>,
     insecure: bool,
+    ca_file: Option<String>,
     verbose: bool,
     help: bool,
     version: bool,
@@ -329,6 +343,9 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                 "insecure" => {
                     require_no_value("--insecure", &inline)?;
                     opts.insecure = true;
+                }
+                "ca-file" => {
+                    opts.ca_file = Some(option_value(argv, &mut i, "--ca-file", inline)?)
                 }
                 "verbose" => {
                     require_no_value("--verbose", &inline)?;
@@ -903,6 +920,10 @@ fn help_text(topic: Option<&str>) -> String {
         text,
         "      --insecure        accept any TLS certificate (testing only)"
     );
+    let _ = writeln!(
+        text,
+        "      --ca-file PATH    validate the server chain and name against a CA PEM file"
+    );
     let _ = writeln!(text, "  -v, --verbose         show wire message names on stderr");
     let _ = writeln!(text, "  -h, --help            this help");
     let _ = writeln!(text, "  -V, --version         client version");
@@ -968,7 +989,11 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(
         text,
-        "             P4ENVIRO|FCCENVIRO, FORCECRAFT_TRUST (pin store)"
+        "             P4ENVIRO|FCCENVIRO, FORCECRAFT_TRUST (pin store),"
+    );
+    let _ = writeln!(
+        text,
+        "             FORCECRAFT_CA_FILE (CA-chain validation)"
     );
     let _ = writeln!(text);
     let _ = writeln!(
@@ -1296,6 +1321,30 @@ mod tests {
     }
 
     #[test]
+    fn ca_file_option_is_parsed_and_conflicts_with_insecure() {
+        let (opts, command, _) =
+            parse_args(&strings(&["--ca-file", "/etc/forcecraft/ca.pem", "info"])).unwrap();
+        assert_eq!(opts.ca_file.as_deref(), Some("/etc/forcecraft/ca.pem"));
+        assert_eq!(command.as_deref(), Some("info"));
+
+        let (opts, _, _) =
+            parse_args(&strings(&["--ca-file=/tmp/ca.pem", "info"])).unwrap();
+        assert_eq!(opts.ca_file.as_deref(), Some("/tmp/ca.pem"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_and_report(
+            &strings(&["--ca-file", "/tmp/ca.pem", "--insecure", "info"]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8_lossy(&err);
+        assert!(text.contains("cannot be combined with a CA file"), "{text}");
+    }
+
+    #[test]
     fn global_options_after_the_command_are_arguments() {
         let (opts, command, args) =
             parse_args(&strings(&["-v", "diff", "-du", "//depot/a.txt"])).unwrap();
@@ -1318,6 +1367,7 @@ mod tests {
             (&["-P"][..], "-P"),
             (&["--port"][..], "--port"),
             (&["--user"][..], "--user"),
+            (&["--ca-file"][..], "--ca-file"),
             (&["-vp"][..], "-p"),
             (&["-kvP"][..], "-P"),
         ] {

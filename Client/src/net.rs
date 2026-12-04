@@ -1,10 +1,18 @@
-//! Connection setup: plain TCP, TLS with fingerprint pinning, trust and ticket
-//! stores.
+//! Connection setup: plain TCP, TLS with fingerprint pinning or CA-chain
+//! validation, trust and ticket stores.
 //!
-//! Trust is trust-on-first-use, like the reference client: `fcc trust -y`
-//! records the SHA-256 fingerprint of the server certificate, and later
-//! connections refuse a different certificate. `--insecure` bypasses the pin
-//! for throwaway test servers.
+//! The default remains trust-on-first-use, like the reference client: `fcc
+//! trust -y` records the SHA-256 fingerprint of the server certificate, and
+//! later connections refuse a different certificate. `--insecure` bypasses the
+//! pin for throwaway test servers.
+//!
+//! `--ca-file` (or `FORCECRAFT_CA_FILE`) is a separate, explicit mode. It
+//! validates the normal X.509 chain and the host name/SAN against trust
+//! anchors loaded from one PEM file. It never consults the pin store: a leaf
+//! signed by the wrong CA is rejected even when its fingerprint has a stored
+//! pin, and `--insecure` cannot be combined with it. The chain and name check
+//! is delegated to rustls' `WebPkiServerVerifier`; this module only loads the
+//! anchors and turns a verification failure into an explicit message.
 
 use crate::protocol::{decode, encode, Message};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -476,6 +484,25 @@ pub enum TrustPolicy {
     AcceptAny,
     /// Require the pinned fingerprint, or any certificate with `--insecure`.
     Verify { pinned: Option<String>, insecure: bool },
+    /// Validate the X.509 chain and host name against the anchors in one PEM
+    /// file. This mode is separate from the pin store and never accepts a
+    /// certificate that the chain check rejects.
+    VerifyCa { ca_file: PathBuf },
+}
+
+/// Select the TLS verification policy. A configured CA file always wins over a
+/// stored pin and over `--insecure`, so an invalid chain has no pin fallback.
+pub fn trust_policy(
+    ca_file: Option<&Path>,
+    pinned: Option<String>,
+    insecure: bool,
+) -> TrustPolicy {
+    match ca_file {
+        Some(path) => TrustPolicy::VerifyCa {
+            ca_file: path.to_path_buf(),
+        },
+        None => TrustPolicy::Verify { pinned, insecure },
+    }
 }
 
 struct FingerprintVerifier {
@@ -565,6 +592,111 @@ impl ServerCertVerifier for FingerprintVerifier {
     }
 }
 
+/// Wrap rustls' normal chain/name verifier so a failure names the mode, the
+/// host and the anchor file without echoing certificate or key bytes.
+struct CaChainVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    host: String,
+    anchors: String,
+}
+
+impl std::fmt::Debug for CaChainVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaChainVerifier")
+    }
+}
+
+impl ServerCertVerifier for CaChainVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.inner
+            .verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            )
+            .map_err(|error| {
+                rustls::Error::General(format!(
+                    "CA chain validation failed for {} against {}: {}",
+                    self.host, self.anchors, error
+                ))
+            })
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Load every certificate in `path` as a trust anchor. An absent, unreadable,
+/// malformed or empty file is an error, never an empty trust store that would
+/// only fail later with a less specific message.
+fn load_ca_roots(path: &Path) -> Result<rustls::RootCertStore, String> {
+    let file = fs::File::open(path)
+        .map_err(|error| format!("open CA file {}: {error}", path.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut roots = rustls::RootCertStore::empty();
+    let mut count = 0usize;
+    for cert in rustls_pemfile::certs(&mut reader) {
+        let cert = cert.map_err(|error| format!("read CA file {}: {error}", path.display()))?;
+        roots
+            .add(cert)
+            .map_err(|error| format!("add CA certificate from {}: {error}", path.display()))?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(format!(
+            "CA file {} contains no certificates",
+            path.display()
+        ));
+    }
+    Ok(roots)
+}
+
+fn ca_chain_verifier(ca_file: &Path, host: &str) -> Result<CaChainVerifier, String> {
+    ensure_provider();
+    let roots = load_ca_roots(ca_file)?;
+    let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+        .build()
+        .map_err(|error| {
+            format!(
+                "CA chain validation setup failed for {}: {error}",
+                ca_file.display()
+            )
+        })?;
+    Ok(CaChainVerifier {
+        inner,
+        host: host.to_string(),
+        anchors: ca_file.display().to_string(),
+    })
+}
+
 fn ensure_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -646,17 +778,32 @@ fn connect_tls(
 ) -> Result<Link, String> {
     ensure_provider();
 
-    let (expected, accept_any) = match policy {
-        TrustPolicy::AcceptAny => (None, true),
-        TrustPolicy::Verify { pinned, insecure } => (pinned, insecure),
+    let builder = match policy {
+        TrustPolicy::AcceptAny => {
+            let verifier = Arc::new(FingerprintVerifier {
+                expected: None,
+                accept_any: true,
+            });
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+        }
+        TrustPolicy::Verify { pinned, insecure } => {
+            let verifier = Arc::new(FingerprintVerifier {
+                expected: pinned,
+                accept_any: insecure,
+            });
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+        }
+        TrustPolicy::VerifyCa { ca_file } => {
+            let verifier = Arc::new(ca_chain_verifier(&ca_file, &addr.host)?);
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+        }
     };
-    let verifier = Arc::new(FingerprintVerifier {
-        expected,
-        accept_any,
-    });
-    let builder = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier);
     let client_cert = std::env::var_os("FORCECRAFT_TLS_CLIENT_CERT").map(std::path::PathBuf::from);
     let client_key = std::env::var_os("FORCECRAFT_TLS_CLIENT_KEY").map(std::path::PathBuf::from);
     let config = match (client_cert, client_key) {
@@ -806,6 +953,144 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn openssl_available() -> bool {
+        std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    /// A throwaway local CA and its leaf certificates, built with the OpenSSL
+    /// command-line tool. Tests skip when the tool is absent; no key material is
+    /// stored in the repository.
+    struct TestCa {
+        dir: PathBuf,
+    }
+
+    impl Drop for TestCa {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl TestCa {
+        fn new(tag: &str) -> Option<Self> {
+            if !openssl_available() {
+                eprintln!("skipping CA test {tag}: openssl is not available on PATH");
+                return None;
+            }
+            let dir = temp_dir(&format!("ca-{tag}"));
+            let pki = Self { dir };
+            pki.run(&[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                &format!("/CN=ForceCraft client CA {tag}"),
+            ])
+            .unwrap_or_else(|error| panic!("{tag}: CA setup failed: {error}"));
+            Some(pki)
+        }
+
+        fn ca_cert(&self) -> PathBuf {
+            self.dir.join("ca.pem")
+        }
+
+        fn leaf(&self, name: &str, sans: &str) -> CertificateDer<'static> {
+            let ext = format!("{name}.ext");
+            fs::write(
+                self.dir.join(&ext),
+                format!(
+                    "basicConstraints=CA:FALSE\n\
+                     keyUsage=digitalSignature,keyEncipherment\n\
+                     extendedKeyUsage=serverAuth\n\
+                     subjectAltName={sans}\n"
+                ),
+            )
+            .unwrap();
+            self.run(&[
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                &format!("{name}.key"),
+                "-out",
+                &format!("{name}.csr"),
+                "-subj",
+                &format!("/CN={name}"),
+            ])
+            .unwrap_or_else(|error| panic!("{name}: leaf request failed: {error}"));
+            self.run(&[
+                "x509",
+                "-req",
+                "-in",
+                &format!("{name}.csr"),
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-days",
+                "2",
+                "-out",
+                &format!("{name}.pem"),
+                "-extfile",
+                &ext,
+            ])
+            .unwrap_or_else(|error| panic!("{name}: leaf signing failed: {error}"));
+            read_pem_cert(&self.dir.join(format!("{name}.pem")))
+        }
+
+        fn run(&self, args: &[&str]) -> Result<(), String> {
+            let output = std::process::Command::new("openssl")
+                .args(args)
+                .current_dir(&self.dir)
+                .output()
+                .map_err(|error| format!("run openssl: {error}"))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "openssl {} failed: {}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            }
+        }
+    }
+
+    fn read_pem_cert(path: &Path) -> CertificateDer<'static> {
+        let bytes = fs::read(path).expect("read PEM certificate");
+        let mut reader = std::io::BufReader::new(bytes.as_slice());
+        let cert = rustls_pemfile::certs(&mut reader)
+            .next()
+            .expect("certificate in PEM file")
+            .expect("parse PEM certificate");
+        cert
+    }
+
+    fn verify_ca(
+        verifier: &CaChainVerifier,
+        cert: &CertificateDer<'_>,
+        name: &str,
+    ) -> Result<(), String> {
+        let name = ServerName::try_from(name.to_string()).unwrap();
+        verifier
+            .verify_server_cert(cert, &[], &name, &[], UnixTime::now())
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     fn verify_pin(expected: Option<String>, cert: &[u8]) -> Result<(), String> {
@@ -999,6 +1284,98 @@ mod tests {
         let changed = verify_pin(expected, cert).unwrap_err();
         for secret in ["CERT-BODY-MATERIAL", "PRIVATE-KEY-MATERIAL", "BEGIN"] {
             assert!(!changed.contains(secret), "error leaked {secret}: {changed}");
+        }
+    }
+
+    #[test]
+    fn ca_chain_mode_accepts_a_valid_leaf() {
+        let Some(pki) = TestCa::new("valid") else {
+            return;
+        };
+        let leaf = pki.leaf("localhost", "DNS:localhost");
+        let verifier = ca_chain_verifier(&pki.ca_cert(), "localhost").unwrap();
+        verify_ca(&verifier, &leaf, "localhost").expect("a leaf signed by the configured CA");
+    }
+
+    #[test]
+    fn ca_chain_mode_rejects_a_leaf_from_another_ca() {
+        let Some(trusted) = TestCa::new("trusted") else {
+            return;
+        };
+        let Some(other) = TestCa::new("other") else {
+            return;
+        };
+        let leaf = other.leaf("localhost", "DNS:localhost");
+        let verifier = ca_chain_verifier(&trusted.ca_cert(), "localhost").unwrap();
+        let error = verify_ca(&verifier, &leaf, "localhost").unwrap_err();
+        assert!(
+            error.contains("CA chain validation failed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn ca_chain_mode_rejects_a_name_mismatch() {
+        let Some(pki) = TestCa::new("hostname") else {
+            return;
+        };
+        let leaf = pki.leaf("localhost", "DNS:localhost");
+        let verifier = ca_chain_verifier(&pki.ca_cert(), "other.example").unwrap();
+        let error = verify_ca(&verifier, &leaf, "other.example").unwrap_err();
+        assert!(
+            error.contains("CA chain validation failed"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("other.example"),
+            "failure must name the validated host: {error}"
+        );
+    }
+
+    #[test]
+    fn ca_mode_wins_over_a_pin_and_never_falls_back_to_it() {
+        let Some(trusted) = TestCa::new("pin-trusted") else {
+            return;
+        };
+        let Some(other) = TestCa::new("pin-other") else {
+            return;
+        };
+        let leaf = other.leaf("localhost", "DNS:localhost");
+        let pinned = fingerprint(leaf.as_ref());
+
+        // The CA file is present, so policy selection must ignore both the pin
+        // and the insecure override.
+        match trust_policy(Some(&trusted.ca_cert()), Some(pinned.clone()), true) {
+            TrustPolicy::VerifyCa { ca_file } => assert_eq!(ca_file, trusted.ca_cert()),
+            _ => panic!("a configured CA file must select CA-chain validation"),
+        }
+
+        // Even though the leaf fingerprint is the stored pin, the wrong anchor
+        // rejects it; chain mode has no pin acceptance path.
+        let verifier = ca_chain_verifier(&trusted.ca_cert(), "localhost").unwrap();
+        let error = verify_ca(&verifier, &leaf, "localhost").unwrap_err();
+        assert!(
+            error.contains("CA chain validation failed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn ca_chain_mode_fails_closed_without_a_usable_anchor_file() {
+        let Some(pki) = TestCa::new("missing-anchor") else {
+            return;
+        };
+        let missing = pki.dir.join("does-not-exist.pem");
+        let error = ca_chain_verifier(&missing, "localhost").unwrap_err();
+        assert!(error.contains("open CA file"), "{error}");
+
+        // A private key is not a certificate: it must not be read as an empty
+        // trust store, and the error must not echo PEM/key material.
+        let key = pki.dir.join("ca.key");
+        let error = ca_chain_verifier(&key, "localhost").unwrap_err();
+        assert!(error.contains("contains no certificates"), "{error}");
+        for secret in ["PRIVATE KEY", "BEGIN"] {
+            assert!(!error.contains(secret), "error leaked {secret}: {error}");
         }
     }
 }
