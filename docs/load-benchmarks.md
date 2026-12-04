@@ -296,7 +296,7 @@ The harness now runs each submit and sync inside the owning workspace. This was
 required for the clean-room client, whose download path confinement rejects a
 server path outside the invocation directory. No server, client or GUI source
 changed. Exact commands, seed bytes and the individual runs are in
-[`134-64-client-load.txt`](gui-parity/evidence/EV-010/134-64-client-load.txt).
+[`135-64-client-load.txt`](gui-parity/evidence/EV-010/135-64-client-load.txt).
 
 Reproduce:
 
