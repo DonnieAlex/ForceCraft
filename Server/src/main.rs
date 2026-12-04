@@ -10952,7 +10952,10 @@ fn handle_client<S: ClientIo + Send>(
                         let files = rec.shelved.clone();
                         unshelve_pending = files.len();
                         for f in &files {
-                            let local = format!("{}/{}", cwd, basename(&f.depot_file));
+                            // Unshelve writes back through the workspace view, not a
+                            // basename at the client root; a nested depot path must
+                            // land on its mapped local file.
+                            let local = local_for(&cwd, &f.depot_file);
                             state.write_ok().opened.insert(
                                 local.clone(),
                                 OpenedFile {
@@ -18576,31 +18579,33 @@ fn accept_resolve_with(
                 }
                 ResolveChoice::Force => {
                     if !allow_local_io {
-                        return Err(format!(
-                            "{} - force resolve requires local workspace access; use -at or -ay.",
-                            rec.depot
-                        ));
-                    }
-                    let analysis = analyze_local_merge(st, client, &rec, root)?;
-                    if analysis.source_is_base {
-                        // The incoming side is unchanged: keep the workspace copy.
-                        ("target", Some(analysis.stats), false)
-                    } else if analysis.workspace_is_base {
-                        // The workspace is unchanged: take the incoming side.
-                        write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                            format!("{} - cannot write workspace file: {}", rec.depot, error)
-                        })?;
-                        ("source", Some(analysis.stats), false)
+                        // Remote clients own the merge result: the GUI writes
+                        // the edited workspace content and sends `-af` to
+                        // accept it. The server cannot read that path, so it
+                        // records the decision without a second merge pass.
+                        ("edit", None, false)
                     } else {
-                        // Unlike -am, -af keeps the merge result even when the engine
-                        // found conflicts. The reference labels that accept "edit".
-                        write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                            format!("{} - cannot write workspace file: {}", rec.depot, error)
-                        })?;
-                        if analysis.conflict {
-                            ("edit", Some(analysis.stats), false)
+                        let analysis = analyze_local_merge(st, client, &rec, root)?;
+                        if analysis.source_is_base {
+                            // The incoming side is unchanged: keep the workspace copy.
+                            ("target", Some(analysis.stats), false)
+                        } else if analysis.workspace_is_base {
+                            // The workspace is unchanged: take the incoming side.
+                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                                format!("{} - cannot write workspace file: {}", rec.depot, error)
+                            })?;
+                            ("source", Some(analysis.stats), false)
                         } else {
-                            ("merged", Some(analysis.stats), false)
+                            // Unlike -am, -af keeps the merge result even when the engine
+                            // found conflicts. The reference labels that accept "edit".
+                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                                format!("{} - cannot write workspace file: {}", rec.depot, error)
+                            })?;
+                            if analysis.conflict {
+                                ("edit", Some(analysis.stats), false)
+                            } else {
+                                ("merged", Some(analysis.stats), false)
+                            }
                         }
                     }
                 }
@@ -26130,9 +26135,10 @@ mod resolve_tests {
     }
 
     #[test]
-    fn remote_force_resolve_is_refused_with_a_reason() {
-        let (mut st, _local) = conflicted_state("local edit");
-        let error = accept_resolve(
+    fn remote_force_resolve_trusts_the_client_merge_result() {
+        let (mut st, local) = conflicted_state("local edit");
+        let before = std::fs::read_to_string(&local).unwrap();
+        let done = accept_resolve(
             &mut st,
             "ws1",
             "//depot/target.txt",
@@ -26142,8 +26148,13 @@ mod resolve_tests {
             false,
             false,
         )
-        .unwrap_err();
-        assert!(error.contains("force resolve requires local workspace access"), "{error}");
+        .unwrap();
+        assert!(!done.skipped);
+        assert!(done.record.resolved);
+        assert_eq!(done.record.accepted, "edit");
+        // The server never opens a remote workspace path; the client already
+        // wrote the merge result it is accepting.
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), before);
     }
 
     #[test]
@@ -29221,6 +29232,15 @@ mod lazy_write_tests {
         bytes
     }
 
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
     fn client_spec(client: &str, owner: &str, root: &str) -> String {
         format!(
             "# A ForceCraft Client Specification.\n\nClient:\t{client}\n\nOwner:\t{owner}\n\nRoot:\t{root}\n\nView:\n\t//depot/... //{client}/...\n"
@@ -29409,6 +29429,59 @@ mod lazy_write_tests {
             assert_eq!(change.shelved[0].content_size, 3);
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn unshelve_opens_the_view_mapped_local_path() {
+        let root = scratch("unshelve-path");
+        let root_s = root.to_string_lossy().into_owned();
+        let depot = "//depot/src/a.txt";
+        let cwd = "/ws";
+        let state = loaded_for_write(&root_s, false, |state| {
+            let content_id = write_blob(&root_s, b"two").unwrap();
+            state.changes.insert(
+                7,
+                ChangeRecord {
+                    number: 7,
+                    user: "alice".to_string(),
+                    client: "ws1".to_string(),
+                    time: 1,
+                    description: "shelf".to_string(),
+                    files: vec![depot.to_string()],
+                    status: "shelved".to_string(),
+                    shelved: vec![ShelvedFile {
+                        depot_file: depot.to_string(),
+                        action: "edit".to_string(),
+                        content: Vec::new(),
+                        content_id,
+                        content_size: 3,
+                        content_digest: md5_hex(b"two"),
+                    }],
+                    unsubmitted: false,
+                },
+            );
+        });
+        let mut unshelve = message("user-unshelve", "alice", "ws1", cwd);
+        unshelve.put("", "-s").put("", "7");
+
+        let output = run(&root_s, &state, &[unshelve]);
+        let frames = decode_all(&output);
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("unshelve sends the shelved content");
+        assert_eq!(
+            open.get_str("path"),
+            Some("/ws/src/a.txt"),
+            "the nested depot path must write to its mapped local file"
+        );
+        let loaded = metadata::load(&root_s).expect("unshelve persisted");
+        assert!(loaded.opened.contains_key("/ws/src/a.txt"));
+        assert!(
+            !loaded.opened.contains_key("/ws/a.txt"),
+            "the client root basename is not the workspace file"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

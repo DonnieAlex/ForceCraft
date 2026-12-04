@@ -2010,6 +2010,14 @@ fn classify_line_severity(text: &str, error: bool) -> LogSeverity {
     if !error {
         return LogSeverity::Info;
     }
+    // The core reports an empty open list on stderr with a 5xxx record, so it
+    // arrives with the error flag set. It is the normal reply, not a failure.
+    if matches!(
+        text.trim(),
+        "File(s) not opened on this client." | "File(s) not opened anywhere."
+    ) {
+        return LogSeverity::Info;
+    }
     let lower = text.to_ascii_lowercase();
     if lower.contains("warning") || lower.starts_with("warn:") {
         LogSeverity::Warning
@@ -7808,9 +7816,12 @@ impl ResolveAccept {
     fn flag(self) -> &'static str {
         match self {
             // `yours` is the workspace/target, `theirs` is the source side.
+            // The merged editor writes the result before accepting, so use the
+            // force form: `-am` would ask the server to merge again and skip a
+            // manual conflict resolution.
             ResolveAccept::Source => "-at",
             ResolveAccept::Target => "-ay",
-            ResolveAccept::Merged => "-am",
+            ResolveAccept::Merged => "-af",
         }
     }
 }
@@ -11456,6 +11467,23 @@ fn local_file_metadata(local: Option<&str>) -> Option<std::fs::Metadata> {
     std::fs::metadata(path)
         .ok()
         .filter(|metadata| metadata.is_file())
+}
+
+/// Turn a current-folder address into a `user-files` pattern. The server treats
+/// a bare folder path such as `//depot/src/` as an incomplete file spec and
+/// rejects it, so a folder address gets the recursive wildcard that every
+/// browse and refresh path needs. File paths and existing patterns pass
+/// through unchanged.
+fn files_query_pattern(address: &str) -> String {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return "//...".to_string();
+    }
+    if trimmed.ends_with('/') {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Format a Unix timestamp from fstat. The server stores whole seconds; the
@@ -22277,7 +22305,7 @@ impl App {
             self.address = self.depot_target();
         }
         let address = self.address.trim().to_string();
-        self.start(Job::Files, "user-files", vec![address]);
+        self.start(Job::Files, "user-files", vec![files_query_pattern(&address)]);
         self.start(Job::Have, "user-have", vec![]);
         self.start(Job::Opened, "user-opened", vec![]);
         if !matches!(self.active_tab, MainTab::Files | MainTab::Pending) {
@@ -23583,7 +23611,7 @@ impl App {
                     } else {
                         self.depot_target()
                     };
-                    self.start(Job::Files, "user-files", vec![address]);
+                    self.start(Job::Files, "user-files", vec![files_query_pattern(&address)]);
                 }
             }
             if matches!(
@@ -24203,7 +24231,7 @@ impl App {
                 } else {
                     self.depot_target()
                 };
-                self.start(Job::Files, "user-files", vec![address]);
+                self.start(Job::Files, "user-files", vec![files_query_pattern(&address)]);
             }
             if self.refresh_workspace_after_file_op && self.busy.is_none() {
                 self.refresh_workspace_after_file_op = false;
@@ -24212,7 +24240,7 @@ impl App {
                 } else {
                     self.depot_target()
                 };
-                self.start(Job::Files, "user-files", vec![address]);
+                self.start(Job::Files, "user-files", vec![files_query_pattern(&address)]);
             }
             if self.refresh_after_history_sync && self.busy.is_none() {
                 self.refresh_after_history_sync = false;
@@ -24221,7 +24249,7 @@ impl App {
                 } else {
                     self.depot_target()
                 };
-                self.start(Job::Files, "user-files", vec![address]);
+                self.start(Job::Files, "user-files", vec![files_query_pattern(&address)]);
                 self.start(Job::Have, "user-have", vec![]);
             }
             self.in_finish = false;
@@ -24247,7 +24275,9 @@ impl App {
         }
         let address = self.address.trim().to_string();
         match self.active_tab {
-            MainTab::Files => self.start(Job::Files, "user-files", vec![address]),
+            MainTab::Files => {
+                self.start(Job::Files, "user-files", vec![files_query_pattern(&address)])
+            }
             MainTab::Pending => self.start(Job::Opened, "user-opened", vec![]),
             MainTab::History => self.refresh_history(true),
             MainTab::Submitted => {
@@ -28261,7 +28291,10 @@ impl App {
                     WorkspaceCopy::Unchanged => format!("Moved {}", dialog.from_depot),
                 };
                 if let Some((parent, _)) = dialog.to_depot.rsplit_once('/') {
-                    self.address = parent.to_string();
+                    // Keep the folder trailing slash: refresh turns it into the
+                    // recursive `user-files` pattern. A bare `//depot/src`
+                    // address is rejected by the server as an incomplete spec.
+                    self.address = format!("{parent}/");
                 }
                 self.rename_dialog = None;
                 self.active_tab = MainTab::Pending;
@@ -53928,7 +53961,7 @@ impl App {
             target: target.clone(),
             label: label.clone(),
         });
-        self.start(Job::Files, "user-files", vec![query]);
+        self.start(Job::Files, "user-files", vec![files_query_pattern(&query)]);
         self.status = if label == "Go To" {
             format!("Locating {}…", target)
         } else {
@@ -54027,7 +54060,7 @@ impl App {
         } else {
             format!("{}/", depot_query.trim_end_matches('/'))
         };
-        self.start(Job::Files, "user-files", vec![query]);
+        self.start(Job::Files, "user-files", vec![files_query_pattern(&query)]);
         self.bookmark_error = None;
         self.status = if label == "Go To" {
             format!("Opened {}", target)
@@ -56781,12 +56814,12 @@ impl App {
         if !in_files && self.show_in_tree(LeftTab::Depot, &depot) {
             self.address = Self::location_parent(&depot);
             self.status = format!("Selected {} in the depot tree", depot);
-            self.start(Job::Files, "user-files", vec![depot]);
+            self.start(Job::Files, "user-files", vec![files_query_pattern(&depot)]);
             return;
         }
         self.left_tab = LeftTab::Depot;
         self.address = Self::location_parent(&depot);
-        self.start(Job::Files, "user-files", vec![depot.clone()]);
+        self.start(Job::Files, "user-files", vec![files_query_pattern(&depot)]);
         self.status = format!("Opening {} in Files…", depot);
     }
 
@@ -58995,34 +59028,29 @@ impl App {
                     .auto_shrink([false, false])
                     .max_height((ui.available_height() - 40.0).max(80.0))
                     .show(ui, |ui| {
-                        egui::Grid::new("file-properties")
-                            .num_columns(3)
-                            .spacing([10.0, 4.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for (label, value) in &dialog.rows {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(label.as_str())
-                                                .strong()
-                                                .color(TEXT_SOFT),
-                                        )
-                                        .wrap(),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(value.as_str())
-                                                .monospace()
-                                                .color(TEXT),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if ui.small_button("Copy").clicked() {
-                                        ui.ctx().copy_text(value.clone());
-                                    }
-                                    ui.end_row();
+                        // Stack each value under its label instead of using a
+                        // three-column grid: wrapped grid cells can collapse to
+                        // a one-character column for long depot paths and
+                        // digests, which made every value render vertically.
+                        for (label, value) in &dialog.rows {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(label.as_str())
+                                        .strong()
+                                        .color(TEXT_SOFT),
+                                );
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(value.clone());
                                 }
                             });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(value.as_str()).monospace().color(TEXT),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                        }
                         if dialog.rows.is_empty() && !dialog.loading {
                             ui.label(RichText::new("No properties are available.").color(TEXT_DIM));
                         }
@@ -66195,7 +66223,7 @@ impl eframe::App for App {
                 self.address = self.depot_target();
             }
             let address = self.address.trim().to_string();
-            self.start(Job::Files, "user-files", vec![address]);
+            self.start(Job::Files, "user-files", vec![files_query_pattern(&address)]);
             self.start(Job::Have, "user-have", vec![]);
             self.start(Job::Opened, "user-opened", vec![]);
         }
@@ -70954,6 +70982,25 @@ mod shelf_workflow_tests {
     }
 
     #[test]
+    fn empty_open_list_after_shelve_is_informational() {
+        // Shelve-with-revert can leave no open files. The core sends the empty
+        // open list with its warning/error flag raised; it must not surface as
+        // a command error beside a successful shelf.
+        assert!(matches!(
+            classify_line_severity("File(s) not opened on this client.", true),
+            LogSeverity::Info
+        ));
+        assert!(matches!(
+            classify_line_severity("File(s) not opened anywhere.", true),
+            LogSeverity::Info
+        ));
+        assert!(matches!(
+            classify_line_severity("shelve failed", true),
+            LogSeverity::Error
+        ));
+    }
+
+    #[test]
     fn global_shelf_promotion_is_reported_as_unsupported() {
         assert!(GLOBAL_SHELF_LIMITATION.contains("not supported"));
         let (mut app, _settings) = test_app("shelf-global");
@@ -74983,6 +75030,21 @@ mod file_ops_tests {
             row_value(&rows, "Size"),
             "not available (no regular workspace file)"
         );
+    }
+
+    #[test]
+    fn files_query_pattern_completes_folder_addresses() {
+        assert_eq!(files_query_pattern("//depot/src/"), "//depot/src/...");
+        assert_eq!(files_query_pattern(" //depot/src/ "), "//depot/src/...");
+        assert_eq!(files_query_pattern("//depot/"), "//depot/...");
+        assert_eq!(
+            files_query_pattern("//depot/src/hello.txt"),
+            "//depot/src/hello.txt"
+        );
+        assert_eq!(files_query_pattern("//depot/src/..."), "//depot/src/...");
+        assert_eq!(files_query_pattern("//..."), "//...");
+        assert_eq!(files_query_pattern(""), "//...");
+        assert_eq!(files_query_pattern("   "), "//...");
     }
 
     #[test]

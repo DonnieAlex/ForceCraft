@@ -79,8 +79,8 @@ after environment values, so they win.
 | Tunable | Meaning |
 |---|---|
 | `proxy.monitor.level=N` | `0` disabled (default), `1` file transfers, `2` all operations, `3` all traffic. |
-| `proxy.monitor.interval=N` | Seconds between monitor snapshot refreshes (default `10`). |
-| `lbr.stat.interval=N` | Seconds between per-transfer/per-connection status samples (default `10`). |
+| `proxy.monitor.interval=N` | Refresh interval for the monitor snapshot, in whole seconds from `1` to `999` (default `10`). |
+| `lbr.stat.interval=N` | Sampling interval for per-transfer and per-connection counters, in whole seconds (default `10`; values below `1` are rejected). |
 | `proxy.clearcachethresh=N` | Purge threshold in days for `--cache-purge`; `0` disables. |
 | `net.maxfaultpub=N` | Maximum megabytes of coordinated cache faults published for one sync (default `100`; `0` disables the limit). |
 | `lbr.proxy.case=N` | `1` fold case always (default), `2` follow the upstream server, `3` never fold. |
@@ -243,6 +243,9 @@ same model with `DATABASE_ROOT/monitor.json`:
 - The snapshot is refreshed every `proxy.monitor.interval` seconds.
   `lbr.stat.interval` controls how often transfer/connection counters are
   sampled, matching the reference display.
+- The daemon clears `monitor.json` when it starts and removes it when
+  monitoring is disabled, so a query reports this process rather than a
+  snapshot left by an earlier run.
 - `-l` prints in-flight upstream fetches (cache hits are not server requests):
 
   ```text
@@ -252,11 +255,17 @@ same model with `DATABASE_ROOT/monitor.json`:
   The depot path/revision/time come from the server's `haveRec` metadata when
   present; otherwise the proxy shows the `client-OpenFile` path and the current
   time.
-- `-l -s` prints:
+- `-l -s` prints the reference-compatible transfer summary followed by a
+  ForceCraft cache line:
 
   ```text
   File transfers: 1 active/2 total, bytes: 5001548 active/6000000 total.
+  Cache: 3 hits/2 misses, 5001548 bytes served, 6000000 bytes stored, 7000000 bytes on disk in 2 files.
   ```
+
+  Consumers that parse the first line see the same fields as the reference
+  summary. The second line is a ForceCraft extension; drop it if a tool expects
+  exactly one line.
 
 - `-m1` shows `pid/thd start_tm func`; `-m2` adds client address and traffic
   counters; `-m3` adds faults, fault megabytes, last-update time, and the current
@@ -270,6 +279,32 @@ because those modes exit immediately. The reference proxy keeps this state in
 `pdb.monitor`; the ForceCraft proxy uses a self-describing
 `DATABASE_ROOT/monitor.json` snapshot (safe to delete while the daemon is
 stopped).
+
+### Admin and monitor parity
+
+The query commands are one-shot reads of `DATABASE_ROOT/monitor.json`; they do
+not start a listener. The focused tests in `Server/src/proxy.rs` cover the
+`-l` field order, the `-l -s` transfer and cache totals, the `-m1`..`-m3`
+headers and columns, empty-state behavior, interval bounds, and clearing state
+left by an earlier process.
+
+Compatibility notes:
+
+- The reference-compatible part of `-l -s` is its `File transfers:` line.
+  ForceCraft appends the `Cache:` line described above; tools that read only the
+  first line are unaffected.
+- `-m` prints nothing when there are no connection records. Monitoring level
+  `1` records file transfers only, so `-m1`..`-m3` stay empty at that level;
+  connection records begin at level `2`.
+- `proxy.monitor.interval` accepts whole seconds from `1` to `999`.
+  `lbr.stat.interval` accepts any whole second at or above `1`. Both default to
+  `10`.
+- On startup the daemon clears the previous run's snapshot; with monitoring
+  level `0` no snapshot is kept. A later query is empty instead of reporting
+  stopped transfers or connections.
+- `--cache-purge` uses `proxy.clearcachethresh` (an explicit day count may
+  override it). A threshold of `0` prints guidance and exits without deleting
+  anything.
 
 ## TLS
 
@@ -407,7 +442,8 @@ cargo test -p forcecraft
 Covered: framing/TLS/env aliases, raw-DEFLATE decode for stored/dynamic blocks,
 the proxy's fixed-Huffman/LZ77 encoder round-trip, a compressed frame-stream
 switch, cache size accounting and eviction, case folding, atime purge,
-corruption discard, and option/tunable parsing.
+corruption discard, option/tunable parsing, `-l`/`-l -s` field order,
+`-m1`..`-m3` columns, interval bounds, and stale snapshot clearing.
 
 Manual interoperability checks performed:
 
