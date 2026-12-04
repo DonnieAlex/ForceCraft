@@ -827,3 +827,28 @@ one date-formatting defect in the file metadata, fixed with two targeted tests.
 | `355-gui-preview-over-cap-invalid-env.png` | P1-3 | `FORCECRAFT_GUI_PREVIEW_MAX_MB=0` falls back to the 8 MiB default instead of disabling the cap. |
 | `356-gui-preview-diff-summary.png` | P1-3 | Pending Diff Summary for `hello.txt` shows `+3 -1 (workspace vs head)` and the whitespace/context controls. |
 | `357-gui-preview-live.txt` | P1-3 | Environment, seed, per-frame observations, the UTC date fix and residual notes. |
+
+## Groups, remotes, repos and Git refs live check (2026-12-04)
+
+A disposable loopback server held two groups with nested membership and one
+repository with a non-default branch after the edit. The live debug GUI showed
+the empty Groups table, then listed the live groups and repo, created and
+updated a group, edited the repo branch, and deleted the temporary group and
+repo through their confirmation dialogs. Remote Mappings and Git References
+rendered their explicit unsupported states because this client core exposes no
+listing command for either. Empty and whitespace-containing group names were
+rejected inline without a server write.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `358-gui-groups-empty.png` | P1-4 | Groups with no server group: empty table, `no matches`, and no fake row. |
+| `359-gui-groups-live.png` | P1-4 | Groups lists checkers (accept / tester / sub-checkers) and sub-checkers (accept / tester2) from the live group specs. |
+| `360-gui-group-created.png` | P1-4 | New Group `gui-created` saved from the editor; the Log reports the create and the refreshed row is listed. |
+| `361-gui-group-updated.png` | P1-4 | Edit Group `checkers`; the description is saved as "Code review group updated live" and the membership columns are unchanged. |
+| `362-gui-group-deleted.png` | P1-4 | Delete Group `gui-created` after the explicit confirmation; the row is gone and the server lists only checkers and sub-checkers. |
+| `363-gui-group-empty-name.png` | P1-4 | Empty Group name: `Group is required.` inline and in the footer; no write. |
+| `364-gui-group-invalid-name.png` | P1-4 | Name `bad group`: `Group name cannot contain whitespace.` inline and in the footer; no write. |
+| `365-gui-repos-live.png` | P1-4 | Repos lists `//depot/repo/alpha` with owner, created date, Options lfs and Default Branch main from the live spec fetch. |
+| `366-gui-repo-edited.png` | P1-4 | Repo `//depot/repo/alpha` saved with Default Branch develop; the refreshed row and the server both show develop, Options lfs. |
+| `367-gui-remotes-gitrefs-unsupported.png` | P1-4 | Remote Mappings and Git References show explicit unsupported messages and no invented rows; New > Remote Mapping is disabled. |
+| [`live-groups-remotes-repos-gitrefs.txt`](live-groups-remotes-repos-gitrefs.txt) | P1-4 | Environment, build hashes, seed, step log, server state, validation cases and residual notes. |
