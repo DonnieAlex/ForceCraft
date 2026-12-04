@@ -2556,12 +2556,484 @@ mod tests {
                 let path = entry.path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if path.to_string_lossy().ends_with(".part") {
+                } else if path.to_string_lossy().ends_with(".part")
+                    || path.to_string_lossy().ends_with(".tmp")
+                {
                     found.push(path);
                 }
             }
         }
         found
+    }
+
+    fn cache_soak_fixture(
+        name: &str,
+        max_object: u64,
+        max_total: u64,
+    ) -> (PathBuf, Cache, ProxyConfig) {
+        let root = std::env::temp_dir().join(format!(
+            "forcecraft-proxy-cache-soak-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache = Cache::open(&root, 0, Some(max_object), Some(max_total)).unwrap();
+        let mut config = ProxyConfig::default();
+        config.max_size = Some(max_object);
+        (root, cache, config)
+    }
+
+    /// Two frame streams over a loopback pair: the test reads what the proxy
+    /// writes to the client, the other end is the client side of the relay.
+    fn server_frame_pair() -> (FrameStream, FrameStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind frame pair");
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).expect("connect frame pair");
+        let (server, _) = listener.accept().expect("accept frame pair");
+        client
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        (
+            FrameStream::new(Connection::Plain(client)),
+            FrameStream::new(Connection::Plain(server)),
+        )
+    }
+
+    fn next_frame(stream: &mut FrameStream) -> Message {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match stream.poll().expect("read proxy frame") {
+                Poll::Frame(frame) => return frame,
+                Poll::Idle => assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for a proxy frame"
+                ),
+                Poll::Closed => panic!("proxy closed before the expected frame"),
+            }
+        }
+    }
+
+    fn open_frame(handle: &str, digest: &str, size: u64) -> Message {
+        let mut frame = Message::new();
+        frame
+            .put("func", "client-OpenFile")
+            .put("handle", handle)
+            .put("depotFile", format!("//depot/{handle}"))
+            .put("clientFile", format!("/tmp/{handle}"))
+            .put("digest", digest)
+            .put("serverSize", size.to_string())
+            .put("fileSize", size.to_string())
+            .put("type", "001");
+        frame
+    }
+
+    fn write_body_frame(handle: &str, data: &[u8]) -> Message {
+        let mut frame = Message::new();
+        frame
+            .put("func", "client-WriteFile")
+            .put("handle", handle)
+            .put("data", data);
+        frame
+    }
+
+    fn close_frame(handle: &str) -> Message {
+        let mut frame = Message::new();
+        frame.put("func", "client-CloseFile").put("handle", handle);
+        frame
+    }
+
+    /// Ground truth: every published object under the cache root and the bytes
+    /// it occupies. Dot-prefixed names are in-progress temporary files and are
+    /// checked separately.
+    fn scan_cache_files(root: &Path) -> (u64, u64) {
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(read) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if !path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().starts_with('.'))
+                    .unwrap_or(false)
+                {
+                    files += 1;
+                    bytes += entry.metadata().unwrap().len();
+                }
+            }
+        }
+        (bytes, files)
+    }
+
+    fn assert_cache_usage(root: &Path, cache: &Cache, limit: u64) {
+        let snapshot = cache.stats().snapshot();
+        let (bytes, files) = scan_cache_files(root);
+        assert_eq!(
+            snapshot.bytes_on_disk, bytes,
+            "bytes_on_disk must match the object tree"
+        );
+        assert_eq!(
+            snapshot.files_on_disk, files,
+            "files_on_disk must match the object tree"
+        );
+        assert!(
+            bytes <= limit,
+            "cache holds {bytes} bytes, above the {limit}-byte ceiling"
+        );
+        let temps = leftover_temps(root);
+        assert!(temps.is_empty(), "temporary files left behind: {temps:?}");
+    }
+
+    fn set_cache_times(path: &Path, time: SystemTime) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        let times = std::fs::FileTimes::new()
+            .set_accessed(time)
+            .set_modified(time);
+        file.set_times(times).unwrap();
+    }
+
+    #[test]
+    fn proxy_cache_soak_stays_bounded_and_counts_hits() {
+        let per_object = 96u64;
+        let total = 2048u64;
+        let (root, cache, config) = cache_soak_fixture("evict", per_object, total);
+        let (mut client, mut server) = server_frame_pair();
+        let stats = cache.stats();
+        let case = AtomicU64::new(0);
+        let mut relay = RelayState {
+            cache: &cache,
+            config: &config,
+            stats: &stats,
+            monitor: None,
+            server_case_insensitive: &case,
+            conn_id: 1,
+            fault_remaining: None,
+        };
+        let mut pending: HashMap<String, Pending<'_>> = HashMap::new();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let count = 320u64;
+        let mut inserted: Vec<(String, Vec<u8>)> = Vec::new();
+
+        for i in 0..count {
+            let size = 16 + (i % 48) as usize;
+            let mut data = vec![(i % 251) as u8; size];
+            data[..8].copy_from_slice(&i.to_be_bytes());
+            let digest = format!("{:X}", md5::compute(&data));
+            let handle = format!("i{i}");
+
+            let before = stats.snapshot();
+            handle_server_frame(
+                open_frame(&handle, &digest, size as u64),
+                &mut server,
+                &mut relay,
+                &mut pending,
+            )
+            .unwrap();
+            assert_eq!(next_frame(&mut client).func(), Some("client-OpenFile"));
+            let after_open = stats.snapshot();
+            assert_eq!(after_open.hits, before.hits, "iteration {i}");
+            assert_eq!(after_open.misses, before.misses + 1, "iteration {i}");
+
+            handle_server_frame(
+                write_body_frame(&handle, &data),
+                &mut server,
+                &mut relay,
+                &mut pending,
+            )
+            .unwrap();
+            assert_eq!(next_frame(&mut client).func(), Some("client-WriteFile"));
+            handle_server_frame(
+                close_frame(&handle),
+                &mut server,
+                &mut relay,
+                &mut pending,
+            )
+            .unwrap();
+            assert_eq!(next_frame(&mut client).func(), Some("client-CloseFile"));
+
+            // A deterministic age order makes the residency assertions below
+            // independent of filesystem timestamp granularity.
+            let path = cache.object_path(&digest).expect("object path");
+            set_cache_times(&path, base + Duration::from_secs(i));
+            assert!(
+                cache.lookup(&digest).is_some(),
+                "iteration {i} must leave the object resident"
+            );
+            assert_cache_usage(&root, &cache, total);
+            inserted.push((digest, data));
+        }
+
+        let after_insert = stats.snapshot();
+        assert_eq!(after_insert.hits, 0, "insertions are all misses");
+        assert_eq!(after_insert.misses, count);
+        assert!(after_insert.files_evicted > 0, "the soak must evict");
+        assert!(after_insert.bytes_evicted > 0, "the soak must evict");
+        assert_eq!(
+            after_insert.bytes_on_disk + after_insert.bytes_evicted,
+            after_insert.bytes_stored,
+            "every stored byte is either resident or evicted"
+        );
+        assert_eq!(
+            after_insert.files_on_disk + after_insert.files_evicted,
+            after_insert.files_stored,
+            "every stored file is either resident or evicted"
+        );
+
+        let resident: Vec<usize> = inserted
+            .iter()
+            .enumerate()
+            .filter(|(_, (digest, _))| cache.lookup(digest).is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!resident.is_empty(), "the newest objects must remain");
+        assert!(
+            resident.len() < inserted.len(),
+            "a small ceiling must evict older objects"
+        );
+
+        // Proxy-style hits: the handler serves the body from disk and moves the
+        // hit/bytes-served counters without touching the cache contents.
+        let checked_hits = resident.len().min(24);
+        let before_hits = stats.snapshot();
+        let mut expected_served = 0u64;
+        for &index in &resident[..checked_hits] {
+            let (digest, data) = &inserted[index];
+            let handle = format!("hit{index}");
+            handle_server_frame(
+                open_frame(&handle, digest, data.len() as u64),
+                &mut server,
+                &mut relay,
+                &mut pending,
+            )
+            .unwrap();
+            assert_eq!(next_frame(&mut client).func(), Some("client-OpenFile"));
+            let body = next_frame(&mut client);
+            assert_eq!(body.func(), Some("client-WriteFile"));
+            assert_eq!(body.get(b"data"), Some(data.as_slice()));
+            handle_server_frame(
+                close_frame(&handle),
+                &mut server,
+                &mut relay,
+                &mut pending,
+            )
+            .unwrap();
+            assert_eq!(next_frame(&mut client).func(), Some("client-CloseFile"));
+            expected_served += data.len() as u64;
+        }
+        let after_hits = stats.snapshot();
+        assert_eq!(after_hits.hits - before_hits.hits, checked_hits as u64);
+        assert_eq!(after_hits.misses, before_hits.misses);
+        assert_eq!(
+            after_hits.bytes_served - before_hits.bytes_served,
+            expected_served
+        );
+        assert_eq!(after_hits.files_on_disk, before_hits.files_on_disk);
+        assert_eq!(after_hits.bytes_on_disk, before_hits.bytes_on_disk);
+        assert_cache_usage(&root, &cache, total);
+
+        // Re-request objects that eviction removed: each is a miss that streams
+        // a fresh body into the same bounded cache.
+        let evicted: Vec<usize> = inserted
+            .iter()
+            .enumerate()
+            .filter(|(_, (digest, _))| cache.lookup(digest).is_none())
+            .map(|(index, _)| index)
+            .collect();
+        assert!(!evicted.is_empty(), "the soak must leave evicted objects");
+        let checked_misses = evicted.len().min(24);
+        let before_misses = stats.snapshot();
+        for &index in &evicted[..checked_misses] {
+            let (digest, data) = &inserted[index];
+            let handle = format!("miss{index}");
+            handle_server_frame(
+                open_frame(&handle, digest, data.len() as u64),
+                &mut server,
+                &mut relay,
+                &mut pending,
+            )
+            .unwrap();
+            assert_eq!(next_frame(&mut client).func(), Some("client-OpenFile"));
+            handle_server_frame(
+                write_body_frame(&handle, data),
+                &mut server,
+                &mut relay,
+                &mut pending,
+            )
+            .unwrap();
+            assert_eq!(next_frame(&mut client).func(), Some("client-WriteFile"));
+            handle_server_frame(
+                close_frame(&handle),
+                &mut server,
+                &mut relay,
+                &mut pending,
+            )
+            .unwrap();
+            assert_eq!(next_frame(&mut client).func(), Some("client-CloseFile"));
+            assert_cache_usage(&root, &cache, total);
+        }
+        let after_misses = stats.snapshot();
+        assert_eq!(
+            after_misses.misses - before_misses.misses,
+            checked_misses as u64
+        );
+        assert_eq!(after_misses.hits, before_misses.hits);
+        assert!(after_misses.bytes_on_disk <= total);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn proxy_cache_discards_a_size_mismatch_and_removes_its_temp() {
+        let per_object = 96u64;
+        let total = 1024u64;
+        let (root, cache, config) = cache_soak_fixture("discard", per_object, total);
+        let (mut client, mut server) = server_frame_pair();
+        let stats = cache.stats();
+        let case = AtomicU64::new(0);
+        let mut relay = RelayState {
+            cache: &cache,
+            config: &config,
+            stats: &stats,
+            monitor: None,
+            server_case_insensitive: &case,
+            conn_id: 1,
+            fault_remaining: None,
+        };
+        let mut pending: HashMap<String, Pending<'_>> = HashMap::new();
+        let data = b"discard me".to_vec();
+        let digest = format!("{:X}", md5::compute(&data));
+
+        // Seed one resident object through the normal miss path.
+        handle_server_frame(
+            open_frame("seed", &digest, data.len() as u64),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-OpenFile"));
+        handle_server_frame(
+            write_body_frame("seed", &data),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-WriteFile"));
+        handle_server_frame(
+            close_frame("seed"),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-CloseFile"));
+        let seeded = stats.snapshot();
+        assert_eq!(seeded.files_on_disk, 1);
+        assert_eq!(seeded.bytes_on_disk, data.len() as u64);
+
+        // A later OpenFile that advertises a different size must invalidate the
+        // entry instead of serving stale bytes.
+        handle_server_frame(
+            open_frame("stale", &digest, data.len() as u64 + 1),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-OpenFile"));
+        let discarded = stats.snapshot();
+        assert_eq!(
+            discarded.files_on_disk, 0,
+            "the mismatched object must be removed"
+        );
+        assert_eq!(discarded.bytes_on_disk, 0);
+        assert_eq!(
+            discarded.files_evicted, seeded.files_evicted,
+            "a discard is not an eviction"
+        );
+        assert_eq!(discarded.misses, seeded.misses + 1);
+
+        // Complete the now-upstream transfer with the original body. The
+        // advertised size still disagrees, so commit must discard its temp.
+        handle_server_frame(
+            write_body_frame("stale", &data),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-WriteFile"));
+        handle_server_frame(
+            close_frame("stale"),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-CloseFile"));
+        assert!(cache.lookup(&digest).is_none());
+        assert_cache_usage(&root, &cache, total);
+
+        // A correct retry repopulates the cache and is served as a hit.
+        handle_server_frame(
+            open_frame("retry", &digest, data.len() as u64),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-OpenFile"));
+        handle_server_frame(
+            write_body_frame("retry", &data),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-WriteFile"));
+        handle_server_frame(
+            close_frame("retry"),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-CloseFile"));
+        assert!(cache.lookup(&digest).is_some());
+
+        let before_hit = stats.snapshot();
+        handle_server_frame(
+            open_frame("hit", &digest, data.len() as u64),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-OpenFile"));
+        assert_eq!(next_frame(&mut client).func(), Some("client-WriteFile"));
+        handle_server_frame(
+            close_frame("hit"),
+            &mut server,
+            &mut relay,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_frame(&mut client).func(), Some("client-CloseFile"));
+        let after_hit = stats.snapshot();
+        assert_eq!(after_hit.hits, before_hit.hits + 1);
+        assert_eq!(
+            after_hit.bytes_served - before_hit.bytes_served,
+            data.len() as u64
+        );
+        assert_cache_usage(&root, &cache, total);
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
