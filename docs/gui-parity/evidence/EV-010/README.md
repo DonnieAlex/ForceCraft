@@ -882,3 +882,23 @@ input, leaving Save/Delete/Cancel visible but inert. `clamp_spec_window_rect`
 now keeps the window inside the screen area above the panel, and the fields
 ScrollArea reserves room for the action row. The regression test is
 `spec_window_geometry_tests::spec_window_is_clamped_above_the_log_panel`.
+
+## Stream-actions live check (2026-12-04)
+
+A disposable StreamDepth 1 `//streams` depot was used to create, edit, copy,
+merge, populate, unload, reload and delete stream specifications from the live
+Streams view. Each step was read back with the ordinary client; the run also
+covers the invalid-parent and parent-with-children refusals.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `378-gui-stream-create-livechild.png` | P1-6 | `//streams/livechild` created from the `//streams/dev` context menu; the list row and "Stream //streams/livechild saved." are visible. |
+| `379-gui-stream-edit-saved.png` | P1-6 | A stream spec description was edited and saved; the Log reports "Stream //streams/dev saved." |
+| `380-gui-stream-invalid-parent.png` | P1-6 | Parent `//streams/nope` is refused inline with "Parent stream ... doesn't exist."; the editor keeps the form. |
+| `381-gui-stream-copy-saved.png` | P1-6 | Copy of `//streams/livechild` to `//streams/livecopy` saved and listed; the Log shows the copied pair. |
+| `382-gui-stream-merge-saved.png` | P1-6 | Merge of `//streams/livechild` into `//streams/livemerge` saved; the row shows parent `//streams/livechild`. |
+| `383-gui-stream-populate-live.png` | P1-6 | Populate `//streams/livechild` from `//streams/dev`: "2 files branched (change 16)." |
+| `384-gui-stream-reload.png` | P1-6 | Unloaded `//streams/livecopy` restored through the Unloaded surface; the Log reports "reloaded". |
+| `385-gui-stream-delete-leaf.png` | P1-6 | Leaf stream `//streams/livemerge` deleted after confirmation; the list and Log agree. |
+| `386-gui-stream-delete-with-children-refused.png` | P1-6 | Deleting `//streams/dev` is refused with the four child paths and a "Delete or reparent the children first." reason that stays visible. |
+| `387-live-stream-actions.txt` | P1-6 | Environment, seed, build hashes, step log, server read-backs, defect/fix, tests and residual limits. |

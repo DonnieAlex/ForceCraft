@@ -60886,14 +60886,17 @@ impl App {
                 .unwrap_or_default()
         };
         if name.is_empty() {
-            editor.form.errors = vec!["No spec name to delete.".to_string()];
+            // The editor re-runs form validation every frame and clears
+            // `form.errors`, so an action refusal has to live in the field that
+            // survives it or the user sees the dialog return with no reason.
+            editor.server_error = Some("No spec name to delete.".to_string());
             self.spec_editor = Some(editor);
             return;
         }
         if editor.spec_type == SpecType::Stream {
             if let Some(reason) = self.stream_delete_blocker(&name) {
                 editor.confirm_delete = false;
-                editor.form.errors = vec![reason];
+                editor.server_error = Some(reason);
                 self.spec_editor = Some(editor);
                 return;
             }
@@ -72877,6 +72880,67 @@ mod delete_routing_tests {
         assert!(reason
             .expect("disabled reason")
             .contains("Tracked files must be reverted"));
+    }
+
+    fn stream_entry(root: &str, parent: &str) -> StreamEntry {
+        StreamEntry {
+            name: root.rsplit('/').next().unwrap_or("").to_string(),
+            root: root.to_string(),
+            parent: parent.to_string(),
+            kind: "development".to_string(),
+            description: String::new(),
+            status: String::new(),
+        }
+    }
+
+    fn open_delete_editor(app: &mut App, path: &str) {
+        app.spec_editor = Some(SpecEditor {
+            spec_type: SpecType::Stream,
+            form: SpecForm::default(),
+            editing_name: path.to_string(),
+            is_new: false,
+            loading: false,
+            saving: false,
+            deleting: false,
+            confirm_delete: true,
+            load_error: None,
+            server_error: None,
+            advanced: false,
+            presets: Vec::new(),
+        });
+    }
+
+    #[test]
+    fn delete_stream_with_children_keeps_the_refusal_visible() {
+        let (mut app, _settings) = test_app("delete-stream-children");
+        app.streams = vec![
+            stream_entry("//streams/dev", "//streams/main"),
+            stream_entry("//streams/child", "//streams/dev"),
+        ];
+        open_delete_editor(&mut app, "//streams/dev");
+        app.delete_spec_editor();
+        let editor = app.spec_editor.as_mut().expect("editor stays open");
+        assert!(!editor.confirm_delete);
+        assert!(!editor.deleting);
+        let reason = editor.server_error.clone().expect("refusal reason");
+        assert!(reason.contains("has child stream(s)"));
+        assert!(reason.contains("//streams/child"));
+        // The editor validates the form on every frame; that clears
+        // `form.errors`, so the refusal must survive a validation pass.
+        let spec_type = editor.spec_type;
+        validate_spec_form(spec_type, &mut editor.form, false, &[]);
+        assert_eq!(editor.server_error.as_deref(), Some(reason.as_str()));
+    }
+
+    #[test]
+    fn delete_stream_without_children_starts_the_command() {
+        let (mut app, _settings) = test_app("delete-stream-leaf");
+        app.streams = vec![stream_entry("//streams/leaf", "//streams/main")];
+        open_delete_editor(&mut app, "//streams/leaf");
+        app.delete_spec_editor();
+        let editor = app.spec_editor.as_ref().expect("editor stays open");
+        assert!(editor.deleting);
+        assert!(editor.server_error.is_none());
     }
 }
 
