@@ -5963,6 +5963,123 @@ fn revgraph_layout(nodes: &[RevisionNode]) -> RevisionGraphLayout {
     }
 }
 
+/// Apply the visible graph filters to the fetched revisions. The date fields
+/// compare against the zero-padded form the core prints; malformed text is
+/// ignored here because the filter bar already reports the format error.
+fn filter_revision_nodes(window: &RevisionGraphWindow) -> Vec<RevisionNode> {
+    let from = normalize_graph_date(&window.date_from);
+    let to = normalize_graph_date(&window.date_to);
+    let change = window.change_filter.trim().parse::<u32>().ok();
+    let client = window.client_filter.trim().to_ascii_lowercase();
+    let branch = window.branch_filter.trim().to_ascii_lowercase();
+    let cutoff = if window.ancestors_only {
+        window
+            .selected_rev
+            .or_else(|| window.nodes.iter().map(|node| node.rev).max())
+    } else {
+        None
+    };
+    let mut nodes: Vec<RevisionNode> = window
+        .nodes
+        .iter()
+        .filter(|node| {
+            if !window.show_deleted && node.deleted {
+                return false;
+            }
+            if window.integration_only && !node.integration {
+                return false;
+            }
+            if let Some(change) = change {
+                if node.change != change {
+                    return false;
+                }
+            }
+            if !client.is_empty() && !node.client.to_ascii_lowercase().contains(client.as_str()) {
+                return false;
+            }
+            if !branch.is_empty()
+                && !revgraph_lane_label(node).contains(branch.as_str())
+                && !node.action.to_ascii_lowercase().contains(branch.as_str())
+                && !node.depot.to_ascii_lowercase().contains(branch.as_str())
+            {
+                return false;
+            }
+            if let Some(from) = &from {
+                if node.date.is_empty() || node.date.as_str() < from.as_str() {
+                    return false;
+                }
+            }
+            if let Some(to) = &to {
+                if node.date.is_empty() || node.date.as_str() > to.as_str() {
+                    return false;
+                }
+            }
+            if let Some(cutoff) = cutoff {
+                if node.rev > cutoff {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    nodes.sort_by(|left, right| right.rev.cmp(&left.rev));
+    nodes
+}
+
+/// Message drawn when the canvas has no nodes. A failed `user-filelog` must
+/// not be described as a filter result; the filters did not hide anything.
+fn revgraph_empty_canvas_message(loading: bool, has_error: bool) -> &'static str {
+    if loading {
+        "Reading file history…"
+    } else if has_error {
+        "The file history could not be read. See the error above."
+    } else {
+        "No revisions match the current filters."
+    }
+}
+
+/// Acceptance-only hook: set raw filter text after the graph opens. Unlike the
+/// persisted settings loader this keeps malformed date/change input so the
+/// inline validation can be exercised. Inert unless the environment variable is
+/// set by the evidence run.
+fn apply_revgraph_filter_hook(window: &mut RevisionGraphWindow, raw: &str) {
+    for item in raw.split([';', '\n']) {
+        let Some((key, value)) = item.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "from" | "date_from" => window.date_from = sanitize_graph_text(value, 64),
+            "to" | "date_to" => window.date_to = sanitize_graph_text(value, 64),
+            "change" => window.change_filter = sanitize_graph_text(value, 64),
+            "client" => window.client_filter = sanitize_graph_text(value, 64),
+            "branch" | "lane" => window.branch_filter = sanitize_graph_text(value, 64),
+            "deleted" => {
+                if let Some(value) = parse_bool(value) {
+                    window.show_deleted = value;
+                }
+            }
+            "integration" | "integration_only" => {
+                if let Some(value) = parse_bool(value) {
+                    window.integration_only = value;
+                }
+            }
+            "ancestors" | "ancestors_only" => {
+                if let Some(value) = parse_bool(value) {
+                    window.ancestors_only = value;
+                }
+            }
+            "limit" => {
+                if let Ok(value) = value.parse::<u32>() {
+                    window.limit = value.clamp(1, REVGRAPH_MAX_NODES as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stream graph helpers (P1-13)
 // ---------------------------------------------------------------------------
@@ -25263,6 +25380,32 @@ impl App {
                 self.find.scope_mode = FindScopeMode::Depot;
                 self.find.scope_is_file = false;
                 self.run_find();
+            }
+        }
+        static REVGRAPH_FILTERS_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(raw) = std::env::var("FORCECRAFT_GUI_REVGRAPH_FILTERS") {
+            if !REVGRAPH_FILTERS_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.revision_graph.open
+                && !self.revision_graph.loading
+            {
+                REVGRAPH_FILTERS_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                apply_revgraph_filter_hook(&mut self.revision_graph, &raw);
+                self.mark_ui_dirty();
+            }
+        }
+        static REVGRAPH_EXPORT_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(path) = std::env::var("FORCECRAFT_GUI_REVGRAPH_EXPORT") {
+            if !REVGRAPH_EXPORT_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.revision_graph.open
+                && !self.revision_graph.loading
+            {
+                REVGRAPH_EXPORT_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !self.revision_graph.nodes.is_empty() {
+                    self.revision_graph.export_path = path;
+                    self.export_revision_graph();
+                }
             }
         }
         if APPLIED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -47369,67 +47512,7 @@ impl App {
     }
 
     fn revision_graph_filtered(&self) -> Vec<RevisionNode> {
-        let from = normalize_graph_date(&self.revision_graph.date_from);
-        let to = normalize_graph_date(&self.revision_graph.date_to);
-        let change = self.revision_graph.change_filter.trim().parse::<u32>().ok();
-        let client = self.revision_graph.client_filter.trim().to_ascii_lowercase();
-        let branch = self.revision_graph.branch_filter.trim().to_ascii_lowercase();
-        let cutoff = if self.revision_graph.ancestors_only {
-            self.revision_graph
-                .selected_rev
-                .or_else(|| self.revision_graph.nodes.iter().map(|node| node.rev).max())
-        } else {
-            None
-        };
-        let mut nodes: Vec<RevisionNode> = self
-            .revision_graph
-            .nodes
-            .iter()
-            .filter(|node| {
-                if !self.revision_graph.show_deleted && node.deleted {
-                    return false;
-                }
-                if self.revision_graph.integration_only && !node.integration {
-                    return false;
-                }
-                if let Some(change) = change {
-                    if node.change != change {
-                        return false;
-                    }
-                }
-                if !client.is_empty()
-                    && !node.client.to_ascii_lowercase().contains(client.as_str())
-                {
-                    return false;
-                }
-                if !branch.is_empty()
-                    && !revgraph_lane_label(node).contains(branch.as_str())
-                    && !node.action.to_ascii_lowercase().contains(branch.as_str())
-                    && !node.depot.to_ascii_lowercase().contains(branch.as_str())
-                {
-                    return false;
-                }
-                if let Some(from) = &from {
-                    if node.date.is_empty() || node.date.as_str() < from.as_str() {
-                        return false;
-                    }
-                }
-                if let Some(to) = &to {
-                    if node.date.is_empty() || node.date.as_str() > to.as_str() {
-                        return false;
-                    }
-                }
-                if let Some(cutoff) = cutoff {
-                    if node.rev > cutoff {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-        nodes.sort_by(|left, right| right.rev.cmp(&left.rev));
-        nodes
+        filter_revision_nodes(&self.revision_graph)
     }
 
     fn revision_graph_filter_summary(&self, shown: usize) -> String {
@@ -48005,11 +48088,10 @@ impl App {
             painter.text(
                 canvas.center(),
                 Align2::CENTER_CENTER,
-                if self.revision_graph.loading {
-                    "Reading file history…"
-                } else {
-                    "No revisions match the current filters."
-                },
+                revgraph_empty_canvas_message(
+                    self.revision_graph.loading,
+                    self.revision_graph.error.is_some(),
+                ),
                 FontId::proportional(13.0),
                 TEXT_DIM,
             );
@@ -73008,6 +73090,116 @@ mod diff_parse_tests {
         assert_eq!(diff_chunk_index(0, 2), Some(0));
         assert_eq!(diff_chunk_index(1, 2), Some(1));
         assert_eq!(diff_chunk_index(99, 2), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod revgraph_tests {
+    use super::*;
+
+    fn node(rev: u32, change: u32, date: &str, user: &str, client: &str, action: &str) -> RevisionNode {
+        RevisionNode {
+            rev,
+            change,
+            date: date.to_string(),
+            user: user.to_string(),
+            client: client.to_string(),
+            action: action.to_string(),
+            depot: "//depot/live.txt".to_string(),
+            integration: revgraph_is_integration(action),
+            deleted: revgraph_is_delete(action),
+            ..RevisionNode::default()
+        }
+    }
+
+    fn seeded() -> RevisionGraphWindow {
+        RevisionGraphWindow {
+            nodes: vec![
+                node(1, 8, "2026/12/04", "tester", "graph-ws", "add"),
+                node(2, 9, "2026/12/04", "tester", "graph-ws", "edit"),
+                node(3, 10, "2026/12/04", "bob", "bob-ws", "edit"),
+                node(4, 11, "2026/12/04", "tester", "graph-ws", "branch"),
+                node(5, 12, "2026/12/05", "tester", "graph-ws", "delete"),
+            ],
+            ..RevisionGraphWindow::default()
+        }
+    }
+
+    fn revs(nodes: &[RevisionNode]) -> Vec<u32> {
+        nodes.iter().map(|node| node.rev).collect()
+    }
+
+    #[test]
+    fn filters_compose_and_keep_newest_first() {
+        let mut window = seeded();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![5, 4, 3, 2, 1]);
+
+        window.date_from = "2026/12/04".to_string();
+        window.date_to = "2026/12/04".to_string();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![4, 3, 2, 1]);
+
+        window.date_from.clear();
+        window.date_to.clear();
+        window.change_filter = "10".to_string();
+        window.client_filter = "BOB".to_string();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![3]);
+
+        window.change_filter.clear();
+        window.client_filter.clear();
+        window.branch_filter = "integrated".to_string();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![4]);
+
+        window.branch_filter.clear();
+        window.show_deleted = false;
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn malformed_dates_are_rejected_before_they_can_hide_rows() {
+        assert_eq!(normalize_graph_date("2026/12/04").as_deref(), Some("2026/12/04"));
+        assert_eq!(normalize_graph_date("2026-12-4").as_deref(), Some("2026/12/04"));
+        assert!(normalize_graph_date("2026/13/04").is_none());
+        assert!(normalize_graph_date("2026/12/40").is_none());
+        assert!(normalize_graph_date("2026/12").is_none());
+        assert!(normalize_graph_date("not a date").is_none());
+
+        // The persisted loader drops malformed dates, but the live field keeps
+        // them so the inline validation can explain the error. A malformed
+        // date must not silently hide every revision.
+        let mut window = seeded();
+        window.date_from = "2026/13/40".to_string();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn empty_canvas_distinguishes_loading_errors_and_filters() {
+        assert_eq!(
+            revgraph_empty_canvas_message(true, false),
+            "Reading file history…"
+        );
+        assert!(revgraph_empty_canvas_message(false, true).contains("could not be read"));
+        assert!(!revgraph_empty_canvas_message(false, true).contains("filters"));
+        assert_eq!(
+            revgraph_empty_canvas_message(false, false),
+            "No revisions match the current filters."
+        );
+    }
+
+    #[test]
+    fn acceptance_hook_keeps_invalid_field_text_for_validation() {
+        let mut window = RevisionGraphWindow::default();
+        apply_revgraph_filter_hook(
+            &mut window,
+            "from=2026/13/40;to=2026/12/04;change=abc;client=bob-ws;lane=integrated;deleted=0;integration=1;limit=7",
+        );
+        assert_eq!(window.date_from, "2026/13/40");
+        assert_eq!(window.date_to, "2026/12/04");
+        assert_eq!(window.change_filter, "abc");
+        assert_eq!(window.client_filter, "bob-ws");
+        assert_eq!(window.branch_filter, "integrated");
+        assert!(!window.show_deleted);
+        assert!(window.integration_only);
+        assert_eq!(window.limit, 7);
     }
 }
 
