@@ -152,6 +152,23 @@ post-fix frames and the text log are the acceptance record.
 | `164-gui-delete-local-result.png` | P0-0.1 | After Delete and Refresh, `scratch.txt` is gone from the tree while tracked `src/hello.txt` remains. |
 | `165-gui-delete-routing.txt` | P0-0.1 | Builds and hashes, seed, server before/after output, checks and residual notes. |
 
+## Workspace editor save round-trip (2026-12-04)
+
+A disposable server held an existing workspace with four custom mappings (one
+exclude line), non-default options and submit options, an alternate root, a
+unix line ending and a description. The live GUI opened that spec, saved it
+without edits, and read it back. All mappings, options, alt roots, line ending
+and description were unchanged; only the server-maintained Update/Access
+timestamps moved. A New Workspace attempt with the same name was rejected by
+inline validation before any write.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `170-workspace-editor-existing.png` | P0-0.4 | Workspace editor loads custws with every custom mapping (including the exclude line), options, submit options, alt root and line ending; no fixed default mapping is shown. |
+| `171-workspace-save-roundtrip.txt` | P0-0.4 | Environment, binary hashes, seed, capture method, normalized body hashes, stored-spec comparison and residual notes. |
+| `172-new-workspace-existing-name.png` | P0-0.4 | New Workspace with the existing name custws shows the "already exists" validation error and does not create or overwrite. |
+| `173-workspace-save-result.png` | P0-0.4 | The unchanged save closes the editor and the Log reports "Workspace 'custws' saved." |
+
 ## Submit window live check (2026-12-04)
 
 A disposable loopback server held two edited files in numbered changelist 2 and
@@ -163,13 +180,13 @@ and then submitted. Server `change -o`, `files`, `opened`, `changes` and
 
 | Artifact | Task | Observation |
 |---|---|---|
-| `170-submit-dialog-two-files.png` | P0-2 | "Submit Changelist: 2" lists both depot files as included, the description, validation notes, Jobs/Options sections and Save/Submit/Cancel. |
-| `171-submit-file-excluded.png` | P0-2 | Clearing the `//depot/docs/readme.md` checkbox changes the header to "Files (1 of 2 included)" and leaves only `//depot/src/hello.txt` checked. |
-| `172-submit-validation-empty-description.png` | P0-2 | An empty description produces "Description is empty; a description is required before submit." and disables Submit. |
-| `173-submit-failed-retained.png` | P0-2 | After the server rejects the job sync, the dialog keeps the description, the `job-001` row, both included files and shows the error. |
-| `174-submit-progress.png` | P0-2 | Submit shows a spinner and "Submitting…" with the log reporting `job-001 fixed by change 2`, "Submitting change 2." and "Locking 2 files ...". |
-| `175-submit-result.png` | P0-2 | The dialog reports "Change 2 was submitted." and Pending drops to one match (the default changelist). |
-| `176-submit-live.txt` | P0-2 | Build hashes, seed, GUI steps, server before/after output, checks and residual notes. |
+| `181-submit-dialog-two-files.png` | P0-2 | "Submit Changelist: 2" lists both depot files as included, the description, validation notes, Jobs/Options sections and Save/Submit/Cancel. |
+| `182-submit-file-excluded.png` | P0-2 | Clearing the `//depot/docs/readme.md` checkbox changes the header to "Files (1 of 2 included)" and leaves only `//depot/src/hello.txt` checked. |
+| `183-submit-validation-empty-description.png` | P0-2 | An empty description produces "Description is empty; a description is required before submit." and disables Submit. |
+| `184-submit-failed-retained.png` | P0-2 | After the server rejects the job sync, the dialog keeps the description, the `job-001` row, both included files and shows the error. |
+| `185-submit-progress.png` | P0-2 | Submit shows a spinner and "Submitting…" with the log reporting `job-001 fixed by change 2`, "Submitting change 2." and "Locking 2 files ...". |
+| `186-submit-result.png` | P0-2 | The dialog reports "Change 2 was submitted." and Pending drops to one match (the default changelist). |
+| `187-submit-live.txt` | P0-2 | Build hashes, seed, GUI steps, server before/after output, checks and residual notes. |
 
 ## Not covered by this run
 
@@ -197,7 +214,9 @@ discoverable from the index. Screens `01`-`55` are described in the observed
 results above; the records from `56` onward are dated acceptance logs for the
 core, storage, security, metadata-scale and release work. Numbers are
 contiguous: add the next free number and never reuse or renumber a cited record
-without updating its references.
+without updating its references. Numbers `174`-`180` are reserved for the
+filter-facade evidence (#252); this branch's submit records therefore start at
+`181`, and the set becomes contiguous when #252 merges.
 
 | File | Claim |
 |---|---|
@@ -315,10 +334,14 @@ without updating its references.
 | `167-gui-layout-after-relaunch.png` | Same window size, tab, filter, column order/width/visibility and sort after SIGKILL and relaunch. |
 | `168-gui-layout-columns-after-relaunch.png` | Columns chooser after relaunch showing the persisted order Change, Description, User with Files unchecked. |
 | `169-gui-layout-persistence.txt` | Environment, seed, GUI-set state, saved keys, kill/relaunch observations and residual notes for the layout persistence run. |
-| `170-submit-dialog-two-files.png` | Submit window for change 2 with both files included and the description. |
-| `171-submit-file-excluded.png` | Per-file exclusion: "Files (1 of 2 included)" after clearing one checkbox. |
-| `172-submit-validation-empty-description.png` | Empty-description blocker and disabled Submit button. |
-| `173-submit-failed-retained.png` | Server-rejected job sync with the working copy retained. |
-| `174-submit-progress.png` | Spinner and "Submitting…" stage while both files are locked and sent. |
-| `175-submit-result.png` | "Change 2 was submitted." and the pending list reduced to the default changelist. |
-| `176-submit-live.txt` | Environment, seed, steps, server before/after, checks and residual notes for the submit run. |
+| `170-workspace-editor-existing.png` | Existing workspace loaded with custom mappings, options, alt root and line ending. |
+| `171-workspace-save-roundtrip.txt` | Environment, hashes and field-by-field comparison for the unchanged workspace save. |
+| `172-new-workspace-existing-name.png` | New Workspace rejects an existing name with inline validation. |
+| `173-workspace-save-result.png` | Editor closes after the save and the Log reports the workspace save. |
+| `181-submit-dialog-two-files.png` | Submit window for change 2 with both files included and the description. |
+| `182-submit-file-excluded.png` | Per-file exclusion: "Files (1 of 2 included)" after clearing one checkbox. |
+| `183-submit-validation-empty-description.png` | Empty-description blocker and disabled Submit button. |
+| `184-submit-failed-retained.png` | Server-rejected job sync with the working copy retained. |
+| `185-submit-progress.png` | Spinner and "Submitting…" stage while both files are locked and sent. |
+| `186-submit-result.png` | "Change 2 was submitted." and the pending list reduced to the default changelist. |
+| `187-submit-live.txt` | Environment, seed, steps, server before/after, checks and residual notes for the submit run. |

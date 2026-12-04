@@ -43,15 +43,15 @@ Seed
 Steps and observations
   1. In Pending, the change 2 row was selected and the toolbar Submit button
      opened "Submit Changelist: 2".
-     Capture 170: description field, validation notes, "Files (2 of 2
+     Capture 181: description field, validation notes, "Files (2 of 2
      included)" with //depot/docs/readme.md and //depot/src/hello.txt both
      checked, Jobs (0), Options and Save/Submit/Cancel.
   2. The docs/readme.md checkbox was cleared.
-     Capture 171: the Files header changed to "Files (1 of 2 included)" and
+     Capture 182: the Files header changed to "Files (1 of 2 included)" and
      only the hello.txt checkbox remained checked. Rechecking it restored
      "Files (2 of 2 included)".
   3. The description was selected and deleted.
-     Capture 172: validation showed "Description is empty; a description is
+     Capture 183: validation showed "Description is empty; a description is
      required before submit." and the Submit button was disabled. The text was
      then retyped as "Live submit window check".
   4. Job `job-001` was entered in the Job field and added (Add). The Jobs
@@ -60,13 +60,13 @@ Steps and observations
      it had been added to the dialog. Submit first saved the changelist
      description, then the job sync was rejected:
        Job 'job-001' unknown - use 'job' to create it.
-     Capture 173: the dialog stayed open with the same description, the
+     Capture 184: the dialog stayed open with the same description, the
      job-001 row, 2 of 2 included and the server error in red.
   6. The job spec was recreated in fcc and Submit was pressed again.
-     Capture 174: spinner and "Submitting…" stage text, with the log showing
+     Capture 185: spinner and "Submitting…" stage text, with the log showing
      "job-001 fixed by change 2 (open)." then "Submitting change 2." and
      "Locking 2 files ...".
-     Capture 175: "Change 2 was submitted." in the dialog (Keep this window
+     Capture 186: "Change 2 was submitted." in the dialog (Keep this window
      open was checked) and the Pending view count dropped from 2 matches to
      1 match (only the default changelist remained).
 
