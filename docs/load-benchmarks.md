@@ -214,6 +214,42 @@ immediately before a backup. Targeted read commands clone only matching records.
 Full 1M-line `files //depot/...` output remains inherently large (~3 s) because
 it emits every row.
 
+## Metadata scale — 10,000,000 files (store+lazy)
+
+The store+lazy path was run at 10,000,000 synthetic rows with
+`scripts/acceptance-1m.sh --files 10000000 --timeout 1800 --keep`:
+
+| Measurement | 1M store+lazy | 10M store+lazy |
+|---|---:|---:|
+| Synthetic metadata | 1,000,001 rows, 8.2 s | 10,000,001 rows, 118.1 s |
+| Startup | 389 ms, 7.4 MiB RSS | 3,919 ms, 7.7 MiB RSS |
+| Startup HWM | 7.5 MiB | 7.7 MiB |
+| Full listing | 1,000,001 rows, 4.1 s | 10,000,001 rows, 38.1 s |
+| Full-listing HWM | 8.9 MiB | 9.1 MiB |
+| `files -m 1000` | 7 ms | 12 ms |
+| Targeted `fstat` | 20/20, 2.0 ms avg | 20/20, 2.0 ms avg |
+| Restart | 384 ms, 7.5 MiB RSS | 3,890 ms, 7.7 MiB RSS |
+| Backup/restore | passed | passed |
+
+Startup RSS stayed effectively flat (7.4 to 7.7 MiB) while the row count grew
+tenfold, under the plan's 1 GiB target at 10M. The database held
+10,000,001 files and revisions in 9.0 GiB; the server logged
+`metadata loaded rows=0 revisions=0 deferred=true`, so rows were not loaded into
+a whole-file map. The listing time and output size grow with the emitted rows;
+this is a synthetic-row run, not a production dataset.
+
+Reproduce (set `SERVER_BIN`/`FCC` if the binaries are not in this checkout's
+`target/release`):
+
+```sh
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  TMPDIR=/tmp/opencode \
+  scripts/acceptance-1m.sh --files 10000000 --timeout 1800 --keep
+```
+
+The full record is
+[`134-m8-10m.txt`](gui-parity/evidence/EV-010/134-m8-10m.txt).
+
 ## Group-commit write path
 
 `FORCECRAFT_GROUP_COMMIT_MS` (default 2 ms, 0 disables the artificial window)

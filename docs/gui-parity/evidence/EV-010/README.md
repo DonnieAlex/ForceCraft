@@ -205,3 +205,4 @@ without updating its references.
 | `131-download-resume.txt` | fcc-only download resume capability, offset request and whole-file verification. |
 | `132-client-ca-chain.txt` | Explicit client CA-chain validation mode; local CA/leaf accept and wrong-CA/hostname rejection, with pinning unchanged. |
 | `133-mixed-300-load.txt` | Mixed read/add 300-session storm after M1-M7; zero errors, default and store+lazy p50/p99 and peak RSS. |
+| `134-m8-10m.txt` | M8 10M store+lazy acceptance: 7.7 MiB startup RSS, full 10,000,001-line listing, restart and restore. |
