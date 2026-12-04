@@ -1,0 +1,40 @@
+Connection manager stored settings
+Date: 2026-12-04
+Task: #273 / P1-7
+
+Settings file: /tmp/opencode/fc-273/gui.conf (isolated FORCECRAFT_GUI_SETTINGS;
+no user settings were touched). The lines below are copied verbatim from the
+file after the final relaunch, with the active connection set to A-main.
+
+Active connection
+-----------------
+server=127.0.0.1:18601
+user=tester
+client=conn-a
+cwd=/tmp/opencode/fc-273/wsA
+insecure=0
+workspace_choice=conn-a
+
+Saved connection lists
+----------------------
+conn.favorites.v1=A-main|127.0.0.1:18601|tester|conn-a|/tmp/opencode/fc-273/wsA|UTF-8|0;B-side|127.0.0.1:18602|alice|conn-b|/tmp/opencode/fc-273/wsA|UTF-8|0
+conn.recent.v1=tester%20%40%20127.0.0.1:18601%20/%20conn-a|127.0.0.1:18601|tester|conn-a|/tmp/opencode/fc-273/wsA|UTF-8|0;alice%20%40%20127.0.0.1:18602%20/%20conn-b|127.0.0.1:18602|alice|conn-b|/tmp/opencode/fc-273/wsA|UTF-8|0
+
+Field order in each record is name|server|user|workspace|root|charset|insecure.
+The percent-encoded recent names are the display labels; the stored record
+still carries the same server/user/workspace fields as the favourite entry.
+
+Observed persistence
+--------------------
+- Both favourites and both recents were present in this file after the
+  wrong-port attempt (server=127.0.0.1:18699) and after the GUI process was
+  stopped and relaunched. The failed attempt replaced the active endpoint
+  fields only; it did not rewrite either saved list.
+- Removing the temporary duplicate favourite rewrote conn.favorites.v1 to the
+  remaining entries; the removed name no longer appeared after the next load.
+- Renaming a favourite to an existing name and submitting an empty name left
+  the file unchanged and showed an inline error in the dialog.
+- Switching to B-side wrote server=127.0.0.1:18602, user=alice,
+  client=conn-b and workspace_choice=conn-b; switching back to A-main wrote
+  the A values shown above.
+- No password, ticket or token appears in the settings file.

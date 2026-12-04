@@ -1,0 +1,131 @@
+Live Stream-action acceptance — 2026-12-04
+
+Task
+  P1-6 (issue #272): create, edit, delete, copy and merge stream specifications in
+  the live GUI, populate a child stream, unload and reload it, and check the
+  refusal paths. The streams view is server-backed; every step was read back with
+  the ordinary client.
+
+Environment
+  Host: alinux-pc. Private kwin_wayland virtual session with Xwayland
+        DISPLAY=:4, 1500x950. The shared desktop session and the user's settings
+        file were not used.
+  Worktree: ../fc-wt-272, branch issue/272-gui-stream-actions.
+  Base: 3264b800261ead37db611715aaba15b4d0262a83 (origin/master).
+  Build: the branch tree including the delete-refusal fix in Gui/src/main.rs.
+  Binaries (SHA-256):
+    forcecraft      bba7184a40c6cc0ee47c935ab97c71dae82f36d16bf3ad66362023919a6a4def
+    fcc             a4b88437c086d0a234f0c2f2b8ad7142cce42dbaec9d93ec2cfde8f63b9c2a30
+    forcecraft-gui  d43961f785250a0466cd26173caad1596972d445036b3b1f2cfcd9fd532b8ce0
+  Server: 127.0.0.1:18472, FORCECRAFT_ROOT=/tmp/opencode/fc-272/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept.
+  Client: user accept, workspace accept-ws, root /tmp/opencode/fc-272/ws,
+          view //streams/main/... //accept-ws/...
+  Input/capture: XTest pointer and key events, plus a local XGetImage capture of
+          the GUI window. Settings and socket were isolated with
+          FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET.
+
+Seed
+  Stream depot `streams` with StreamDepth //streams/1, mainline stream
+  //streams/main, development child //streams/dev, and two files submitted to
+  the mainline in change 5:
+    //streams/main/src/hello.txt#1
+    //streams/main/docs/readme.md#1
+  The workspace accept-ws was mapped to //streams/main for the initial submit.
+  The stream list before the GUI steps held //streams/main and //streams/dev.
+
+Procedure and observations
+  1. Create. The //streams/dev row context menu opened "Create New Stream from
+     '//streams/dev'...". The generic spec editor loaded the server template
+     with Parent //streams/dev, Type development and the proposed target
+     //streams/dev/newstream. The target was changed to //streams/livechild and
+     Create saved it. The Log reported "Stream //streams/livechild saved." and
+     the list gained the row with parent //streams/dev and type development.
+     `fcc stream -o //streams/livechild` returned Stream //streams/livechild,
+     Name livechild, Parent //streams/dev, Type development and Description
+     "Created by accept.". See 378-gui-stream-create-livechild.png.
+     An earlier attempt first used the proposed target //streams/dev/newstream.
+     The server refused it because StreamDepth is one level: "Stream not saved:
+     Stream '//streams/dev/newstream' must be 1 level(s) below //streams/." The
+     editor kept the form, the error appeared inline, and no stream was added.
+  2. Edit. The //streams/dev spec was reopened and its Description changed to
+     "Live acceptance child stream.". Save reported "Stream //streams/dev
+     saved."; `fcc stream -o //streams/dev` returned the new description. See
+     379-gui-stream-edit-saved.png.
+  3. Invalid parent. //streams/livechild was reopened, Parent changed to
+     //streams/nope and Save pressed. The server refused with "Stream not saved:
+     Parent stream '//streams/nope' doesn't exist." The error stayed visible in
+     the editor and in the Log; `fcc stream -o //streams/livechild` still showed
+     Parent //streams/dev. See 380-gui-stream-invalid-parent.png.
+  4. Copy. "Copy Stream Spec to '//streams/livechild'..." loaded the source
+     spec, rewrote Stream, Name and Parent for the target //streams/livecopy and
+     showed the generated text. Copy Spec saved it; the Log reported
+     "Copied '//streams/livechild' to '//streams/livecopy'." and the read-back
+     kept Type development, Parent //streams/dev and the source Description.
+     See 381-gui-stream-copy-saved.png.
+  5. Merge. "Merge Stream Spec to //streams/livechild..." generated a child spec
+     with Parent fixed to //streams/livechild, Type development and a rewritten
+     target //streams/livemerge. Merge Spec saved it; the read-back shows Stream
+     //streams/livemerge, Name livemerge, Parent //streams/livechild and Type
+     development. See 382-gui-stream-merge-saved.png.
+  6. Populate. The //streams/livechild row context menu opened Populate Stream
+     with Source //streams/dev and Target //streams/livechild; the
+     parent-to-child direction (-r) was already selected. Preview reported
+     "2 files branched." and `fcc files //...` showed no livechild path, so the
+     preview created nothing. Populate then reported "2 files branched (change
+     16)." and the server listed:
+       //streams/livechild/src/hello.txt#1 - branch change 16 (text)
+       //streams/livechild/docs/readme.md#1 - branch change 16 (text)
+     See 383-gui-stream-populate-live.png.
+  7. Unload and reload. //streams/livecopy was unloaded through the stream
+     context menu and the confirmation. The list dropped the row, the Log said
+     "Stream //streams/livecopy unloaded." and `fcc unloaded` listed
+     "Unloaded Stream //streams/livecopy owner=accept ... parent=//streams/dev".
+     Open Unloaded Streams showed the archived row; Reload, followed by the
+     confirmation, logged "Stream //streams/livecopy reloaded.". `fcc streams`
+     listed it again and `fcc unloaded` was empty. See
+     384-gui-stream-reload.png.
+  8. Delete a leaf. //streams/livemerge was deleted through the context menu and
+     the confirmation. The Log reported "Stream '//streams/livemerge' deleted."
+     and `fcc streams` no longer contained it. See
+     385-gui-stream-delete-leaf.png.
+  9. Delete a parent with children. The //streams/dev context menu shows the
+     Delete entry greyed out. The same guard is reached through Edit Stream >
+     Delete… > Delete: the editor stayed open with
+     "Stream '//streams/dev' has child stream(s): //streams/child,
+     //streams/copied, //streams/livechild, //streams/livecopy. Delete or
+     reparent the children first." and the server still listed //streams/dev and
+     all of its children. See
+     386-gui-stream-delete-with-children-refused.png.
+ 10. Empty and invalid cases. A mainline row cannot be populated; its context
+     menu entry is disabled with the child-stream requirement. A stream with no
+     children deletes normally (step 8). Preview populate leaves the server
+     unchanged (step 6). The stream-depth refusal in step 1 is the other invalid
+     spec path exercised.
+
+Defect found and fixed
+  The client-side refusal for deleting a stream that still has children was
+  written to `SpecEditor.form.errors`. The spec editor runs
+  `validate_spec_form` at the start of every frame, and that function clears
+  `form.errors` before revalidating, so the reason vanished before it could be
+  painted. The confirmation closed and the editor returned with no explanation.
+  The refusal (and the empty-name delete message) now goes to the editor's
+  `server_error` field, which the same validation pass does not touch. The
+  regression tests are `delete_stream_with_children_keeps_the_refusal_visible`
+  (checks the reason survives a validation pass) and
+  `delete_stream_without_children_starts_the_command`. `cargo test -p
+  forcecraft-gui` reports 174 passed, 0 failed.
+
+Residual
+  - The child-stream default target is `<parent>/newstream`. In a StreamDepth 1
+    depot that path is two levels deep and the server refuses it; the operator
+    must edit the target. The stream list does not carry StreamDepth, so the
+    editor cannot preselect a valid depth. The server error is shown inline.
+  - Copy and Merge replace an existing target spec without an extra prompt; the
+    dialog warns that the core does not ask again.
+  - Stream delete removes the spec only. The client refuses a parent with
+    children but does not inspect stream files; that remains a core limitation.
+  - Stream resolve is still disabled with the documented core reason; this run
+    did not exercise it.
+  - Only the X11/Xwayland backend and the kwin_wayland virtual session were
+    exercised. Populate progress is the Log line and spinner, not a percentage.

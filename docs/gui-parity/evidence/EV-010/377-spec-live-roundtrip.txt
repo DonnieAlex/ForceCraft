@@ -1,0 +1,155 @@
+Generic spec editor live round-trip (P1-5), 2026-12-04
+
+Environment
+-----------
+- Server: target/debug/forcecraft, FORCECRAFT_PORT=18971,
+  FORCECRAFT_ROOT=/tmp/opencode/fc-271/root
+- GUI: target/debug/forcecraft-gui, isolated settings (server 127.0.0.1:18971,
+  user alessio.donazza, client accept-ws, cwd /tmp/opencode/fc-271/ws)
+- Display: private kwin_wayland virtual Xwayland (:2), XTest pointer/keyboard
+- Reference state read back with the same fcc client from the same server.
+
+Specs created or edited through the editor: label LAB-1, job JOB-001,
+branch BR-1, stream //streams/dev, depot streams, user tester, group
+LIVE-GROUP2. New label LIVE-NEW was also created after a blocked invalid View
+line. The server read-back below is authoritative; no local metadata store is
+involved.
+
+Validation
+----------
+- A three-token label View line (//depot/... a b) produced the inline error
+  "View line 1 must be a depot path or a source/target pair." and the error
+  strip; Create remained open and no fcc label command was sent. The invalid
+  control frame is 369-spec-label-validation.png.
+- Correcting the View to //depot/... and pressing Create stored LIVE-NEW, so
+  the validator did not block a valid non-default name.
+- A stream Parent of //streams/missing passed the local parent-shape check and
+  was rejected by the core. The GUI showed the server text inline and in the
+  Log: "Stream not saved: Parent stream '//streams/missing' doesn't exist."
+  373-spec-stream-server-error.png records that server-side path.
+
+Unknown field and comment
+-------------------------
+In the label editor's advanced raw mode the text was extended with:
+
+    # acceptance comment
+    X-Acceptance-Field: keep-me
+
+375-spec-unknown-field.png shows the raw text before Save. The GUI kept the
+text and sent it to user-label -i. The core's save handler rewrites the known
+Label/Description/Options/View fields and discards unknown fields and
+comments; user-label -o afterwards contains neither line. This is a core
+normalization gap against the P1-5 "unknown fields survive" wording, not a
+GUI defect: the editor preserved both lines while editing and lost nothing the
+server returned.
+
+Fix found by the run
+--------------------
+With the bottom Log panel open, a spec window could extend under the panel.
+Clicks there were swallowed by the panel even though the window painted its
+action row, so Save/Delete/Cancel appeared but did nothing. The default
+positions also put short forms close to that boundary. The fix:
+
+- clamp_spec_window_rect() shrinks/moves each spec window into the screen area
+  above the bottom Log panel (and below the menu/toolbar strip);
+- the window uses max_size/constrain_to on that area;
+- the fields ScrollArea reserves space for the action row and shrinks to its
+  content instead of consuming the whole remaining height.
+
+Targeted test: spec_window_geometry_tests::spec_window_is_clamped_above_the_log_panel.
+After the fix, a new group was created from the default editor position without
+resizing or moving the window; 376-spec-user-roundtrip.png and the other
+captures were taken on the fixed build. cargo test -p forcecraft-gui passed
+165 tests.
+
+Server read-back
+----------------
+$ fcc -p 127.0.0.1:18971 -u alessio.donazza label -o LAB-1
+Label:	LAB-1
+Update:	2026/12/04 21:30:22
+Access:	2026/12/04 21:30:22
+Owner:	accept
+Description:
+	Live edit: generic label editor round-trip.
+Options:	unlocked noautoreload
+View:
+	//depot/...
+
+$ fcc -p 127.0.0.1:18971 -u alessio.donazza job -o JOB-001
+Job:	JOB-001
+Status:	suspended
+User:	accept
+Date:	2026/12/04 19:51:48
+Description:
+	Live edit: job spec round-trip (suspended).
+
+$ fcc -p 127.0.0.1:18971 -u alessio.donazza branch -o BR-1
+Branch:	BR-1
+Update:	2026/12/04 20:52:36
+Access:	2026/12/04 20:52:36
+Owner:	accept
+Description:
+	Live edit: branch spec round-trip.
+Options:	unlocked
+View:
+	//depot/... //depot/...
+
+$ fcc -p 127.0.0.1:18971 -u alessio.donazza stream -o //streams/dev
+Stream:	//streams/dev
+Update:	2026/12/04 21:00:37
+Access:	2026/12/04 21:00:37
+Owner:	alessio.donazza
+Name:	dev
+Parent:	//streams/main
+Type:	development
+Description:
+	Live edit: stream spec round-trip.
+Options:	allsubmit unlocked toparent fromparent mergedown
+ParentView:	inherit
+Paths:
+	share ...
+
+$ fcc -p 127.0.0.1:18971 -u alessio.donazza depot -o streams
+Depot:	streams
+Date:	2026/12/04 19:52:00
+Description:
+	Stream depot for the acceptance run.
+Type:	stream
+Map:	//streams/...
+StreamDepth:	1
+
+$ fcc -p 127.0.0.1:18971 -u alessio.donazza user -o tester
+User:	tester
+Email:	tester@example.invalid
+Update:	2026/12/04 21:20:50
+Access:	2026/12/04 21:20:50
+FullName:	Live User Roundtrip
+
+$ fcc -p 127.0.0.1:18971 -u alessio.donazza group -o LIVE-GROUP2
+Group:	LIVE-GROUP2
+Description:
+	Live fix check: group spec saved from a clamped editor window.
+MaxResults:	unset
+MaxScanRows:	unset
+MaxLockTime:	unset
+MaxOpenFiles:	unset
+MaxMemory:	unset
+Timeout:	43200
+IdleTimeout:	unset
+PasswordTimeout:	unset
+Subgroups:
+Owners:
+Users:
+
+Limits
+------
+- The core validates a smaller field set than the reference form; the editor
+  deliberately validates only name shape, required fields, stream parent/type,
+  job status, repo options and list line shapes, and defers the rest to the
+  server.
+- Stream save requires a super user; the run used the bootstrap super account.
+- Unknown fields/comments are accepted by the editor but dropped by the core
+  save handler.
+- The list-row text boxes are visually narrow in the 780px default window and
+  show only the start of a long path while unfocused; the full value is in the
+  model and the raw tab.
