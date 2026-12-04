@@ -398,12 +398,50 @@ read-only loading was not exercised.
 | `286-gui-saved-filter-empty-name.png` | P0-11 | Empty name: Save is disabled and the hint remains visible. |
 | `287-gui-saved-filter-invalid-settings.png` | P0-11 | Malformed settings: only the valid `Good` and clamped `Clamped` filters load; the invalid name, non-state value and empty-name entry are absent. |
 
+## Revision Graph live check (2026-12-04)
+
+A fresh disposable server held two workspaces and a multi-action history: three
+revisions by `tester@graph-ws`, one by `bob@bob-ws`, branch revisions and a
+delete revision. The debug GUI ran on a private nested `kwin_wayland` Wayland
+output with an isolated settings file and instance socket; the built-in PPM
+capture hook produced the frames, so the user's real display and settings file
+were not touched.
+
+Each filtered capture loaded the visible `ui.revgraph.*` keys at startup (the
+same keys the filter bar persists). The invalid-input frame used the
+`FORCECRAFT_GUI_REVGRAPH_FILTERS` acceptance hook to keep malformed date/change
+text, which the settings loader normally rejects; the export frame used
+`FORCECRAFT_GUI_REVGRAPH_EXPORT`, which calls the same export function as the
+SVG button.
+
+The run exposed one real defect: a failed `user-filelog` still painted "No
+revisions match the current filters." on the canvas, contradicting the error
+banner. The empty-canvas text now names the read failure instead, and
+`revgraph_tests::empty_canvas_distinguishes_loading_errors_and_filters` covers
+the three states. The filter predicate moved to `filter_revision_nodes` so the
+date/change/client/lane/deleted composition is tested directly.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `328-gui-revgraph-unfiltered.png` | P1-1 | `//depot/live.txt`, 4 of 4: #4 branch, #3 edit, #2 edit, #1 add with edges; #4 details show change 11, tester, graph-ws, lane integrated. |
+| `329-gui-revgraph-date-range.png` | P1-1 | From 2020/01/01 To 2026/12/04: 4 of 4, the inclusive date range keeps every revision. |
+| `330-gui-revgraph-no-history.png` | P1-1 | `//depot/ghost.txt`: the server error "no such file(s)." and the corrected "could not be read" canvas message; no fake filter result. |
+| `331-gui-revgraph-filter-empty.png` | P1-1 | From 2026/12/05: 0 of 4, "No revisions match the current filters.", SVG export disabled. |
+| `332-gui-revgraph-change-client-filter.png` | P1-1 | Change 10 plus Client bob-ws: 1 of 4, only #3 edit (change 10, bob@bob-ws). |
+| `333-gui-revgraph-lane-filter.png` | P1-1 | Branch/lane "integrated" plus Integration only: 1 of 4, only the #4 branch node and its integrated lane details. |
+| `334-gui-revgraph-deleted-filter.png` | P1-1 | `//depot/graph.txt` with Deleted unchecked: 5 of 6; delete revision #6 is absent (6 of 6 with the box checked). |
+| `335-gui-revgraph-invalid-filter.png` | P1-1 | Raw From 2026/13/40 and Change abc: both inline validation messages, and the graph stays at 4 of 4 instead of hiding rows. |
+| `336-revision-graph-main-export.svg` | P1-1 | Exported main lane: 3 of 4 revisions, nodes #1-#3, two edges, no #4; valid XML, 2,932 bytes. |
+| `337-live-revgraph.txt` | P1-1 | Build hashes, seed, environment, filter/export steps, server `filelog` output, the defect and fix, tests and residual limits. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
 supervised acceptance run:
 
-- filtering/zooming/exporting from the revision graph and stream graph;
+- filtering/zooming/exporting from the stream graph; the revision graph filters
+  and export are covered by the 2026-12-04 check above, but true branch lanes
+  still wait on a core reply that reports integration sources;
 - stepping TLV revisions and changing color modes;
 - activating a Find result, folder history, history filter and revision
   actions (Get Rev/Diff/Annotate);
@@ -691,6 +729,16 @@ without updating its references.
 | `305-all-open-before-fix.png` | Pre-fix overflow: all-open tabs are unreachable past the view-mode control. |
 | `306-all-open-scrolled.png` | Post-fix clipped/scrolled all-open strip with HTML active; "+" stays fixed. |
 | `307-tab-lifecycle-live.txt` | Environment, seed, steps, settings snapshots, overflow fix and residual notes. |
+| `328-gui-revgraph-unfiltered.png` | P1-1 | Live graph for live.txt: 4 nodes and edges, #4 branch selected with change/user/client/lane details. |
+| `329-gui-revgraph-date-range.png` | P1-1 | Inclusive From/To date range keeps all four revisions. |
+| `330-gui-revgraph-no-history.png` | P1-1 | Missing path shows the server error and the corrected read-failure message. |
+| `331-gui-revgraph-filter-empty.png` | P1-1 | Future-only date range hides every revision and disables export. |
+| `332-gui-revgraph-change-client-filter.png` | P1-1 | Change 10 plus client bob-ws leaves only revision #3. |
+| `333-gui-revgraph-lane-filter.png` | P1-1 | Derived integrated lane plus Integration only leaves the branch node. |
+| `334-gui-revgraph-deleted-filter.png` | P1-1 | Deleted unchecked hides the delete revision (5 of 6). |
+| `335-gui-revgraph-invalid-filter.png` | P1-1 | Malformed date and change show inline errors without hiding the graph. |
+| `336-revision-graph-main-export.svg` | P1-1 | Exported main lane: three nodes, two edges, no branch node; valid XML. |
+| `337-live-revgraph.txt` | P1-1 | Environment, seed, filter/export checks, defect/fix, tests and residual limits. |
 
 ## Command dispatch live check (2026-12-04)
 
@@ -713,6 +761,72 @@ visible failures instead of closing as success.
 | `316-open-label-unknown-name.png` | P0-13 | Unknown label name opens a new-spec template with empty fields, not a fabricated existing label. |
 | `317-live-command-dispatch.txt` | P0-13 | Environment, build hashes, seed, step log, audit excerpt, server state and residual notes. |
 
+## Primary-view columns live check (2026-12-04)
+
+A third live run used a disposable server and workspace to verify the six
+primary views' columns against `fcc` output, including column order, width,
+visibility, sort and a kill/relaunch cycle.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `318-gui-pending-sort-before-fix.png` | P0-14 | Pre-fix Pending Change descending: the marker flips but the rows stay default then 12. |
+| `319-gui-files-revision-sort-before-fix.png` | P0-14 | Pre-fix Files Revision ascending: #1, #1, #11, #2, the text order. |
+| `320-gui-files-columns-sorted.png` | P0-14 | Files with Revision ascending #1, #1, #2, #11 and live date/size/type/status values. |
+| `321-gui-pending-columns-sorted.png` | P0-14 | Pending after relaunch with the persisted User/Change/Description order, hidden Files, 171 px User width and Change descending. |
+| `322-gui-submitted-columns-sorted.png` | P0-14 | Submitted change order and live date/user/description/client cells. |
+| `323-gui-history-columns-sorted.png` | P0-14 | File history revision order and live changelist/date/user/filetype/action cells. |
+| `324-gui-streams-columns-sorted.png` | P0-14 | Streams type order with live stream/root/parent/type/description cells. |
+| `325-gui-workspaces-columns-sorted.png` | P0-14 | Workspaces order with live owner/date/host/root cells; missing hosts are empty. |
+| `326-gui-columns-reset.png` | P0-14 | Pending column chooser after Reset to defaults: all columns checked in schema order. |
+| `327-primary-view-columns-live.txt` | P0-14 | Build, seed, server values, defects/fixes, persistence, empty/unknown-column checks and residual gaps. |
+
+## Time-lapse view live check (2026-12-04)
+
+A disposable loopback server and private virtual display held five revisions of
+`//depot/alpha.txt` from two users, a single-revision file and the refusal
+cases. The GUI was launched at fixed revision bounds for the state frames and
+driven with XTest for the Previous/Next and slider steps. Numbers 308-337 are
+the earlier command-dispatch, primary-view and revision-graph checks.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `338-tlv-head-rev5.png` | P1-2 | Head #5: bounds #1-#5, 5 loaded, line attribution 1/3/5 matching server annotate, line numbers, whitespace and LF markers, Age legend and revision #5 details (change 5, alice). |
+| `339-tlv-rev4.png` | P1-2 | Revision #4: bounds #1-#4, 4 loaded, attribution 1/3/1 and change 4 by tester. |
+| `340-tlv-rev3.png` | P1-2 | Revision #3: bounds #1-#3, attribution 1/3/1/2 and change 3 by tester. |
+| `341-tlv-rev1.png` | P1-2 | Revision #1: bounds #1-#1, every line #1, change 1 add by tester. |
+| `342-tlv-step-previous.png` | P1-2 | Previous clicked at head: the view moved to #4 with the expected attribution and metadata. |
+| `343-tlv-slider-scrub.png` | P1-2 | Slider scrubbed to #1 with whitespace markers off; frame 338 shows them on. |
+| `344-tlv-bounds-lower.png` | P1-2 | Bounds #3-#5: three revisions loaded, all lines attributed to #3 and the attribution-start note shown. |
+| `345-tlv-single-revision.png` | P1-2 | One-revision file: bounds #1-#1, Previous and Next disabled, one revision loaded. |
+| `346-tlv-out-of-range.png` | P1-2 | Persisted bounds 9000-9500 fall back to #1-#5 and load all five revisions. |
+| `347-tlv-live-check.txt` | P1-2 | Environment, seed, server annotate/filelog checks, all observations, the message fix and residual notes. |
+| `tlv-user-mode.png` | P1-2 | User colour mode legend lists tester and alice; the gamma line uses alice's colour. |
+| `tlv-lifetime-mode.png` | P1-2 | Lifetime colour mode legend and per-line colours. |
+| `tlv-line-details.png` | P1-2 | Selected-line details: line 1, revision #1, change 1, tester, date, add, age and lifetime. |
+| `tlv-no-history-fixed.png` | P1-2 | Missing path: server error plus "Revision #1 is unavailable; see the error above." after the fix. |
+| `tlv-nul-refusal.png` | P1-2 | NUL-byte text refusal with the corrected error sentence. |
+| `tlv-large-limit.png` | P1-2 | 11.7 MB revision refused at the 8 MiB cap with the corrected error sentence. |
+
+## Preview pane live check (2026-12-04)
+
+A disposable loopback server held a text file, a Markdown file, a 96x64 PNG, a
+binary blob, an archive-named payload and two oversized text files. The live
+debug GUI opened the Preview tab from a selection, exercised the empty and
+over-cap states, and populated the pending Diff Summary. The run also exposed
+one date-formatting defect in the file metadata, fixed with two targeted tests.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `348-gui-preview-text.png` | P1-3 | Workspace text with a line-number gutter, preserved tabs and the `hello.txt workspace` source label. |
+| `349-gui-preview-image.png` | P1-3 | 96x64 PNG rendered in Fit mode with 1:1/zoom controls and the image dimensions. |
+| `350-gui-preview-markdown.png` | P1-3 | Markdown headings, emphasis, inline code, list, link label and fenced code render in the safe local renderer. |
+| `351-gui-preview-binary.png` | P1-3 | NUL-containing binary shows the explicit `Binary file: no text preview is available` message. |
+| `352-gui-preview-no-selection.png` | P1-3 | No selection: `Select a single file to preview.` with no stale content. |
+| `353-gui-preview-over-cap-default.png` | P1-3 | 9.1 MiB text refused by the default 8 MiB cap with the size and limit in the reason. |
+| `354-gui-preview-over-cap-env-1mib.png` | P1-3 | `FORCECRAFT_GUI_PREVIEW_MAX_MB=1` refuses a 1.5 MiB file at the 1.0 MiB limit. |
+| `355-gui-preview-over-cap-invalid-env.png` | P1-3 | `FORCECRAFT_GUI_PREVIEW_MAX_MB=0` falls back to the 8 MiB default instead of disabling the cap. |
+| `356-gui-preview-diff-summary.png` | P1-3 | Pending Diff Summary for `hello.txt` shows `+3 -1 (workspace vs head)` and the whitespace/context controls. |
+| `357-gui-preview-live.txt` | P1-3 | Environment, seed, per-frame observations, the UTC date fix and residual notes. |
 
 ## Groups, remotes, repos and Git refs live check (2026-12-04)
 
