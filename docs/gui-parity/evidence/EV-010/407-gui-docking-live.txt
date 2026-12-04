@@ -1,0 +1,140 @@
+Multi-window and docking live check
+Date: 2026-12-04
+Task: #274 / P1-8, issue branch issue/274-gui-docking
+
+Build and environment
+---------------------
+Base commit: 217c083 (origin/master), worktree ../fc-wt-274.
+GUI: target/debug/forcecraft-gui, debug build from this tree,
+     SHA-256 6fc72a11b42829e1bc29e438a88993a42d1706288b170189f9d272b68d05fe2a.
+Server: target/debug/forcecraft, same tree,
+     SHA-256 d46d8e2a87fbd02a7c989a833bbcc5f8867ce03b4a4c2776399c27e5e53506d6.
+Client: target/debug/fcc, same tree,
+     SHA-256 8b051bd08a57d74de0901e20955d604b98323857e3fa3591e61f1acd256263f3.
+Server: FORCECRAFT_PORT=18474, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-274/root, FORCECRAFT_SUPERUSER=tester.
+Workspace: accept-ws, user tester, root /tmp/opencode/fc-274/ws,
+        view //depot/... //accept-ws/....
+Display: private KWin virtual output with Xwayland on :4, 1600x1000.
+Settings: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-274/gui.conf and a private
+        FORCECRAFT_GUI_SOCKET. No production server, real workspace or user
+        settings file was touched.
+Capture: KDE Spectacle full-desktop frames on the private output and ImageMagick
+        window frames for the docked states. Every frame is a real X11 capture
+        of this build; no frame was recreated or edited.
+
+Seed
+----
+Change 1 "Initial import for docking check" added and submitted:
+  //depot/src/hello.txt
+  //depot/docs/readme.md
+  //depot/src/util.rs
+All three were opened for edit and the workspace was synced. Numbered pending
+changes then held one file each:
+  default  //depot/src/util.rs
+  2        //depot/src/hello.txt    "Alpha pending edit"
+  3        //depot/docs/readme.md   "Beta pending edit"
+  4        //depot/docs/new.txt     "Gamma pending edit"   (added during the run)
+  5        //depot/docs/fifth.txt   "Delta pending edit"   (added during the run)
+The first launch used FORCECRAFT_GUI_TEAR_OFF=pending so the hook requested the
+same tear-off as Window > Tear Off Current Tab.
+
+Observed results
+----------------
+398  Pending was torn into its own titled window while the main window kept
+     Files in Folder. The child showed the live pending list (default, 2 and 3;
+     "3 matches"), its own filter bar, details strip and a Dock control. The
+     main window still showed the live Files table. Both were separate native
+     windows on the same display.
+
+399  Window menu on the main window listed "Main Window — accept-ws, ..." and
+     the checked "Pending Changelists — torn-off window", plus Close Tab, the
+     Dock Window submenu and Errors. The registry updated immediately at
+     tear-off.
+
+400  The X11 registry showed two ForceCraft toplevels with the same PID:
+       Pending Changelists — ForceCraft   320,201 960x620
+       accept-ws, 127.0.0.1:18474, tester - ForceCraft   0,23 1600x977
+     _NET_CLIENT_LIST held both ids. Window > Pending raised the child and
+     _NET_ACTIVE_WINDOW changed from 0x400003 to 0x40000c. While Pending was
+     torn off, View > Pending focused the existing child; the settings stayed
+     ui.tabs=files and ui.torn=pending, so no duplicate view was created.
+
+401  The Dock control in the child returned Pending to the main strip and made
+     it active. The app was then at one window and ui.torn was empty. The
+     child's list had been read at tear-off (3 rows), so change 4 created
+     outside the GUI appeared after the toolbar Refresh: "4 matches" with the
+     default, 2, 3 and 4 rows. The retained filter, columns and sort were
+     unchanged.
+
+402  A second tear-off produced a fresh child. Change 5 was then created
+     outside the GUI and the child was closed with the native title-bar close.
+     The close request docked Pending instead of destroying it: the main
+     window survived, Pending became active, and Refresh showed "5 matches"
+     with rows default through 5. The view state survived the close.
+
+403  Pending was torn off again and the child was resized to 1100x700. The
+     settings recorded ui.torn=pending and ui.torn.pending.size=1100,700. The
+     process was killed with SIGKILL after the state write and relaunched with
+     no tear-off hook. The saved window set and exact child size returned, and
+     the restored Pending child showed the current five pending rows from the
+     live server.
+
+404  With ui.tabs=files (one open view) the Window menu showed Tear Off Current
+     Tab and Dock Window disabled and "No torn-off windows". This is the
+     documented last-tab guard: the shell must keep one view in the main
+     window.
+
+405  With Stream Graph active, the same Window menu kept Tear Off Current Tab
+     disabled. Stream Graph is explicitly not tearable because it is not a
+     table page; the view labels that limit rather than opening a shell-less
+     graph. HTML is refused by the same guard and was not separately opened.
+
+406  Window > Dock Window > Pending Changelists docked the child through the
+     menu registry. The app returned to one window with Pending active, the
+     same five rows and the same filter state.
+
+Independent close
+-----------------
+Closing the torn window from its own title bar docked the view and left the
+main window running (402). Closing the main window while a child was open
+ended the process and removed both toplevels; afterwards the X registry held
+only the compositor window and no forcecraft-gui process remained. The child
+therefore closes without taking the main shell down, while closing the owner
+window shuts the whole app down as expected.
+
+Defects and code changes
+------------------------
+No defect required a code change in this run. The tear-off, dock, menu focus,
+duplicate guard, close-and-retain-state and restart geometry/data paths all
+behaved as documented.
+
+Residual notes
+--------------
+- [PENDING] A torn-off child has no independent Refresh control or menu, and
+  the timed refresh runs for the main window's active tab only. Server changes
+  therefore appear in the child at tear-off, on relaunch, or after docking and
+  refreshing the main window; they are not pushed into a child that stays
+  open. This run recorded that limitation rather than claiming a live refresh
+  path. It is outside the row's tear/dock/menu acceptance condition.
+- [PENDING] The maximum of eight torn windows, the busy-command refusal and
+  malformed saved registries were exercised by the existing unit tests, not by
+  a live nine-window run. Only valid and non-tearable live cases were driven
+  here.
+- The X11/Xwayland backend was exercised. Native Wayland immediate viewports
+  and mixed-DPI multi-monitor placement were not tested.
+- The disposable server, workspace, private display and settings file were
+  stopped or left under /tmp/opencode/fc-274 for inspection only.
+
+Artifacts
+---------
+398-gui-torn-pending-two-windows.png
+399-gui-torn-window-menu.png
+400-gui-docking-window-registry.txt
+401-gui-docked-after-dock-button.png
+402-gui-docked-after-native-close.png
+403-gui-torn-restored-after-restart.png
+404-gui-last-tab-tearoff-disabled.png
+405-gui-streamgraph-tearoff-disabled.png
+406-gui-docked-from-window-menu.png
+407-gui-docking-live.txt

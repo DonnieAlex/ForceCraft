@@ -103,4 +103,6 @@ See [`NOTICE`](NOTICE), [`docs/clean-room.md`](docs/clean-room.md),
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+GNU Affero General Public License, version 3 only (AGPL-3.0-only). See
+[LICENSE](LICENSE) and [docs/licensing.md](docs/licensing.md) for what that
+means for distributed builds and for modified network services.

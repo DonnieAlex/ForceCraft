@@ -262,6 +262,11 @@ jobs:
             `forcecraft-sbom.cdx.json` is also published beside the tarball:
             a CycloneDX 1.5 SBOM generated from the locked Cargo graph.
 
+            ForceCraft is licensed under AGPL-3.0-only. The Corresponding
+            Source for this build is the repository at commit
+            ${{ github.sha }}; see `LICENSE` and `docs/licensing.md` for the
+            distribution and network-service obligations.
+
             Verify the download with
             `sha256sum -c forcecraft-linux-x86_64.tar.gz.sha256`. When a signing
             key is configured, `forcecraft-linux-x86_64.tar.gz.sha256.asc` is a

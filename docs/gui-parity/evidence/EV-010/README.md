@@ -827,3 +827,115 @@ one date-formatting defect in the file metadata, fixed with two targeted tests.
 | `355-gui-preview-over-cap-invalid-env.png` | P1-3 | `FORCECRAFT_GUI_PREVIEW_MAX_MB=0` falls back to the 8 MiB default instead of disabling the cap. |
 | `356-gui-preview-diff-summary.png` | P1-3 | Pending Diff Summary for `hello.txt` shows `+3 -1 (workspace vs head)` and the whitespace/context controls. |
 | `357-gui-preview-live.txt` | P1-3 | Environment, seed, per-frame observations, the UTC date fix and residual notes. |
+
+## Groups, remotes, repos and Git refs live check (2026-12-04)
+
+A disposable loopback server held two groups with nested membership and one
+repository with a non-default branch after the edit. The live debug GUI showed
+the empty Groups table, then listed the live groups and repo, created and
+updated a group, edited the repo branch, and deleted the temporary group and
+repo through their confirmation dialogs. Remote Mappings and Git References
+rendered their explicit unsupported states because this client core exposes no
+listing command for either. Empty and whitespace-containing group names were
+rejected inline without a server write.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `358-gui-groups-empty.png` | P1-4 | Groups with no server group: empty table, `no matches`, and no fake row. |
+| `359-gui-groups-live.png` | P1-4 | Groups lists checkers (accept / tester / sub-checkers) and sub-checkers (accept / tester2) from the live group specs. |
+| `360-gui-group-created.png` | P1-4 | New Group `gui-created` saved from the editor; the Log reports the create and the refreshed row is listed. |
+| `361-gui-group-updated.png` | P1-4 | Edit Group `checkers`; the description is saved as "Code review group updated live" and the membership columns are unchanged. |
+| `362-gui-group-deleted.png` | P1-4 | Delete Group `gui-created` after the explicit confirmation; the row is gone and the server lists only checkers and sub-checkers. |
+| `363-gui-group-empty-name.png` | P1-4 | Empty Group name: `Group is required.` inline and in the footer; no write. |
+| `364-gui-group-invalid-name.png` | P1-4 | Name `bad group`: `Group name cannot contain whitespace.` inline and in the footer; no write. |
+| `365-gui-repos-live.png` | P1-4 | Repos lists `//depot/repo/alpha` with owner, created date, Options lfs and Default Branch main from the live spec fetch. |
+| `366-gui-repo-edited.png` | P1-4 | Repo `//depot/repo/alpha` saved with Default Branch develop; the refreshed row and the server both show develop, Options lfs. |
+| `367-gui-remotes-gitrefs-unsupported.png` | P1-4 | Remote Mappings and Git References show explicit unsupported messages and no invented rows; New > Remote Mapping is disabled. |
+| [`live-groups-remotes-repos-gitrefs.txt`](live-groups-remotes-repos-gitrefs.txt) | P1-4 | Environment, build hashes, seed, step log, server state, validation cases and residual notes. |
+
+
+## Generic spec editor live round-trip (2026-12-04)
+
+A disposable loopback server and the live debug GUI opened, edited and saved
+label, job, branch, stream, depot, user and group specs. Validation was checked
+against a deliberately invalid label View line and against a stream parent the
+core rejects. The advanced tab was used to add an unknown field and a comment.
+A layout defect found by the run (action rows falling under the bottom Log
+panel and receiving no clicks) was fixed in this branch.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `368-spec-label-editor.png` | P1-5 | Label Spec: LAB-1 loaded through `user-label -o`; descriptor fields, required marker, read-only Update/Access and the List section are populated from the server. |
+| `369-spec-label-validation.png` | P1-5 | A three-token View line is rejected inline with "View line 1 must be a depot path or a source/target pair."; Create stays open and no command is sent. |
+| `370-spec-label-roundtrip.png` | P1-5 | Reopened LAB-1 after Save: the edited description and server timestamps are present, proving the text round-tripped through `user-label -i`/`-o`. |
+| `371-spec-job-roundtrip.png` | P1-5 | JOB-001 with Status changed to suspended and a new description; the saved server form is recorded in the run log. |
+| `372-spec-branch-roundtrip.png` | P1-5 | Reopened BR-1 with the edited description and refreshed Update/Access values. |
+| `373-spec-stream-server-error.png` | P1-5 | A locally valid Parent (`//streams/missing`) is refused by the core; the exact server message is shown inline in red and in the Log. |
+| `374-spec-stream-roundtrip.png` | P1-5 | Reopened //streams/dev with the corrected parent, edited description and refreshed timestamps. |
+| `375-spec-unknown-field.png` | P1-5 | Advanced raw mode with a user comment and `X-Acceptance-Field: keep-me` before Save; the editor preserved both lines, while the core dropped them on save. |
+| `376-spec-user-roundtrip.png` | P1-5 | Reopened tester with FullName "Live User Roundtrip" and refreshed timestamps. |
+| `377-spec-live-roundtrip.txt` | P1-5 | Environment, validation and unknown-field results, the layout fix and test, server read-back for every spec, and residual limits. |
+
+The live run also exposed and fixed the action-row/layout defect: spec windows
+could extend below the bottom Log panel, where the panel swallowed pointer
+input, leaving Save/Delete/Cancel visible but inert. `clamp_spec_window_rect`
+now keeps the window inside the screen area above the panel, and the fields
+ScrollArea reserves room for the action row. The regression test is
+`spec_window_geometry_tests::spec_window_is_clamped_above_the_log_panel`.
+
+## Stream-actions live check (2026-12-04)
+
+A disposable StreamDepth 1 `//streams` depot was used to create, edit, copy,
+merge, populate, unload, reload and delete stream specifications from the live
+Streams view. Each step was read back with the ordinary client; the run also
+covers the invalid-parent and parent-with-children refusals.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `378-gui-stream-create-livechild.png` | P1-6 | `//streams/livechild` created from the `//streams/dev` context menu; the list row and "Stream //streams/livechild saved." are visible. |
+| `379-gui-stream-edit-saved.png` | P1-6 | A stream spec description was edited and saved; the Log reports "Stream //streams/dev saved." |
+| `380-gui-stream-invalid-parent.png` | P1-6 | Parent `//streams/nope` is refused inline with "Parent stream ... doesn't exist."; the editor keeps the form. |
+| `381-gui-stream-copy-saved.png` | P1-6 | Copy of `//streams/livechild` to `//streams/livecopy` saved and listed; the Log shows the copied pair. |
+| `382-gui-stream-merge-saved.png` | P1-6 | Merge of `//streams/livechild` into `//streams/livemerge` saved; the row shows parent `//streams/livechild`. |
+| `383-gui-stream-populate-live.png` | P1-6 | Populate `//streams/livechild` from `//streams/dev`: "2 files branched (change 16)." |
+| `384-gui-stream-reload.png` | P1-6 | Unloaded `//streams/livecopy` restored through the Unloaded surface; the Log reports "reloaded". |
+| `385-gui-stream-delete-leaf.png` | P1-6 | Leaf stream `//streams/livemerge` deleted after confirmation; the list and Log agree. |
+| `386-gui-stream-delete-with-children-refused.png` | P1-6 | Deleting `//streams/dev` is refused with the four child paths and a "Delete or reparent the children first." reason that stays visible. |
+| `387-live-stream-actions.txt` | P1-6 | Environment, seed, build hashes, step log, server read-backs, defect/fix, tests and residual limits. |
+## Connection manager live check (2026-12-04)
+
+Two disposable loopback servers held different users and workspaces. The live
+debug GUI added two favourites, switched between them, renamed and removed an
+entry, rejected a duplicate and an empty name, attempted a dead endpoint, and
+was killed and relaunched. The run exposed one stale workspace-selector defect,
+fixed with a focused regression test.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `388-gui-connection-favorites-two.png` | P1-7 | Manage Favorite Connections lists A-main (tester @ server A / conn-a) and B-side (alice @ server B / conn-b); the selected row fills name and endpoint details. |
+| `389-gui-connection-switch-a.png` | P1-7 | A-main connected: title/workspace conn-a, Files `hello-a.txt`, Log server root `rootA`, status Connected. |
+| `390-gui-connection-switch-b-before-fix.png` | P1-7 | Pre-fix B-side switch: data and server root are B, but the workspace combo still names conn-a. |
+| `391-gui-connection-switch-b-fixed.png` | P1-7 | Post-fix B-side switch: workspace combo conn-b, Files `hello-b.txt`, Log server root `rootB`, Connected. |
+| `392-gui-connection-duplicate-name.png` | P1-7 | Renaming a favourite to the other name shows "already exists"; the stored list is unchanged. |
+| `393-gui-connection-empty-name.png` | P1-7 | Empty name shows the 1-80 character/whitespace/control-character rule; the stored list is unchanged. |
+| `394-gui-connection-failed-port.png` | P1-7 | Dead endpoint 127.0.0.1:18699 shows Connection lost and the reconnect banner; favourites and recents remain intact. |
+| `395-gui-connection-settings.txt` | P1-7 | Persisted active fields, `conn.favorites.v1` and `conn.recent.v1`, field order and surviving-list checks. |
+| `396-gui-connection-relaunch.png` | P1-7 | After a stop/relaunch the GUI restored the A connection and the two favourites; workspace combo conn-a. |
+| `397-live-connection-manager.txt` | P1-7 | Environment, server seed, per-frame observations, the workspace-selector fix, tests and residual limits. |
+
+## Multi-window and docking live check (2026-12-04)
+
+A disposable loopback server held five pending changelists across one workspace. The live debug GUI tore Pending into its own window, docked it from its Dock control, the Window menu and the native title-bar close, raised it from the Window menu without duplicating it, restored it with its saved 1100x700 size after a kill/relaunch, and refused tear-off for the last remaining tab and for Stream Graph. The X11 registry and `_NET_ACTIVE_WINDOW` confirm two real toplevels and independent focus.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `398-gui-torn-pending-two-windows.png` | P1-8 | Pending in its own titled window with the live 3-match list, filter bar, details strip and Dock control; Files remains in the main window. |
+| `399-gui-torn-window-menu.png` | P1-8 | Window menu lists the main window and the checked "Pending Changelists — torn-off window" with Close Tab, Dock Window and Errors. |
+| `400-gui-docking-window-registry.txt` | P1-8 | Two ForceCraft toplevels with one PID, their geometry/titles, `_NET_ACTIVE_WINDOW` changes for Window-menu focus, the View-menu duplicate guard and the main-close result. |
+| `401-gui-docked-after-dock-button.png` | P1-8 | After the child Dock control: one window, Pending active and "4 matches" after Refresh for a change created outside the GUI. |
+| `402-gui-docked-after-native-close.png` | P1-8 | Native title-bar close docked Pending and left the main window running; Refresh showed the fifth pending change. |
+| `403-gui-torn-restored-after-restart.png` | P1-8 | After SIGKILL and relaunch the saved torn window returned at 1100x700 and loaded the current five pending rows. |
+| `404-gui-last-tab-tearoff-disabled.png` | P1-8 | With only Files open, Tear Off Current Tab and Dock Window are disabled and the menu says "No torn-off windows". |
+| `405-gui-streamgraph-tearoff-disabled.png` | P1-8 | Stream Graph active: Tear Off Current Tab stays disabled because that view is not tearable. |
+| `406-gui-docked-from-window-menu.png` | P1-8 | Window > Dock Window > Pending Changelists returns Pending to the main strip with its five rows and filter state. |
+| `407-gui-docking-live.txt` | P1-8 | Environment, build hashes, seed, step log, independent close results, the [PENDING] child-refresh limit and residual notes. |
