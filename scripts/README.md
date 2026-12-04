@@ -364,6 +364,27 @@ on their own PRs. The orchestrator groups open PRs into a build round, merges
 them into a round branch and uses `build run` to dispatch the scheduled
 workflow on that branch.
 
+# Software bill of materials
+
+`generate-sbom.sh` renders a CycloneDX 1.5 JSON SBOM from the locked Cargo
+graph. Every resolved crate and workspace package appears with its version and
+declared licence, together with the dependency edges. Components, references
+and keys are sorted and no timestamp is embedded, so reruns over an unchanged
+lockfile are byte-identical.
+
+```sh
+scripts/generate-sbom.sh
+scripts/generate-sbom.sh --output forcecraft-sbom.cdx.json
+scripts/generate-sbom.sh --check
+```
+
+The script reads the local Cargo cache with `cargo metadata --locked --offline`
+and needs cargo and python3. On a cold checkout run `cargo fetch --locked`
+first. The packaging job writes `forcecraft-sbom.cdx.json`, adds it to the
+tarball and publishes it beside the tarball. See
+[`docs/third-party.md`](../docs/third-party.md) and
+[`docs/release-clean-room.md`](../docs/release-clean-room.md).
+
 # Licence audit
 
 `audit-third-party.sh` reads the locked dependency graph with `cargo metadata`

@@ -62,9 +62,15 @@ later.
       cargo build --release -p forcecraft-gui
 
 - [ ] The packaged tarball contains the expected binaries, installer/runbook
-      material, `NOTICE`, `ASSETS.md`, the licence and the release notes.
+      material, the SBOM, `NOTICE`, `ASSETS.md`, the licence and the release
+      notes.
 - [ ] The tarball contains no `target/`, cache, editor backup, local settings,
       test certificate, private key or vendor binary.
+- [ ] `forcecraft-sbom.cdx.json` was generated from the frozen lockfile with
+      `scripts/generate-sbom.sh`, parses as JSON, names a positive number of
+      packages and is byte-identical on a second run
+      (`scripts/generate-sbom.sh --check`). It ships inside the tarball and is
+      published beside it.
 - [ ] The installer still stages everything the package promises; a clean
       install and a first start were checked.
 - [ ] A checksum accompanies the published artifact and matches the uploaded
@@ -83,6 +89,7 @@ name in the checksum line matches the name the download saves.
 |---|---|
 | Portable tarball | `forcecraft-linux-x86_64.tar.gz` |
 | SHA-256 checksum | `forcecraft-linux-x86_64.tar.gz.sha256` |
+| CycloneDX SBOM | `forcecraft-sbom.cdx.json` |
 | Optional detached signature | `forcecraft-linux-x86_64.tar.gz.sha256.asc` |
 
 The checksum file is a standard `sha256sum` line: digest, two spaces and the
@@ -202,6 +209,7 @@ Record the release version, commit, reviewer, date and any accepted exception:
 | Asset review | |
 | Binary scan | |
 | Tarball inspection | |
+| SBOM | |
 | Checksum | |
 | Signature (optional) | none / `.asc` from fingerprint |
 | Signing key fingerprint | |
@@ -216,6 +224,8 @@ Record the release version, commit, reviewer, date and any accepted exception:
 - `scripts/check-original-prose.sh` — source prose gate.
 - `scripts/check-evidence-index.sh` — numbered GUI evidence index gate.
 - `scripts/audit-third-party.sh` — locked dependency licence audit.
+- `scripts/generate-sbom.sh` — deterministic CycloneDX SBOM from the locked
+  graph.
 - `scripts/scan-release-strings.sh` — shipped-binary marker scan.
 - `.github/workflows/build.yaml` — checksum generation and optional signing
   step; the release comment block names the opt-in secret.
