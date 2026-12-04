@@ -135,10 +135,38 @@ remove the live checkpoint and run `gcblobs`.
 
 ## 5. Safe pruning sequence
 
-This sequence is intentionally manual. There is no destructive retention
-script; every removal is an explicit operator action after the checks in
-section 3. Run it during a quiet period, with the service healthy and a current
-bundle already verified off-host.
+`scripts/prune-checkpoints.sh` is the assisted path. It is dry-run by default,
+requires an explicit `--apply`, and re-runs `scripts/verify-backup.sh` on a
+bundle and on a newer verified replacement at removal time. It retains at least
+three verified bundles, keeps the newest three checkpoints by default, and
+never removes the checkpoint recorded by the newest verified bundle. A copy
+that fails verification is kept for investigation.
+
+```sh
+# Dry run: list what would be removed and why.
+scripts/prune-checkpoints.sh --dir /var/lib/forcecraft \
+  --store /var/backups/forcecraft
+
+# Only after the section 3 proof is complete and the off-host copy is verified:
+scripts/prune-checkpoints.sh --dir /var/lib/forcecraft \
+  --store /var/backups/forcecraft --apply
+```
+
+Point `--dir` at the live root to prune checkpoints, or at the bundle store to
+prune bundles. `--store` names the verified bundle store used to prove that a
+checkpoint is not the only recovery point; bundles found only there are never
+deleted. `--keep N` raises the newest-N target, but the three-verified-bundle
+floor still applies.
+
+The helper enforces the minimums in section 2; it does not choose the
+daily/weekly/monthly promotion set. Review the dry run and use `--keep` (or keep
+older tier copies elsewhere) so the tiers the site needs are protected before
+applying. It also cannot prove that an off-host duplicate exists, that a restore
+drill passed in the last 90 days, or that `fcc admin verifyblobs` is healthy.
+Complete those checks from section 3 by hand before `--apply`, and keep the
+verified off-host copy. The manual sequence below remains the reference and the
+fallback when the helper refuses a copy. Run it during a quiet period, with the
+service healthy and a current bundle already verified off-host.
 
 ### 5.1 Prepare and verify the current recovery point
 
@@ -252,9 +280,12 @@ When space runs low, do not start by deleting backups. Use this order:
 
 1. Remove expired quarantine entries and old logs after their own checks.
 2. Prune the oldest eligible daily bundle, then weekly, then monthly, while
-   the minimums in section 2 still hold.
+   the minimums in section 2 still hold. A dry-run of
+   `scripts/prune-checkpoints.sh --dir "$STORE"` shows the conservative subset.
 3. Prune live checkpoints beyond the newest three, after the off-host bundle is
-   verified, then run `gcblobs`.
+   verified, then run `gcblobs`. A dry-run of
+   `scripts/prune-checkpoints.sh --dir "$ROOT" --store "$STORE"` shows the
+   checkpoints it would remove.
 4. If the minimum cannot be met, stop and add storage or move the off-host
    copy. Removing the only recovery point is never the answer.
 

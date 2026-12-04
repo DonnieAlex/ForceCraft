@@ -1,0 +1,116 @@
+M8 large-metadata acceptance — 10,000,000 synthetic rows, store+lazy
+2026-12-04, issue #219
+
+Claim
+  The store+lazy metadata path loads and serves 10,000,000 file/revision rows
+  with startup RSS far below the 1 GiB target, completes a full listing, serves
+  targeted fstat reads and survives a restart plus a whole-root restore.
+
+Environment
+  host          Linux 6.12.0-264.22.1.el10_3.x86_64 x86_64, 32 logical CPUs
+  memory        187 GiB total, 31 GiB swap; /tmp is a 94 GiB tmpfs with 94 GiB
+                free at the start of the run
+  commit        a3c90bdd2acd1e1151c2d8f16836d5b056d76464
+  server        /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft
+                SHA-256 ef4d59c6fcfbe024c3c2c66945194d434ce9d7dc5db7f42ccb48a83c8f6b2921
+  client        /home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc
+                SHA-256 53d832c4e18b6bac559d1c76a860c9f50a998e3b97038e992726e9f3aabe3991
+  binaries      current release binaries from the checkout target/release,
+                built from the measured commit; no rebuild during the run
+  rustc         1.100.0 (0ef1bc386 2026-11-09)
+  sandbox       /tmp/opencode/forcecraft-acceptance-FZ1G9K, kept with --keep
+  port          loopback 33009 (main server), fresh free port for the restore
+
+Command
+  cd /home/alessio/OpenCodeProjects/p4d/fc-wt-219
+  SERVER_BIN=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/forcecraft \
+  FCC=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target/release/fcc \
+  FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  TMPDIR=/tmp/opencode \
+    scripts/acceptance-1m.sh --files 10000000 --timeout 1800 --keep
+
+  TMPDIR selects the documented /tmp/opencode sandbox parent; the harness was
+  not modified.
+
+Results
+  Phase                     Result
+  seed through client       1 real file submitted
+  synthetic metadata        10,000,001 files, 10,000,001 revisions in 118,080 ms
+  seeded startup            3,919 ms, RSS 7.7 MiB, HWM 7.7 MiB
+  full listing              10,000,001 lines, 38,054 ms, HWM 9.1 MiB
+  bounded listing           files -m 1000, 1,000 lines, 12 ms
+  targeted fstat            20/20, 40 ms total, 2.0 ms average
+  restart                   3,890 ms, RSS 7.7 MiB, HWM 7.7 MiB
+  backup root copy          1,679 ms, succeeded
+  restore                   files -m 1 returned exactly 1 row in 3 ms
+  failures                  0
+
+  Full TSV:
+
+  metric	value	unit
+  seed_startup_ms	2	ms
+  seed_metadata_ms	118080	ms
+  startup_ms	3919	ms
+  startup_rss_mib	7.7	MiB
+  startup_hwm_mib	7.7	MiB
+  full_listing_ms	38054	ms
+  full_listing_lines	10000001	lines
+  full_listing_hwm_mib	9.1	MiB
+  files_m_1000_ms	12	ms
+  files_m_1000_lines	1000	lines
+  fstat_samples	20	count
+  fstat_ok	20	count
+  fstat_total_ms	40	ms
+  fstat_avg_ms	2.0	ms
+  restart_ms	3890	ms
+  restart_rss_mib	7.7	MiB
+  restart_hwm_mib	7.7	MiB
+  backup_copy_ms	1679	ms
+  backup_ok	1	bool
+  restore_files_m1_ok	1	bool
+  restore_files_m1_ms	3	ms
+  failures	0	count
+
+Store footprint
+  metadata.db   9,678,417,920 bytes (9.0 GiB), 2,362,895 pages of 4,096 bytes,
+                journal_mode=wal
+  files/revisions  10,000,001 / 10,000,001 rows
+  sampled row cost ~968 bytes per file+revision pair (from the 10,000-row smoke)
+  sandbox       19,894,827,312 bytes (~18.5 GiB) including the backup root copy
+
+Comparison with the 1M M7 run and the plan targets
+  Measurement              1M store+lazy (124)   10M store+lazy (this run)   Target
+  startup RSS              7.4 MiB               7.7 MiB                     < 1 GiB at 10M
+  startup HWM              7.5 MiB               7.7 MiB                     -
+  seeded startup           389 ms                3,919 ms                    -
+  full listing             4,108 ms              38,054 ms                   -
+  full-listing HWM         8.9 MiB               9.1 MiB                     bounded
+  bounded -m 1000          7 ms                  12 ms                       -
+  targeted fstat           20/20, 2.0 ms avg     20/20, 2.0 ms avg           functional
+  restart                  384 ms                3,890 ms                    -
+  backup/restore           passed                passed                      valid
+
+  Startup RSS is essentially flat from 1M to 10M (7.4 to 7.7 MiB), which is the
+  store-mode intent: memory follows specs and caches, not row count. Startup
+  time grows with the indexed store open, and the full listing is linear in the
+  10M rows it emits.
+
+Observations
+  - The server log reports "metadata loaded rows=0 revisions=0 deferred=true",
+    so the 10M rows are not materialised into the whole-map representation.
+  - files -m 1 and files -m 1000 both stop early without emitting the full set.
+  - A sampled fstat reports depotFile, clientFile, headAction add, headType text,
+    headRev 1 and headChange 1, matching the synthetic seed row.
+  - The restore copy serves the same bounded listing from the copied root.
+  - No panic, fatal or OOM line appeared; the harness exited 0.
+
+Limits
+  - Synthetic metadata cloned from one real template: all rows share one blob
+    and one revision body. This measures row count, listing, startup and
+    targeted reads, not multi-revision histories or content variety.
+  - The full listing writes 10M lines; its wall time includes output and client
+    work, not only server query time.
+  - Backup/restore here is a whole-root copy, not a scripts/backup-server.sh
+    bundle. Bundle semantics are covered by 127-restore-drill.txt.
+  - Loopback only, no TLS, no concurrency storm, no soak and no real disk
+    (the sandbox lives on tmpfs).
