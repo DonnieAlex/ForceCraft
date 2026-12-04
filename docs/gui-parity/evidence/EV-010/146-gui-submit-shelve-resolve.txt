@@ -1,0 +1,98 @@
+Live GUI submit, shelve/unshelve and resolve smoke — 2026-12-04
+
+Environment
+  commit: 460dfce9363d1a26c748ed7feea8453bad4fcad6 (origin/master)
+  server: target/release/forcecraft, FORCECRAFT_PORT=17791,
+          FORCECRAFT_ROOT=/tmp/opencode/fc-191/root,
+          FORCECRAFT_SUPERUSER=tester
+  client: target/release/fcc 0.1.0, user tester, workspace gui191,
+          root /tmp/opencode/fc-191/ws,
+          view //depot/... //gui191/...
+  GUI:    target/debug/forcecraft-gui (debug build from the same commit),
+          host display :0, X11, window 1706x919.
+  Settings file contained only the connection profile and normal UI keys
+  (server, user, client, cwd, insecure, ui.version and saved window/tab state).
+
+Seeded state
+  Initial submit: src/hello.txt, src/util.rs, docs/readme.md.
+  Pending change 2 (GUI submit smoke): //depot/src/util.rs opened for edit.
+  Pending change 3 (GUI shelve smoke): //depot/docs/readme.md opened for edit.
+  Resolve seed: //depot/src.txt and //depot/tgt.txt submitted at #1, tgt.txt
+  edited locally, src.txt submitted at #2, then
+  `fcc integrate //depot/src.txt //depot/tgt.txt`.
+
+Capture
+  The running debug GUI was captured with `import -window <id>`. The existing
+  FORCECRAFT_GUI_SCREENSHOT hook was exercised during setup and produced a
+  rendered P6 frame; the window captures below are real X11 frames of the same
+  build and no frame was recreated or edited.
+
+Submit
+  Dialog (132): Submit Changelist: 2, description "GUI submit smoke",
+  validation notes, one included file //depot/src/util.rs, Submit enabled.
+  Action: pressed the toolbar Submit button, then the dialog Submit button.
+  Result (133): Submitted Changelists lists change 2 "GUI submit smoke"; the
+  file is no longer pending.
+  Server check:
+    Change 5 ... 'source revision'
+    Change 4 ... 'resolve base'
+    Change 2 ... 'GUI submit smoke'
+    Change 1 ... 'Initial import for GUI smoke'
+
+Shelve and unshelve
+  Dialog (134): Shelve Files: 3, target changelist 3, one included file
+  //depot/docs/readme.md; the dialog states that the client core shelves the
+  whole changelist.
+  Action: pressed Shelve.
+  Result (135): the log shows "Change 3 files shelved." and the pending view
+  still lists change 3.
+  Server check: `fcc changes -s shelved` reports change 3 *pending*
+  "GUI shelve smoke".
+  Unshelve dialog (136): Unshelve: default, source shelf 3, target default,
+  one included file //depot/docs/readme.md.
+  Action: pressed Unshelve.
+  Result (137): the log shows
+  "//depot/docs/readme.md#1 - unshelved, opened for edit"; the default
+  changelist now has two open files.
+  Server check: `fcc opened` lists //depot/docs/readme.md in change 3 and in
+  the default changelist, plus //depot/tgt.txt.
+  Note: the core opens the unshelved file in the target changelist without
+  closing the source-changelist open; this is the current core behaviour, not a
+  GUI-only state.
+
+Resolve
+  Preview before the GUI action:
+    /tmp/opencode/fc-191/ws/tgt.txt - merging //depot/src.txt#2
+  Dialog (138): Resolve shows "1 unresolved file(s) reported by the client
+  core", the record tgt.txt [merge], reported source //depot/src.txt#2, the
+  source-vs-target diff, and Accept Source / Accept Target / Accept Merged.
+  Action: pressed Accept Source, confirmed with Yes.
+  Result (139): the record shows "resolved (Source)", the list shows
+  "Resolved (1)", and the merged content pane shows "source change".
+  Server check after the GUI action:
+    fcc resolve -n      -> No file(s) to resolve.
+    cat tgt.txt         -> source change
+  Submitting the resolved file from the client:
+    Submitting change 6.
+    branch //depot/tgt.txt#2
+    Change 6 submitted.
+  Depot confirmation: //depot/tgt.txt#2 - branch change 6.
+
+Residual notes
+  - The displayed Ctrl+S shortcut on Submit is not routed by the baseline
+    keyboard handler (SOURCE-AUDIT records displayed shortcuts as cosmetic).
+    The smoke used the toolbar Submit button, which is the normal entry point.
+  - Unshelve duplicates the open in the source and target changelists, as noted
+    above; no GUI state was lost.
+  - No display blocker: the host had a working display, so the headless fallback
+    was not needed.
+
+Artifacts
+  132-gui-submit-dialog.png
+  133-gui-submit-result.png
+  134-gui-shelve-dialog.png
+  135-gui-shelve-result.png
+  136-gui-unshelve-dialog.png
+  137-gui-unshelve-result.png
+  138-gui-resolve-dialog.png
+  139-gui-resolve-result.png
