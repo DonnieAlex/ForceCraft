@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -242,6 +242,8 @@ pub struct Config {
     pub input_spec: Option<String>,
     pub verbose: bool,
     pub tickets: PathBuf,
+    /// File (default) or OS keyring with the file as fallback.
+    pub ticket_store: net::TicketStoreMode,
     pub trust: PathBuf,
 }
 
@@ -355,7 +357,13 @@ impl<'a> Session<'a> {
         let greeted = greeted?;
         let download_resume = greeted.get_str("downloadResume") == Some("1");
 
-        let tickets = TicketStore::load_from(&cfg.tickets);
+        let tickets = TicketStore::load_mode(&cfg.tickets, cfg.ticket_store);
+        if let Some(note) = tickets.fallback_notice() {
+            static TICKET_FALLBACK_NOTICE: Once = Once::new();
+            TICKET_FALLBACK_NOTICE.call_once(|| {
+                ui.line(&format!("fcc: {note}; using the ticket file"), true);
+            });
+        }
         let ticket = tickets.get(&cfg.addr.key(), &cfg.user);
         Ok(Self {
             cfg,
@@ -634,14 +642,14 @@ impl<'a> Session<'a> {
         let data = msg.get_str("data").unwrap_or("").to_string();
         let action = msg.get_str("data2").unwrap_or("");
         if action == "logout" {
-            let mut store = TicketStore::load_from(&self.cfg.tickets);
+            let mut store = TicketStore::load_mode(&self.cfg.tickets, self.cfg.ticket_store);
             store.remove(&self.cfg.addr.key(), &self.cfg.user);
             self.ticket = None;
             return;
         }
         if !data.is_empty() {
             self.ticket = Some(data.clone());
-            let mut store = TicketStore::load_from(&self.cfg.tickets);
+            let mut store = TicketStore::load_mode(&self.cfg.tickets, self.cfg.ticket_store);
             store.set(&self.cfg.addr.key(), &self.cfg.user, &data);
         }
     }
@@ -2440,6 +2448,7 @@ mod tests {
             input_spec: None,
             verbose: false,
             tickets: std::env::temp_dir().join(format!("fc-tickets-{suffix}")),
+            ticket_store: net::TicketStoreMode::File,
             trust: std::env::temp_dir().join(format!("fc-trust-{suffix}")),
         }
     }

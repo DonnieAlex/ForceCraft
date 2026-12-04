@@ -158,6 +158,13 @@ fn real_main(
         .or_else(|| lookup("FORCECRAFT_TICKETS"))
         .map(PathBuf::from)
         .unwrap_or_else(net::tickets_path);
+    let ticket_store = opts
+        .ticket_store
+        .clone()
+        .or_else(|| lookup("FORCECRAFT_TICKET_STORE"))
+        .map(|value| net::TicketStoreMode::parse(&value))
+        .transpose()?
+        .unwrap_or_default();
     let trust = lookup("FORCECRAFT_TRUST")
         .or_else(|| lookup("P4TRUST"))
         .map(PathBuf::from)
@@ -261,6 +268,7 @@ fn real_main(
         input_spec,
         verbose: opts.verbose,
         tickets,
+        ticket_store,
         trust,
     };
 
@@ -314,6 +322,7 @@ struct Options {
     insecure: bool,
     ca_file: Option<String>,
     proxy: Option<String>,
+    ticket_store: Option<String>,
     verbose: bool,
     help: bool,
     version: bool,
@@ -357,6 +366,9 @@ fn parse_args(argv: &[String]) -> Result<(Options, Option<String>, Vec<String>),
                 }
                 "proxy" => {
                     opts.proxy = Some(option_value(argv, &mut i, "--proxy", inline)?)
+                }
+                "ticket-store" => {
+                    opts.ticket_store = Some(option_value(argv, &mut i, "--ticket-store", inline)?)
                 }
                 "verbose" => {
                     require_no_value("--verbose", &inline)?;
@@ -940,6 +952,10 @@ fn help_text(topic: Option<&str>) -> String {
         text,
         "      --proxy URL       HTTP CONNECT or SOCKS5 proxy (env FORCECRAFT_PROXY)"
     );
+    let _ = writeln!(
+        text,
+        "      --ticket-store M  ticket storage: file (default) or keyring"
+    );
     let _ = writeln!(text, "  -v, --verbose         show wire message names on stderr");
     let _ = writeln!(text, "  -h, --help            this help");
     let _ = writeln!(text, "  -V, --version         client version");
@@ -1002,6 +1018,10 @@ fn help_text(topic: Option<&str>) -> String {
     let _ = writeln!(
         text,
         "             P4PASSWD|FCCPASSWD, P4TICKETS|FCCTICKETS, P4CONFIG|FCCCONFIG,"
+    );
+    let _ = writeln!(
+        text,
+        "             FORCECRAFT_TICKET_STORE (file|keyring),"
     );
     let _ = writeln!(
         text,
@@ -1360,6 +1380,15 @@ mod tests {
             parse_args(&strings(&["--proxy=http://127.0.0.1:8080", "info"])).unwrap();
         assert_eq!(opts.proxy.as_deref(), Some("http://127.0.0.1:8080"));
 
+        let (opts, command, _) =
+            parse_args(&strings(&["--ticket-store", "keyring", "info"])).unwrap();
+        assert_eq!(opts.ticket_store.as_deref(), Some("keyring"));
+        assert_eq!(command.as_deref(), Some("info"));
+
+        let (opts, _, _) =
+            parse_args(&strings(&["--ticket-store=file", "info"])).unwrap();
+        assert_eq!(opts.ticket_store.as_deref(), Some("file"));
+
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_and_report(
@@ -1398,6 +1427,7 @@ mod tests {
             (&["--user"][..], "--user"),
             (&["--ca-file"][..], "--ca-file"),
             (&["--proxy"][..], "--proxy"),
+            (&["--ticket-store"][..], "--ticket-store"),
             (&["-vp"][..], "-p"),
             (&["-kvP"][..], "-P"),
         ] {

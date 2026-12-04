@@ -176,6 +176,7 @@ fn main() {
                 input_spec: None,
                 verbose: false,
                 tickets: tickets.clone(),
+                ticket_store: net::TicketStoreMode::File,
                 trust: trust.clone(),
             };
             let _ = std::thread::Builder::new()

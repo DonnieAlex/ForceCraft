@@ -58,12 +58,14 @@ Global options go **before** the command, so command flags such as
 | `-P, --password PASS` | password for `login`/`passwd` (env `P4PASSWD`) |
 | `--insecure` | accept any TLS certificate (testing only) |
 | `--proxy URL` | HTTP CONNECT or SOCKS5 proxy for the p4 connection (env `FORCECRAFT_PROXY`) |
+| `--ticket-store MODE` | ticket storage: `file` (default) or `keyring` (env `FORCECRAFT_TICKET_STORE`) |
 | `-v, --verbose` | print wire message names to stderr |
 | `-h, --help` | help; `fcc help <command>` for one command |
 | `-V, --version` | version |
 
 Environment: `P4PORT`, `P4USER`, `P4CLIENT`, `P4PASSWD`, `P4TICKETS`,
-`FORCECRAFT_TRUST`, `FORCECRAFT_CA_FILE`, `FORCECRAFT_PROXY`.
+`FORCECRAFT_TICKET_STORE`, `FORCECRAFT_TRUST`, `FORCECRAFT_CA_FILE`,
+`FORCECRAFT_PROXY`.
 
 ## Commands
 
@@ -215,6 +217,27 @@ fcc -P 'secret' login              # automation
 fcc login -s                       # ticket status
 fcc logout
 ```
+
+The file is the default store and is created with mode `0600`. An explicit
+opt-in moves the same ticket text into the operating-system keyring:
+
+```sh
+fcc --ticket-store keyring login
+FORCECRAFT_TICKET_STORE=keyring fcc login
+```
+
+The setting can also live in the configuration files. Mode selection uses the
+usual precedence: command line, then environment, then `P4CONFIG`/`P4ENVIRO`,
+then the default `file`. The wire protocol and the ticket line format are the
+same in both modes.
+
+Keyring mode is best-effort by design. When the keyring is unavailable, access
+is denied, the platform has no supported store, or the keyring has no ticket
+yet, `fcc` reads and writes the private ticket file instead. Diagnostics name
+the failed backend but never print a ticket value or a secret. On Linux the
+native store is the kernel keyring, which is in-memory and may expire; the file
+fallback then covers a later command. A successful keyring write does not also
+write the plaintext file.
 
 At `security=1` and above commands require authentication; from `security=2`
 on, every command is challenged for a valid ticket. The client answers the
