@@ -668,6 +668,61 @@ fn parse_listen(value: &str) -> Result<Endpoint, String> {
     Endpoint::parse(value)
 }
 
+/// Normalise the host spellings that all address the same local interfaces.
+fn normalized_listen_host(host: &str) -> String {
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    match host.as_str() {
+        "localhost" | "127.0.0.1" | "::1" => "loopback".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_wildcard_listen_host(host: &str) -> bool {
+    matches!(host, "0.0.0.0" | "::" | "*")
+}
+
+/// True when `candidate` would connect back to this broker's `listen` socket.
+/// A bare port binds every local interface, so a same-port loopback or
+/// wildcard altserver is a self-loop even when the text differs.
+fn same_listen_endpoint(listen: &Endpoint, candidate: &Endpoint) -> bool {
+    if listen.port != candidate.port {
+        return false;
+    }
+    let listen_host = normalized_listen_host(&listen.host);
+    let candidate_host = normalized_listen_host(&candidate.host);
+    if listen_host == candidate_host {
+        return true;
+    }
+    let listen_wild = is_wildcard_listen_host(&listen_host);
+    let candidate_wild = is_wildcard_listen_host(&candidate_host);
+    (listen_wild && (candidate_wild || candidate_host == "loopback"))
+        || (candidate_wild && listen_host == "loopback")
+}
+
+/// Parse and validate altserver targets, rejecting any that would loop back to
+/// the broker's own listen endpoint.
+fn resolve_altservers(
+    config: &BrokerConfig,
+    listen: &Endpoint,
+) -> Result<HashMap<String, Endpoint>, String> {
+    let mut altservers = HashMap::new();
+    for (name, value) in &config.altservers {
+        let endpoint =
+            Endpoint::parse(value).map_err(|e| format!("altserver '{name}': {e}"))?;
+        if same_listen_endpoint(listen, &endpoint) {
+            return Err(format!(
+                "altserver '{name}' uses the broker's own listen endpoint"
+            ));
+        }
+        altservers.insert(name.clone(), endpoint);
+    }
+    Ok(altservers)
+}
+
 /// Command metadata extracted from one client frame.
 #[derive(Debug, Clone, Default)]
 pub struct CommandInfo {
@@ -1212,20 +1267,10 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
 
     let listen = parse_listen(&config.listen)?;
     let target = Endpoint::parse(&config.target)?;
-    if listen.authority() == target.authority() {
+    if same_listen_endpoint(&listen, &target) {
         return Err("target and listen must be different endpoints".to_string());
     }
-    let mut altservers = HashMap::new();
-    for (name, value) in &config.altservers {
-        let endpoint = Endpoint::parse(value)
-            .map_err(|e| format!("altserver '{name}': {e}"))?;
-        if endpoint.authority() == listen.authority() {
-            return Err(format!(
-                "altserver '{name}' uses the broker's own listen endpoint"
-            ));
-        }
-        altservers.insert(name.clone(), endpoint);
-    }
+    let altservers = resolve_altservers(&config, &listen)?;
 
     let tls_cert = cli
         .tls_cert
@@ -1785,10 +1830,25 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
                         &format!("redirect->master (pinned, requested={destination})"),
                     );
                 } else {
-                    let endpoint = state
-                        .altservers
-                        .get(&destination)
-                        .ok_or_else(|| format!("unknown altserver '{destination}'"))?;
+                    let Some(endpoint) = state.altservers.get(&destination) else {
+                        let message = format!(
+                            "Request for redirection to alternate server '{destination}' when no such server has been configured"
+                        );
+                        if !handshake_sent {
+                            client
+                                .write(&synthetic_protocol_reply())
+                                .map_err(|e| format!("send handshake reply: {e}"))?;
+                            handshake_sent = true;
+                        }
+                        reject_command(&mut client, &message)?;
+                        state.audit(
+                            &info,
+                            &ctx,
+                            matched_rule,
+                            &format!("redirect-error: {message} ({source})"),
+                        );
+                        continue;
+                    };
                     let raw = state
                         .altserver_raw
                         .get(&destination)
@@ -1807,18 +1867,44 @@ fn handle_connection(client: Connection, state: &Arc<BrokerState>) -> Result<(),
                         &info,
                         None,
                         forward_protocol,
-                    )? {
-                        RemoteOutcome::Executed { protocol_forwarded } => {
+                    ) {
+                        Ok(RemoteOutcome::Executed { protocol_forwarded }) => {
                             handshake_sent = handshake_sent || protocol_forwarded;
+                            state.audit(
+                                &info,
+                                &ctx,
+                                matched_rule,
+                                &format!("redirect->{destination} ({source})"),
+                            );
                         }
-                        RemoteOutcome::Rejected => handshake_sent = true,
+                        Ok(RemoteOutcome::Rejected) => {
+                            handshake_sent = true;
+                            state.audit(
+                                &info,
+                                &ctx,
+                                matched_rule,
+                                &format!("redirect->{destination} ({source})"),
+                            );
+                        }
+                        Err(error) => {
+                            if !handshake_sent {
+                                client
+                                    .write(&synthetic_protocol_reply())
+                                    .map_err(|e| format!("send handshake reply: {e}"))?;
+                                handshake_sent = true;
+                            }
+                            let message = format!(
+                                "Broker could not redirect the command to alternate server '{destination}': {error}"
+                            );
+                            reject_command(&mut client, &message)?;
+                            state.audit(
+                                &info,
+                                &ctx,
+                                matched_rule,
+                                &format!("redirect-error->{destination}: {error} ({source})"),
+                            );
+                        }
                     }
-                    state.audit(
-                        &info,
-                        &ctx,
-                        matched_rule,
-                        &format!("redirect->{destination} ({source})"),
-                    );
                 }
             }
             Decision::Reject(message) => {
@@ -3304,6 +3390,113 @@ redirection = selective;
         )
     }
 
+    fn redirect_state(redirection: Redirection, altservers: &[(&str, &str)]) -> Arc<BrokerState> {
+        let mut config = BrokerConfig::default();
+        config.redirection = redirection;
+        for (name, target) in altservers {
+            config.altservers.insert(name.to_string(), target.to_string());
+        }
+        broker_state_with_config(
+            config,
+            Endpoint {
+                host: "127.0.0.1".to_string(),
+                port: 1666,
+                tls: false,
+            },
+        )
+    }
+
+    #[test]
+    fn selective_redirect_resolves_the_configured_destination() {
+        let state = redirect_state(Redirection::Selective, &[("replica", "127.0.0.1:1669")]);
+        assert_eq!(
+            resolve_redirect(&state, Some("replica"), false).unwrap(),
+            "replica"
+        );
+        // After the base target executes a command, selective routing pins the
+        // connection to the base target; the caller still accepts the name.
+        assert_eq!(
+            resolve_redirect(&state, Some("replica"), true).unwrap(),
+            "replica"
+        );
+        assert_eq!(
+            resolve_redirect(&state, Some("unknown"), true).unwrap(),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn pedantic_redirect_keeps_validating_after_a_master_command() {
+        let state = redirect_state(Redirection::Pedantic, &[("replica", "127.0.0.1:1669")]);
+        assert_eq!(
+            resolve_redirect(&state, Some("replica"), true).unwrap(),
+            "replica"
+        );
+        assert!(resolve_redirect(&state, Some("unknown"), true).is_err());
+    }
+
+    #[test]
+    fn redirect_rejects_unknown_and_missing_altservers() {
+        let state = redirect_state(Redirection::Selective, &[("replica", "127.0.0.1:1669")]);
+
+        let missing = resolve_redirect(&state, None, false).unwrap_err();
+        assert!(missing.contains("no destination"), "{missing}");
+
+        let unknown = resolve_redirect(&state, Some("missing"), false).unwrap_err();
+        assert!(
+            unknown.contains("Request for redirection to alternate server 'missing'"),
+            "{unknown}"
+        );
+        assert!(
+            unknown.contains("no such server has been configured"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn random_redirect_selects_a_configured_altserver() {
+        let state = redirect_state(
+            Redirection::Selective,
+            &[("alpha", "127.0.0.1:1669"), ("beta", "127.0.0.1:1670")],
+        );
+        let chosen = resolve_redirect(&state, Some("random"), false).unwrap();
+        assert!(chosen == "alpha" || chosen == "beta", "{chosen}");
+
+        let empty = redirect_state(Redirection::Selective, &[]);
+        let error = resolve_redirect(&empty, Some("random"), false).unwrap_err();
+        assert!(
+            error.contains("no such server has been configured"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_altserver_that_loops_to_the_listen_endpoint() {
+        let config = BrokerConfig::parse_str(&config_with_rules(""), "test").unwrap();
+        let listen = parse_listen("127.0.0.1:1667").unwrap();
+
+        let mut looped = config.clone();
+        looped
+            .altservers
+            .insert("replica".to_string(), "127.0.0.1:1667".to_string());
+        let error = resolve_altservers(&looped, &listen).unwrap_err();
+        assert!(error.contains("own listen endpoint"), "{error}");
+
+        // A bare listen port binds every local interface, so a loopback
+        // altserver on that port is the same socket even though the text
+        // differs.
+        let wildcard = parse_listen("1667").unwrap();
+        let mut looped = config.clone();
+        looped
+            .altservers
+            .insert("replica".to_string(), "localhost:1667".to_string());
+        let error = resolve_altservers(&looped, &wildcard).unwrap_err();
+        assert!(error.contains("own listen endpoint"), "{error}");
+
+        let accepted = resolve_altservers(&config, &listen).unwrap();
+        assert!(accepted.contains_key("replica"));
+    }
+
     #[test]
     fn requires_reference_mandatory_settings() {
         for missing in ["directory", "admin-name", "admin-phone", "admin-email"] {
@@ -3588,12 +3781,20 @@ redirection = selective;
 
     fn broker_state_with_config(config: BrokerConfig, target: Endpoint) -> Arc<BrokerState> {
         let directory = config.directory.clone();
+        let mut altservers = HashMap::new();
+        let mut altserver_raw = HashMap::new();
+        for (name, raw) in &config.altservers {
+            if let Ok(endpoint) = Endpoint::parse(raw) {
+                altservers.insert(name.clone(), endpoint);
+                altserver_raw.insert(name.clone(), raw.clone());
+            }
+        }
         Arc::new(BrokerState {
             config,
             target_raw: target.authority(),
             target,
-            altservers: HashMap::new(),
-            altserver_raw: HashMap::new(),
+            altservers,
+            altserver_raw,
             upstream_tls: UpstreamTls::default(),
             active: AtomicU64::new(0),
             connections: AtomicU64::new(0),
@@ -4599,5 +4800,291 @@ echo not-a-trigger-response
             "repeated drops took {:?}",
             started.elapsed()
         );
+    }
+
+    // ---- redirect and altserver coverage ----------------------------------
+
+    fn redirect_config(base: &Endpoint, alt: &str, rules: &str) -> BrokerConfig {
+        let text = format!(
+            "target = {};\n\
+             listen = 127.0.0.1:1667;\n\
+             directory = /tmp/p4broker;\n\
+             admin-name = A;\n\
+             admin-phone = 1;\n\
+             admin-email = a@b;\n\
+             altserver: replica\n{{\n    target = {alt};\n}}\n{rules}",
+            base.authority()
+        );
+        BrokerConfig::parse_str(&text, "test").expect("parse redirect config")
+    }
+
+    fn reserved_refused_endpoint() -> Endpoint {
+        // Reserve a loopback port and release it so the next connect is
+        // refused without a listener that could accept it.
+        let port = {
+            let probe = TcpListener::bind(("127.0.0.1", 0)).expect("reserve port");
+            probe.local_addr().unwrap().port()
+        };
+        Endpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            tls: false,
+        }
+    }
+
+    #[test]
+    fn selective_redirect_forwards_to_the_configured_altserver() {
+        const REPLY: &str = "broker test: replica answered";
+        let (base_listener, base) = bind_upstream();
+        let (alt_listener, alt) = bind_upstream();
+        let config = redirect_config(
+            &base,
+            &alt.authority(),
+            "command: changes\n{\n    action = redirect;\n    destination = replica;\n}\n",
+        );
+        let state = broker_state_with_config(config, base);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let base_thread = std::thread::spawn(move || {
+            let (stream, _) = base_listener.accept().expect("accept primed base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            match next_wire_event(&mut frames, Duration::from_millis(250)) {
+                WireEvent::Frame(frame) => {
+                    panic!("base target received a redirected command: {frame:?}")
+                }
+                WireEvent::Closed | WireEvent::Timeout => {}
+            }
+        });
+        let alt_thread = std::thread::spawn(move || {
+            let (stream, _) = alt_listener.accept().expect("accept redirected connection");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-changes"));
+            assert_eq!(command.get_str("user"), Some("alice"));
+            frames.write(&upstream_output(REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        assert_eq!(
+            read_frame_within(&mut client, Duration::from_secs(2)).func(),
+            Some("protocol")
+        );
+        client.write(&command_frame("changes")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(REPLY)),
+            "the redirected command did not reach the altserver: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        base_thread.join().expect("base thread panicked");
+        alt_thread.join().expect("alt thread panicked");
+    }
+
+    #[test]
+    fn selective_redirect_pins_to_base_target_after_a_master_command() {
+        const INFO_REPLY: &str = "broker test: info from base";
+        const CHANGES_REPLY: &str = "broker test: changes from base";
+        let (base_listener, base) = bind_upstream();
+        // Selective routing must never contact the altserver after the base
+        // target has executed a command, so a refused address is a safe probe.
+        let alt = reserved_refused_endpoint();
+        let config = redirect_config(
+            &base,
+            &alt.authority(),
+            "command: info\n{\n    action = pass;\n}\n\
+             command: changes\n{\n    action = redirect;\n    destination = replica;\n}\n",
+        );
+        let state = broker_state_with_config(config, base);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let base_thread = std::thread::spawn(move || {
+            // Primed connection: greeting, then the first command.
+            let (stream, _) = base_listener.accept().expect("accept primed base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-info"));
+            frames.write(&upstream_output(INFO_REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+
+            // Fresh connection for the redirect decision pinned to the base.
+            let (stream, _) = base_listener.accept().expect("accept pinned base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-changes"));
+            frames.write(&upstream_output(CHANGES_REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        assert_eq!(
+            read_frame_within(&mut client, Duration::from_secs(2)).func(),
+            Some("protocol")
+        );
+
+        client.write(&command_frame("info")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(INFO_REPLY)),
+            "the master command did not reach the base target: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        client.write(&command_frame("changes")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(CHANGES_REPLY)),
+            "selective redirect did not pin the command to the base target: {frames:?}"
+        );
+        assert!(
+            failing_frame(&frames, "redirect").is_none(),
+            "a pinned command must not report a redirect failure: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        base_thread.join().expect("base thread panicked");
+    }
+
+    #[test]
+    fn unreachable_altserver_redirect_is_an_explicit_rejection() {
+        const BASE_REPLY: &str = "broker test: base answered after redirect failure";
+        let (base_listener, base) = bind_upstream();
+        let alt = reserved_refused_endpoint();
+        let config = redirect_config(
+            &base,
+            &alt.authority(),
+            "command: changes\n{\n    action = redirect;\n    destination = replica;\n}\n",
+        );
+        let state = broker_state_with_config(config, base);
+        let (client_stream, broker_stream) = connected_client_pair();
+
+        let server = std::thread::spawn(move || {
+            handle_connection(Connection::Plain(broker_stream), &state)
+        });
+        let base_thread = std::thread::spawn(move || {
+            let (stream, _) = base_listener.accept().expect("accept primed base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            // A failed redirect must not fall through to the base target.
+            match next_wire_event(&mut frames, Duration::from_millis(300)) {
+                WireEvent::Frame(frame) => {
+                    panic!("redirect failure fell through to the base target: {frame:?}")
+                }
+                WireEvent::Closed | WireEvent::Timeout => {}
+            }
+
+            // The client connection stays usable: the next command opens a
+            // fresh base connection.
+            let (stream, _) = base_listener.accept().expect("accept reconnected base");
+            let mut frames = FrameStream::new(Connection::Plain(stream));
+            frames
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            assert_eq!(
+                read_frame_within(&mut frames, Duration::from_secs(2)).func(),
+                Some("protocol")
+            );
+            frames.write(&synthetic_protocol_reply()).unwrap();
+            let command = read_command_frame(&mut frames, Duration::from_secs(2));
+            assert_eq!(command.func(), Some("user-info"));
+            frames.write(&upstream_output(BASE_REPLY)).unwrap();
+            frames.write(&upstream_release()).unwrap();
+        });
+
+        let mut client = FrameStream::new(Connection::Plain(client_stream));
+        client.write(&protocol_hello()).unwrap();
+        assert_eq!(
+            read_frame_within(&mut client, Duration::from_secs(2)).func(),
+            Some("protocol")
+        );
+
+        client.write(&command_frame("changes")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            failing_frame(&frames, "could not redirect").is_some(),
+            "a redirect connection failure must be explicit: {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(BASE_REPLY)),
+            "a failed redirect must not run on the base target: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        client.write(&command_frame("info")).unwrap();
+        let frames = read_until_release(&mut client, Duration::from_secs(2));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.get_str("message") == Some(BASE_REPLY)),
+            "the connection was not usable after a redirect failure: {frames:?}"
+        );
+        client.write(&client_release2()).unwrap();
+
+        drop(client);
+        let outcome = server.join().expect("broker thread panicked");
+        assert!(outcome.is_ok(), "broker session ended with {outcome:?}");
+        base_thread.join().expect("base thread panicked");
     }
 }
