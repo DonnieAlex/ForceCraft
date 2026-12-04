@@ -169,6 +169,33 @@ inline validation before any write.
 | `172-new-workspace-existing-name.png` | P0-0.4 | New Workspace with the existing name custws shows the "already exists" validation error and does not create or overwrite. |
 | `173-workspace-save-result.png` | P0-0.4 | The unchanged save closes the editor and the Log reports "Workspace 'custws' saved." |
 
+## Pending changelist editing live check (2026-12-04)
+
+A disposable loopback server held three files opened for edit in the default
+changelist and one job. The live GUI created a numbered changelist, moved the
+open files into it, removed one back to the default, attached the job, and
+submitted the remaining two files. The server describe, opened list and job
+fix list match the dialog state. The check exposed three real defects: the
+New form's Save was disabled, an untouched move into an existing changelist
+cleared its description, and the server rejected a reopen to the default
+changelist. All three are fixed in this branch and the frames below are the
+acceptance record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `174-pending-create-before-fix.png` | P0-3 | Baseline defect: the New form shows a filled description but Save is disabled, and the read-only note describes the default changelist. |
+| `175-pending-create-form.png` | P0-3 | Fixed creation form: Save is enabled and the default-changelist note is absent. |
+| `176-pending-created.png` | P0-3 | After Save, change 2 exists with the entered description; the editor now edits change 2 and the log reports "Change 2 created." |
+| `177-pending-move-before-fix.png` | P0-3 | Baseline defect: the move form targets change 2 but its description field is empty instead of showing the existing description. |
+| `178-pending-move-dialog.png` | P0-3 | Fixed move form: the target description is loaded, so an untouched move preserves it. |
+| `179-pending-moved.png` | P0-3 | All three default-changelist files moved into change 2; the server lists them in change 2. |
+| `180-pending-removed.png` | P0-3 | `readme.md` removed back to the default changelist; change 2 now has the two acceptance files and the log reports the reopen to the default change. |
+| `181-pending-job-added.png` | P0-3 | JOB-001 attached in the editor; Jobs (1) shows the job and the server reports the fix as open. |
+| `182-pending-submit-dialog.png` | P0-3 | Submit Changelist: 2 shows two included files and the attached job. |
+| `183-pending-submitted.png` | P0-3 | After Submit, change 2 is submitted, the two files are at `#2`, and only the default changelist remains pending. |
+| `184-pending-submitted-view.png` | P0-3 | Submitted Changelists lists change 2 "GUI pending changelist check". |
+| `185-pending-changelist-live.txt` | P0-3 | Environment, build hashes, seed, step log, defect descriptions and server describe/opened/fixes output. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -317,3 +344,15 @@ without updating its references.
 | `171-workspace-save-roundtrip.txt` | Environment, hashes and field-by-field comparison for the unchanged workspace save. |
 | `172-new-workspace-existing-name.png` | New Workspace rejects an existing name with inline validation. |
 | `173-workspace-save-result.png` | Editor closes after the save and the Log reports the workspace save. |
+| `174-pending-create-before-fix.png` | Baseline defect: the New pending-changelist form cannot save. |
+| `175-pending-create-form.png` | New pending-changelist form after the fix with Save enabled. |
+| `176-pending-created.png` | Change 2 created with the entered description. |
+| `177-pending-move-before-fix.png` | Baseline defect: the move form targets change 2 with an empty description. |
+| `178-pending-move-dialog.png` | Move form with the existing target description loaded. |
+| `179-pending-moved.png` | Three default-changelist files moved into change 2. |
+| `180-pending-removed.png` | `readme.md` removed from change 2 back to the default changelist. |
+| `181-pending-job-added.png` | JOB-001 attached to change 2 in the editor. |
+| `182-pending-submit-dialog.png` | Submit Changelist: 2 with two files and the attached job. |
+| `183-pending-submitted.png` | Change 2 submitted; the two files are at `#2` and only the default remains pending. |
+| `184-pending-submitted-view.png` | Submitted Changelists lists change 2. |
+| `185-pending-changelist-live.txt` | Environment, hashes, defects and server verification for the pending-changelist run. |

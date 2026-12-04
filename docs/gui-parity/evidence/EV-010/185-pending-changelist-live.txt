@@ -1,0 +1,130 @@
+Live pending-changelist editing — 2026-12-04
+
+Environment
+  Base commit: 0df873a5bc632dda8e92425a83b2141eafe467ba (origin/master)
+  Worktree:    /home/alessio/OpenCodeProjects/p4d/fc-wt-255
+  Server:      target/release/forcecraft, FORCECRAFT_PORT=18130,
+               FORCECRAFT_ROOT=/tmp/opencode/fc-255/root,
+               FORCECRAFT_SUPERUSER=accept
+               sha256 c83a1b8587730b9383b3f33c3f235597e5d889679cfd62a8c4a97df680080400
+  Client:      target/release/fcc 0.1.0
+               sha256 9fda07a50fc0589063460f7256a3f1e832bd42023f3704bfc474c0852eee6668
+  GUI:         target/debug/forcecraft-gui (debug)
+               sha256 5c190742ffd4e17dfba32fdbc3a27fe3355e94452b6dd75cf7a8e808bbcbf200
+               DISPLAY=:0, X11 window 2560x1391
+  Settings:    only server, user, client, cwd, insecure and ui.version,
+               plus the capture-only GUI environment variables.
+
+Source changes made by this check
+  1. Gui/src/main.rs: the numbered-changelist creation form could not save.
+     `editable` required a numbered target and an owner, but a creation form
+     has neither until the server allocates the number, so Save was disabled.
+     A creation form now enables Save; ownership still gates an existing
+     change. The default-changelist hint is hidden in creation mode.
+  2. Gui/src/main.rs: the move dialog opened on an existing numbered target
+     with an empty description. An untouched Move then compared "" with the
+     loaded description and rewrote the changelist with an empty description
+     before moving the files. The dialog now prefills the target description.
+  3. Server/src/main.rs: `user-reopen -c 0` (the default changelist) was
+     rejected with "Change 0 does not exist or is not owned by <user>" because
+     the target was resolved through the numbered-change table. Change 0 is the
+     default changelist everywhere else in the server, so reopen now accepts 0
+     (and the wire spelling `default`) and moves the open there.
+
+Seed
+  A fresh server root and workspace were created. `fcc client -i` defined
+  accept-ws, root /tmp/opencode/fc-255/ws, view //depot/... //accept-ws/...
+  `fcc job -i` defined JOB-001. Three text files were added and submitted in
+  change 1 ("Initial import for changelist smoke"), then all three were opened
+  for edit into the default changelist. No user or process data existed before
+  this run.
+
+Capture
+  The live GUI was driven with an XTest controller (ctypes libX11/libXtst) and
+  captured with `import -window <id>`. Button positions were located from the
+  captured frames. The images below are unedited frames of the running build.
+
+Workflow and observations
+  1. The New dialog initially showed Save greyed out (`174`). Clicking it did
+     nothing, so a numbered changelist could not be created from the GUI.
+  2. After the creation fix, New shows Save enabled and no default-changelist
+     hint (`175`). Entering "GUI pending changelist check" and pressing Save
+     created change 2 (`176`; the GUI Log shows "Change 2 created."). The
+     server confirmed:
+       Change 2 on 2026/12/04 by accept@accept-ws *pending*
+       'GUI pending changelist check'
+  3. Right-clicking the default changelist row and choosing Move All Files to
+     Another Changelist opened the move form on change 2. Before the second
+     fix the description was empty (`177`); clicking Move would have written an
+     empty description first. After the fix the description is loaded (`178`).
+     Move then moved the three default files into change 2 (`179`).
+       fcc opened: //depot/docs/readme.md, //depot/src/hello.txt and
+       //depot/src/util.rs all reported "edit change 2".
+  4. The change-2 editor listed three files. Selecting readme.md and pressing
+     Remove from Changelist (to default) produced a move form targeting
+     default. The first attempt failed in the server log with "Change 0 does
+     not exist or is not owned by accept"; this exposed fix 3. After the server
+     fix, Remove moved //depot/docs/readme.md back to the default changelist
+     (`180`; GUI Log "//depot/docs/readme.md#1 - reopened" and "edit default
+     change"). Change 2 now held exactly hello.txt and util.rs.
+  5. In the change-2 editor, JOB-001 was typed into the Job field and Add was
+     pressed. The editor then listed Jobs (1) JOB-001 (`181`). The server
+     confirmed:
+       JOB-001 fixed by change 2 on 2026/12/04 by accept@accept-ws (open)
+  6. Submit... on the change-2 row opened Submit Changelist: 2 with two
+     included files and Jobs (1) JOB-001 (`182`). Pressing Submit completed the
+     change (`183`; GUI Log "Submitting change 2.", "edit //depot/src/hello.txt#2",
+     "edit //depot/src/util.rs#2", "Change 2 submitted."). The Pending view
+     then listed only the default changelist with readme.md.
+  7. The Submitted Changelists view listed change 2 "GUI pending changelist
+     check" (`184`).
+
+Server verification after the GUI submit
+  $ fcc describe -s 2
+    Change 2 by accept@accept-ws on 2026/12/04 16:36:48
+        GUI pending changelist check
+    Jobs fixed ...
+    JOB-001 on 2026/12/04 by accept *closed*
+        Live pending changelist verification job
+    Affected files ...
+    ... //depot/src/hello.txt#2 edit
+    ... //depot/src/util.rs#2 edit
+
+  $ fcc opened
+    //depot/docs/readme.md#1 - edit default change (text)
+
+  $ fcc files //depot/...
+    //depot/docs/readme.md#1 - add change 1 (text)
+    //depot/src/hello.txt#2 - edit change 2 (text)
+    //depot/src/util.rs#2 - edit change 2 (text)
+
+  $ fcc fixes -c 2
+    JOB-001 fixed by change 2 on 2026/12/04 by accept@accept-ws (closed)
+
+Residual notes
+  - No display blocker: the host had a working X display. The capture-only
+    environment hooks were used for the Pending tab and the New form; the
+    remaining steps were ordinary pointer input.
+  - The two GUI defects are UI enablement/state bugs, not protocol changes.
+    The server fix only accepts the default changelist number that the rest of
+    the server already uses; numbered-change ownership rules are unchanged.
+  - Creation frame `176` was recorded on the build carrying the creation fix;
+    `178`-`184` were recorded on the final build that also carries the move
+    description and server reopen fixes. The creation path is unchanged by the
+    later two fixes.
+  - No files were reverted or lost. readme.md remains an ordinary open edit in
+    the default changelist after the run.
+
+Artifacts
+  174-pending-create-before-fix.png
+  175-pending-create-form.png
+  176-pending-created.png
+  177-pending-move-before-fix.png
+  178-pending-move-dialog.png
+  179-pending-moved.png
+  180-pending-removed.png
+  181-pending-job-added.png
+  182-pending-submit-dialog.png
+  183-pending-submitted.png
+  184-pending-submitted-view.png
+  185-pending-changelist-live.txt
