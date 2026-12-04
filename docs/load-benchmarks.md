@@ -1,6 +1,6 @@
 # Server load benchmarks
 
-Status: repeatable harness + published numbers · 2026-11-28
+Status: repeatable harness + published numbers · 2026-12-04
 
 The harness is [`scripts/load-server.py`](../scripts/load-server.py). It starts
 a fresh server, creates real client workspaces, seeds content, and runs
@@ -21,6 +21,9 @@ operations), so the client process scheduler is usually the limiter.
 - `read` rotates `files`, `fstat`, `print`, `changes -m 20` and `filelog`.
 - `submit` runs `add` + `submit` for a distinct file per task.
 - `sync -f` re-transfers a seeded file.
+- `--client fcc` drives read, submit and sync with the clean-room client;
+  workspace setup and seeding always use the reference client. Each load client
+  runs inside its own workspace so downloads resolve under the client root.
 - Percentiles are nearest-rank over successful command wall times.
 - `--profile quick` is a smoke run; `--profile full` is the published profile.
 - Metadata rows are read from `metadata.db` after the phases.
@@ -228,6 +231,48 @@ commit result.
 The previous full-profile baseline was ~314-450 submits/s. A burst of eight
 concurrent mutate/release connections produces one writer save; a connection
 that ends without a release persists at connection end.
+
+### Full profile rerun after M1-M7 (2026-12-04)
+
+Rerun of the same 64-client / 8-user / 1 MiB-seed profile on commit `a3c90bd`,
+with the default path and the M7 store+lazy path. Values are the median of
+three fresh-root runs per row; every phase had zero errors and the server log
+had no error lines.
+
+| Path | Client | Reads/s | Submits/s | Syncs/s | Read p50/p99 ms | Submit p50/p99 ms | Sync p50/p99 ms | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| default | `p4` | 5,629 | 574 | 2,217 | 12.83 / 40.91 | 66.65 / 100.58 | 20.15 / 31.23 | 52.05 MiB |
+| default | `fcc` | 6,359 | 537 | 2,315 | 10.78 / 33.49 | 82.48 / 104.36 | 16.20 / 28.47 | 59.64 MiB |
+| store+lazy | `p4` | 5,114 | 552 | 2,038 | 14.49 / 44.46 | 81.06 / 103.09 | 19.08 / 30.62 | 57.05 MiB |
+| store+lazy | `fcc` | 5,353 | 519 | 2,127 | 13.77 / 40.36 | 80.53 / 110.27 | 16.02 / 30.68 | 57.20 MiB |
+
+The earlier group-commit run recorded 596 submits/s at commit `93b2188`. The
+only product change between that commit and this HEAD is stream-creation code
+in `Server/src/main.rs`; no submit, persistence, group-commit or store path
+changed. The default `p4` submit median of 574/s is 3.7% below the record and
+inside this session's own run-to-run spread (545-582/s), so it is host variance
+rather than a regression. All rows remain well above the pre-group-commit
+~328 submits/s baseline. The `fcc` submit rows are slightly lower because the
+harness now drives `add` and `submit` with the selected client; earlier `fcc`
+tables used the reference client for the submit phase.
+
+The harness now runs each submit and sync inside the owning workspace. This was
+required for the clean-room client, whose download path confinement rejects a
+server path outside the invocation directory. No server, client or GUI source
+changed. Exact commands, seed bytes and the individual runs are in
+[`134-64-client-load.txt`](gui-parity/evidence/EV-010/134-64-client-load.txt).
+
+Reproduce:
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+scripts/load-server.py --profile full
+scripts/load-server.py --profile full --client fcc
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  scripts/load-server.py --profile full
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  scripts/load-server.py --profile full --client fcc
+```
 
 ## Current large-asset re-test
 
