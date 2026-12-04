@@ -63,6 +63,8 @@ With no command rules, the broker is a transparent pass-through.
 | `--ssl-cert FILE` | PEM certificate served to clients. |
 | `--ssl-key FILE` | PEM private key for `--ssl-cert`. |
 | `--ssl-ca FILE` | CA bundle used to verify `ssl:` targets/altservers. |
+| `--ssl-client-ca FILE` | Require inbound client certificates signed by this CA. |
+| `--ssl-client-cert-map FILE` | Map inbound certificate fingerprints to users. |
 | `--ssl-insecure` | Accept any upstream certificate. Test/lab only. |
 | `-Gc` | Generate a self-signed certificate/key with `openssl` and exit. |
 | `-Gf` | Print the configured certificate fingerprint and exit. |
@@ -92,6 +94,8 @@ braces on either the header line or the following line.
 | `service-user` | Parsed, validated, and logged for reference compatibility. It is never used to answer a client's challenge (that would let a client claim the service account without a ticket). |
 | `ticket-file` | P4TICKETS-format file used to look up the `service-user` ticket. Relative paths resolve under `directory`. |
 | `redirection` | `selective` (default) or `pedantic`. |
+| `ssl-client-ca` | CA file for inbound client certificates. Requires TLS on `listen`. |
+| `ssl-client-cert-map` | Optional fingerprint-to-user file for inbound client certificates. Requires `ssl-client-ca`. |
 
 The broker refuses to start if `target`, `listen`, `directory`, `admin-name`,
 `admin-phone` or `admin-email` is missing, if `target` and `listen` are the
@@ -306,17 +310,59 @@ forcecraft-broker -c broker.cfg --ssl-ca ca.pem
 # TLS both ways
 forcecraft-broker -c broker.cfg --ssl-cert broker.pem --ssl-key broker-key.pem \
   --ssl-ca ca.pem
+
+# TLS both ways plus inbound client-certificate authentication
+forcecraft-broker -c broker.cfg --ssl-cert broker.pem --ssl-key broker-key.pem \
+  --ssl-client-ca client-ca.pem --ssl-client-cert-map client-users.txt
 ```
 
 Use `listen = ssl:1667;` for ready-to-serve TLS. `-Gc` creates a self-signed
 certificate with localhost/127.0.0.1 SANs for testing. Production deployments
 should use a CA-signed certificate and the client's normal `p4 trust` flow.
 
+### Inbound client certificates
+
+`--ssl-client-ca` (or `FORCECRAFT_TLS_CLIENT_CA`, or `ssl-client-ca` in the
+configuration file) makes the listener mutual TLS: every client must present a
+certificate that chains to that CA. A missing, expired or wrong-CA certificate
+fails the TLS handshake; the broker logs the reason and closes the connection
+without opening an upstream connection or forwarding any frame.
+
+`--ssl-client-cert-map` (or `FORCECRAFT_TLS_CLIENT_CERT_MAP`) adds an optional
+mapping file. Each non-comment line is a SHA-256 fingerprint of the client leaf
+certificate followed by a user name. Fingerprints may contain colons and are
+case-insensitive.
+
+```text
+# cert-fingerprint user
+5E:1A:...:C9 alice
+0f2c...9a8b bob
+```
+
+A certificate whose fingerprint is in the map binds the connection to that
+user: every command must name the same account, and the broker rejects a
+mismatch before policy evaluation, triggers or any upstream request. The
+identity check runs once per command; the map itself is re-read on new
+connections when the file changes (rate limited), and a failed reload keeps the
+last good map.
+
+A certificate signed by the configured CA but absent from the map is not an
+error: it keeps the normal ticket path described below. An unmapped certificate
+therefore authenticates to the target exactly as a non-TLS client would.
+
+The mapping file without a client CA is a startup error, and a client CA without
+`--ssl-cert`/`--ssl-key` is rejected too, so a configuration mistake cannot
+silently serve plaintext. Relative paths resolve under `directory`.
+
 ## Authentication and `service-user`
 
 Client authentication normally passes straight through: the broker forwards the
 target's `client-Crypto` challenge and the client's `crypto` response. Tickets
 are never logged, copied into configuration, or placed in trigger environments.
+With inbound client certificates configured, a mapped certificate determines the
+broker-side identity for policy, triggers and `checkauth`; the target connection
+still uses the normal relayed ticket path, so target and broker identities must
+agree. An unmapped certificate uses the ticket path unchanged.
 
 `service-user` and `ticket-file` are parsed and the ticket file is validated
 (current `server=user:hash` and legacy `user:server=hash` layouts), but the
@@ -388,6 +434,9 @@ WantedBy=multi-user.target
 - The broker runs programs directly, without a shell, with a bounded
   environment and an explicit working directory.
 - The broker does not log or export tickets or passwords.
+- Inbound client-certificate authentication fails closed: a handshake rejected
+  by the configured CA closes the connection before any upstream request, and a
+  mapped certificate cannot claim another user.
 - `--ssl-insecure` is for testing only.
 - Reject rules should be written before permissive rules to avoid accidental
   pass-through.
@@ -460,7 +509,7 @@ identifiers are recorded here.
 
 ## Tests
 
-Unit coverage (50 server library tests at this revision) includes:
+Unit coverage (51 broker tests at this revision) includes:
 
 - Configuration grammar, reference-mandatory settings, per-handler
   `checkauth`, strict booleans, action-specific required parameters, altserver
@@ -474,6 +523,11 @@ Unit coverage (50 server library tests at this revision) includes:
   percent-encoding of non-printable arguments.
 - Ticket-file parsing (current and legacy layouts), service-ticket selection,
   and the ticket challenge-response vector captured from the official client.
+- Inbound mutual TLS generated at test time with `openssl`: a mapped
+  certificate is accepted, a missing or wrong-CA certificate fails the
+  handshake before any upstream connection, an unmapped certificate keeps the
+  ticket fallback, and a mapped certificate cannot claim another user. The
+  suite skips these cases with a clear message when `openssl` is absent.
 - Debug-level parsing and the shared frame stream.
 
 Manual interoperability checks performed against:
