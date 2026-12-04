@@ -133,6 +133,23 @@ the routes were exercised.
 | `153-pending-context-edit-result.png` | P0-0.2 | The context item opens the same changelist editor for change 2. |
 | `154-pending-edit-routing.txt` | P0-0.2 | Environment, seed, input/capture method, server state before/after, and evidence that change 2 stayed pending and only change 1 was submitted. |
 
+## Workspace editor save round-trip (2026-12-04)
+
+A disposable server held an existing workspace with four custom mappings (one
+exclude line), non-default options and submit options, an alternate root, a
+unix line ending and a description. The live GUI opened that spec, saved it
+without edits, and read it back. All mappings, options, alt roots, line ending
+and description were unchanged; only the server-maintained Update/Access
+timestamps moved. A New Workspace attempt with the same name was rejected by
+inline validation before any write.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `155-workspace-editor-existing.png` | P0-0.4 | Workspace editor loads custws with every custom mapping (including the exclude line), options, submit options, alt root and line ending; no fixed default mapping is shown. |
+| `156-workspace-save-roundtrip.txt` | P0-0.4 | Environment, binary hashes, seed, capture method, normalized body hashes, stored-spec comparison and residual notes. |
+| `157-new-workspace-existing-name.png` | P0-0.4 | New Workspace with the existing name custws shows the "already exists" validation error and does not create or overwrite. |
+| `158-workspace-save-result.png` | P0-0.4 | The unchanged save closes the editor and the Log reports "Workspace 'custws' saved." |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -262,3 +279,7 @@ without updating its references.
 | `152-pending-context-menu.png` | Pending changelist context menu with "Edit Pending Changelist '2'". |
 | `153-pending-context-edit-result.png` | Context Edit opens the same changelist editor. |
 | `154-pending-edit-routing.txt` | Environment, server state and no-submit checks for the Pending Edit routing run. |
+| `155-workspace-editor-existing.png` | Existing workspace loaded with custom mappings, options, alt root and line ending. |
+| `156-workspace-save-roundtrip.txt` | Environment, hashes and field-by-field comparison for the unchanged workspace save. |
+| `157-new-workspace-existing-name.png` | New Workspace rejects an existing name with inline validation. |
+| `158-workspace-save-result.png` | Editor closes after the save and the Log reports the workspace save. |

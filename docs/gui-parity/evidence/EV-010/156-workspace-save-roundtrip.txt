@@ -1,0 +1,105 @@
+Workspace editor save round-trip — live check, 2026-12-04
+
+Environment
+  commit: bce28aac27b859fae8554d43fec659b75077cf2a (origin/master)
+  server: target/release/forcecraft, FORCECRAFT_PORT=17860,
+          FORCECRAFT_BIND=127.0.0.1,
+          FORCECRAFT_ROOT=/tmp/opencode/fc-251/root,
+          FORCECRAFT_SUPERUSER=tester
+  client: target/release/fcc 0.1.0, user tester, workspace custws,
+          root /tmp/opencode/fc-251/ws
+  GUI:    target/debug/forcecraft-gui, built from the same commit,
+          host display :0 through Xwayland/X11, window 2560x1391.
+  Settings guard: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-251/settings.conf
+          (the process settings path; the user's normal file was not touched).
+  Binary SHA-256:
+    4bdd92bd952b4fde0297e4f31004356da801f34dc04cc76330837d03fdfcb601  forcecraft-gui
+    832223e0e9b9f3002074029e119c7fb13904897cdd7cdab2e7c7e01535019d2e  forcecraft
+    2801d42a31917fa5fa698cb1eeab341018fb91bd1af209df0411385ef4807b63  fcc
+
+Seeded workspace
+  The disposable server held one existing workspace spec named custws with
+  values chosen so a fixed default would be visible:
+    Root:          /tmp/opencode/fc-251/ws
+    AltRoots:      /tmp/opencode/fc-251/alt
+    Options:       noallwrite noclobber nocompress unlocked nomodtime rmdir
+                   noaltsync
+    SubmitOptions: submitunchanged+reopen
+    LineEnd:       unix
+    Description:   custom note for the check
+    View:
+      //depot/main/...   //custws/main/...
+      //depot/shared/... //custws/shared/...
+      -//depot/secret/... //custws/shared/...   (exclude line)
+      //depot/other/...  //custws/other/...
+  The spec was written once with `fcc -c custws client -i` before the GUI run.
+
+Capture and input
+  Frames were captured from the live X11 window with ImageMagick `import`
+  (XGetImage); mouse and key input used XTest through a local helper. Control
+  positions were located from the rendered frame. No frame was recreated,
+  edited or produced by the GUI screenshot hook.
+
+Procedure
+  1. Opened Workspaces, selected the custws row and opened the workspace
+     editor (155). The editor shows the loaded values, the four mapping rows
+     including the exclude line, and the custom options. It does not show a
+     fixed //depot/... //custws/... default.
+  2. Pressed Save without changing any field. The editor closed and the Log
+     reported "Workspace 'custws' saved." (158). The server row changed at
+     2026-12-04 16:07:39.
+  3. Read the spec back with `fcc client -o custws` and compared the stored
+     SQLite body with the pre-save capture.
+
+Round-trip result
+  The only changed lines are the two server-maintained metadata fields:
+    Update: 2026/12/04 15:42:07  ->  2026/12/04 16:07:39
+    Access: 2026/12/04 15:42:07  ->  2026/12/04 16:07:39
+  Every editable line is byte-identical: Client, Owner, Host, Root, AltRoots,
+  Options, SubmitOptions, LineEnd, Description and all four View lines
+  (including the -//depot/secret/... exclude). The unchanged values were:
+    AltRoots:      /tmp/opencode/fc-251/alt
+    Options:       noallwrite noclobber nocompress unlocked nomodtime rmdir
+                   noaltsync
+    SubmitOptions: submitunchanged+reopen
+    LineEnd:       unix
+    View:
+      //depot/main/...     //custws/main/...
+      //depot/shared/...   //custws/shared/...
+      -//depot/secret/...  //custws/shared/...
+      //depot/other/...    //custws/other/...
+  A normalized body with
+  Update/Access removed has SHA-256
+    2eea8c9df4b0f2b814835154762a8f8c2a7fd83baf5d2b54b8ef3c978037a9a1
+  before and after the save. The Options/SubmitOptions/LineEnd/AltRoots/View
+  subset alone is
+    66b4eccfcdcd69e79abe8d0611c1adb838eeeb3500b7803e4ac3672556e57990
+  before and after.
+  The SQLite spec body read after the save matches `client -o` except for the
+  trailing blank line that `client -o` appends. No fixed mapping, default
+  options or empty description was written.
+
+New-workspace name collision
+  Opening New Workspace and entering the existing name custws produced the
+  inline error "A workspace named 'custws' already exists. Open it to edit
+  instead." and the Create path is rejected by validation (157). The dialog
+  did not send a user-client write for the existing name.
+
+Result
+  P0-0.4 is reproduced live at this commit: saving an existing workspace
+  without edits preserves every mapping, option, alt root, line ending and
+  description, and a new workspace cannot take an existing name silently. No
+  product defect was found, so no source fix is included.
+
+Residual
+  The server assigns Update/Access timestamps on a real save; they are not
+  user mappings or options and are expected to change. The check did not
+  exercise unknown fields such as ChangeView/LimitView; the editor keeps those
+  from the raw spec, and the unchanged path already sends the original text.
+  XTest input needed a visible frame between focus and a button press; this is
+  a harness detail, not a product issue.
+
+Artifacts
+  155-workspace-editor-existing.png
+  157-new-workspace-existing-name.png
+  158-workspace-save-result.png
