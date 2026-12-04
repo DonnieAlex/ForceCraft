@@ -52,7 +52,12 @@ later.
       `docs/third-party.md` records why they are compatible and what notice the
       release must carry.
 - [ ] The release material includes the MPL-2.0 and font notices described in
-      `docs/third-party.md` when the GUI binary ships.
+      `docs/third-party.md` when the GUI binary ships. The tarball carries the
+      project text as `THIRD-PARTY-NOTICES.md`; it identifies the MPL-covered
+      crates, the embedded fonts and their licences, and points at the upstream
+      crate distributions.
+- [ ] The tarball also carries the third-party index as `THIRD-PARTY.md` (the
+      release copy of `docs/third-party.md`).
 
 ## 4. Build and package contents
 
@@ -63,7 +68,29 @@ later.
 
 - [ ] The packaged tarball contains the expected binaries, installer/runbook
       material, the SBOM, `NOTICE`, `ASSETS.md`, the licence and the release
-      notes.
+      notes. The layout is flat and fixed:
+
+      ```
+      forcecraft-linux-x86_64.tar.gz
+      ├── forcecraft                 server
+      ├── forcecraft-proxy           proxy
+      ├── forcecraft-broker          broker
+      ├── fcc                        command-line client
+      ├── forcecraft-gui             desktop client
+      ├── install-server-linux.sh
+      ├── INSTALLATION_INSTRUCTIONS.md
+      ├── forcecraft-sbom.cdx.json   CycloneDX SBOM (also published beside)
+      ├── NOTICE
+      ├── LICENSE                    project licence text
+      ├── ASSETS.md
+      ├── THIRD-PARTY.md             release copy of docs/third-party.md
+      └── THIRD-PARTY-NOTICES.md     MPL-2.0 and embedded-font notices
+      ```
+
+      `scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz` verifies
+      every required entry, the key notice content and the absence of
+      non-release paths. The packaging job runs it before the archive is
+      uploaded.
 - [ ] The tarball contains no `target/`, cache, editor backup, local settings,
       test certificate, private key or vendor binary.
 - [ ] `forcecraft-sbom.cdx.json` was generated from the frozen lockfile with
@@ -224,6 +251,8 @@ Record the release version, commit, reviewer, date and any accepted exception:
 - `scripts/check-original-prose.sh` — source prose gate.
 - `scripts/check-evidence-index.sh` — numbered GUI evidence index gate.
 - `scripts/audit-third-party.sh` — locked dependency licence audit.
+- `scripts/check-release-tarball.sh` — required file, notice and path inspection
+  for a packaged release tarball.
 - `scripts/generate-sbom.sh` — deterministic CycloneDX SBOM from the locked
   graph.
 - `scripts/scan-release-strings.sh` — shipped-binary marker scan.

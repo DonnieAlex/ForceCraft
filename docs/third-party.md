@@ -134,8 +134,12 @@ Before publishing a binary or source snapshot:
    ```
 
 3. Include `NOTICE`, `LICENSE`, this page and `forcecraft-sbom.cdx.json` in the
-   release material.
-4. Add the MPL-2.0 and font notices to the release notes when the GUI binary
-   ships, with links to the corresponding crate sources.
-5. Re-run the audit and the SBOM generator after any `Cargo.lock` or manifest
+   release material. In the tarball this page is copied as `THIRD-PARTY.md`.
+4. Add the MPL-2.0 and font notices to `THIRD-PARTY-NOTICES.md` when the GUI
+   binary ships, with links to the corresponding crate sources, and include
+   that file in the tarball. `THIRD-PARTY-NOTICES.md` is the reviewable project
+   text; it does not copy the upstream licence bodies.
+5. Run `scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz` and
+   confirm it reports every required entry and notice as present.
+6. Re-run the audit and the SBOM generator after any `Cargo.lock` or manifest
    change.

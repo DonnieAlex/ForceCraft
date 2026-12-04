@@ -21,8 +21,10 @@ original to ForceCraft.
 
 Third-party Rust dependencies are unmodified crates.io releases and are not
 vendor code. `docs/third-party.md` lists them with the licences they declare and
-the notice obligations that apply when a binary ships; ForceCraft's own code
-remains Apache-2.0.
+the notice obligations that apply when a binary ships; ForceCraft's own code is
+licensed under the terms in `LICENSE`.
 
 See `docs/clean-room.md`, `docs/agents/original-prose.md`, `ASSETS.md` and
-`docs/third-party.md`.
+`docs/third-party.md`. A release tarball ships this notice with `LICENSE`,
+`ASSETS.md`, `THIRD-PARTY.md` (the third-party index) and
+`THIRD-PARTY-NOTICES.md` (the MPL-2.0 and embedded-font notices).

@@ -400,6 +400,24 @@ tarball and publishes it beside the tarball. See
 [`docs/third-party.md`](../docs/third-party.md) and
 [`docs/release-clean-room.md`](../docs/release-clean-room.md).
 
+# Release tarball inspection
+
+`check-release-tarball.sh` reads a packaged archive and verifies the entries the
+release checklist promises: the five binaries, the installer and installation
+instructions, the SBOM, and the notice set (`NOTICE`, `LICENSE`, `ASSETS.md`,
+`THIRD-PARTY.md` and `THIRD-PARTY-NOTICES.md`). It also checks that the notice
+files contain their expected markers and rejects cache, VCS, backup and
+`target/` paths. It never unpacks into the tree and needs only `tar`.
+
+```sh
+scripts/check-release-tarball.sh
+scripts/check-release-tarball.sh forcecraft-linux-x86_64.tar.gz
+```
+
+The packaging job runs it before uploading the archive. The expected layout and
+the surrounding release gate are in
+[`docs/release-clean-room.md`](../docs/release-clean-room.md).
+
 # Licence audit
 
 `audit-third-party.sh` reads the locked dependency graph with `cargo metadata`

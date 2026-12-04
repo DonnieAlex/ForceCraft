@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+#
+# Inspect a ForceCraft release tarball for the files the release checklist
+# requires. This is a packaging gate, not a build: it reads the archive only.
+#
+# The checks cover the shipped binaries, the installer material, the SBOM and
+# the notice set (NOTICE, LICENSE, ASSETS.md, the third-party index and the
+# MPL/font notices). It also rejects obviously unsafe or non-release entries.
+#
+# Usage: scripts/check-release-tarball.sh [ARCHIVE]
+#        Default ARCHIVE: forcecraft-linux-x86_64.tar.gz
+#
+# The expected layout is documented in docs/release-clean-room.md, section 4.
+
+set -euo pipefail
+cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/check-release-tarball.sh [ARCHIVE]
+
+Inspect ARCHIVE for the files and notice material a ForceCraft release must
+ship. ARCHIVE defaults to forcecraft-linux-x86_64.tar.gz in the repository
+root.
+
+Exit status is 0 when every required entry is present, non-empty and free of
+forbidden paths; otherwise the script prints each problem and exits 1.
+EOF
+}
+
+die() {
+    echo "check-release-tarball: $*" >&2
+    exit 1
+}
+
+case ${1:-} in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    -*)
+        die "unknown option: $1 (try --help)"
+        ;;
+esac
+(($# <= 1)) || die "unexpected argument: $2 (try --help)"
+
+archive=${1:-forcecraft-linux-x86_64.tar.gz}
+[[ -f $archive ]] || die "archive not found: $archive"
+
+command -v tar >/dev/null 2>&1 || die "tar not found"
+
+# Read the entry names once. A leading "./" is normalised away so the expected
+# names below match whether the archive was built with or without it.
+mapfile -t raw_entries < <(tar -tzf "$archive") || die "cannot list $archive"
+declare -A raw_by_name=()
+entries=()
+for raw in "${raw_entries[@]}"; do
+    entry=${raw#./}
+    [[ -n $entry ]] || continue
+    entries+=("$entry")
+    raw_by_name["$entry"]=$raw
+done
+((${#entries[@]} > 0)) || die "archive is empty: $archive"
+
+has_entry() {
+    local wanted=$1
+    [[ -n ${raw_by_name[$wanted]+x} ]]
+}
+
+problems=()
+
+# Binaries, installer material and build metadata promised by the package.
+required=(
+    forcecraft
+    forcecraft-proxy
+    forcecraft-broker
+    fcc
+    forcecraft-gui
+    install-server-linux.sh
+    INSTALLATION_INSTRUCTIONS.md
+    forcecraft-sbom.cdx.json
+)
+
+# Notice and licence material required by the clean-room release gate.
+notices=(
+    NOTICE
+    LICENSE
+    ASSETS.md
+    THIRD-PARTY.md
+    THIRD-PARTY-NOTICES.md
+)
+
+for name in "${required[@]}" "${notices[@]}"; do
+    has_entry "$name" || problems+=("missing required entry: $name")
+done
+
+# Reject paths that never belong in a published archive.
+for entry in "${entries[@]}"; do
+    case $entry in
+        /*|..|../*|*/../*)
+            problems+=("unsafe path: $entry")
+            ;;
+        target/*|.git/*|.github/*|__pycache__/*|*.pyc|.DS_Store|*~|*.swp)
+            problems+=("non-release entry: $entry")
+            ;;
+    esac
+done
+
+# Required files must carry their expected content, so an empty placeholder
+# cannot satisfy the gate.
+check_content() {
+    local name=$1 pattern=$2
+    has_entry "$name" || return 0
+    if ! tar -xOzf "$archive" "${raw_by_name[$name]}" 2>/dev/null | grep -q -- "$pattern"; then
+        problems+=("$name does not contain: $pattern")
+    fi
+}
+
+check_content NOTICE 'ForceCraft'
+check_content LICENSE 'licen[cs]e'
+check_content ASSETS.md 'Asset provenance'
+check_content THIRD-PARTY.md 'Third-party dependency licences'
+check_content THIRD-PARTY-NOTICES.md 'MPL-2.0'
+check_content THIRD-PARTY-NOTICES.md 'OFL-1.1'
+check_content THIRD-PARTY-NOTICES.md 'UFL-1.0'
+
+if ((${#problems[@]})); then
+    echo "check-release-tarball: $archive failed" >&2
+    for problem in "${problems[@]}"; do
+        echo "  $problem" >&2
+    done
+    exit 1
+fi
+
+echo "check-release-tarball: ok ($archive, ${#entries[@]} entries, notices present)"
