@@ -424,6 +424,11 @@ const COMMAND_QUEUE_LIMIT: usize = 64;
 const ERROR_LIMIT: usize = 100;
 const ERROR_DEFAULT_SIZE: (f32, f32) = (760.0, 420.0);
 const ERROR_DEFAULT_POS: (f32, f32) = (250.0, 150.0);
+const ACTIVITY_CANCEL_NOTE: &str =
+    "The activity popup lists the most recent commands with their state, duration and item \
+     count. Commands are queued behind the single worker instead of being dropped. While a \
+     command is running, Cancel stops it at the client boundary, drops the queued commands and \
+     reports the result as cancelled. Work the server already accepted may still finish.";
 
 // Notification surface (P1-17). Notifications are session-scoped except for
 // the locally generated source notices whose dismissal/read state is remembered
@@ -55998,15 +56003,7 @@ impl App {
         ui.add_space(8.0);
         ui.label(RichText::new("Command activity").strong());
         ui.add_space(6.0);
-        ui.label(
-            RichText::new(
-                "The activity popup lists the most recent commands with their state, duration \
-                 and item count. Commands are queued behind the single worker instead of being \
-                 dropped. The bundled client core exposes no cancellation hook, so Cancel stays \
-                 disabled and a running command must finish.",
-            )
-            .color(TEXT_DIM),
-        );
+        ui.label(RichText::new(ACTIVITY_CANCEL_NOTE).color(TEXT_DIM));
     }
 
     fn pref_drag_drop_page(&mut self, ui: &mut egui::Ui) {
@@ -72556,6 +72553,14 @@ mod activity_cancel_tests {
             .entries
             .iter()
             .any(|error| error.message.contains("Operation cancelled")));
+    }
+
+    #[test]
+    fn performance_note_describes_the_wired_cancel_path() {
+        assert!(ACTIVITY_CANCEL_NOTE.contains("Cancel stops it at the client boundary"));
+        assert!(ACTIVITY_CANCEL_NOTE.contains("drops the queued commands"));
+        assert!(!ACTIVITY_CANCEL_NOTE.contains("no cancellation hook"));
+        assert!(!ACTIVITY_CANCEL_NOTE.contains("Cancel stays disabled"));
     }
 }
 
