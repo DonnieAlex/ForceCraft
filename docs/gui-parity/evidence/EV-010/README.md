@@ -780,3 +780,29 @@ visibility, sort and a kill/relaunch cycle.
 | `325-gui-workspaces-columns-sorted.png` | P0-14 | Workspaces order with live owner/date/host/root cells; missing hosts are empty. |
 | `326-gui-columns-reset.png` | P0-14 | Pending column chooser after Reset to defaults: all columns checked in schema order. |
 | `327-primary-view-columns-live.txt` | P0-14 | Build, seed, server values, defects/fixes, persistence, empty/unknown-column checks and residual gaps. |
+## Time-lapse view live check (2026-12-04)
+
+A disposable loopback server and private virtual display held five revisions of
+`//depot/alpha.txt` from two users, a single-revision file and the refusal
+cases. The GUI was launched at fixed revision bounds for the state frames and
+driven with XTest for the Previous/Next and slider steps. Numbers 308-337 are
+the earlier command-dispatch, primary-view and revision-graph checks.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `338-tlv-head-rev5.png` | P1-2 | Head #5: bounds #1-#5, 5 loaded, line attribution 1/3/5 matching server annotate, line numbers, whitespace and LF markers, Age legend and revision #5 details (change 5, alice). |
+| `339-tlv-rev4.png` | P1-2 | Revision #4: bounds #1-#4, 4 loaded, attribution 1/3/1 and change 4 by tester. |
+| `340-tlv-rev3.png` | P1-2 | Revision #3: bounds #1-#3, attribution 1/3/1/2 and change 3 by tester. |
+| `341-tlv-rev1.png` | P1-2 | Revision #1: bounds #1-#1, every line #1, change 1 add by tester. |
+| `342-tlv-step-previous.png` | P1-2 | Previous clicked at head: the view moved to #4 with the expected attribution and metadata. |
+| `343-tlv-slider-scrub.png` | P1-2 | Slider scrubbed to #1 with whitespace markers off; frame 338 shows them on. |
+| `344-tlv-bounds-lower.png` | P1-2 | Bounds #3-#5: three revisions loaded, all lines attributed to #3 and the attribution-start note shown. |
+| `345-tlv-single-revision.png` | P1-2 | One-revision file: bounds #1-#1, Previous and Next disabled, one revision loaded. |
+| `346-tlv-out-of-range.png` | P1-2 | Persisted bounds 9000-9500 fall back to #1-#5 and load all five revisions. |
+| `347-tlv-live-check.txt` | P1-2 | Environment, seed, server annotate/filelog checks, all observations, the message fix and residual notes. |
+| `tlv-user-mode.png` | P1-2 | User colour mode legend lists tester and alice; the gamma line uses alice's colour. |
+| `tlv-lifetime-mode.png` | P1-2 | Lifetime colour mode legend and per-line colours. |
+| `tlv-line-details.png` | P1-2 | Selected-line details: line 1, revision #1, change 1, tester, date, add, age and lifetime. |
+| `tlv-no-history-fixed.png` | P1-2 | Missing path: server error plus "Revision #1 is unavailable; see the error above." after the fix. |
+| `tlv-nul-refusal.png` | P1-2 | NUL-byte text refusal with the corrected error sentence. |
+| `tlv-large-limit.png` | P1-2 | 11.7 MB revision refused at the 8 MiB cap with the corrected error sentence. |
