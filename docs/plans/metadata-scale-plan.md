@@ -123,7 +123,7 @@ Critical path: M0 → M2 → M3/M4/M6 → M7 → M8. M1 and M5 can run beside M2
 their interfaces are stable. M3–M6 are the main parallel fan-out, but all share
 the store interface; the hotspot queue (section 6) keeps that file single-writer.
 
-### Status at 2026-12-03
+### Status at 2026-12-04
 
 | ID | Status | Evidence |
 |---|---|---|
@@ -135,7 +135,7 @@ the store interface; the hotspot queue (section 6) keeps that file single-writer
 | M5 | Done | #9, PR #153; streaming listings and early `-m` |
 | M6 | Done | #10, PR #154; write paths with lazy histories |
 | M7 | Done (measured) | #11, PR #155; bounded cache, store-mode load |
-| M8 | Partial (10M accepted) | #219, #220; 1M/10M runs and mixed 300-session load recorded; 64-client profile and parity not rerun |
+| M8 | Partial (10M accepted) | #219, #220, #221; 1M/10M runs, mixed 300-session load and 64-client full profile recorded; parity not rerun |
 
 The 1M store+lazy acceptance run started in 7.4 MiB RSS, listed 1,000,001 rows
 in 4.1 s, restarted in 384 ms and passed backup/restore. See
@@ -145,15 +145,18 @@ The 10M store+lazy run started in 7.7 MiB RSS, listed 10,000,001 rows in
 [`../gui-parity/evidence/EV-010/134-m8-10m.txt`](../gui-parity/evidence/EV-010/134-m8-10m.txt).
 The mixed 300-session load is recorded in
 [`../gui-parity/evidence/EV-010/133-mixed-300-load.txt`](../gui-parity/evidence/EV-010/133-mixed-300-load.txt).
-The only M8 acceptance item not rerun after the store/lazy changes is the
-64-client full profile.
+The 64-client full profile was rerun on the default and store+lazy paths after
+M1-M7; see
+[`../gui-parity/evidence/EV-010/135-64-client-load.txt`](../gui-parity/evidence/EV-010/135-64-client-load.txt)
+and the [current baseline](../load-benchmarks.md#current-baseline-2026-12-04).
+The client/server parity suite was not rerun after the store/lazy changes.
 
 Known follow-ups after M7:
 
 - wildcard, bare-basename, `//...`, unbounded `print`/`grep`/`sizes` and the
   first mutating command still materialize the whole map once;
 - string interning was left out of M1;
-- the 64-client profile was not rerun after the store/lazy changes;
+- the client/server parity suite was not rerun after the store/lazy changes;
 - unsupported-query fallback is the next memory target.
 
 ## 6. Concurrency and hotspot policy for this plan
