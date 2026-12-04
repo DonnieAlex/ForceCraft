@@ -108,6 +108,64 @@ protection, retention and clock correlation.
 Audit records carry `result: state-changed|no-state-change`. This is a
 best-effort signal, not proof that a failed or refused command changed nothing.
 
+### Optional tamper-evident chain
+
+Set `FORCECRAFT_AUDIT_CHAIN=1` together with `FORCECRAFT_AUDIT_LOG` to link
+local records. The setting is off by default; when it is off the record shape,
+rotation and shipping behaviour are unchanged.
+
+Each chained record adds three members to the existing object:
+
+| Member | Meaning |
+|---|---|
+| `seq` | 1-based position in the current file segment. |
+| `prev` | `hash` of the previous record, or 64 zeros for the segment's first record. |
+| `hash` | Digest of this record, defined below. |
+
+The digest is independent of whitespace and member order:
+
+```text
+body = compact JSON of the record with "prev" and "hash" removed (keys sorted)
+hash = SHA-256("forcecraft-audit-chain-v1\n" + prev + "\n" + body)
+```
+
+`prev` is fed once, separately, and is removed from `body`; `seq` and every
+other member stay in the canonical body. The first record in a segment uses the
+genesis value `0000…0000` (64 zeros). A rotation starts a new segment: the new
+active file begins again at `seq` 1 and genesis, and each rotated file is
+verified on its own. The chain has no key and adds no field values: `prev`,
+`hash` and `seq` are digests and a counter, not record content.
+
+The writer also maintains `<log>.head`, a `0600` JSON anchor holding the newest
+`hash` and record count. It is written after the log line is flushed and synced.
+The anchor is what makes a shortened tail detectable: without it, the records
+that remain can be internally consistent but the verifier cannot know that more
+existed. If an older, unchained log is adopted in place, the first chained
+record starts a new segment; earlier lines are ignored by the verifier.
+
+Verify a log with the small standalone binary built beside the server:
+
+```sh
+target/release/forcecraft-audit-verify "$FORCECRAFT_AUDIT_LOG"
+```
+
+It prints `audit chain ok` with the record count and last hash, or the first
+broken line and why (edited record, reordered records, sequence gap, truncated
+tail, anchor mismatch). Exit status is `0` intact, `1` broken, `2` unreadable
+input. When the anchor is absent it still validates the links and prints a note
+that a shortened tail cannot be ruled out.
+
+With shipping enabled, the collector receives the same line the local file
+holds, including `prev`, `hash` and `seq`. Without a local file there is no
+chain, because there is no durable state to link; the server warns once and
+keeps shipping the base record.
+
+Limits: SHA-256 is unkeyed, so the chain detects edits, reorders, gaps and
+naive truncation; it is not a signature. An attacker who can rewrite the log
+and the anchor can rebuild both, and one who can also delete the anchor removes
+the tail check. Ship lines to a collector on another host when that attacker is
+in scope, and keep the collector's copy as the external anchor.
+
 Local examples are in
 [`examples/observability/`](../examples/observability/README.md): environment
 files for the audit file and UDP/TCP shipping, a stdlib collector with

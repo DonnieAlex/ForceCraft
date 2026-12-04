@@ -5,6 +5,7 @@
 //! implementation in one library target prevents the proxies from drifting from
 //! the server's understanding of the protocol.
 
+pub mod auditchain;
 pub mod auditship;
 pub mod blobtransfer;
 pub mod broker;

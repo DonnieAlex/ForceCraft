@@ -254,6 +254,14 @@ recursive. A grant such as `//depot/public/*` therefore does not cover
   created `0600`; field values such as passwords are never logged. `result`
   describes whether tracked state changed, not whether authorization passed.
   Pre-dispatch refusals and failed logins are not audited.
+- `FORCECRAFT_AUDIT_CHAIN=1` adds `seq`, `prev` and `hash` to each local record
+  and maintains a `<log>.head` anchor, so edits, reorders, gaps and a shortened
+  tail are detectable with `forcecraft-audit-verify <log>`. It needs a local
+  audit file; the record schema and shipping stay unchanged when it is off.
+  The digest is unkeyed SHA-256: it is tamper-evident, not a signature, and an
+  attacker who can rewrite both the log and the anchor is outside what the
+  chain alone can prove. The format and verification rules are in
+  [`observability.md`](observability.md#optional-tamper-evident-chain).
 - `FORCECRAFT_AUDIT_SHIP=udp://host:port` or `tcp://host:port` forwards each
   audit line to an external collector through a bounded non-blocking queue
   (`FORCECRAFT_AUDIT_SHIP_QUEUE`, default 8192). It works with or without the
