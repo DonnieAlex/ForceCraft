@@ -70,6 +70,28 @@ available. The address must be reachable from the edge; set
 `FORCECRAFT_ADVERTISE_ADDR` on the master when it is behind NAT. Without a
 reachable address the edge logs the condition and remains metadata-only.
 
+### Snapshot ordering and replay
+
+A replicated state is a full replacement, not a merge. Re-applying the same
+signed snapshot is idempotent: rows are upserted by key, rows absent from the
+snapshot are deleted, counters are copied as-is, and CAS objects already present
+are verified but not rewritten. Pull and push both use the same install path, so
+a repeated push or pull cannot create duplicate files, changes, opens, have
+records or blobs.
+
+The receiver records the newest signed frame timestamp in
+`<root>/replication.stamp`. A snapshot whose timestamp is strictly older than
+that value is rejected with a replication error and leaves the local state
+untouched, even when the signature is still inside the clock window. Equal
+timestamps are treated as an idempotent re-send (for two different snapshots in
+the same wall-clock second, last write wins). Delete `replication.stamp` only
+when intentionally reseeding a root from a different snapshot source. Legacy
+unsigned mode (`FORCECRAFT_REPL_ALLOW_LEGACY=1`) carries no ordering or replay
+protection and is for rolling upgrades only.
+
+`p4 push` now reports a rejection from the receiving server instead of treating
+every release frame as success.
+
 ## Routing writes and locks to the commit server
 
 The bundled broker can redirect write commands while leaving reads on the

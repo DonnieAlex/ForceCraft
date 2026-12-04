@@ -242,3 +242,4 @@ without updating its references.
 | `147-print-resume.txt` | fcc-only file-backed print resume: capability negotiation, exact size/digest, stale-offset restart and non-resume terminal path. |
 | `148-restore-drill-gate.txt` | Opt-in round-gate wrapper for the restore drill: bounded run, explicit skip, dry run and smoke test. |
 | `149-audit-chain.txt` | Optional tamper-evident audit hash chain, genesis/rotation rules, verifier and disabled-mode schema. |
+| `150-replica-idempotency.txt` | Replica snapshot replay, replacement, row deletion and idempotent blob hydration. |
