@@ -208,3 +208,4 @@ without updating its references.
 | `134-m8-10m.txt` | M8 10M store+lazy acceptance: 7.7 MiB startup RSS, full 10,000,001-line listing, restart and restore. |
 | `135-64-client-load.txt` | 64-client full profile after M1-M7; default and store+lazy, reference and clean-room clients, medians of three runs. |
 | `136-remote-safe-resolve.txt` | Remote safe resolve callback: base-revision proof, source streaming, fail-closed legacy and changed-workspace paths. |
+| `137-upgrade-drill.txt` | Disposable installer upgrade and rollback drill: checkpoint/backup verify, staged binary+environment replacement, post-upgrade serve and submit, rollback to the saved binary/environment/root. |
