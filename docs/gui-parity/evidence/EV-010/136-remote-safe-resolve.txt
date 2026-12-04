@@ -23,8 +23,8 @@ Remote safe resolve callback — 2026-12-04
   the client applies its own canonical workspace confinement before writing.
 - Verification:
   - `cargo test -p forcecraft --bin forcecraft resolve` — 38 passed.
-  - `cargo test -p forcecraft-client` — 18 client tests passed (plus 0 binary
-    and doc tests).
+  - `cargo test -p forcecraft-client` — 70 library and 18 `fcc` tests passed
+    (plus 0 load-harness and doc tests).
   - Focused new tests: callback proof streams source and defers commit,
     changed workspace leaves the record unresolved, no-capability client fails
     closed, source-is-base succeeds without a callback, and remote lexical
