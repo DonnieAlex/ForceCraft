@@ -6027,6 +6027,123 @@ fn revgraph_layout(nodes: &[RevisionNode]) -> RevisionGraphLayout {
     }
 }
 
+/// Apply the visible graph filters to the fetched revisions. The date fields
+/// compare against the zero-padded form the core prints; malformed text is
+/// ignored here because the filter bar already reports the format error.
+fn filter_revision_nodes(window: &RevisionGraphWindow) -> Vec<RevisionNode> {
+    let from = normalize_graph_date(&window.date_from);
+    let to = normalize_graph_date(&window.date_to);
+    let change = window.change_filter.trim().parse::<u32>().ok();
+    let client = window.client_filter.trim().to_ascii_lowercase();
+    let branch = window.branch_filter.trim().to_ascii_lowercase();
+    let cutoff = if window.ancestors_only {
+        window
+            .selected_rev
+            .or_else(|| window.nodes.iter().map(|node| node.rev).max())
+    } else {
+        None
+    };
+    let mut nodes: Vec<RevisionNode> = window
+        .nodes
+        .iter()
+        .filter(|node| {
+            if !window.show_deleted && node.deleted {
+                return false;
+            }
+            if window.integration_only && !node.integration {
+                return false;
+            }
+            if let Some(change) = change {
+                if node.change != change {
+                    return false;
+                }
+            }
+            if !client.is_empty() && !node.client.to_ascii_lowercase().contains(client.as_str()) {
+                return false;
+            }
+            if !branch.is_empty()
+                && !revgraph_lane_label(node).contains(branch.as_str())
+                && !node.action.to_ascii_lowercase().contains(branch.as_str())
+                && !node.depot.to_ascii_lowercase().contains(branch.as_str())
+            {
+                return false;
+            }
+            if let Some(from) = &from {
+                if node.date.is_empty() || node.date.as_str() < from.as_str() {
+                    return false;
+                }
+            }
+            if let Some(to) = &to {
+                if node.date.is_empty() || node.date.as_str() > to.as_str() {
+                    return false;
+                }
+            }
+            if let Some(cutoff) = cutoff {
+                if node.rev > cutoff {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    nodes.sort_by(|left, right| right.rev.cmp(&left.rev));
+    nodes
+}
+
+/// Message drawn when the canvas has no nodes. A failed `user-filelog` must
+/// not be described as a filter result; the filters did not hide anything.
+fn revgraph_empty_canvas_message(loading: bool, has_error: bool) -> &'static str {
+    if loading {
+        "Reading file history…"
+    } else if has_error {
+        "The file history could not be read. See the error above."
+    } else {
+        "No revisions match the current filters."
+    }
+}
+
+/// Acceptance-only hook: set raw filter text after the graph opens. Unlike the
+/// persisted settings loader this keeps malformed date/change input so the
+/// inline validation can be exercised. Inert unless the environment variable is
+/// set by the evidence run.
+fn apply_revgraph_filter_hook(window: &mut RevisionGraphWindow, raw: &str) {
+    for item in raw.split([';', '\n']) {
+        let Some((key, value)) = item.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "from" | "date_from" => window.date_from = sanitize_graph_text(value, 64),
+            "to" | "date_to" => window.date_to = sanitize_graph_text(value, 64),
+            "change" => window.change_filter = sanitize_graph_text(value, 64),
+            "client" => window.client_filter = sanitize_graph_text(value, 64),
+            "branch" | "lane" => window.branch_filter = sanitize_graph_text(value, 64),
+            "deleted" => {
+                if let Some(value) = parse_bool(value) {
+                    window.show_deleted = value;
+                }
+            }
+            "integration" | "integration_only" => {
+                if let Some(value) = parse_bool(value) {
+                    window.integration_only = value;
+                }
+            }
+            "ancestors" | "ancestors_only" => {
+                if let Some(value) = parse_bool(value) {
+                    window.ancestors_only = value;
+                }
+            }
+            "limit" => {
+                if let Ok(value) = value.parse::<u32>() {
+                    window.limit = value.clamp(1, REVGRAPH_MAX_NODES as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stream graph helpers (P1-13)
 // ---------------------------------------------------------------------------
@@ -9464,6 +9581,26 @@ fn tlv_text_lines(text: &str) -> (Vec<String>, Vec<bool>) {
     (lines, crlf)
 }
 
+/// Message for the document pane when the selected revision has no cached
+/// content. A server or decode error takes precedence: claiming that a
+/// configured limit stopped the load would hide the actual reason.
+fn tlv_missing_content_message(
+    has_error: bool,
+    stopped: bool,
+    selected_rev: u32,
+    cached: usize,
+) -> String {
+    if has_error {
+        format!("Revision #{selected_rev} is unavailable; see the error above.")
+    } else if stopped {
+        format!(
+            "Revision #{selected_rev} is not cached; loading stopped at a configured limit."
+        )
+    } else {
+        format!("Loading revision #{selected_rev}… {cached} of the bound range cached.")
+    }
+}
+
 fn sanitize_graph_text(value: &str, max: usize) -> String {
     value
         .trim()
@@ -12806,6 +12943,43 @@ fn cells_for(columns: &[Column], values: &[(&str, Cell)]) -> Vec<Cell> {
                 .unwrap_or_else(|| cell(""))
         })
         .collect()
+}
+
+fn parse_sort_number(raw: &str) -> Option<u64> {
+    // Numeric sort keys are either plain counts (`12`, `2050`) or a revision
+    // token (`#11` / `#11/11`). Date strings such as `2026/12/04` deliberately
+    // fail here so they keep their chronological string ordering.
+    let value = raw.trim();
+    if let Some(revision) = value.strip_prefix('#') {
+        let (number, _) = revision.split_once('/').unwrap_or((revision, ""));
+        return number.parse::<u64>().ok();
+    }
+    value.parse::<u64>().ok()
+}
+
+/// Compares two row cells for the table sort. A numeric column is detected by
+/// the caller from the whole row set, so mixed/missing values fall back to the
+/// same case-insensitive text order used before typed sorting.
+fn compare_row_cells(
+    left: &[Cell],
+    right: &[Cell],
+    column: usize,
+    numeric: bool,
+) -> std::cmp::Ordering {
+    let (Some(left), Some(right)) = (left.get(column), right.get(column)) else {
+        return std::cmp::Ordering::Equal;
+    };
+    if numeric {
+        if let (Some(left), Some(right)) = (
+            parse_sort_number(left.raw_text()),
+            parse_sort_number(right.raw_text()),
+        ) {
+            return left.cmp(&right);
+        }
+    }
+    left.raw_text()
+        .to_lowercase()
+        .cmp(&right.raw_text().to_lowercase())
 }
 
 fn cell(text: impl Into<String>) -> Cell {
@@ -25336,6 +25510,32 @@ impl App {
                 self.find.scope_mode = FindScopeMode::Depot;
                 self.find.scope_is_file = false;
                 self.run_find();
+            }
+        }
+        static REVGRAPH_FILTERS_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(raw) = std::env::var("FORCECRAFT_GUI_REVGRAPH_FILTERS") {
+            if !REVGRAPH_FILTERS_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.revision_graph.open
+                && !self.revision_graph.loading
+            {
+                REVGRAPH_FILTERS_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                apply_revgraph_filter_hook(&mut self.revision_graph, &raw);
+                self.mark_ui_dirty();
+            }
+        }
+        static REVGRAPH_EXPORT_APPLIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if let Ok(path) = std::env::var("FORCECRAFT_GUI_REVGRAPH_EXPORT") {
+            if !REVGRAPH_EXPORT_APPLIED.load(std::sync::atomic::Ordering::Relaxed)
+                && self.revision_graph.open
+                && !self.revision_graph.loading
+            {
+                REVGRAPH_EXPORT_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                if !self.revision_graph.nodes.is_empty() {
+                    self.revision_graph.export_path = path;
+                    self.export_revision_graph();
+                }
             }
         }
         if APPLIED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -41779,23 +41979,12 @@ impl App {
         let (sort_column, sort_ascending) = self.sort_state(tab);
         let column = sort_column.min(columns.len().saturating_sub(1));
         if rows.iter().all(|row| row.cells.len() > column) {
-            let numeric = rows
-                .iter()
-                .all(|row| row.cells[column].raw_text().parse::<u64>().is_ok());
-            if numeric {
-                rows.sort_by(|left, right| {
-                    let a = left.cells[column].raw_text().parse::<u64>().unwrap_or(0);
-                    let b = right.cells[column].raw_text().parse::<u64>().unwrap_or(0);
-                    a.cmp(&b)
-                });
-            } else {
-                rows.sort_by(|left, right| {
-                    left.cells[column]
-                        .raw_text()
-                        .to_lowercase()
-                        .cmp(&right.cells[column].raw_text().to_lowercase())
-                });
-            }
+            let numeric = rows.iter().all(|row| {
+                parse_sort_number(row.cells[column].raw_text()).is_some()
+            });
+            rows.sort_by(|left, right| {
+                compare_row_cells(&left.cells, &right.cells, column, numeric)
+            });
             if !sort_ascending {
                 rows.reverse();
             }
@@ -42016,7 +42205,7 @@ impl App {
                                     (
                                         "host",
                                         if workspace.host.trim().is_empty() {
-                                            cell_colored("not recorded", TEXT_DIM)
+                                            cell("")
                                         } else {
                                             cell(&workspace.host)
                                         },
@@ -42342,6 +42531,7 @@ impl App {
         if self.connected {
             changes.entry(0).or_default();
         }
+        let mut groups: Vec<(TableRow, Vec<TableRow>)> = Vec::new();
         for (change, files) in changes {
             let expanded = self.expanded_changes.contains(&change);
             let label = if change == 0 {
@@ -42350,25 +42540,27 @@ impl App {
                 change.to_string()
             };
             let (user, description, _, _) = self.pending_change_meta(change);
-            rows.push(
-                TableRow::new(
-                    cells_for(
-                        &columns,
-                        &[
-                            ("change", cell(label)),
-                            ("user", cell(user)),
-                            ("description", cell(description)),
-                            ("files", cell(files.len().to_string())),
-                        ],
-                    ),
-                    Some("change"),
-                )
-                .tree(0, expanded, RowToggle::Change(change), Some(change)),
-            );
+            let top = TableRow::new(
+                cells_for(
+                    &columns,
+                    &[
+                        // The default changelist is change 0; keeping the
+                        // numeric raw value lets Change sort typed instead of
+                        // falling back to the literal word "default".
+                        ("change", cell_with_raw(label, change.to_string())),
+                        ("user", cell(user)),
+                        ("description", cell(description)),
+                        ("files", cell(files.len().to_string())),
+                    ],
+                ),
+                Some("change"),
+            )
+            .tree(0, expanded, RowToggle::Change(change), Some(change));
+            let mut children = Vec::new();
             if expanded {
                 for entry in files {
                     let (status, stale) = self.file_status(entry);
-                    rows.push(
+                    children.push(
                         TableRow::new(
                             vec![cell(format!(
                                 "{} #{}/{} <{}>",
@@ -42393,7 +42585,7 @@ impl App {
                     Some(_) => "Shelved Items (shelf present; files not listed)".to_string(),
                     None => "Shelved Items (0)".to_string(),
                 };
-                rows.push(
+                children.push(
                     TableRow::new(vec![cell(shelf_label)], Some("folder"))
                         .span_all()
                         .with_change(change)
@@ -42401,7 +42593,7 @@ impl App {
                 );
                 if let Some(shelf) = shelf {
                     for path in &shelf.files {
-                        rows.push(
+                        children.push(
                             TableRow::new(
                                 vec![cell(format!("{path}  (shelved)"))],
                                 Some(file_icon(
@@ -42415,6 +42607,27 @@ impl App {
                     }
                 }
             }
+            groups.push((top, children));
+        }
+        // Pending is a grouped tree: sort the changelist rows by the selected
+        // column and move each group's expanded files/shelf rows with it. This
+        // is why the view cannot use the flat `sorted_rows` path.
+        let (sort_column, sort_ascending) = self.sort_state(MainTab::Pending);
+        let sort_column = sort_column.min(columns.len().saturating_sub(1));
+        let numeric = groups.iter().all(|(top, _)| {
+            top.cells
+                .get(sort_column)
+                .is_some_and(|cell| parse_sort_number(cell.raw_text()).is_some())
+        });
+        groups.sort_by(|(left, _), (right, _)| {
+            compare_row_cells(&left.cells, &right.cells, sort_column, numeric)
+        });
+        if !sort_ascending {
+            groups.reverse();
+        }
+        for (top, children) in groups {
+            rows.push(top);
+            rows.extend(children);
         }
         rows
     }
@@ -47523,67 +47736,7 @@ impl App {
     }
 
     fn revision_graph_filtered(&self) -> Vec<RevisionNode> {
-        let from = normalize_graph_date(&self.revision_graph.date_from);
-        let to = normalize_graph_date(&self.revision_graph.date_to);
-        let change = self.revision_graph.change_filter.trim().parse::<u32>().ok();
-        let client = self.revision_graph.client_filter.trim().to_ascii_lowercase();
-        let branch = self.revision_graph.branch_filter.trim().to_ascii_lowercase();
-        let cutoff = if self.revision_graph.ancestors_only {
-            self.revision_graph
-                .selected_rev
-                .or_else(|| self.revision_graph.nodes.iter().map(|node| node.rev).max())
-        } else {
-            None
-        };
-        let mut nodes: Vec<RevisionNode> = self
-            .revision_graph
-            .nodes
-            .iter()
-            .filter(|node| {
-                if !self.revision_graph.show_deleted && node.deleted {
-                    return false;
-                }
-                if self.revision_graph.integration_only && !node.integration {
-                    return false;
-                }
-                if let Some(change) = change {
-                    if node.change != change {
-                        return false;
-                    }
-                }
-                if !client.is_empty()
-                    && !node.client.to_ascii_lowercase().contains(client.as_str())
-                {
-                    return false;
-                }
-                if !branch.is_empty()
-                    && !revgraph_lane_label(node).contains(branch.as_str())
-                    && !node.action.to_ascii_lowercase().contains(branch.as_str())
-                    && !node.depot.to_ascii_lowercase().contains(branch.as_str())
-                {
-                    return false;
-                }
-                if let Some(from) = &from {
-                    if node.date.is_empty() || node.date.as_str() < from.as_str() {
-                        return false;
-                    }
-                }
-                if let Some(to) = &to {
-                    if node.date.is_empty() || node.date.as_str() > to.as_str() {
-                        return false;
-                    }
-                }
-                if let Some(cutoff) = cutoff {
-                    if node.rev > cutoff {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-        nodes.sort_by(|left, right| right.rev.cmp(&left.rev));
-        nodes
+        filter_revision_nodes(&self.revision_graph)
     }
 
     fn revision_graph_filter_summary(&self, shown: usize) -> String {
@@ -48159,11 +48312,10 @@ impl App {
             painter.text(
                 canvas.center(),
                 Align2::CENTER_CENTER,
-                if self.revision_graph.loading {
-                    "Reading file history…"
-                } else {
-                    "No revisions match the current filters."
-                },
+                revgraph_empty_canvas_message(
+                    self.revision_graph.loading,
+                    self.revision_graph.error.is_some(),
+                ),
                 FontId::proportional(13.0),
                 TEXT_DIM,
             );
@@ -49085,16 +49237,12 @@ impl App {
                         if self.tlv.loading {
                             ui.spinner();
                         }
-                        let message = if self.tlv.stopped {
-                            format!(
-                                "Revision #{selected_rev} is not cached; loading stopped at a configured limit."
-                            )
-                        } else {
-                            format!(
-                                "Loading revision #{selected_rev}… {} of the bound range cached.",
-                                self.tlv.contents.len()
-                            )
-                        };
+                        let message = tlv_missing_content_message(
+                            self.tlv.error.is_some(),
+                            self.tlv.stopped,
+                            selected_rev,
+                            self.tlv.contents.len(),
+                        );
                         ui.label(RichText::new(message).color(TEXT_DIM));
                     });
                 }
@@ -67895,9 +68043,20 @@ fn parse_timestamp(value: &str) -> Option<ParsedTimestamp> {
     if text.is_empty() {
         return None;
     }
-    let (date_part, time_part) = if let Some((date, time)) = text.split_once('T') {
-        (date, Some(time))
-    } else if let Some((date, time)) = text.split_once(' ') {
+    // Prefer a space separator when the part before it is a date. Splitting on
+    // the first `T` unconditionally turns the `T` inside `UTC` into a date/time
+    // separator ("2026/12/04 19:32:25 U" + "C"), which leaves the raw string
+    // unparsed and makes formatted dates append a second zone marker. A real
+    // ISO separator still wins when the space-separated date is not a date.
+    let (date_part, time_part) = if let Some((date, time)) = text.split_once(' ') {
+        if parse_date_part(date).is_some() {
+            (date, Some(time))
+        } else if let Some((date, time)) = text.split_once('T') {
+            (date, Some(time))
+        } else {
+            (text, None)
+        }
+    } else if let Some((date, time)) = text.split_once('T') {
         (date, Some(time))
     } else {
         (text, None)
@@ -70657,6 +70816,71 @@ mod pending_changelist_tests {
     }
 
     #[test]
+    fn pending_groups_sort_by_the_selected_column_and_keep_children() {
+        let (mut app, _settings) = test_app("pending-sort");
+        app.connected = true;
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.pending_changes = vec![
+            change_entry(5, "alice", "first"),
+            change_entry(7, "alice", "second"),
+        ];
+        app.pending = vec![file_entry("//depot/a.txt", 5)];
+        app.expanded_changes.insert(5);
+
+        app.set_sort_state(MainTab::Pending, 0, false); // Change, descending
+        let rows = app.pending_rows();
+        let top: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.depth == 0 && !row.span_all)
+            .map(|row| row.cells[0].text.as_str())
+            .collect();
+        assert_eq!(
+            top,
+            vec!["7", "5", "default"],
+            "typed change sort puts the numbered changelists before change 0"
+        );
+        let five = rows
+            .iter()
+            .position(|row| row.cells[0].text == "5")
+            .expect("change 5 is present");
+        assert_eq!(
+            rows[five + 1].path.as_deref(),
+            Some("//depot/a.txt"),
+            "the expanded file row moves with its changelist"
+        );
+
+        app.set_sort_state(MainTab::Pending, 2, false); // Description descending
+        let rows = app.pending_rows();
+        let descriptions: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.depth == 0 && !row.span_all)
+            .map(|row| row.cells[2].text.as_str())
+            .collect();
+        assert_eq!(descriptions, vec!["second", "first", ""]);
+    }
+
+    #[test]
+    fn revision_sort_is_numeric_across_multi_digit_revisions() {
+        let (mut app, _settings) = test_app("files-revision-sort");
+        let mut entries = Vec::new();
+        for (name, rev) in [("//depot/a.txt", 11u32), ("//depot/b.txt", 1), ("//depot/c.txt", 2)] {
+            let mut entry = file_entry(name, 0);
+            entry.rev = rev;
+            entries.push(entry);
+        }
+        app.files = entries;
+        app.set_sort_state(MainTab::Files, 1, true); // Revision, ascending
+
+        let rows = app.sorted_rows(MainTab::Files);
+        let revisions: Vec<&str> = rows
+            .iter()
+            .map(|row| row.cells[1].text.as_str())
+            .collect();
+        assert_eq!(revisions, vec!["#1/1", "#2/2", "#11/11"]);
+    }
+
+    #[test]
     fn default_changelist_rules_stay_intact() {
         let (mut app, _settings) = test_app("pending-default");
         app.user = "alice".to_string();
@@ -71785,6 +72009,15 @@ mod column_state_tests {
         assert!(state.iter().any(|entry| entry.visible), "one column stays visible");
         let gone = state.iter().find(|entry| entry.id == "a").unwrap();
         assert!((gone.width - 100.0).abs() < 0.01, "missing column gets its schema width");
+    }
+
+    #[test]
+    fn sort_numbers_accept_revisions_but_not_dates() {
+        assert_eq!(parse_sort_number("#11/11"), Some(11));
+        assert_eq!(parse_sort_number("#1"), Some(1));
+        assert_eq!(parse_sort_number("0"), Some(0));
+        assert_eq!(parse_sort_number("2026/12/04 18:55"), None);
+        assert_eq!(parse_sort_number(""), None);
     }
 
     #[test]
@@ -73210,6 +73443,116 @@ mod diff_parse_tests {
         assert_eq!(diff_chunk_index(0, 2), Some(0));
         assert_eq!(diff_chunk_index(1, 2), Some(1));
         assert_eq!(diff_chunk_index(99, 2), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod revgraph_tests {
+    use super::*;
+
+    fn node(rev: u32, change: u32, date: &str, user: &str, client: &str, action: &str) -> RevisionNode {
+        RevisionNode {
+            rev,
+            change,
+            date: date.to_string(),
+            user: user.to_string(),
+            client: client.to_string(),
+            action: action.to_string(),
+            depot: "//depot/live.txt".to_string(),
+            integration: revgraph_is_integration(action),
+            deleted: revgraph_is_delete(action),
+            ..RevisionNode::default()
+        }
+    }
+
+    fn seeded() -> RevisionGraphWindow {
+        RevisionGraphWindow {
+            nodes: vec![
+                node(1, 8, "2026/12/04", "tester", "graph-ws", "add"),
+                node(2, 9, "2026/12/04", "tester", "graph-ws", "edit"),
+                node(3, 10, "2026/12/04", "bob", "bob-ws", "edit"),
+                node(4, 11, "2026/12/04", "tester", "graph-ws", "branch"),
+                node(5, 12, "2026/12/05", "tester", "graph-ws", "delete"),
+            ],
+            ..RevisionGraphWindow::default()
+        }
+    }
+
+    fn revs(nodes: &[RevisionNode]) -> Vec<u32> {
+        nodes.iter().map(|node| node.rev).collect()
+    }
+
+    #[test]
+    fn filters_compose_and_keep_newest_first() {
+        let mut window = seeded();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![5, 4, 3, 2, 1]);
+
+        window.date_from = "2026/12/04".to_string();
+        window.date_to = "2026/12/04".to_string();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![4, 3, 2, 1]);
+
+        window.date_from.clear();
+        window.date_to.clear();
+        window.change_filter = "10".to_string();
+        window.client_filter = "BOB".to_string();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![3]);
+
+        window.change_filter.clear();
+        window.client_filter.clear();
+        window.branch_filter = "integrated".to_string();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![4]);
+
+        window.branch_filter.clear();
+        window.show_deleted = false;
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn malformed_dates_are_rejected_before_they_can_hide_rows() {
+        assert_eq!(normalize_graph_date("2026/12/04").as_deref(), Some("2026/12/04"));
+        assert_eq!(normalize_graph_date("2026-12-4").as_deref(), Some("2026/12/04"));
+        assert!(normalize_graph_date("2026/13/04").is_none());
+        assert!(normalize_graph_date("2026/12/40").is_none());
+        assert!(normalize_graph_date("2026/12").is_none());
+        assert!(normalize_graph_date("not a date").is_none());
+
+        // The persisted loader drops malformed dates, but the live field keeps
+        // them so the inline validation can explain the error. A malformed
+        // date must not silently hide every revision.
+        let mut window = seeded();
+        window.date_from = "2026/13/40".to_string();
+        assert_eq!(revs(&filter_revision_nodes(&window)), vec![5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn empty_canvas_distinguishes_loading_errors_and_filters() {
+        assert_eq!(
+            revgraph_empty_canvas_message(true, false),
+            "Reading file history…"
+        );
+        assert!(revgraph_empty_canvas_message(false, true).contains("could not be read"));
+        assert!(!revgraph_empty_canvas_message(false, true).contains("filters"));
+        assert_eq!(
+            revgraph_empty_canvas_message(false, false),
+            "No revisions match the current filters."
+        );
+    }
+
+    #[test]
+    fn acceptance_hook_keeps_invalid_field_text_for_validation() {
+        let mut window = RevisionGraphWindow::default();
+        apply_revgraph_filter_hook(
+            &mut window,
+            "from=2026/13/40;to=2026/12/04;change=abc;client=bob-ws;lane=integrated;deleted=0;integration=1;limit=7",
+        );
+        assert_eq!(window.date_from, "2026/13/40");
+        assert_eq!(window.date_to, "2026/12/04");
+        assert_eq!(window.change_filter, "abc");
+        assert_eq!(window.client_filter, "bob-ws");
+        assert_eq!(window.branch_filter, "integrated");
+        assert!(!window.show_deleted);
+        assert!(window.integration_only);
+        assert_eq!(window.limit, 7);
     }
 }
 
@@ -75834,6 +76177,26 @@ mod selection_keyboard_tests {
         app.select_all_visible(tab, rows.len());
         assert!(selected(&app, tab).is_empty());
     }
+
+    #[test]
+    fn workspace_rows_leave_a_missing_host_empty() {
+        let (mut app, _settings) = test_app("workspace-host");
+        let mut entry = workspace("alpha-ws");
+        entry.host.clear();
+        app.workspaces = vec![entry];
+
+        let rows = app.table_rows(MainTab::Workspaces);
+        assert_eq!(rows.len(), 1);
+        let host = MainTab::Workspaces
+            .columns()
+            .iter()
+            .position(|column| column.id == "host")
+            .expect("host column");
+        assert_eq!(
+            rows[0].cells[host].text, "",
+            "a workspace without a host must not show a synthetic placeholder"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -76148,5 +76511,72 @@ mod tab_lifecycle_tests {
             reloaded.torn_tabs,
             vec![MainTab::History, MainTab::Pending]
         );
+    }
+}
+
+#[cfg(test)]
+mod date_display_tests {
+    use super::*;
+
+    fn display(date: DateFormat) -> DateTimeDisplay {
+        DateTimeDisplay {
+            date,
+            time: TimeFormat::Hour24,
+            seconds: true,
+            zone: TimeZoneMode::Server,
+        }
+    }
+
+    #[test]
+    fn dates_with_utc_zone_keep_one_marker_and_honour_the_layout() {
+        let os = display(DateFormat::Os);
+        assert_eq!(
+            format_date_time("2026/12/04 19:32:25 UTC", os),
+            "04/12/2026 19:32:25"
+        );
+        let unix = format_unix_timestamp("1796412745", os);
+        assert_eq!(unix, "04/12/2026 19:32:25 UTC");
+        assert_eq!(unix.matches("UTC").count(), 1, "{unix}");
+
+        let iso = display(DateFormat::Iso);
+        assert_eq!(
+            format_date_time("2026/12/04 19:32:25 UTC", iso),
+            "2026-12-04 19:32:25"
+        );
+    }
+
+    #[test]
+    fn iso_t_separator_still_parses() {
+        let os = display(DateFormat::Os);
+        assert_eq!(
+            format_date_time("2026-12-04T19:32:25Z", os),
+            "04/12/2026 19:32:25"
+        );
+        assert_eq!(
+            format_date_time("2026-12-04T19:32:25 UTC", os),
+            "04/12/2026 19:32:25"
+        );
+    }
+}
+
+#[cfg(test)]
+mod timelapse_tests {
+    use super::*;
+
+    #[test]
+    fn missing_content_message_prefers_the_error_over_the_limit_note() {
+        let message = tlv_missing_content_message(true, true, 1, 0);
+        assert!(message.contains("unavailable"));
+        assert!(!message.contains("configured limit"));
+    }
+
+    #[test]
+    fn missing_content_message_distinguishes_limit_and_loading() {
+        let stopped = tlv_missing_content_message(false, true, 3, 2);
+        assert!(stopped.contains("configured limit"));
+
+        let loading = tlv_missing_content_message(false, false, 5, 4);
+        assert!(loading.starts_with("Loading revision #5"));
+        assert!(loading.contains("4 of the bound range cached"));
     }
 }

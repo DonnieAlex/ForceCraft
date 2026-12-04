@@ -1,0 +1,149 @@
+P1-1 live check: Revision Graph filters and export
+Date: 2026-12-04
+Task: #267 / P1-1
+
+Build
+-----
+Base commit: b409571 (origin/master, merge of #349)
+Branch: issue/267-gui-revision-graph
+GUI: target/debug/forcecraft-gui, debug profile,
+     SHA-256 dbf1860b30ec1d953bfb166d895c9fcc97b2461bc5f218e73ffcf8c12702724b
+Server: target/debug/forcecraft, same tree,
+     SHA-256 b7e14efccf6023858d5e90515e554b215a636ff8f25388cde10f8074b996482c
+Client: target/debug/fcc, same tree,
+     SHA-256 1289e8692c63de2eb03e233d6b9abcefff27ea3f492261ae2d44deb96b2d468c
+Tests: cargo test -p forcecraft-gui -> 167 passed, 0 failed at the live run;
+       168 passed after merging origin/master into the branch
+Test-only hooks used: FORCECRAFT_GUI_SETTINGS, _SOCKET, _SELECT, _OPEN,
+_SCREENSHOT, _SCREENSHOT_DELAY, _SCREENSHOT_EXIT, _REVGRAPH_FILTERS and
+_REVGRAPH_EXPORT. Every hook is inert unless set; filter/export hooks call the
+same window fields and export function as the visible controls.
+
+Environment
+-----------
+Server: 127.0.0.1:18267, FORCECRAFT_ROOT=/tmp/opencode/fc-267/root,
+        FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=tester.
+Workspace: graph-ws, user tester, root /tmp/opencode/fc-267/ws-graph,
+        view //depot/... //graph-ws/...
+Second workspace: bob-ws, user bob, root /tmp/opencode/fc-267/ws-bob.
+Display: private nested kwin_wayland virtual output (wayland-fc267) with an
+        isolated settings file and instance socket. The GUI rendered through
+        Wayland; frames came from the built-in PPM capture hook, so the real
+        :0 session and the user settings file were not touched.
+Settings: isolated flat file with server, user, client, cwd, insecure,
+        workspace_choice and ui.revgraph.*; each filtered frame loaded the
+        matching ui.revgraph.* values at startup, the same keys the filter bar
+        persists when a field changes.
+
+Seed
+----
+//depot/base.txt#1 add change 1 tester@graph-ws "Seed base and graph files"
+//depot/live.txt
+  #1 add    change 8  tester@graph-ws "Add live notes"
+  #2 edit   change 9  tester@graph-ws "Refine live notes"
+  #3 edit   change 10 bob@bob-ws       "Bob tunes live notes"
+  #4 branch change 11 tester@graph-ws "Branch base into live"
+//depot/graph.txt
+  #1 add    change 1  tester@graph-ws "Seed base and graph files"
+  #2 edit   change 2  tester@graph-ws "Refine graph notes"
+  #3 edit   change 3  bob@bob-ws       "Bob tunes the graph notes"
+  #4 branch change 4  tester@graph-ws "Integrate base into graph"
+  #5 branch change 5  tester@graph-ws "Copy base into graph"
+  #6 delete change 7  tester@graph-ws "Retire graph notes"
+//depot/graph_branch.txt#1 branch change 6 tester@graph-ws "Branch graph notes"
+//depot/retired.txt was not needed; graph.txt supplies the delete revision.
+
+The core's filelog reply carries rev/change/action/date/user/client/type and
+description but no branch or integration source. Both the integrate and the
+copy scheduling are recorded as "branch" in this seed; the graph classifies
+add/edit/delete/move/branch actions from that reply and does not invent
+ancestry.
+
+Steps and observations
+----------------------
+328  live.txt unfiltered: 4 of 4 revisions. Nodes #4 branch, #3 edit, #2 edit
+     and #1 add are connected top-to-bottom; #4 is selected and the details
+     pane shows change 11, tester, client graph-ws, action branch, type text,
+     lane integrated, and explicit "not reported by this core" source/target.
+329  Date range From 2020/01/01 To 2026/12/04: 4 of 4 revisions, proving the
+     inclusive range keeps the same nodes.
+330  No-history path //depot/ghost.txt: the server answered
+     "//depot/ghost.txt - no such file(s)." The window shows the command error
+     and the fixed canvas message "The file history could not be read. See the
+     error above." instead of claiming a filter result.
+331  Date range From 2026/12/05 (future only): 0 of 4 revisions, the canvas
+     says "No revisions match the current filters.", and the SVG button is
+     disabled.
+332  Change 10 plus Client bob-ws: 1 of 4 revisions, only #3 edit (change 10,
+     bob@bob-ws). This checks both filter families and their composition.
+333  Branch/lane "integrated" plus Integration only: 1 of 4 revisions, only
+     #4 branch, whose details show lane integrated.
+334  graph.txt with Deleted unchecked: 5 of 6 revisions; the delete revision
+     #6 (change 7) is absent. With Deleted checked the same file showed 6 of 6
+     before the toggle, so the delete filter removes exactly that node.
+335  Raw invalid input From=2026/13/40 and Change=abc: both inline messages
+     appear ("From date must be YYYY/MM/DD." and "Change must be a numeric
+     changelist."); the graph still shows 4 of 4, so malformed text does not
+     silently hide every revision.
+336  Export the main lane (Branch/lane "main") through the same export function
+     the SVG button calls. The app reported
+     "Exported revision graph to /tmp/opencode/fc-267/export/336-revision-graph-main-export.svg".
+     The SVG header says "3/4 revision(s) - lane main - limit 200", contains
+     nodes #1, #2 and #3 and two connecting <line> elements, and does not
+     contain #4 or its branch description. The file is valid XML (parsed with
+     xml.etree), 2,932 bytes,
+     SHA-256 e08c016108be007493b93fae512d6c3444d7d1840e35a1d720b9a1f3e451235d.
+
+Server checks
+-------------
+fcc filelog //depot/live.txt
+  #4 change 11 branch 2026/12/04 tester@graph-ws 'Branch base into live'
+  #3 change 10 edit   2026/12/04 bob@bob-ws     'Bob tunes live notes'
+  #2 change 9  edit   2026/12/04 tester@graph-ws 'Refine live notes'
+  #1 change 8  add    2026/12/04 tester@graph-ws 'Add live notes'
+fcc filelog //depot/graph.txt
+  #6 change 7  delete 2026/12/04 tester@graph-ws 'Retire graph notes'
+  #5 change 5  branch 2026/12/04 tester@graph-ws 'Copy base into graph'
+  #4 change 4  branch 2026/12/04 tester@graph-ws 'Integrate base into graph'
+  #3 change 3  edit   2026/12/04 bob@bob-ws     'Bob tunes the graph notes'
+  #2 change 2  edit   2026/12/04 tester@graph-ws 'Refine graph notes'
+  #1 change 1  add    2026/12/04 tester@graph-ws 'Seed base and graph files'
+
+Defect and fix
+--------------
+The run exposed one real defect: when user-filelog failed, the graph canvas
+still painted "No revisions match the current filters." while the error banner
+showed the failed command. The two statements contradicted each other and made
+a transport/server failure look like a filter result.
+
+The empty-canvas text now comes from revgraph_empty_canvas_message(loading,
+has_error): loading keeps "Reading file history...", an error says the file
+history could not be read and points at the error, and only a successful empty
+result names the filters. The filter predicate was also extracted to
+filter_revision_nodes so the composition can be tested without a display.
+
+Targeted tests (all pass):
+  revgraph_tests::filters_compose_and_keep_newest_first
+  revgraph_tests::malformed_dates_are_rejected_before_they_can_hide_rows
+  revgraph_tests::empty_canvas_distinguishes_loading_errors_and_filters
+  revgraph_tests::acceptance_hook_keeps_invalid_field_text_for_validation
+
+Residual
+--------
+- True branch lanes: the core reports a linear file history and no integration
+  source, so every node uses one lane and integration actions are marked, not
+  drawn as ancestry. The Branch/lane field matches the derived label
+  (main/integrated/deleted), the action text or the depot path; the tooltip
+  says so.
+- Export formats: SVG is produced in-process. PNG and PDF stay disabled with
+  the reason that no raster/PDF writer is bundled; SVG is an image format and
+  opens in a browser or vector tool.
+- Filter coverage: the UI exposes date, change, client, derived branch/lane,
+  deleted, integration-only, ancestors-only and the server-side limit. It has
+  no separate user field; the revision details show the user, and the client
+  filter narrows by workspace. Path selection is the graph's file.
+- Seed dates: all revisions landed on 2026/12/04, so the date check used an
+  inclusive historical range and a future-only empty range rather than a
+  multi-day boundary.
+- The no-history error path is server-reported; a path with an existing but
+  empty history was not available in this core.

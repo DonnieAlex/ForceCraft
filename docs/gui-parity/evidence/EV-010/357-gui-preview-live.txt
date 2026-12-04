@@ -1,0 +1,115 @@
+Preview pane live check
+Date: 2026-12-04
+Task: #269 / P1-3
+
+Build and environment
+---------------------
+Base commit: ec2e227 (origin/master).
+Branch: issue/269-gui-preview-pane; worktree ../fc-wt-269.
+GUI: target/debug/forcecraft-gui built from this tree,
+     SHA-256 3ad419effba8aba74757ad67a23a26cb8571499593a5a0038015e9496dea2c43
+     after the date-parser fix in 4b66686.
+Server: target/debug/forcecraft, same tree,
+     SHA-256 cfec311b797bf3d2b478f2fbb6e5e3610bc6e38da4db371f1642d7a1d6f08834.
+Client: target/debug/fcc, same tree,
+     SHA-256 a4f39553ac61b9f6cf3db9f617d5cb54dab88bdbbdc7e216160ce2127d6a174a.
+Tests: cargo test -p forcecraft-gui -> 166 passed, 0 failed.
+Display: private KWin virtual output with Xwayland on :3, 1500x950.
+Server: FORCECRAFT_PORT=18369, FORCECRAFT_ROOT=/tmp/opencode/fc-269/root,
+        FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=tester.
+Workspace: preview-ws, user tester, root /tmp/opencode/fc-269/ws,
+        view //depot/... //preview-ws/....
+Settings: FORCECRAFT_GUI_SETTINGS with an isolated file; no user settings,
+        production server or real workspace was touched.
+Capture: FORCECRAFT_GUI_SELECT / _OPEN=preview and the PPM screenshot hook for
+        348-355; a live X11 frame for 356 after expanding the pending
+        changelist and selecting Diff Summary. No frame was fabricated.
+
+Seed
+----
+Change 1 "Preview seed import" added seven files:
+  //depot/src/hello.txt             213 bytes of plain text
+  //depot/docs/readme.md            252 bytes of Markdown
+  //depot/assets/pixel.png           96x64 PNG
+  //depot/assets/blob.bin           binary bytes with NULs
+  //depot/assets/sample.zip         50-byte archive-named payload
+  //depot/large/huge.txt            9.1 MiB of text
+  //depot/medium/mid.txt            1.5 MiB of text
+The workspace was synced, so each selection had a local file. hello.txt was
+then opened for edit and changed locally (three new lines, one removed) so the
+pending Diff Summary had a real workspace-vs-head difference.
+
+Observed results
+----------------
+348  Selecting //depot/src/hello.txt with the Preview tab open showed the
+     workspace text with a line-number gutter, preserved tabs and blank lines,
+     and the header "hello.txt workspace". The table row supplied the live
+     revision (#1/1), date and size metadata.
+
+349  //depot/assets/pixel.png rendered as a PNG in Fit mode with the Fit/1:1,
+     zoom and percentage controls and the header "pixel.png workspace
+     ... 96x64 px". The dimensions came from the PNG header, not a placeholder.
+
+350  //depot/docs/readme.md rendered as Markdown: heading levels, bold, italic,
+     inline code, a bullet list, a link label and a fenced code block; the
+     Markdown checkbox was checked and the header named the workspace source.
+
+351  //depot/assets/blob.bin showed the explicit red message
+     "Binary file: no text preview is available. Use an external viewer."
+     No partial text was drawn.
+
+352  With no file selected, the Preview tab showed
+     "Select a single file to preview." and no stale content.
+
+353  Selecting the 9.1 MiB //depot/large/huge.txt with the default cap showed
+     "Text preview is 9.1 MiB; the preview/diff limit is 8.0 MiB. The content
+     was not loaded." The table stayed responsive and no bytes were rendered.
+
+354  With FORCECRAFT_GUI_PREVIEW_MAX_MB=1, the 1.5 MiB //depot/medium/mid.txt
+     was refused with "Text preview is 1.5 MiB; the preview/diff limit is
+     1.0 MiB. The content was not loaded." This confirms the environment
+     override reaches the live reader.
+
+355  With FORCECRAFT_GUI_PREVIEW_MAX_MB=0 (out of range), the same 9.1 MiB file
+     was refused at 8.0 MiB, so an invalid value falls back to the documented
+     default instead of becoming unlimited or zero.
+
+356  On Pending, expanding the default changelist and selecting
+     //depot/src/hello.txt, then choosing Diff Summary, showed
+     "File: //depot/src/hello.txt" and "+3 -1 (workspace vs head)" with the
+     Whitespace and Lines of Context controls. The Log held the matching
+     user-diff output. The summary came from the same diff model as the
+     in-app diff.
+
+Defect found and fixed
+----------------------
+The metadata check exposed a real date-formatting defect. A timestamp such as
+"2026/12/04 19:32:25 UTC" was split at the first capital T, which is inside the
+zone name "UTC", so the date parser failed. The formatter then returned the raw
+string and appended the server-zone marker a second time. The file Details
+pane therefore showed "2026/12/04 19:32:25 UTC UTC" and ignored the configured
+OS date layout.
+
+The parser now prefers a space separator when the part before it is a date and
+keeps the ISO T separator as a fallback. Two targeted tests cover the UTC form
+and both ISO forms:
+  date_display_tests::dates_with_utc_zone_keep_one_marker_and_honour_the_layout
+  date_display_tests::iso_t_separator_still_parses
+After the fix the same metadata read "04/12/2026 19:32 UTC" in the OS layout,
+with one marker. The full GUI suite passed 166 tests.
+
+Residual notes
+--------------
+- Text is plain monospace with line numbers; syntax highlighting is not
+  implemented, so that part of the roadmap item remains [PENDING].
+- Audio and video previews are explicitly unsupported with an external-player
+  message. Non-PNG images report their dimensions but are not decoded because
+  this build installs only the PNG loader.
+- Markdown uses the local safe renderer; scripts and remote content are not
+  executed. Files above 2000 lines fall back to raw text with a notice.
+- The over-cap path was exercised on local workspace reads. The depot
+  user-print abort path was not separately driven live; the shared payload
+  predicate and the local boundary are covered by preview_limit_tests.
+- Only the X11/Xwayland backend was exercised. No production server, real
+  workspace or user settings file was used, and the disposable server and
+  private display were stopped afterwards.

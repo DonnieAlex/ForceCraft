@@ -279,4 +279,5 @@ Server-supplied paths are checked before writing: relative paths and paths with
 
 ## License
 
-Apache-2.0. See [`../LICENSE`](../LICENSE).
+AGPL-3.0-only. See [`../LICENSE`](../LICENSE) and
+[`../docs/licensing.md`](../docs/licensing.md).
