@@ -1,0 +1,58 @@
+# A ForceCraft Client Specification.
+#
+#  Client:      Workspace name.
+#  Update:      Time this form was last written.
+#  Access:      Time the workspace was last used.
+#  Owner:       The user that owns the workspace.
+#  Host:        Optional host name that restricts use of the workspace.
+#  Description: Free-form note for this workspace.
+#  Root:        Local directory that holds the workspace files.
+#  AltRoots:    Up to two alternate local roots.
+#  Options:     Workspace flags:
+#                      [no]allwrite [no]clobber [no]compress
+#                      [un]locked [no]modtime [no]rmdir [no]altsync
+#  SubmitOptions:
+#                      submitunchanged/submitunchanged+reopen
+#                      revertunchanged/revertunchanged+reopen
+#                      leaveunchanged/leaveunchanged+reopen
+#  LineEnd:     Line-ending mode: local/unix/mac/win/share.
+#  Type:        Workspace type: writeable/readonly/graph/partitioned/
+#                                   partitioned-jnl.
+#  ServerID:    Optional server binding for the workspace.
+#  View:        Depot-to-workspace mapping lines.
+#  ChangeView:  Optional lines that restrict the workspace to changelists.
+#  LimitView:   Optional extra restriction on the View. Uses client or depot
+#               syntax, not a mixture of both.
+#  Stream:      Optional stream that supplies the workspace view. When set,
+#               the View is replaced by the stream view when the form is saved.
+#  StreamAtChange:  Optional changelist for a back-in-time stream view
+#                   (requires Stream). Submits are disabled in that mode.
+
+Client:	mapws
+
+Update:	2026/12/04 18:46:19
+
+Access:	2026/12/04 18:46:19
+
+Owner:	accept
+
+Host:	almalinux-pc
+
+Root:	/tmp/opencode/fc-259/ws
+
+AltRoots:
+	/tmp/opencode/fc-259/alt
+
+Options:	noallwrite noclobber nocompress unlocked nomodtime rmdir noaltsync
+
+SubmitOptions:	submitunchanged
+
+LineEnd:	unix
+
+Description:
+	Mapping-created workspace for the live check
+
+View:
+	//depot/... //mapws/proj/...
+	-//depot/src/private/... //mapws/proj/src/private/...
+

@@ -123,5 +123,5 @@ Residual
     inventory remains the full coverage list.
   - The unknown-spec case resolves to a new-spec template by protocol design;
     it is recorded as such rather than as a server error.
-  - Evidence numbers 298-307 are owned by the parallel tab-lifecycle branch;
-    this run uses 308-317 only.
+  - The preceding 298-307 records come from the tab-lifecycle branch merged
+    from master; this run uses 308-317 only.

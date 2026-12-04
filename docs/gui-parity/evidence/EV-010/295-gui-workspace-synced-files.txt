@@ -1,0 +1,55 @@
+Workspace-mapping sync check — files and digests
+
+Environment
+  Base commit: 3764303 (origin/master merged into issue/259-gui-workspace-editor)
+  Disposable server: 127.0.0.1:18140, root /tmp/opencode/fc-259/root
+  Workspace under test: mapws, owner accept,
+    Root /tmp/opencode/fc-259/ws
+    AltRoots /tmp/opencode/fc-259/alt
+    Options noallwrite noclobber nocompress unlocked nomodtime rmdir noaltsync
+    LineEnd unix
+    View:
+      //depot/... //mapws/proj/...
+      -//depot/src/private/... //mapws/proj/src/private/...
+  The workspace was created by the live GUI in this run (see 293 for the
+  spec that the server stored).
+
+Before the sync
+  /tmp/opencode/fc-259/ws/proj did not exist.
+
+GUI action
+  Workspaces tab, mapws row selected, toolbar Get Latest.
+
+After the sync
+  $ find /tmp/opencode/fc-259/ws/proj -type f | sort
+  /tmp/opencode/fc-259/ws/proj/docs/readme.md
+  /tmp/opencode/fc-259/ws/proj/src/hello.txt
+  /tmp/opencode/fc-259/ws/proj/src/private/secret.txt
+
+  $ sha256sum ...
+  f9901815a85ce43254dd53369ece2fdeb99f13dddb23fa6b6c6ef9d3282d1b33
+    /tmp/opencode/fc-259/ws/proj/src/hello.txt
+  b9e1650c20bd5f67650fbeda78c0d2d98be8f73771a37b8ca537a803cdfd0198
+    /tmp/opencode/fc-259/ws/proj/docs/readme.md
+  7fe43cc4e33c91b7dcc7e22fd07422ead1d4c05f617b4a0de3e94ed66435a6b4
+    /tmp/opencode/fc-259/ws/proj/src/private/secret.txt
+
+  $ cat /tmp/opencode/fc-259/ws/proj/src/hello.txt
+  hello from workspace editor check
+
+  $ cat /tmp/opencode/fc-259/ws/proj/docs/readme.md
+  # readme for mapping check
+
+Result
+  The non-default client path //mapws/proj/... materialised the depot files
+  under /tmp/opencode/fc-259/ws/proj/..., so the mapping created by the
+  workspace editor is the mapping the client used.
+
+Known gap
+  The workspace spec contains an exclude row for
+  -//depot/src/private/..., but secret.txt was still synced. The server's
+  client-view parser (`refresh_view_ctx` in Server/src/main.rs) collects
+  include rules only and skips every line whose depot side starts with '-',
+  so the exclude list stays empty. That is outside the GUI-owned files for
+  this task and was recorded as a residual instead of editing the server
+  hotspot.
