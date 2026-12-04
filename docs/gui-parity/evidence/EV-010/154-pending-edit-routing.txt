@@ -1,0 +1,91 @@
+Pending Edit routing live check — 2026-12-04
+
+Environment
+  commit: 1c7e0eff8296b603c164edbe60310be262b59a0f (origin/master)
+  server: target/release/forcecraft, FORCECRAFT_PORT=17849,
+          FORCECRAFT_BIND=127.0.0.1,
+          FORCECRAFT_ROOT=/tmp/opencode/fc-249/root,
+          FORCECRAFT_SUPERUSER=tester
+  client: target/release/fcc 0.1.0, user tester, workspace gui249,
+          root /tmp/opencode/fc-249/ws,
+          view //depot/... //gui249/...
+  GUI:    target/debug/forcecraft-gui, built from the same commit,
+          host display :0 (Xwayland/X11), window 1700x950.
+  Settings: server=127.0.0.1:17849, user=tester, client=gui249,
+            cwd=/tmp/opencode/fc-249/ws, insecure=0, ui.version=1.
+  Binary SHA-256:
+    4bdd92bd952b4fde0297e4f31004356da801f34dc04cc76330837d03fdfcb601  forcecraft-gui
+    832223e0e9b9f3002074029e119c7fb13904897cdd7cdab2e7c7e01535019d2e  forcecraft
+    2801d42a31917fa5fa698cb1eeab341018fb91bd1af209df0411385ef4807b63  fcc
+
+Seeded state
+  Change 1 (submitted): //depot/src/hello.txt, //depot/src/util.rs,
+          //depot/docs/readme.md, description "Initial import for
+          pending-edit verification".
+  Change 2 (pending, numbered): hello.txt and util.rs opened for edit via
+          `fcc reopen -c 2`, description "Pending work for acceptance".
+          Local workspace content differs from the depot revisions.
+
+Capture and input
+  The running debug GUI was captured from the live X11 window with
+  XGetImage (PPM) and converted to PNG. Keyboard/mouse input was injected
+  with XTest. The Xwayland window was initially minimized by the
+  compositor; a KWin script cleared the minimized state and raised the
+  window before the captures. No frame was recreated, edited or produced by
+  the screenshot hook; all three PNGs below are frames of this build.
+
+Route 1 — Details Edit
+  Started on Pending Changelists with change 2 selected and the Details
+  strip expanded. Pressed the details strip Edit button (client coordinates
+  approximately 1642,590).
+  Result (150): "Pending Changelist: 2" opens with Changelist 2, Workspace
+  gui249, User tester, Date, Status pending, the description, the two files
+  opened for edit, the Jobs section, and Save / New Numbered Changelist /
+  Delete Changelist / Cancel. It is the changelist editor, not the Submit
+  dialog.
+
+Route 2 — Edit Pending Changelist context item
+  Right-pressed change 2 in the Pending table. Result (151): the pending
+  changelist context menu lists Submit..., View Pending Changelist '2',
+  Copy Pending Changelist Number, revert/shelve items, New Pending
+  Changelist..., Edit Pending Changelist '2', Delete Pending Changelist '2',
+  Remove All Jobs (disabled), refresh items and Custom Tools.
+  Pressed "Edit Pending Changelist '2'".
+  Result (152): the same "Pending Changelist: 2" editor opens. No Submit
+  dialog or submit progress is shown.
+
+No submit invoked
+  The editor has no Submit control; its mutating paths are Save (change
+  spec), New/Delete changelist, move/remove files, and job add/remove.
+  The visible GUI log contains only the initial load/describe commands and
+  the pending change listings; it contains no "Submitting change" or
+  "Change ... submitted" line from either route.
+  Server state after both routes and after closing the editor with Cancel:
+    fcc changes -s pending
+      Change 2 on 2026/12/04 by tester@gui249 *pending* 'Pending work for acceptance'
+    fcc changes -s submitted
+      Change 1 on 2026/12/04 by tester@gui249 'Initial import for pending-edit verification'
+    fcc opened
+      //depot/src/hello.txt#1 - edit change 2 (text)
+      //depot/src/util.rs#1 - edit change 2 (text)
+    fcc files //depot/...
+      //depot/docs/readme.md#1 - add change 1 (text)
+      //depot/src/hello.txt#1 - add change 1 (text)
+      //depot/src/util.rs#1 - add change 1 (text)
+  Change 2 is still pending and only change 1 is submitted, so neither
+  route submitted the changelist.
+
+Result
+  P0-0.2 routing is reproduced live at this commit: Details Edit and
+  Edit Pending Changelist both open the changelist editor and do not invoke
+  Submit. No product defect was found, so no source fix is included.
+
+Residual
+  None for the routing check. The Xwayland window needed a compositor
+  de-minimize before XGetImage and XTest input worked; the GUI screenshot
+  hook was not needed and no headless fallback was used.
+
+Artifacts
+  151-pending-details-edit.png
+  152-pending-context-menu.png
+  153-pending-context-edit-result.png
