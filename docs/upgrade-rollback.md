@@ -160,6 +160,8 @@ Then verify:
 - [ ] `fcc admin verifyblobs` reports zero missing/corrupt blobs.
 - [ ] Replication peers reconnect and catch up, if configured.
 - [ ] TLS clients trust the certificate; rotated certificates need re-trust.
+      For scheduled leaf renewal, overlap and the client CA-file/map changes,
+      see [`short-lived-certs.md`](short-lived-certs.md).
 
 If any check fails, stop and use the rollback in section 6 instead of repairing
 the live root in place.
