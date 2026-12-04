@@ -22,7 +22,7 @@ use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -72,16 +72,15 @@ const DIFF_REMOVE_BG: Color32 = Color32::from_rgb(0x45, 0x2F, 0x2F);
 const DIFF_HUNK_BG: Color32 = Color32::from_rgb(0x2C, 0x35, 0x3A);
 const DIFF_GUTTER: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2C);
 const DIFF_MAX_LINES: usize = 50_000;
-const DIFF_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DIFF_DEFAULT_SIZE: (f32, f32) = (1120.0, 720.0);
 const DIFF_DEFAULT_POS: (f32, f32) = (220.0, 120.0);
 
 // Image diff (P2-3). The depot side arrives as raw bytes from
 // `user-print -q`; the workspace side is read from disk. Both reads are
-// bounded and happen off the UI thread. The installed egui image loader in
-// this build is compiled with the PNG decoder only, so JPG/GIF/BMP/WebP
-// headers are parsed for dimensions but their pixels are not rendered.
-const IMAGE_DIFF_MAX_BYTES: usize = 16 * 1024 * 1024;
+// bounded by the shared preview/diff payload cap and happen off the UI thread.
+// The installed egui image loader in this build is compiled with the PNG
+// decoder only, so JPG/GIF/BMP/WebP headers are parsed for dimensions but their
+// pixels are not rendered.
 const IMAGE_DIFF_MAX_PIXELS: u64 = 16_000_000;
 const IMAGE_DIFF_MIN_ZOOM: f32 = 0.1;
 const IMAGE_DIFF_MAX_ZOOM: f32 = 8.0;
@@ -180,14 +179,79 @@ const TLV_DEEP_REASON: &str =
 
 // File preview pane (P1-3). Text is capped after decoding; the byte cap is a
 // second guard so a single selection can never pull an unbounded payload into
-// memory. Depot fetches use the same cap and abort the command when exceeded.
+// memory. Text and image previews, text and image diffs, diff summaries and
+// resolve diffs share one payload cap. Depot fetches use the same cap and abort
+// the command when exceeded; local reads refuse an oversized file before
+// reading it. The default is 8 MiB. `FORCECRAFT_GUI_PREVIEW_MAX_MB` overrides
+// it with a whole number from 1 through 256; an invalid value falls back to the
+// default. The cap is read once per process.
+const PREVIEW_DIFF_MAX_MIB_ENV: &str = "FORCECRAFT_GUI_PREVIEW_MAX_MB";
+const PREVIEW_DIFF_MAX_MIB_DEFAULT: u32 = 8;
+const PREVIEW_DIFF_MAX_MIB_MIN: u32 = 1;
+const PREVIEW_DIFF_MAX_MIB_MAX: u32 = 256;
 const PREVIEW_MAX_CHARS: usize = 200_000;
 const PREVIEW_MAX_LINES: usize = 5_000;
-const PREVIEW_MAX_BYTES: usize = 8 * 1024 * 1024;
-const PREVIEW_MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const PREVIEW_MARKDOWN_MAX_LINES: usize = 2_000;
 const PREVIEW_CACHE_LIMIT: usize = 6;
 const PREVIEW_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parse the preview/diff cap in MiB. `None` means the variable is unset and
+/// selects the default; malformed or out-of-range values are rejected so the
+/// caller can fall back instead of treating zero as unlimited.
+fn parse_preview_diff_max_mib(value: Option<&str>) -> Result<u32, String> {
+    let Some(value) = value else {
+        return Ok(PREVIEW_DIFF_MAX_MIB_DEFAULT);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("the preview/diff cap must be a whole number of MiB".to_string());
+    }
+    let mib = value
+        .parse::<u32>()
+        .map_err(|_| "the preview/diff cap must be a whole number of MiB".to_string())?;
+    if !(PREVIEW_DIFF_MAX_MIB_MIN..=PREVIEW_DIFF_MAX_MIB_MAX).contains(&mib) {
+        return Err(format!(
+            "the preview/diff cap must be between {} and {} MiB",
+            PREVIEW_DIFF_MAX_MIB_MIN, PREVIEW_DIFF_MAX_MIB_MAX
+        ));
+    }
+    Ok(mib)
+}
+
+fn preview_diff_max_mib() -> u32 {
+    static CONFIGURED: OnceLock<u32> = OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        std::env::var(PREVIEW_DIFF_MAX_MIB_ENV)
+            .ok()
+            .as_deref()
+            .map_or(Ok(PREVIEW_DIFF_MAX_MIB_DEFAULT), |value| {
+                parse_preview_diff_max_mib(Some(value))
+            })
+            .unwrap_or(PREVIEW_DIFF_MAX_MIB_DEFAULT)
+    })
+}
+
+fn preview_diff_max_bytes() -> usize {
+    preview_diff_max_mib() as usize * 1024 * 1024
+}
+
+fn preview_payload_limit_error(label: &str, length: u64, max: usize) -> Option<String> {
+    if length <= max as u64 {
+        return None;
+    }
+    Some(format!(
+        "{label} is {}; the preview/diff limit is {}. The content was not loaded.",
+        human_bytes(length.min(usize::MAX as u64) as usize),
+        human_bytes(max)
+    ))
+}
+
+fn check_preview_payload_limit(label: &str, length: u64, max: usize) -> Result<(), String> {
+    match preview_payload_limit_error(label, length, max) {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
+}
 
 // Custom tools and the sandboxed HTML tab (P1-10). Both stores are additive
 // presentation state, encoded into the flat key=value UI store, and both are
@@ -6874,7 +6938,11 @@ fn image_dimensions(bytes: &[u8], ext: &str) -> Option<(u32, u32)> {
     None
 }
 
-fn read_local_preview(path: &str, kind: PreviewKind) -> Result<(Vec<u8>, bool), String> {
+fn read_local_preview_with_limit(
+    path: &str,
+    kind: PreviewKind,
+    max: usize,
+) -> Result<(Vec<u8>, bool), String> {
     use std::io::Read;
 
     let metadata =
@@ -6882,31 +6950,29 @@ fn read_local_preview(path: &str, kind: PreviewKind) -> Result<(Vec<u8>, bool), 
     if !metadata.is_file() {
         return Err(format!("Not a regular file: {path}"));
     }
-    let max = if kind == PreviewKind::Image {
-        PREVIEW_MAX_IMAGE_BYTES
+    let label = if kind == PreviewKind::Image {
+        "Image preview"
     } else {
-        PREVIEW_MAX_BYTES
+        "Text preview"
     };
-    if kind == PreviewKind::Image && metadata.len() > max as u64 {
-        return Err(format!(
-            "Image is larger than {} MiB; the preview was skipped.",
-            max / (1024 * 1024)
-        ));
-    }
-    let truncated = metadata.len() > max as u64;
+    check_preview_payload_limit(label, metadata.len(), max)?;
     let file =
         std::fs::File::open(path).map_err(|error| format!("Open {path}: {error}"))?;
     let mut bytes = Vec::new();
-    file.take(max as u64)
+    file.take(max as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Read {path}: {error}"))?;
-    Ok((bytes, truncated))
+    check_preview_payload_limit(label, bytes.len() as u64, max)?;
+    Ok((bytes, false))
 }
 
-/// Read a workspace image for the image diff. Unlike the preview reader, a
-/// truncated image is never acceptable: a partial PNG cannot be decoded, so an
-/// oversized file is an explicit error instead of a torn texture.
-fn read_local_image_bytes(path: &str) -> Result<Vec<u8>, String> {
+fn read_local_preview(path: &str, kind: PreviewKind) -> Result<(Vec<u8>, bool), String> {
+    read_local_preview_with_limit(path, kind, preview_diff_max_bytes())
+}
+
+/// Read a workspace image for the image diff. A partial PNG cannot be decoded,
+/// so an oversized file is an explicit error instead of a torn texture.
+fn read_local_image_bytes_with_limit(path: &str, max: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
 
     let metadata =
@@ -6914,25 +6980,19 @@ fn read_local_image_bytes(path: &str) -> Result<Vec<u8>, String> {
     if !metadata.is_file() {
         return Err(format!("Not a regular file: {path}"));
     }
-    if metadata.len() > IMAGE_DIFF_MAX_BYTES as u64 {
-        return Err(format!(
-            "The workspace image is larger than {} MiB; it was not loaded.",
-            IMAGE_DIFF_MAX_BYTES / (1024 * 1024)
-        ));
-    }
+    check_preview_payload_limit("The workspace image", metadata.len(), max)?;
     let file =
         std::fs::File::open(path).map_err(|error| format!("Open {path}: {error}"))?;
     let mut bytes = Vec::new();
-    file.take(IMAGE_DIFF_MAX_BYTES as u64)
+    file.take(max as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Read {path}: {error}"))?;
-    if bytes.len() > IMAGE_DIFF_MAX_BYTES {
-        return Err(format!(
-            "The workspace image is larger than {} MiB; it was not loaded.",
-            IMAGE_DIFF_MAX_BYTES / (1024 * 1024)
-        ));
-    }
+    check_preview_payload_limit("The workspace image", bytes.len() as u64, max)?;
     Ok(bytes)
+}
+
+fn read_local_image_bytes(path: &str) -> Result<Vec<u8>, String> {
+    read_local_image_bytes_with_limit(path, preview_diff_max_bytes())
 }
 
 fn human_bytes(bytes: usize) -> String {
@@ -11512,10 +11572,29 @@ fn parse_normal_hunk_header(line: &str) -> Option<(u32, u32, char, u32, u32)> {
     Some((old_start, old_count, op, new_start, new_count))
 }
 
+/// Parse a diff payload that has already passed the shared size cap. Callers
+/// that accept live output use `parse_diff_text` or the checked variant so an
+/// oversized command result becomes an explicit error instead of a view model.
+fn parse_diff_text_with_limit(raw: &str, max_bytes: usize) -> Result<DiffParse, String> {
+    check_preview_payload_limit("Diff output", raw.len() as u64, max_bytes)?;
+    Ok(parse_diff_text_body(raw))
+}
+
 /// Parse both the client's normal (`12c13` / `<` / `>`) output and unified
 /// (`@@ -a,b +c,d @@`) output. The returned rows are the unfiltered model; the
 /// whitespace filter is applied by `build_diff_view`.
+#[cfg(test)]
 fn parse_diff_text(raw: &str) -> DiffParse {
+    match parse_diff_text_with_limit(raw, preview_diff_max_bytes()) {
+        Ok(parsed) => parsed,
+        Err(reason) => DiffParse {
+            note: Some(reason),
+            ..DiffParse::default()
+        },
+    }
+}
+
+fn parse_diff_text_body(raw: &str) -> DiffParse {
     let mut parsed = DiffParse::default();
     let binary_header = raw.lines().any(|line| {
         let line = line.trim_start();
@@ -11535,14 +11614,8 @@ fn parse_diff_text(raw: &str) -> DiffParse {
         return parsed;
     }
 
-    let text = if raw.len() > DIFF_MAX_BYTES {
-        parsed.truncated = true;
-        &raw[..floor_char_boundary(raw, DIFF_MAX_BYTES)]
-    } else {
-        raw
-    };
     let mut lines: Vec<&str> = Vec::new();
-    let body = text.strip_suffix('\n').unwrap_or(text);
+    let body = raw.strip_suffix('\n').unwrap_or(raw);
     for line in body.split('\n') {
         if lines.len() >= DIFF_MAX_LINES {
             parsed.truncated = true;
@@ -11552,9 +11625,8 @@ fn parse_diff_text(raw: &str) -> DiffParse {
     }
     if parsed.truncated {
         parsed.note = Some(format!(
-            "Output truncated at {} lines / {} MiB; only the first part is shown.",
-            DIFF_MAX_LINES,
-            DIFF_MAX_BYTES / (1024 * 1024)
+            "Output truncated at {} lines; only the first part is shown.",
+            DIFF_MAX_LINES
         ));
     }
 
@@ -23018,7 +23090,7 @@ impl App {
                         }
                     } else if self.busy == Some(Job::DiffImage) {
                         if !self.diff.image.fetch_oversize {
-                            let room = IMAGE_DIFF_MAX_BYTES
+                            let room = preview_diff_max_bytes()
                                 .saturating_sub(self.diff.image.fetch_buf.len());
                             if data.len() > room {
                                 self.diff.image.fetch_oversize = true;
@@ -23058,14 +23130,14 @@ impl App {
                     } else if self.busy == Some(Job::ResolvePrintSource) {
                         if !self.resolve.source_oversize {
                             let text = String::from_utf8_lossy(&data).into_owned();
-                            let room = DIFF_MAX_BYTES
+                            let room = preview_diff_max_bytes()
                                 .saturating_sub(self.resolve.source_capture.len());
                             if text.len() > room {
                                 self.resolve.source_oversize = true;
                                 self.resolve.error = Some(format!(
                                     "The source revision is larger than {} MiB; the in-app \
                                      resolve view will not load it.",
-                                    DIFF_MAX_BYTES / (1024 * 1024)
+                                    preview_diff_max_mib()
                                 ));
                                 self.resolve.source_capture.clear();
                             } else {
@@ -23074,11 +23146,7 @@ impl App {
                         }
                     } else if self.busy == Some(Job::PreviewFetch) {
                         if !self.preview.fetch_oversize {
-                            let max = if self.preview.kind == PreviewKind::Image {
-                                PREVIEW_MAX_IMAGE_BYTES
-                            } else {
-                                PREVIEW_MAX_BYTES
-                            };
+                            let max = preview_diff_max_bytes();
                             let room = max.saturating_sub(self.preview.fetch_buf.len());
                             if data.len() > room {
                                 self.preview.fetch_oversize = true;
@@ -23090,7 +23158,7 @@ impl App {
                     } else if self.busy == Some(Job::TlvPrint) {
                         if !self.tlv.fetch_oversize {
                             let max = if self.tlv.image_mode {
-                                PREVIEW_MAX_IMAGE_BYTES
+                                preview_diff_max_bytes()
                             } else {
                                 TLV_MAX_REV_BYTES
                             };
@@ -29736,7 +29804,7 @@ impl App {
         let failure = if oversize {
             Some(format!(
                 "The depot image is larger than {} MiB; it was not loaded.",
-                IMAGE_DIFF_MAX_BYTES / (1024 * 1024)
+                preview_diff_max_mib()
             ))
         } else if error {
             Some(
@@ -30851,7 +30919,7 @@ impl App {
         if self.diff.capture_truncated {
             return;
         }
-        let room = DIFF_MAX_BYTES.saturating_sub(self.diff.capture.len());
+        let room = preview_diff_max_bytes().saturating_sub(self.diff.capture.len());
         if room == 0 {
             self.diff.capture_truncated = true;
             return;
@@ -30880,6 +30948,23 @@ impl App {
             return;
         }
         self.diff.loading = false;
+        if self.diff.capture_truncated {
+            self.diff.capture.clear();
+            self.diff.capture_truncated = false;
+            self.diff.raw_rows.clear();
+            self.diff.rows.clear();
+            self.diff.chunks.clear();
+            self.diff.added = 0;
+            self.diff.removed = 0;
+            self.diff.binary = false;
+            self.diff.truncated = false;
+            self.diff.note = None;
+            self.diff.error = Some(format!(
+                "The diff output is larger than {} MiB; it was not loaded.",
+                preview_diff_max_mib()
+            ));
+            return;
+        }
         if self.diff.capture.trim().is_empty() {
             let (error, note) = empty_diff_status(error);
             self.diff.error = error.map(str::to_string);
@@ -30890,10 +30975,28 @@ impl App {
             self.rebuild_diff_view();
             return;
         }
-        let parsed = parse_diff_text(&self.diff.capture);
+        let parsed = match parse_diff_text_with_limit(
+            &self.diff.capture,
+            preview_diff_max_bytes(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                self.diff.capture.clear();
+                self.diff.raw_rows.clear();
+                self.diff.rows.clear();
+                self.diff.chunks.clear();
+                self.diff.added = 0;
+                self.diff.removed = 0;
+                self.diff.binary = false;
+                self.diff.truncated = false;
+                self.diff.note = None;
+                self.diff.error = Some(reason);
+                return;
+            }
+        };
         self.diff.raw_rows = parsed.rows;
         self.diff.binary = parsed.binary;
-        self.diff.truncated = parsed.truncated || self.diff.capture_truncated;
+        self.diff.truncated = parsed.truncated;
         self.diff.note = parsed.note;
         if error {
             self.diff.error =
@@ -31290,7 +31393,7 @@ impl App {
         if self.resolve.capture_truncated {
             return;
         }
-        let room = DIFF_MAX_BYTES.saturating_sub(self.resolve.capture.len());
+        let room = preview_diff_max_bytes().saturating_sub(self.resolve.capture.len());
         if room == 0 {
             self.resolve.capture_truncated = true;
             return;
@@ -31311,7 +31414,7 @@ impl App {
         if self.resolve.diff_capture_truncated {
             return;
         }
-        let room = DIFF_MAX_BYTES.saturating_sub(self.resolve.diff_capture.len());
+        let room = preview_diff_max_bytes().saturating_sub(self.resolve.diff_capture.len());
         if room == 0 {
             self.resolve.diff_capture_truncated = true;
             return;
@@ -31344,10 +31447,52 @@ impl App {
         else {
             return;
         };
-        let parsed = parse_diff_text(&self.resolve.diff_capture);
+        let capture_truncated = self.resolve.diff_capture_truncated;
+        self.resolve.diff_capture_truncated = false;
+        if capture_truncated {
+            self.resolve.diff_capture.clear();
+            if let Some(record) = self.resolve.records.get_mut(index) {
+                record.diff_loading = false;
+                record.diff_raw.clear();
+                record.diff_rows.clear();
+                record.diff_chunks.clear();
+                record.diff_added = 0;
+                record.diff_removed = 0;
+                record.diff_binary = false;
+                record.diff_truncated = false;
+                record.diff_note = None;
+                record.diff_error = Some(format!(
+                    "The diff output is larger than {} MiB; it was not loaded.",
+                    preview_diff_max_mib()
+                ));
+            }
+            return;
+        }
+        let parsed = match parse_diff_text_with_limit(
+            &self.resolve.diff_capture,
+            preview_diff_max_bytes(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                self.resolve.diff_capture.clear();
+                if let Some(record) = self.resolve.records.get_mut(index) {
+                    record.diff_loading = false;
+                    record.diff_raw.clear();
+                    record.diff_rows.clear();
+                    record.diff_chunks.clear();
+                    record.diff_added = 0;
+                    record.diff_removed = 0;
+                    record.diff_binary = false;
+                    record.diff_truncated = false;
+                    record.diff_note = None;
+                    record.diff_error = Some(reason);
+                }
+                return;
+            }
+        };
         let whitespace = self.resolve.diff_whitespace;
         let (rows, chunks, added, removed) = build_diff_view(&parsed.rows, whitespace);
-        let truncated = parsed.truncated || self.resolve.diff_capture_truncated;
+        let truncated = parsed.truncated;
         if let Some(record) = self.resolve.records.get_mut(index) {
             record.diff_loading = false;
             record.diff_raw = parsed.rows;
@@ -31523,7 +31668,7 @@ impl App {
                 format!(
                     "The source revision is larger than {} MiB; the in-app resolve view will \
                      not load it.",
-                    DIFF_MAX_BYTES / (1024 * 1024)
+                    preview_diff_max_mib()
                 )
             } else {
                 "The source revision content was not returned; see the Log pane for the server \
@@ -42680,14 +42825,9 @@ impl App {
         self.preview.pending_fetch = false;
         if oversize {
             if key == self.preview.key {
-                let max = if self.preview.kind == PreviewKind::Image {
-                    PREVIEW_MAX_IMAGE_BYTES
-                } else {
-                    PREVIEW_MAX_BYTES
-                };
                 self.preview.error = Some(format!(
                     "The depot content is larger than {} MiB; the preview was not loaded.",
-                    max / (1024 * 1024)
+                    preview_diff_max_mib()
                 ));
             }
             return;
@@ -42718,6 +42858,7 @@ impl App {
         self.preview.lines.clear();
         self.preview.dimensions = None;
         self.preview.bytes = Some(bytes.clone());
+        let mut cacheable = true;
         match self.preview.kind {
             PreviewKind::Image => {
                 self.preview.dimensions = image_dimensions(&bytes[..], &self.preview.ext);
@@ -42737,6 +42878,30 @@ impl App {
                         "The PNG header could not be read; the image may be corrupt or incomplete."
                             .to_string(),
                     );
+                } else if let Some((width, height)) = self.preview.dimensions {
+                    if width == 0 || height == 0 {
+                        self.preview.error =
+                            Some("The PNG has an empty size and was not decoded.".to_string());
+                    } else if u64::from(width) * u64::from(height) > IMAGE_DIFF_MAX_PIXELS {
+                        self.preview.error = Some(format!(
+                            "The PNG is {width}×{height}; this view refuses to decode more than \
+                             {} megapixels.",
+                            IMAGE_DIFF_MAX_PIXELS / 1_000_000
+                        ));
+                    } else {
+                        let max_side = self.ctx.input(|input| input.max_texture_side) as u32;
+                        if width > max_side || height > max_side {
+                            self.preview.error = Some(format!(
+                                "The PNG is {width}×{height} px, beyond the renderer's {max_side} \
+                                 px texture limit."
+                            ));
+                        }
+                    }
+                }
+                if self.preview.error.is_some() {
+                    self.preview.bytes = None;
+                    self.preview.truncated = false;
+                    cacheable = false;
                 }
             }
             PreviewKind::Binary => {
@@ -42754,7 +42919,7 @@ impl App {
                 }
             }
         }
-        if !key.is_empty() {
+        if cacheable && !key.is_empty() {
             self.preview_cache
                 .insert(key, PreviewContent { bytes, truncated });
             self.prune_preview_cache();
@@ -43104,7 +43269,7 @@ impl App {
         {
             return;
         }
-        let room = DIFF_MAX_BYTES.saturating_sub(self.diff_summary.capture.len());
+        let room = preview_diff_max_bytes().saturating_sub(self.diff_summary.capture.len());
         if room == 0 {
             self.diff_summary.capture_truncated = true;
             return;
@@ -43128,6 +43293,22 @@ impl App {
         self.diff_summary.fetch_key.clear();
         self.diff_summary.loading = false;
         self.diff_summary.pending = false;
+        if self.diff_summary.capture_truncated {
+            self.diff_summary.capture.clear();
+            self.diff_summary.capture_truncated = false;
+            self.diff_summary.raw_rows.clear();
+            self.diff_summary.binary = false;
+            self.diff_summary.truncated = false;
+            self.diff_summary.note = None;
+            self.diff_summary.computed_mode = None;
+            self.diff_summary.added = 0;
+            self.diff_summary.removed = 0;
+            self.diff_summary.error = Some(format!(
+                "The diff summary output is larger than {} MiB; it was not loaded.",
+                preview_diff_max_mib()
+            ));
+            return;
+        }
         if self.diff_summary.capture.trim().is_empty() {
             self.diff_summary.requested = true;
             self.diff_summary.note = Some(if error {
@@ -43141,10 +43322,27 @@ impl App {
             }
             return;
         }
-        let parsed = parse_diff_text(&self.diff_summary.capture);
+        let parsed = match parse_diff_text_with_limit(
+            &self.diff_summary.capture,
+            preview_diff_max_bytes(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                self.diff_summary.capture.clear();
+                self.diff_summary.raw_rows.clear();
+                self.diff_summary.binary = false;
+                self.diff_summary.truncated = false;
+                self.diff_summary.note = None;
+                self.diff_summary.computed_mode = None;
+                self.diff_summary.added = 0;
+                self.diff_summary.removed = 0;
+                self.diff_summary.error = Some(reason);
+                return;
+            }
+        };
         self.diff_summary.raw_rows = parsed.rows;
         self.diff_summary.binary = parsed.binary;
-        self.diff_summary.truncated = parsed.truncated || self.diff_summary.capture_truncated;
+        self.diff_summary.truncated = parsed.truncated;
         self.diff_summary.note = parsed.note;
         self.diff_summary.computed_mode = None;
         if error {
@@ -45404,9 +45602,8 @@ impl App {
         ));
         if self.diff.truncated {
             out.push_str(&format!(
-                "# Note: output truncated at {} lines / {} MiB\n",
-                DIFF_MAX_LINES,
-                DIFF_MAX_BYTES / (1024 * 1024)
+                "# Note: output truncated at {} lines\n",
+                DIFF_MAX_LINES
             ));
         }
         if let Some(note) = &self.diff.note {
@@ -45712,9 +45909,8 @@ impl App {
         if self.diff.truncated {
             ui.label(
                 RichText::new(format!(
-                    "Output truncated at {} lines / {} MiB; only the first part is shown.",
-                    DIFF_MAX_LINES,
-                    DIFF_MAX_BYTES / (1024 * 1024)
+                    "Output truncated at {} lines; only the first part is shown.",
+                    DIFF_MAX_LINES
                 ))
                 .color(ACCENT),
             );
@@ -46801,15 +46997,14 @@ impl App {
             return;
         }
         if oversize {
-            let max = if self.tlv.image_mode {
-                PREVIEW_MAX_IMAGE_BYTES
+            let max_mib = if self.tlv.image_mode {
+                preview_diff_max_mib()
             } else {
-                TLV_MAX_REV_BYTES
+                (TLV_MAX_REV_BYTES / (1024 * 1024)) as u32
             };
             self.tlv.stopped = true;
             self.tlv.error = Some(format!(
-                "Revision #{rev} is larger than {} MiB; the time-lapse view was not loaded.",
-                max / (1024 * 1024)
+                "Revision #{rev} is larger than {max_mib} MiB; the time-lapse view was not loaded."
             ));
             return;
         }
@@ -49553,9 +49748,8 @@ impl App {
                                     if record.diff_truncated {
                                         ui.label(
                                             RichText::new(format!(
-                                                "Diff truncated at {} lines / {} MiB.",
-                                                DIFF_MAX_LINES,
-                                                DIFF_MAX_BYTES / (1024 * 1024)
+                                                "Diff truncated at {} lines.",
+                                                DIFF_MAX_LINES
                                             ))
                                             .color(ACCENT),
                                         );
@@ -72071,6 +72265,128 @@ mod activity_cancel_tests {
             .entries
             .iter()
             .any(|error| error.message.contains("Operation cancelled")));
+    }
+}
+
+#[cfg(test)]
+mod preview_limit_tests {
+    use super::{
+        check_preview_payload_limit, decode_preview_text, parse_diff_text_with_limit,
+        parse_preview_diff_max_mib, read_local_image_bytes_with_limit,
+        read_local_preview_with_limit, DiffLineKind, PreviewKind,
+        PREVIEW_DIFF_MAX_MIB_DEFAULT, PREVIEW_DIFF_MAX_MIB_MAX, PREVIEW_DIFF_MAX_MIB_MIN,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestFile(PathBuf);
+
+    impl TestFile {
+        fn new(tag: &str, bytes: &[u8]) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "forcecraft-preview-{}-{}-{tag}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, bytes).expect("write preview fixture");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn preview_cap_parses_only_the_documented_range() {
+        assert_eq!(parse_preview_diff_max_mib(None), Ok(PREVIEW_DIFF_MAX_MIB_DEFAULT));
+        assert_eq!(parse_preview_diff_max_mib(Some("1")), Ok(PREVIEW_DIFF_MAX_MIB_MIN));
+        assert_eq!(parse_preview_diff_max_mib(Some(" 16 ")), Ok(16));
+        assert_eq!(
+            parse_preview_diff_max_mib(Some("256")),
+            Ok(PREVIEW_DIFF_MAX_MIB_MAX)
+        );
+
+        for invalid in ["", "0", "257", "-1", "8.5", "lots"] {
+            assert!(
+                parse_preview_diff_max_mib(Some(invalid)).is_err(),
+                "{invalid:?} must not become an unlimited or fractional cap"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_payload_boundary_is_inclusive_and_larger_payloads_are_refused() {
+        assert!(check_preview_payload_limit("Text preview", 64, 64).is_ok());
+        assert!(check_preview_payload_limit("Text preview", 65, 64).is_err());
+
+        for kind in [PreviewKind::Text, PreviewKind::Image] {
+            let exact = TestFile::new("exact", &vec![b'a'; 64]);
+            let (bytes, truncated) =
+                read_local_preview_with_limit(exact.path().to_str().unwrap(), kind, 64)
+                    .expect("a payload at the cap is accepted");
+            assert_eq!(bytes.len(), 64);
+            assert!(!truncated);
+
+            let over = TestFile::new("over", &vec![b'a'; 65]);
+            let reason =
+                read_local_preview_with_limit(over.path().to_str().unwrap(), kind, 64)
+                    .expect_err("a payload above the cap is refused");
+            assert!(reason.contains("limit"), "{reason}");
+            assert!(reason.contains("not loaded"), "{reason}");
+        }
+
+        let workspace_image = TestFile::new("workspace-image", &vec![b'a'; 65]);
+        let reason =
+            read_local_image_bytes_with_limit(workspace_image.path().to_str().unwrap(), 64)
+                .expect_err("the image diff reader shares the cap");
+        assert!(reason.contains("limit"), "{reason}");
+    }
+
+    #[test]
+    fn diff_payload_above_the_cap_is_refused_and_the_boundary_parses() {
+        let payload = "@@ -1 +1 @@\n-old\n+new\n";
+        let boundary = payload.len();
+        let parsed = parse_diff_text_with_limit(payload, boundary)
+            .expect("a diff exactly at the cap is accepted");
+        assert_eq!(parsed.rows[0].kind, DiffLineKind::Hunk);
+
+        let reason = match parse_diff_text_with_limit(payload, boundary - 1) {
+            Ok(_) => panic!("a diff above the cap must be refused"),
+            Err(reason) => reason,
+        };
+        assert!(reason.contains("limit"), "{reason}");
+        assert!(reason.contains("not loaded"), "{reason}");
+    }
+
+    #[test]
+    fn small_previews_and_diffs_keep_their_normal_shape() {
+        let (lines, truncated) =
+            decode_preview_text(b"alpha\nbeta", false, "txt").expect("small text preview");
+        assert_eq!(lines, vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(!truncated);
+
+        let file = TestFile::new("small", b"alpha\nbeta\n");
+        let (bytes, truncated) =
+            read_local_preview_with_limit(file.path().to_str().unwrap(), PreviewKind::Text, 64)
+                .expect("small local preview");
+        assert_eq!(bytes, b"alpha\nbeta\n");
+        assert!(!truncated);
+
+        let parsed = parse_diff_text_with_limit(
+            "@@ -1 +1 @@\n-old\n+new\n",
+            PREVIEW_DIFF_MAX_MIB_DEFAULT as usize * 1024 * 1024,
+        )
+        .expect("small diff");
+        assert_eq!(parsed.rows[1].kind, DiffLineKind::Remove);
+        assert_eq!(parsed.rows[2].kind, DiffLineKind::Add);
     }
 }
 
