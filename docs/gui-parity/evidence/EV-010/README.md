@@ -118,6 +118,21 @@ run.
 | `145-gui-resolve-result.png` | P0-6 | Accept Source marks the record resolved (Source) and shows the merged workspace content. |
 | `146-gui-submit-shelve-resolve.txt` | P0-3, P0-5, P0-6 | Environment, setup, server checks and residual notes for the workflow run. |
 
+## Pending Edit routing live check (2026-12-04)
+
+A disposable loopback server and workspace held two opened files in numbered
+pending changelist 2. On the live debug GUI, the details-strip Edit button and
+the pending-changelist context item both opened the changelist editor. No
+Submit dialog appeared and the server still listed change 2 as pending after
+the routes were exercised.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `150-pending-details-edit.png` | P0-0.2 | Details Edit opens "Pending Changelist: 2" with the description, files, jobs, and Save/New/Delete/Cancel; no Submit control. |
+| `151-pending-context-menu.png` | P0-0.2 | Pending changelist context menu shows "Edit Pending Changelist '2'" and no submit action is invoked by opening the menu. |
+| `152-pending-context-edit-result.png` | P0-0.2 | The context item opens the same changelist editor for change 2. |
+| `153-pending-edit-routing.txt` | P0-0.2 | Environment, seed, input/capture method, server state before/after, and evidence that change 2 stayed pending and only change 1 was submitted. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -242,3 +257,7 @@ without updating its references.
 | `147-print-resume.txt` | fcc-only file-backed print resume: capability negotiation, exact size/digest, stale-offset restart and non-resume terminal path. |
 | `148-restore-drill-gate.txt` | Opt-in round-gate wrapper for the restore drill: bounded run, explicit skip, dry run and smoke test. |
 | `149-audit-chain.txt` | Optional tamper-evident audit hash chain, genesis/rotation rules, verifier and disabled-mode schema. |
+| `150-pending-details-edit.png` | Details Edit opens the pending changelist editor for change 2. |
+| `151-pending-context-menu.png` | Pending changelist context menu with "Edit Pending Changelist '2'". |
+| `152-pending-context-edit-result.png` | Context Edit opens the same changelist editor. |
+| `153-pending-edit-routing.txt` | Environment, server state and no-submit checks for the Pending Edit routing run. |
