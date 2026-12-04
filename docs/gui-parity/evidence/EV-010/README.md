@@ -189,6 +189,29 @@ filter bar, keeps its filter commands visibly disabled.
 | `179-gui-filter-disabled-files.png` | P0-0.5 | Files in Folder has no filter bar; Save Filter…, Clear Filter and Refresh Filter are greyed out in the menu. |
 | `180-gui-filter-builder.txt` | P0-0.5 | Environment, seed, input/capture method, the two defects and fixes, targeted checks and residual notes. |
 
+## Integrated diff viewer live check (2026-12-04)
+
+A disposable loopback server and workspace held a modified `demo.txt` with two
+text edits and one trailing-space-only edit, an unchanged `clean.txt`, and a
+120-line `long.txt` with two distant edits. On a private virtual X display the
+debug GUI opened the in-app diff, switched combined/side-by-side, changed the
+whitespace mode, stepped chunks and closed the window. The no-difference case
+exposed a misleading malformed-output note for a header-only payload; the
+parser now treats that payload as an empty comparison.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `181-gui-diff-open.png` | P0-4 | Combined head-vs-workspace diff for the modified `demo.txt`: +3/-3, three chunks and "Difference 1 of 3". |
+| `182-gui-diff-side-by-side.png` | P0-4 | Side-by-side mode keeps the pair, counts and chunk list and renders two aligned columns. |
+| `183-gui-diff-whitespace-ignored.png` | P0-4 | "Ignore Whitespace" drops the trailing-space-only change: +2/-2 and two chunks. |
+| `184-gui-diff-chunk-next.png` | P0-4 | Next selects "Difference 2 of 2" and scrolls to the second change. |
+| `185-gui-diff-closed.png` | P0-4 | Close returns to the Files view; the GUI process stayed alive with no child process, so no external viewer ran. |
+| `186-gui-diff-no-differences-before-fix.png` | P0-4 | Baseline defect: an unchanged file shows the misleading "did not contain any hunks" note next to "No differences to show." |
+| `187-gui-diff-no-differences.png` | P0-4 | After the fix: +0/-0, "No differences." and disabled Previous/Next. |
+| `188-gui-diff-long-open.png` | P0-4 | `long.txt` in Combined mode with two chunks about 100 lines apart. |
+| `189-gui-diff-long-chunk-next.png` | P0-4 | Next scrolls the long diff from the top of the file to "Difference 2 of 2". |
+| `190-gui-diff-live.txt` | P0-4 | Environment, build hashes, seed, method, defect and residual notes. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -344,3 +367,13 @@ without updating its references.
 | `178-gui-filter-pending-fixed.png` | Pending "Files is 1" after the fix: 2 matches and two rows. |
 | `179-gui-filter-disabled-files.png` | Files view with the filter commands visibly disabled. |
 | `180-gui-filter-builder.txt` | Filter facade run: environment, seed, method, defects, checks and residual. |
+| `181-gui-diff-open.png` | Combined head-vs-workspace diff for the modified demo.txt: +3/-3 and three chunks. |
+| `182-gui-diff-side-by-side.png` | Side-by-side mode with the same pair, counts and chunk list. |
+| `183-gui-diff-whitespace-ignored.png` | Ignore Whitespace drops the trailing-space-only change: +2/-2 and two chunks. |
+| `184-gui-diff-chunk-next.png` | Next selects "Difference 2 of 2" and scrolls to the second change. |
+| `185-gui-diff-closed.png` | Close returns to Files with the GUI still running and no external viewer. |
+| `186-gui-diff-no-differences-before-fix.png` | Baseline no-change defect: misleading "did not contain any hunks" note. |
+| `187-gui-diff-no-differences.png` | Fixed no-change result: "No differences." and disabled navigation. |
+| `188-gui-diff-long-open.png` | Long-file diff with two chunks about 100 lines apart. |
+| `189-gui-diff-long-chunk-next.png` | Next scrolls the long diff to "Difference 2 of 2". |
+| `190-gui-diff-live.txt` | Diff viewer run: environment, hashes, seed, method, defect and residual. |

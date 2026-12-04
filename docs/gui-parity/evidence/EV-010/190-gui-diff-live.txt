@@ -1,0 +1,103 @@
+Integrated diff viewer live check — 2026-12-04
+
+Task
+  P0-4 (issue #256): open a modified file's diff in-app, toggle whitespace,
+  jump chunks and close without an external process. Check combined and
+  side-by-side modes and the no-difference case.
+
+Build and environment
+  Base commit: 7189259 (origin/master).
+  Branch: issue/256-gui-diff-live; worktree ../fc-wt-256.
+  GUI: target/debug/forcecraft-gui built from this branch, SHA-256
+       b596909aa73b31adf7a610660814720f944ce98f925fe37eeb3d7decc6709687.
+       The pre-fix no-difference frame used the same source with the parser
+       change reverted, SHA-256
+       108ffbce65d017bbf321c05cc634dafa400762525e3d405361ca7a915241095d.
+  Client/server: target/debug/fcc SHA-256
+       0c54168084ad573935b830103b59551c7845374f28e217326eaa03cdade6bf08
+       and target/debug/forcecraft SHA-256
+       d2082044e21ea065f17b7e11549bb3fb5c18f0d3f1181eb7c7cbdbb11c67bf5c
+       from the same origin/master tree.
+  Display: private kwin_wayland virtual session (--virtual --xwayland,
+       --width 1400 --height 900, --socket wayland-fc256) with Xwayland on
+       :1. The shared host display :0 was not used because another issue's GUI
+       was live there and synthetic input was not attributable to one window.
+  Server: FORCECRAFT_PORT=17956, FORCECRAFT_ROOT=/tmp/opencode/fc-256/root,
+       FORCECRAFT_SUPERUSER=accept, loopback only.
+  Workspace: diffws, user accept, root /tmp/opencode/fc-256/ws,
+       view //depot/... //diffws/...
+  Settings: an isolated file selected with FORCECRAFT_GUI_SETTINGS and a
+       unique FORCECRAFT_GUI_SOCKET; no user settings file was read or
+       written.
+
+Seed data
+  change 1 "Diff seed": //depot/src/demo.txt#1 (40 lines) and
+    //depot/docs/clean.txt#1.
+  change 2 "Long diff seed": //depot/src/long.txt#1 (120 lines).
+  Pending: demo.txt opened for edit with line 3 and line 25 changed and line 40
+    changed only by trailing spaces; long.txt opened for edit with line 5 and
+    line 110 changed. clean.txt is unchanged in the workspace.
+
+Method
+  The live debug GUI was driven with XTest pointer events through libXtst on
+  the private display and captured as real X11 frames with
+  `import -window <id>`. Button positions were read from the rendered frames.
+  The server and workspace are disposable; no system service was created.
+
+Observed results
+  181 demo.txt diff opens in Combined mode: Left Head Revision #1, Right
+      Workspace, +3 / -3, three chunks and "Difference 1 of 3".
+  182 Side-by-side switches the body to two aligned columns while keeping the
+      same revision pair, counts and chunk list.
+  183 Whitespace "Ignore Whitespace" reduces the summary to +2 / -2 and
+      "Difference 1 of 2"; the trailing-space-only change at line 40 is gone
+      while the two real edits remain.
+  184 Next advances to "Difference 2 of 2", selects the second chunk and
+      scrolls the body to that region.
+  185 Close removes the Diff window and returns to the Files view. The GUI
+      process stayed alive with no child process, so no external viewer was
+      launched.
+  186 clean.txt before the parser fix: the window said "The diff output did not
+      contain any hunks that could be read." next to "No differences to show."
+      A header-only payload is a normal no-change result, not malformed output.
+  187 the same clean.txt after the fix: +0 / -0, "No differences." and
+      "No differences to show.", with Previous and Next disabled.
+  188 long.txt Combined diff: two chunks separated by about 100 lines.
+  189 Next on long.txt selects "Difference 2 of 2" and scrolls the body from
+      the top of the file to the second change.
+
+Defect found and fixed
+  The parser treated a no-change `user-diff` payload as malformed because the
+  output contains only the `====`, `---` and `+++` file headers. It now
+  recognises a payload made only of those headers as an empty comparison and
+  lets the caller show the existing "No differences." note. The malformed
+  warning is still produced for text that is not a diff at all.
+  Regression test:
+  diff_parse_tests::no_change_file_headers_are_not_malformed_output.
+
+Checks
+  cargo test -p forcecraft-gui diff_parse_tests
+    -> 9 passed, 0 failed.
+  scripts/check-evidence-index.sh
+    -> evidence-index: ok: 190 numbered files, contiguous 1..190, all indexed.
+  ./scripts/check-original-prose.sh
+    -> original-prose: ok.
+
+Residual
+  [PENDING] The Left/Right selectors expose Have, Head, Previous and Selected,
+  but this run exercised Head vs Workspace only. Revision-pair selection and
+  diff text export remain for a later acceptance pass; they are outside the
+  row's stated acceptance condition.
+  The private Xwayland display was needed only because the shared :0 session
+  had another issue's live GUI; it is not a product limitation.
+
+Artifacts
+  181-gui-diff-open.png
+  182-gui-diff-side-by-side.png
+  183-gui-diff-whitespace-ignored.png
+  184-gui-diff-chunk-next.png
+  185-gui-diff-closed.png
+  186-gui-diff-no-differences-before-fix.png
+  187-gui-diff-no-differences.png
+  188-gui-diff-long-open.png
+  189-gui-diff-long-chunk-next.png
