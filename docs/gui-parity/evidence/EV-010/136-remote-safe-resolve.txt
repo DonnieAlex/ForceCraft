@@ -1,0 +1,35 @@
+Remote safe resolve callback — 2026-12-04
+
+- fcc `user-resolve` advertises `resolveSafeCallback=1` in addition to the
+  existing `resolveCallback=1`/`resolveAck=1`.
+- A remote server (workspace I/O not enabled) handles `-as` in two cases:
+  - the incoming revision equals the recorded base revision: the workspace is
+    kept and the record is accepted as `target` without any workspace read;
+  - otherwise, when the client advertises the capability, the server sends a
+    `client-CheckFile`/`server-ResolveSafe` request containing the base size and
+    MD5. The client hashes its own confined workspace path and answers `same`,
+    `modified`, or `missing`.
+- `same` streams the source revision through the existing
+  `client-OpenFile`/`WriteFile`/`CloseFile` download and marks the record
+  resolved only after `client-ResolveAck` confirms the local write. Any other
+  answer leaves the record unresolved, prints the documented reason, and keeps
+  the workspace untouched.
+- A client without the capability is refused with
+  "safe resolve requires local workspace access; use -at, -ay or -am
+  explicitly." Legacy `-at` still uses the source callback; `-ay`/`-am` remain
+  decision-only.
+- The server never canonicalizes or opens the remote root. The forwarded path
+  must be lexically under the declared client root and must not contain `..`;
+  the client applies its own canonical workspace confinement before writing.
+- Verification:
+  - `cargo test -p forcecraft --bin forcecraft resolve` — 38 passed.
+  - `cargo test -p forcecraft-client` — 70 library and 18 `fcc` tests passed
+    (plus 0 load-harness and doc tests).
+  - Focused new tests: callback proof streams source and defers commit,
+    changed workspace leaves the record unresolved, no-capability client fails
+    closed, source-is-base succeeds without a callback, and remote lexical
+    confinement rejects sibling/`..` paths.
+- Limitation: the client sends only an equality proof, so remote `-as` reports
+  conservative chunk statistics (`1 yours`/`1 theirs`/`1 conflicting`) rather
+  than the reference's exact diff3 counts. A reference client that does not
+  advertise the callback keeps the previous refusal.
