@@ -18579,31 +18579,33 @@ fn accept_resolve_with(
                 }
                 ResolveChoice::Force => {
                     if !allow_local_io {
-                        return Err(format!(
-                            "{} - force resolve requires local workspace access; use -at or -ay.",
-                            rec.depot
-                        ));
-                    }
-                    let analysis = analyze_local_merge(st, client, &rec, root)?;
-                    if analysis.source_is_base {
-                        // The incoming side is unchanged: keep the workspace copy.
-                        ("target", Some(analysis.stats), false)
-                    } else if analysis.workspace_is_base {
-                        // The workspace is unchanged: take the incoming side.
-                        write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                            format!("{} - cannot write workspace file: {}", rec.depot, error)
-                        })?;
-                        ("source", Some(analysis.stats), false)
+                        // Remote clients own the merge result: the GUI writes
+                        // the edited workspace content and sends `-af` to
+                        // accept it. The server cannot read that path, so it
+                        // records the decision without a second merge pass.
+                        ("edit", None, false)
                     } else {
-                        // Unlike -am, -af keeps the merge result even when the engine
-                        // found conflicts. The reference labels that accept "edit".
-                        write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
-                            format!("{} - cannot write workspace file: {}", rec.depot, error)
-                        })?;
-                        if analysis.conflict {
-                            ("edit", Some(analysis.stats), false)
+                        let analysis = analyze_local_merge(st, client, &rec, root)?;
+                        if analysis.source_is_base {
+                            // The incoming side is unchanged: keep the workspace copy.
+                            ("target", Some(analysis.stats), false)
+                        } else if analysis.workspace_is_base {
+                            // The workspace is unchanged: take the incoming side.
+                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                                format!("{} - cannot write workspace file: {}", rec.depot, error)
+                            })?;
+                            ("source", Some(analysis.stats), false)
                         } else {
-                            ("merged", Some(analysis.stats), false)
+                            // Unlike -am, -af keeps the merge result even when the engine
+                            // found conflicts. The reference labels that accept "edit".
+                            write_workspace_file(&rec.local, &analysis.merged).map_err(|error| {
+                                format!("{} - cannot write workspace file: {}", rec.depot, error)
+                            })?;
+                            if analysis.conflict {
+                                ("edit", Some(analysis.stats), false)
+                            } else {
+                                ("merged", Some(analysis.stats), false)
+                            }
                         }
                     }
                 }
@@ -26133,9 +26135,10 @@ mod resolve_tests {
     }
 
     #[test]
-    fn remote_force_resolve_is_refused_with_a_reason() {
-        let (mut st, _local) = conflicted_state("local edit");
-        let error = accept_resolve(
+    fn remote_force_resolve_trusts_the_client_merge_result() {
+        let (mut st, local) = conflicted_state("local edit");
+        let before = std::fs::read_to_string(&local).unwrap();
+        let done = accept_resolve(
             &mut st,
             "ws1",
             "//depot/target.txt",
@@ -26145,8 +26148,13 @@ mod resolve_tests {
             false,
             false,
         )
-        .unwrap_err();
-        assert!(error.contains("force resolve requires local workspace access"), "{error}");
+        .unwrap();
+        assert!(!done.skipped);
+        assert!(done.record.resolved);
+        assert_eq!(done.record.accepted, "edit");
+        // The server never opens a remote workspace path; the client already
+        // wrote the merge result it is accepting.
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), before);
     }
 
     #[test]

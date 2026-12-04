@@ -477,3 +477,13 @@ without updating its references.
 | `216-shelve-failed.png` | Unreadable working copy: the shelf dialog keeps the file and shows the error. |
 | `217-shelve-failed-retained.png` | Pending row and content retained after the rejected shelf; no shelf published. |
 | `218-live-shelve-unshelve.txt` | Environment, seed, steps, two fixes, server checks and residual notes for the shelve run. |
+| `219-gui-resolve-dialog-source-target-merged.png` | Interactive Resolve page for `tgt_b.txt`: unresolved record, Source vs Target diff, editable merged pane, Accept Source/Target/Merged. |
+| `220-gui-resolve-accept-target-confirm.png` | Accept Target confirmation for `tgt_a.txt`, naming the workspace path. |
+| `221-gui-resolve-target-result.png` | `tgt_a.txt` resolved (Target); the log shows `user-resolve -ay` and the resolved list shows one file. |
+| `222-gui-resolve-accept-source-confirm.png` | Accept Source confirmation for `tgt_b.txt`. |
+| `223-gui-resolve-source-result.png` | `tgt_b.txt` resolved (Source); the log shows the source print, `user-resolve -at`, and the source content in the merged pane. |
+| `224-gui-resolve-merged-edited.png` | Merged pane edited in-app with both sides for `tgt_c.txt`. |
+| `225-gui-resolve-accept-merged-confirm.png` | Accept Merged confirmation for the edited `tgt_c.txt` buffer. |
+| `226-gui-resolve-merged-result.png` | `tgt_c.txt` resolved (Merged) after the fix; the log shows `user-resolve -af` and the server reports "- edit from //depot/src_c.txt". |
+| `227-gui-resolve-am-before-fix.png` | Pre-fix defect frame: `user-resolve -am` returned "automatic merge needs local workspace access"; the record stayed unresolved. |
+| `228-gui-resolve-live.txt` | Environment, seed, three accept paths, the `-am` defect and fix, server content checks and residual notes. |
