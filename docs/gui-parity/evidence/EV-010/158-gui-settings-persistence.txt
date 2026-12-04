@@ -1,0 +1,114 @@
+GUI settings persistence live check — 2026-12-04
+
+Task
+  P0-0.3 (issue #250): verify that the settings store keeps unknown keys and
+  that saved layout, tab, column and filter state survives an unrelated save
+  and a real kill/relaunch.
+
+Build and environment
+  Base commit: d81fbe1 (origin/master), worktree issue/250-gui-settings.
+  GUI: target/debug/forcecraft-gui, X11 backend on host display :0.
+  Server: target/release/forcecraft, FORCECRAFT_PORT=17888,
+          FORCECRAFT_ROOT=/tmp/opencode/fc-250/root,
+          FORCECRAFT_SUPERUSER=accept.
+  Workspace: accept-ws, user accept, root /tmp/opencode/fc-250/ws,
+          view //depot/... //accept-ws/...
+  Seed data: //depot/src/hello.txt#1 and //depot/docs/readme.md#1 in
+          change 1 ("Settings persistence seed").
+  Settings path: an isolated file selected with FORCECRAFT_GUI_SETTINGS.
+          No real user settings file was read or written.
+
+Seeded settings (excerpt)
+  server=127.0.0.1:17888
+  user=accept
+  client=accept-ws
+  cwd=/tmp/opencode/fc-250/ws
+  workspace_choice=accept-ws
+  insecure=0
+  synthetic.p0_0_3=persist-20261204-152725-61259190
+  ui.version=1
+  ui.tabs=files,pending,history
+  ui.current_tab=history
+  ui.window_w=1500
+  ui.window_h=900
+  ui.left_width=321.0
+  ui.bottom_height=210.0
+  ui.view.pending.columns=user:120.0:1;change:90.0:1;description:444.0:1;files:70.0:1
+  ui.view.pending.filter=1;4;1;1;0:2:EvidenceFilter|1:0:Acceptance
+  ui.view.pending.sort=user:0
+  ui.filters.version=1
+  ui.filters.pending.Acceptance=1;4;1;1;0:2:EvidenceFilter|1:0:Acceptance
+  ui.filters.pending.last=Acceptance
+
+Save 1 — unrelated UI snapshot
+  The GUI was launched with the connection dialog open so the seed state was
+  visible before any save (artifact 155). It connected to the disposable
+  server and loaded two depot files.
+  Action: the window was resized from 1500x900 to 1400x820 with an X11
+  ConfigureWindow request. The debounced UI snapshot writer then ran.
+  Observed: the settings file was rewritten (mtime 2026-12-04 15:30:01,
+  size 10497 bytes). ui.window_w and ui.window_h changed to 1400 and 820;
+  synthetic.p0_0_3, the five connection keys and every seeded tab/column/
+  filter value were still present. File mode stayed 0600.
+
+Save 2 — five-key connection save
+  This exercises persist_settings, the path that originally truncated the
+  store to a fixed slice. A second isolated file was seeded with
+  synthetic.p0_0_3=fivekey-20261204-153208-ae9dcaf5 and
+  ui.refresh.interval=2, then the GUI was connected to the disposable server.
+  Action: the server was stopped. The 2-second active-view refresh failed,
+  marked the link lost and armed automatic reconnect. begin_reconnect calls
+  persist_settings before probing, so the five-key save ran without any
+  mouse or keyboard input.
+  Observed: the file was rewritten 2 seconds after the server stopped
+  (mtime 2026-12-04 15:34:55, size 10496 bytes). The five connection keys
+  (server, user, client, cwd, insecure) plus workspace_choice were intact,
+  synthetic.p0_0_3 still held the seeded value, and the layout/tab/filter
+  keys were unchanged. File mode stayed 0600.
+
+Kill / relaunch
+  Action: after save 1 the GUI was terminated with SIGKILL (no shutdown
+  flush), then relaunched against the same settings file and the live
+  disposable server.
+  Observed in artifact 156:
+    - inner window restored to 1400x820;
+    - tab strip contains exactly Files in Folder, Pending Changelists and
+      History, with History active;
+    - left tree width is the saved 321 px and the bottom log area is the
+      saved 210 px;
+    - the GUI reconnected and listed the two seeded depot files.
+  A copy of the file with ui.current_tab=pending was used for artifact 157 so
+  the Pending view could be captured without synthetic input. It shows the two
+  saved filter rows ("User starts with EvidenceFilter", "Workspace is
+  Acceptance"), the matching filter summary, and the saved column order
+  User, Change, Description, Files.
+
+Automated regression
+  A focused test was added under the existing SETTINGS_TEST_LOCK guard:
+  settings_persistence_tests::five_key_and_ui_saves_keep_unknown_keys_and_ui_state.
+  It seeds the synthetic key plus connection/tab/window/filter values, runs
+  persist_settings and persist_ui_state, and asserts that the synthetic key,
+  updated connection values and every UI value survive, and that the file is
+  mode 0600.
+  Command: cargo test -p forcecraft-gui five_key_and_ui_saves_keep_unknown_keys_and_ui_state
+  Result: 1 passed, 0 failed.
+
+Result
+  Pass for the P0-0.3 acceptance check: unknown keys survive both save paths,
+  existing values update in place, and layout/tab/column/filter state survives
+  kill/relaunch. No production persistence defect was exposed by this run.
+
+Residual
+  [PENDING] The run did not simulate a power loss or a crash in the middle of
+  the write itself. save_settings_to writes the file directly and then sets
+  0600, so the stricter "atomic write" item in the P0-0.3 definition of done is
+  not proven by this evidence. Permissions were verified (0600) and a partial
+  write was not observed.
+
+Artifacts
+  155-gui-settings-before-save.png   seeded GUI before save 1 (connected,
+                                     connection dialog open)
+  156-gui-settings-after-restart.png SIGKILL/relaunch: restored window size,
+                                     tab set and History tab, saved splitters
+  157-gui-settings-pending-filter.png Pending view: restored filter rows and
+                                     column order

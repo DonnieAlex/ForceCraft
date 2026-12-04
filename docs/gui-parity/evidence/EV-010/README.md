@@ -262,3 +262,7 @@ without updating its references.
 | `152-pending-context-menu.png` | Pending changelist context menu with "Edit Pending Changelist '2'". |
 | `153-pending-context-edit-result.png` | Context Edit opens the same changelist editor. |
 | `154-pending-edit-routing.txt` | Environment, server state and no-submit checks for the Pending Edit routing run. |
+| `155-gui-settings-before-save.png` | Seeded settings loaded into the live GUI before the unrelated save. |
+| `156-gui-settings-after-restart.png` | SIGKILL/relaunch restored the saved window size, tab set, History tab and splitters. |
+| `157-gui-settings-pending-filter.png` | Pending view restored the saved filter rows and column order. |
+| `158-gui-settings-persistence.txt` | Settings persistence run: seed, two save paths, kill/relaunch and residual notes. |
