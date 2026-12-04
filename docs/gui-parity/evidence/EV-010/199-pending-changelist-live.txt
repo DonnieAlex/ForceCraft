@@ -116,15 +116,15 @@ Residual notes
     the default changelist after the run.
 
 Artifacts
-  174-pending-create-before-fix.png
-  175-pending-create-form.png
-  176-pending-created.png
-  177-pending-move-before-fix.png
-  178-pending-move-dialog.png
-  179-pending-moved.png
-  180-pending-removed.png
-  181-pending-job-added.png
-  182-pending-submit-dialog.png
-  183-pending-submitted.png
-  184-pending-submitted-view.png
-  185-pending-changelist-live.txt
+  188-pending-create-before-fix.png
+  189-pending-create-form.png
+  190-pending-created.png
+  191-pending-move-before-fix.png
+  192-pending-move-dialog.png
+  193-pending-moved.png
+  194-pending-removed.png
+  195-pending-job-added.png
+  196-pending-submit-dialog.png
+  197-pending-submitted.png
+  198-pending-submitted-view.png
+  199-pending-changelist-live.txt

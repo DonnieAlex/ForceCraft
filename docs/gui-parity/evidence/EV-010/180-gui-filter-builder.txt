@@ -1,0 +1,101 @@
+Filter builder facade live check — 2026-12-04
+
+Task
+  P0-0.5 (issue #252): confirm that the filter field/operator controls work,
+  that a predicate either filters the visible rows or is visibly ignored with
+  a reason, and that the match count never disagrees with the table.
+
+Build and environment
+  Base commit: 420007b (origin/master).
+  Branch: issue/252-gui-filter-facade; worktree ../fc-wt-252.
+  GUI: target/debug/forcecraft-gui, SHA-256
+       a1cc175df7dde912dc07b4a5fa161aecf629e0b368bea39888fa1bba6ece01a4,
+       X11 backend on host display :0.
+  Server: target/debug/forcecraft, FORCECRAFT_PORT=17932,
+          FORCECRAFT_ROOT=/tmp/opencode/fc-252/root,
+          FORCECRAFT_SUPERUSER=accept.
+  Workspace: accept-ws, user accept, root /tmp/opencode/fc-252/ws,
+             view //depot/... //accept-ws/...
+  Settings: an isolated file selected with FORCECRAFT_GUI_SETTINGS; no user
+            settings file was read or written. A unique single-instance socket
+            kept this run separate from other GUI instances on the display.
+
+Seed data
+  change 1 "Initial filter seed": //depot/src/hello.txt#1,
+    //depot/docs/readme.md#1, //depot/src/util.rs#1, //depot/src/lib.rs#1.
+  change 2 "Second change alpha": //depot/src/hello.txt#2.
+  change 3 "Third change beta": //depot/src/util.rs#2.
+  pending change 4 "Pending alpha changelist": docs/readme.md opened for edit.
+  pending change 5 "Pending beta changelist": src/lib.rs opened for edit.
+  stream depot "streams" (depth //streams/1) with //streams/main (mainline),
+    //streams/dev (development), //streams/feat (development) and
+    //streams/rel (release).
+  The server and workspace are disposable; no system service was created.
+
+Method
+  The live debug GUI was driven with XTest pointer and keyboard events through
+  libXtst and captured as real X11 frames with `import -window <id>`. The same
+  branch produced the before and after frames; only Gui/src/main.rs and its
+  two fixes differ between them.
+
+Observed results
+  174 Initial Streams view after Clear Filter: field "Stream Root", operator
+      "contains", empty value, summary "Filter: none applied", and 4 matches
+      for the four rows dev, feat, main and rel. Summary and table agree.
+  175 After clicking the field control four times, the operator twice, and
+      typing a value: field "Type", operator "is", value "development",
+      summary "Filter: Type is "development"", 2 matches, and exactly the two
+      development rows (dev, feat). The predicate is applied to the table.
+  176 After one more field click: field "Depot" (the sixth Streams field), same
+      operator and value. The summary reads
+      "Filter: Depot is "development" (ignored: no data)"; the view returns to
+      4 matches and four rows, so an unsupported field is visibly ignored and
+      does not silently hide rows. The Owner field behaves the same way.
+  177 Before the fix, Pending with "Files is "1"" reported "2 matches" while
+      the table still drew three changelists: the default changelist with 0
+      files, plus changes 4 and 5. The count and the visible rows disagreed.
+  178 After the fix, the same Pending filter reports "2 matches" and draws only
+      changes 4 and 5; the empty default changelist is gone.
+  179 Files in Folder has no filter bar. Its Search menu shows "Save Filter...",
+      "Clear Filter" and "Refresh Filter" greyed out; the menu model records
+      the reason "This view has no filter bar" for the two filter commands.
+
+Defects found and fixed
+  1. Pending filter conditions changed the count but not the table.
+     visible_rows() returned pending_rows() for Pending, while filter_count()
+     used table_rows(). The generic filter model therefore never reached the
+     Pending list. visible_rows(MainTab::Pending) now returns table_rows(tab),
+     so the summary, the count and the drawn rows share one filtered model.
+     Regression test: pending_changelist_tests::
+     pending_filter_count_matches_visible_rows.
+  2. The Streams "Depot" field was labelled "(ignored: no data)" but
+     App::filter_column still mapped it to the Stream Root column. It could
+     therefore hide every row while claiming to be ignored. filter_column no
+     longer maps that unsupported field, so the label and the behaviour agree.
+     Regression test: saved_filter_tests::
+     streams_filter_support_matches_the_applied_columns.
+
+Targeted checks
+  cargo test -p forcecraft-gui
+    -> 152 passed, 0 failed, 0 ignored.
+  ./scripts/check-evidence-index.sh
+    -> evidence-index: ok: 180 numbered files, contiguous 1..180, all indexed.
+  ./scripts/check-original-prose.sh
+    -> original-prose: ok.
+
+Residual
+  [PENDING] The field and operator controls advance to the next value on each
+  click; they do not open a popup list. Every click updates the predicate and
+  is reflected in the summary and count, so the P0-0.5 acceptance is met, but
+  a direct chooser remains UI polish for P0-11 (saved filters and filter
+  parity).
+
+Artifacts
+  174-gui-filter-streams-initial.png   Streams, no filter, 4 matches / 4 rows
+  175-gui-filter-streams-applied.png   Streams, Type is "development",
+                                       2 matches / 2 rows
+  176-gui-filter-field-ignored.png     Streams, Depot labelled ignored,
+                                       4 matches / 4 rows
+  177-gui-filter-pending-bug.png       Pending, before fix: 2 matches / 3 rows
+  178-gui-filter-pending-fixed.png     Pending, after fix: 2 matches / 2 rows
+  179-gui-filter-disabled-files.png    Files, filter commands disabled
