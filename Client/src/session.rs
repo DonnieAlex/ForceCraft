@@ -1296,12 +1296,12 @@ impl<'a> Session<'a> {
                 .filter(|safe| fs::metadata(safe).map(|m| m.len() <= 16 * 1024 * 1024).unwrap_or(false))
                 .and_then(|safe| fs::read(safe).ok())
                 .unwrap_or_default();
-            let server_text = String::from_utf8_lossy(&dl.data);
-            let local_text = String::from_utf8_lossy(&local);
             let unified = dl.diff_flags.as_deref() == Some("u");
             // The server's header names the depot revision first and the
             // workspace file second, so the depot revision is the old side.
-            let rendered = diff_text(&server_text, &local_text, unified);
+            // Keep the raw bytes so binary detection is not hidden by a lossy
+            // text conversion.
+            let rendered = diff_bytes(&dl.data, &local, unified);
             self.ui.text(rendered.as_bytes());
         }
     }
@@ -1593,23 +1593,61 @@ fn collect_files(dir: &Path, out: &mut Vec<String>, limit: usize) {
     }
 }
 
+/// One logical line with its original terminator state. The text keeps any
+/// carriage return from a CRLF pair so a line-ending change is a real change,
+/// while `terminated` records whether the file ended the line with `\n`.
+#[derive(Clone, Copy)]
+struct DiffLine<'a> {
+    text: &'a str,
+    terminated: bool,
+}
+
 #[derive(Clone, Copy)]
 enum Edit<'a> {
-    Equal(&'a str),
-    Delete(&'a str),
-    Insert(&'a str),
+    Equal(DiffLine<'a>),
+    Delete(DiffLine<'a>),
+    Insert(DiffLine<'a>),
+}
+
+/// Split on `\n` without normalizing line endings. A final line without a
+/// newline is retained un-terminated; a trailing newline does not invent an
+/// extra empty line. This matches the reference when it shows `\r` as content
+/// and omits the separator for a final line that has none.
+fn split_diff_lines(text: &str) -> Vec<DiffLine<'_>> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (newline, _) in text.match_indices('\n') {
+        lines.push(DiffLine {
+            text: &text[start..newline],
+            terminated: true,
+        });
+        start = newline + 1;
+    }
+    if start < text.len() {
+        lines.push(DiffLine {
+            text: &text[start..],
+            terminated: false,
+        });
+    }
+    lines
+}
+
+/// Line equality ignores only the presence of the final terminator; a
+/// carriage return stays part of the content, so CRLF and LF differ.
+fn same_line(a: DiffLine<'_>, b: DiffLine<'_>) -> bool {
+    a.text == b.text
 }
 
 /// Longest-common-subsequence line diff. Files larger than the table limit fall
 /// back to a line-by-line comparison rather than allocating unbounded memory.
-fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Edit<'a>> {
+fn edit_script<'a>(a: &[DiffLine<'a>], b: &[DiffLine<'a>]) -> Vec<Edit<'a>> {
     let n = a.len();
     let m = b.len();
     let mut out = Vec::with_capacity(n + m);
     if n.saturating_mul(m) > 4_000_000 {
         let (mut i, mut j) = (0, 0);
         while i < n && j < m {
-            if a[i] == b[j] {
+            if same_line(a[i], b[j]) {
                 out.push(Edit::Equal(a[i]));
                 i += 1;
                 j += 1;
@@ -1620,15 +1658,15 @@ fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Edit<'a>> {
                 j += 1;
             }
         }
-        out.extend(a[i..].iter().map(|l| Edit::Delete(l)));
-        out.extend(b[j..].iter().map(|l| Edit::Insert(l)));
+        out.extend(a[i..].iter().map(|l| Edit::Delete(*l)));
+        out.extend(b[j..].iter().map(|l| Edit::Insert(*l)));
         return out;
     }
 
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            dp[i][j] = if a[i] == b[j] {
+            dp[i][j] = if same_line(a[i], b[j]) {
                 dp[i + 1][j + 1] + 1
             } else {
                 dp[i + 1][j].max(dp[i][j + 1])
@@ -1638,7 +1676,7 @@ fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Edit<'a>> {
 
     let (mut i, mut j) = (0, 0);
     while i < n && j < m {
-        if a[i] == b[j] {
+        if same_line(a[i], b[j]) {
             out.push(Edit::Equal(a[i]));
             i += 1;
             j += 1;
@@ -1650,9 +1688,33 @@ fn edit_script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<Edit<'a>> {
             j += 1;
         }
     }
-    out.extend(a[i..].iter().map(|l| Edit::Delete(l)));
-    out.extend(b[j..].iter().map(|l| Edit::Insert(l)));
+    out.extend(a[i..].iter().map(|l| Edit::Delete(*l)));
+    out.extend(b[j..].iter().map(|l| Edit::Insert(*l)));
     out
+}
+
+/// The reference client's whole-output refusal for a binary pair.
+const BINARY_DIFF_REASON: &str = "(... files differ ...)\n";
+const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file\n";
+
+/// Binary data has no line structure to show. NUL bytes and invalid UTF-8 are
+/// the signals available on this side of the diff protocol.
+fn is_binary_diff(data: &[u8]) -> bool {
+    data.contains(&0) || std::str::from_utf8(data).is_err()
+}
+
+/// Render a p4-style diff from the raw sides. Binary pairs refuse with the
+/// reference reason instead of lossy text.
+fn diff_bytes(old: &[u8], new: &[u8], unified: bool) -> String {
+    if old == new {
+        return String::new();
+    }
+    if is_binary_diff(old) || is_binary_diff(new) {
+        return BINARY_DIFF_REASON.to_string();
+    }
+    let old = String::from_utf8_lossy(old);
+    let new = String::from_utf8_lossy(new);
+    diff_text(&old, &new, unified)
 }
 
 /// Render a p4-style diff. `a` is the depot revision (old), `b` the local file.
@@ -1660,8 +1722,8 @@ fn diff_text(local: &str, server: &str, unified: bool) -> String {
     if local == server {
         return String::new();
     }
-    let a: Vec<&str> = local.lines().collect();
-    let b: Vec<&str> = server.lines().collect();
+    let a = split_diff_lines(local);
+    let b = split_diff_lines(server);
     let script = edit_script(&a, &b);
     if unified {
         unified_hunks(&script)
@@ -1718,14 +1780,25 @@ fn normal_hunks(script: &[Edit<'_>]) -> String {
                     ));
                 }
                 out.push('\n');
+                // A side that ends without a newline omits the separator, so
+                // the following line (or the end of the output) follows
+                // immediately, exactly as the reference prints it.
                 for line in &deletes {
-                    out.push_str(&format!("< {line}\n"));
+                    out.push_str("< ");
+                    out.push_str(line.text);
+                    if line.terminated {
+                        out.push('\n');
+                    }
                 }
                 if old_count > 0 && new_count > 0 {
                     out.push_str("---\n");
                 }
                 for line in &inserts {
-                    out.push_str(&format!("> {line}\n"));
+                    out.push_str("> ");
+                    out.push_str(line.text);
+                    if line.terminated {
+                        out.push('\n');
+                    }
                 }
                 old_line += old_count;
                 new_line += new_count;
@@ -1745,7 +1818,7 @@ fn line_range(start: usize, count: usize) -> String {
 }
 
 fn unified_hunks(script: &[Edit<'_>]) -> String {
-    let tags: Vec<(char, &str)> = script
+    let tags: Vec<(char, DiffLine<'_>)> = script
         .iter()
         .map(|e| match e {
             Edit::Equal(l) => (' ', *l),
@@ -1808,8 +1881,14 @@ fn unified_hunks(script: &[Edit<'_>]) -> String {
         ));
         for (tag, line) in &tags[start..end] {
             out.push(*tag);
-            out.push_str(line);
+            out.push_str(line.text);
+            // Unified output terminates every rendered line, then names the
+            // missing newline once on the changed side that lacks it. Context
+            // lines without a newline are not annotated by the reference.
             out.push('\n');
+            if !line.terminated && *tag != ' ' {
+                out.push_str(NO_NEWLINE_MARKER);
+            }
         }
     }
     out
@@ -1925,6 +2004,111 @@ mod tests {
         assert!(insert.contains("1a2"), "{insert}");
         let delete = diff_text("a\nb\nc\n", "a\nc\n", false);
         assert!(delete.contains("2d1"), "{delete}");
+    }
+
+    #[test]
+    fn binary_diff_refuses_with_the_reference_reason() {
+        let old = b"alpha\n\0old\n";
+        let new = b"alpha\n\0new\n";
+        assert_eq!(diff_bytes(old, new, false), "(... files differ ...)\n");
+        assert_eq!(diff_bytes(old, new, true), "(... files differ ...)\n");
+
+        // Invalid UTF-8 is binary too, and an equal pair still renders nothing.
+        let invalid = b"text\n\xff\n";
+        assert_eq!(
+            diff_bytes(invalid, b"text\n\xfe\n", false),
+            "(... files differ ...)\n"
+        );
+        assert_eq!(diff_bytes(old, old, false), "");
+    }
+
+    #[test]
+    fn normal_diff_omits_the_missing_final_newline_on_the_correct_side() {
+        // Only the new side lacks the newline: its line runs to end of output.
+        assert_eq!(
+            diff_text("a\nb\nc\n", "a\nb\nDELTA", false),
+            "3c3\n< c\n---\n> DELTA"
+        );
+        // Only the old side lacks it: `---` follows that line immediately.
+        assert_eq!(
+            diff_text("a\nb\nc", "a\nb\nDELTA\n", false),
+            "3c3\n< c---\n> DELTA\n"
+        );
+    }
+
+    #[test]
+    fn unified_diff_marks_a_missing_newline_once_on_each_changed_side() {
+        assert_eq!(
+            diff_text("a\nb\nc", "a\nb\nDELTA", true),
+            concat!(
+                "@@ -1,3 +1,3 @@\n",
+                " a\n",
+                " b\n",
+                "-c\n",
+                "\\ No newline at end of file\n",
+                "+DELTA\n",
+                "\\ No newline at end of file\n",
+            )
+        );
+        assert_eq!(
+            diff_text("a\nb\nc", "a\nb\nDELTA\n", true),
+            concat!(
+                "@@ -1,3 +1,3 @@\n",
+                " a\n",
+                " b\n",
+                "-c\n",
+                "\\ No newline at end of file\n",
+                "+DELTA\n",
+            )
+        );
+        assert_eq!(
+            diff_text("a\nb\nc\n", "a\nb\nDELTA", true),
+            concat!(
+                "@@ -1,3 +1,3 @@\n",
+                " a\n",
+                " b\n",
+                "-c\n",
+                "+DELTA\n",
+                "\\ No newline at end of file\n",
+            )
+        );
+    }
+
+    #[test]
+    fn crlf_differences_keep_their_carriage_returns() {
+        assert_eq!(
+            diff_text("alpha\nbeta\ngamma\n", "alpha\r\nbeta\r\ngamma\r\n", false),
+            concat!(
+                "1,3c1,3\n",
+                "< alpha\n",
+                "< beta\n",
+                "< gamma\n",
+                "---\n",
+                "> alpha\r\n",
+                "> beta\r\n",
+                "> gamma\r\n",
+            )
+        );
+        assert_eq!(
+            diff_text("alpha\nbeta\ngamma\n", "alpha\r\nbeta\r\ngamma\r\n", true),
+            concat!(
+                "@@ -1,3 +1,3 @@\n",
+                "-alpha\n",
+                "-beta\n",
+                "-gamma\n",
+                "+alpha\r\n",
+                "+beta\r\n",
+                "+gamma\r\n",
+            )
+        );
+    }
+
+    #[test]
+    fn tabs_and_trailing_whitespace_are_not_normalized() {
+        assert_eq!(
+            diff_text("one\ttwo  \nend\n", "one\tTWO  \nend\n", false),
+            "1c1\n< one\ttwo  \n---\n> one\tTWO  \n"
+        );
     }
 
     #[test]
