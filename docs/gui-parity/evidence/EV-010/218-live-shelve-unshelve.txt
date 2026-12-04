@@ -65,12 +65,12 @@ Observed defects and fixes
 GUI steps and observations
   1. Pending listed the default changelist and change 2 (one file). The change 2
      context menu opened "Shelve Files: 2".
-     Capture 188: target change 2, description "Live shelf acceptance edit",
+     Capture 210: target change 2, description "Live shelf acceptance edit",
      Files (1 of 1 included) with //depot/src/hello.txt checked, the revert
      checkbox on, and Shelve/Cancel.
   2. Shelve. The log reported "Shelving files for change 2.", then
      "Change 2 files shelved." and "//depot/src/hello.txt#1 - was edit, reverted".
-     Capture 189: Pending shows change 2 with "Shelved Items (1)" and
+     Capture 211: Pending shows change 2 with "Shelved Items (1)" and
      "//depot/src/hello.txt (shelved)"; no error toast appears.
      Local file after the revert:
        first revision
@@ -81,13 +81,13 @@ GUI steps and observations
        change -o 2 -> Status: shelved, Files: //depot/src/hello.txt # edit
        opened -> File(s) not opened on this client.
   3. The change 2 context menu opened "Unshelve: default".
-     Capture 190: shelf 2, source change 2 by accept@accept-ws, target default,
+     Capture 212: shelf 2, source change 2 by accept@accept-ws, target default,
      Files (1 of 1 included) with //depot/src/hello.txt, and the limitation note
      that the core has no shelf-revision query.
   4. Unshelve. The log reported
      "//depot/src/hello.txt#1 - unshelved, opened for edit" and
      "//depot/src/hello.txt#1 - edit default change (text)".
-     Capture 191: the default changelist has one open file and change 2 still
+     Capture 213: the default changelist has one open file and change 2 still
      shows its shelved item.
      Local file after the unshelve:
        workspace edit before shelve
@@ -97,11 +97,11 @@ GUI steps and observations
      does not exist. Server `opened` lists //depot/src/hello.txt in the default
      changelist; `changes -s shelved` still lists change 2.
   5. Delete Shelved. The change 2 context menu opened "Delete Shelved Files".
-     Capture 192: "Delete the shelved files in change 2? This cannot be undone."
+     Capture 214: "Delete the shelved files in change 2? This cannot be undone."
      with "1 shelved file(s) will be removed." and Delete/Cancel.
   6. Delete. The log reported "Change 2 shelved files deleted." and the shelf
      row disappeared.
-     Capture 193: change 2 shows "Shelved Items (0)"; the default changelist
+     Capture 215: change 2 shows "Shelved Items (0)"; the default changelist
      still has the unshelved file. Local content still has sha256 2e6fd2c2...
      Server after the delete:
        changes -s shelved -> no rows
@@ -123,8 +123,8 @@ Rejected shelf path
     - `changes -s shelved` stayed empty, so no partial shelf was published;
     - the working copy was unchanged:
       sha256 b7e9a7e4bb917a2d29fbdce6e1c2a46499097925f3bb60b046c734804bf2d21a
-  Capture 194 is the dialog with the error and the retained file row. Capture
-  195 is the same state after closing the dialog: the Pending row for change 3
+  Capture 216 is the dialog with the error and the retained file row. Capture
+  217 is the same state after closing the dialog: the Pending row for change 3
   is still present with one file and the command-error notification names the
   unreadable path. The file mode was restored to 644 after the check.
 

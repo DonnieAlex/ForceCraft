@@ -208,6 +208,32 @@ and then submitted. Server `change -o`, `files`, `opened`, `changes` and
 | `186-submit-result.png` | P0-2 | The dialog reports "Change 2 was submitted." and Pending drops to one match (the default changelist). |
 | `187-submit-live.txt` | P0-2 | Build hashes, seed, GUI steps, server before/after output, checks and residual notes. |
 
+## Pending changelist editing live check (2026-12-04)
+
+A disposable loopback server held three files opened for edit in the default
+changelist and one job. The live GUI created a numbered changelist, moved the
+open files into it, removed one back to the default, attached the job, and
+submitted the remaining two files. The server describe, opened list and job
+fix list match the dialog state. The check exposed three real defects: the
+New form's Save was disabled, an untouched move into an existing changelist
+cleared its description, and the server rejected a reopen to the default
+changelist. All three are fixed in this branch and the frames below are the
+acceptance record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `188-pending-create-before-fix.png` | P0-3 | Baseline defect: the New form shows a filled description but Save is disabled, and the read-only note describes the default changelist. |
+| `189-pending-create-form.png` | P0-3 | Fixed creation form: Save is enabled and the default-changelist note is absent. |
+| `190-pending-created.png` | P0-3 | After Save, change 2 exists with the entered description; the editor now edits change 2 and the log reports "Change 2 created." |
+| `191-pending-move-before-fix.png` | P0-3 | Baseline defect: the move form targets change 2 but its description field is empty instead of showing the existing description. |
+| `192-pending-move-dialog.png` | P0-3 | Fixed move form: the target description is loaded, so an untouched move preserves it. |
+| `193-pending-moved.png` | P0-3 | All three default-changelist files moved into change 2; the server lists them in change 2. |
+| `194-pending-removed.png` | P0-3 | `readme.md` removed back to the default changelist; change 2 now has the two acceptance files and the log reports the reopen to the default change. |
+| `195-pending-job-added.png` | P0-3 | JOB-001 attached in the editor; Jobs (1) shows the job and the server reports the fix as open. |
+| `196-pending-submit-dialog.png` | P0-3 | Submit Changelist: 2 shows two included files and the attached job. |
+| `197-pending-submitted.png` | P0-3 | After Submit, change 2 is submitted, the two files are at `#2`, and only the default changelist remains pending. |
+| `198-pending-submitted-view.png` | P0-3 | Submitted Changelists lists change 2 "GUI pending changelist check". |
+| `199-pending-changelist-live.txt` | P0-3 | Environment, build hashes, seed, step log, defect descriptions and server describe/opened/fixes output. |
 ## Shelve and unshelve live check (2026-12-04)
 
 A disposable loopback server held a working edit in numbered change 2. The live
@@ -224,15 +250,15 @@ reply.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| `188-shelve-dialog.png` | P0-5 | "Shelve Files: 2" shows the target change, the included `//depot/src/hello.txt` row, the revert option and the whole-changelist limitation. |
-| `189-shelve-result.png` | P0-5 | Pending shows change 2 with "Shelved Items (1)" and the file marked shelved; the log reports the shelf and the revert, with no error toast. |
-| `190-unshelve-dialog.png` | P0-5 | "Unshelve: default" shows shelf 2, its source change and the included file. |
-| `191-unshelve-result.png` | P0-5 | The log reports the unshelve and the file is open in the default changelist; the restored hash equals the pre-shelve hash and no root-basename copy exists. |
-| `192-delete-shelf-confirm.png` | P0-5 | "Delete Shelved Files" names change 2, states that one shelved file will be removed and requires an explicit Delete. |
-| `193-delete-shelf-result.png` | P0-5 | The log reports the shelved files deleted, the shelf row is gone and the unshelved local content is unchanged. |
-| `194-shelve-failed.png` | P0-5 | A shelf whose working copy became unreadable keeps the dialog, the included file and the change row, and shows the read error. |
-| `195-shelve-failed-retained.png` | P0-5 | After closing the failed dialog, change 3 remains pending with its file, the shelf list is empty and the error notification names the path. |
-| `196-live-shelve-unshelve.txt` | P0-5 | Build hashes, seed, GUI steps, server before/after output, the two fixes, checks and residual notes. |
+| `210-shelve-dialog.png` | P0-5 | "Shelve Files: 2" shows the target change, the included `//depot/src/hello.txt` row, the revert option and the whole-changelist limitation. |
+| `211-shelve-result.png` | P0-5 | Pending shows change 2 with "Shelved Items (1)" and the file marked shelved; the log reports the shelf and the revert, with no error toast. |
+| `212-unshelve-dialog.png` | P0-5 | "Unshelve: default" shows shelf 2, its source change and the included file. |
+| `213-unshelve-result.png` | P0-5 | The log reports the unshelve and the file is open in the default changelist; the restored hash equals the pre-shelve hash and no root-basename copy exists. |
+| `214-delete-shelf-confirm.png` | P0-5 | "Delete Shelved Files" names change 2, states that one shelved file will be removed and requires an explicit Delete. |
+| `215-delete-shelf-result.png` | P0-5 | The log reports the shelved files deleted, the shelf row is gone and the unshelved local content is unchanged. |
+| `216-shelve-failed.png` | P0-5 | A shelf whose working copy became unreadable keeps the dialog, the included file and the change row, and shows the read error. |
+| `217-shelve-failed-retained.png` | P0-5 | After closing the failed dialog, change 3 remains pending with its file, the shelf list is empty and the error notification names the path. |
+| `218-live-shelve-unshelve.txt` | P0-5 | Build hashes, seed, GUI steps, server before/after output, the two fixes, checks and residual notes. |
 
 ## Not covered by this run
 
@@ -389,7 +415,6 @@ without updating its references.
 | `178-gui-filter-pending-fixed.png` | Pending "Files is 1" after the fix: 2 matches and two rows. |
 | `179-gui-filter-disabled-files.png` | Files view with the filter commands visibly disabled. |
 | `180-gui-filter-builder.txt` | Filter facade run: environment, seed, method, defects, checks and residual. |
-
 | `181-submit-dialog-two-files.png` | Submit window for change 2 with both files included and the description. |
 | `182-submit-file-excluded.png` | Per-file exclusion: "Files (1 of 2 included)" after clearing one checkbox. |
 | `183-submit-validation-empty-description.png` | Empty-description blocker and disabled Submit button. |
@@ -397,12 +422,24 @@ without updating its references.
 | `185-submit-progress.png` | Spinner and "Submitting…" stage while both files are locked and sent. |
 | `186-submit-result.png` | "Change 2 was submitted." and the pending list reduced to the default changelist. |
 | `187-submit-live.txt` | Environment, seed, steps, server before/after, checks and residual notes for the submit run. |
-| `188-shelve-dialog.png` | Shelve dialog for change 2 with the file included and revert enabled. |
-| `189-shelve-result.png` | Shelf row created after the shelve and revert; no false error toast. |
-| `190-unshelve-dialog.png` | Unshelve dialog for shelf 2 into the default changelist. |
-| `191-unshelve-result.png` | Unshelved file open in the default changelist after the mapped-path fix. |
-| `192-delete-shelf-confirm.png` | Delete Shelved Files confirmation for change 2. |
-| `193-delete-shelf-result.png` | Shelf removed and the unshelved local content retained. |
-| `194-shelve-failed.png` | Unreadable working copy: the shelf dialog keeps the file and shows the error. |
-| `195-shelve-failed-retained.png` | Pending row and content retained after the rejected shelf; no shelf published. |
-| `196-live-shelve-unshelve.txt` | Environment, seed, steps, two fixes, server checks and residual notes for the shelve run. |
+| `188-pending-create-before-fix.png` | Baseline defect: the New pending-changelist form cannot save. |
+| `189-pending-create-form.png` | New pending-changelist form after the fix with Save enabled. |
+| `190-pending-created.png` | Change 2 created with the entered description. |
+| `191-pending-move-before-fix.png` | Baseline defect: the move form targets change 2 with an empty description. |
+| `192-pending-move-dialog.png` | Move form with the existing target description loaded. |
+| `193-pending-moved.png` | Three default-changelist files moved into change 2. |
+| `194-pending-removed.png` | `readme.md` removed from change 2 back to the default changelist. |
+| `195-pending-job-added.png` | JOB-001 attached to change 2 in the editor. |
+| `196-pending-submit-dialog.png` | Submit Changelist: 2 with two files and the attached job. |
+| `197-pending-submitted.png` | Change 2 submitted; the two files are at `#2` and only the default remains pending. |
+| `198-pending-submitted-view.png` | Submitted Changelists lists change 2. |
+| `199-pending-changelist-live.txt` | Environment, hashes, defects and server verification for the pending-changelist run. |
+| `210-shelve-dialog.png` | Shelve dialog for change 2 with the file included and revert enabled. |
+| `211-shelve-result.png` | Shelf row created after the shelve and revert; no false error toast. |
+| `212-unshelve-dialog.png` | Unshelve dialog for shelf 2 into the default changelist. |
+| `213-unshelve-result.png` | Unshelved file open in the default changelist after the mapped-path fix. |
+| `214-delete-shelf-confirm.png` | Delete Shelved Files confirmation for change 2. |
+| `215-delete-shelf-result.png` | Shelf removed and the unshelved local content retained. |
+| `216-shelve-failed.png` | Unreadable working copy: the shelf dialog keeps the file and shows the error. |
+| `217-shelve-failed-retained.png` | Pending row and content retained after the rejected shelf; no shelf published. |
+| `218-live-shelve-unshelve.txt` | Environment, seed, steps, two fixes, server checks and residual notes for the shelve run. |

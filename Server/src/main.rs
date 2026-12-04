@@ -11087,7 +11087,7 @@ fn handle_client<S: ClientIo + Send>(
                 let mut iter = args.iter().map(|a| String::from_utf8_lossy(a));
                 while let Some(a) = iter.next() {
                     match a.as_ref() {
-                        "-c" => change_arg = iter.next().and_then(|t| t.parse::<u32>().ok()),
+                        "-c" => change_arg = iter.next().and_then(|t| reopen_change_token(&t)),
                         "-t" => type_arg = iter.next().map(|t| t.into_owned()).unwrap_or_default(),
                         _ => {}
                     }
@@ -11114,7 +11114,9 @@ fn handle_client<S: ClientIo + Send>(
                     continue;
                 }
                 if let Some(requested) = change_arg {
-                    let allowed = {
+                    // 0 is the default changelist: it has no change spec to
+                    // own, so it is always a valid reopen target.
+                    let allowed = requested == 0 || {
                         let st = state.read_ok();
                         st.changes.get(&requested).map_or(false, |change| {
                             (change.user == user || is_super_user(&st, &user))
@@ -21926,6 +21928,17 @@ fn last_nonflag_arg(msg: &Message) -> Option<String> {
         .last()
 }
 
+/// The target changelist token for `reopen -c`. The default changelist is
+/// spelled `0` here and `default` on the wire; both select change 0. Returns
+/// `None` for an unparseable token so the reopen is refused rather than moved
+/// to an arbitrary changelist.
+fn reopen_change_token(token: &str) -> Option<u32> {
+    match token {
+        "default" => Some(0),
+        other => other.parse::<u32>().ok(),
+    }
+}
+
 /// The operands and options of `move`/`rename`. Options that consume a
 /// separate value (`-c`, `-t`) and the `--parallel=N` form are skipped so a
 /// changelist number or filetype is never mistaken for a path.
@@ -30830,6 +30843,14 @@ mod sysinfo_tests {
         assert!(lines.iter().any(|line| line == "Uptime: 01:02:03"));
         assert!(lines.iter().any(|line| line == "State: files=12 changes=3 clients=2 users=4"));
         assert!(lines.iter().any(|line| line.contains("accepted=9")));
+    }
+
+    #[test]
+    fn reopen_change_token_accepts_zero_and_default() {
+        assert_eq!(reopen_change_token("0"), Some(0));
+        assert_eq!(reopen_change_token("default"), Some(0));
+        assert_eq!(reopen_change_token("7"), Some(7));
+        assert_eq!(reopen_change_token("not-a-number"), None);
     }
 
     #[test]
