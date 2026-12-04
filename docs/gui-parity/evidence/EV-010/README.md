@@ -827,3 +827,24 @@ one date-formatting defect in the file metadata, fixed with two targeted tests.
 | `355-gui-preview-over-cap-invalid-env.png` | P1-3 | `FORCECRAFT_GUI_PREVIEW_MAX_MB=0` falls back to the 8 MiB default instead of disabling the cap. |
 | `356-gui-preview-diff-summary.png` | P1-3 | Pending Diff Summary for `hello.txt` shows `+3 -1 (workspace vs head)` and the whitespace/context controls. |
 | `357-gui-preview-live.txt` | P1-3 | Environment, seed, per-frame observations, the UTC date fix and residual notes. |
+
+## Connection manager live check (2026-12-04)
+
+Two disposable loopback servers held different users and workspaces. The live
+debug GUI added two favourites, switched between them, renamed and removed an
+entry, rejected a duplicate and an empty name, attempted a dead endpoint, and
+was killed and relaunched. The run exposed one stale workspace-selector defect,
+fixed with a focused regression test.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `388-gui-connection-favorites-two.png` | P1-7 | Manage Favorite Connections lists A-main (tester @ server A / conn-a) and B-side (alice @ server B / conn-b); the selected row fills name and endpoint details. |
+| `389-gui-connection-switch-a.png` | P1-7 | A-main connected: title/workspace conn-a, Files `hello-a.txt`, Log server root `rootA`, status Connected. |
+| `390-gui-connection-switch-b-before-fix.png` | P1-7 | Pre-fix B-side switch: data and server root are B, but the workspace combo still names conn-a. |
+| `391-gui-connection-switch-b-fixed.png` | P1-7 | Post-fix B-side switch: workspace combo conn-b, Files `hello-b.txt`, Log server root `rootB`, Connected. |
+| `392-gui-connection-duplicate-name.png` | P1-7 | Renaming a favourite to the other name shows "already exists"; the stored list is unchanged. |
+| `393-gui-connection-empty-name.png` | P1-7 | Empty name shows the 1-80 character/whitespace/control-character rule; the stored list is unchanged. |
+| `394-gui-connection-failed-port.png` | P1-7 | Dead endpoint 127.0.0.1:18699 shows Connection lost and the reconnect banner; favourites and recents remain intact. |
+| `395-gui-connection-settings.txt` | P1-7 | Persisted active fields, `conn.favorites.v1` and `conn.recent.v1`, field order and surviving-list checks. |
+| `396-gui-connection-relaunch.png` | P1-7 | After a stop/relaunch the GUI restored the A connection and the two favourites; workspace combo conn-a. |
+| `397-live-connection-manager.txt` | P1-7 | Environment, server seed, per-frame observations, the workspace-selector fix, tests and residual limits. |

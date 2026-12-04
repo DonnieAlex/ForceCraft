@@ -1,0 +1,122 @@
+Connection manager live check
+Date: 2026-12-04
+Task: #273 / P1-7
+
+Build and environment
+---------------------
+Base commit: 217c083 (origin/master).
+Branch: issue/273-gui-connection-manager; worktree ../fc-wt-273.
+GUI: target/debug/forcecraft-gui built from this tree,
+     SHA-256 4b13defde570b9a4ce0b30584907e14b9ace62034ca647abff5863326660757a
+     (the pre-fix B-switch frame 390 came from the same tree before the
+     workspace-selector fix).
+Server: target/debug/forcecraft,
+     SHA-256 d2082044e21ea065f17b7e11549bb3fb5c18f0d3f1181eb7c7cbdbb11c67bf5c.
+Client: target/debug/fcc,
+     SHA-256 0c54168084ad573935b830103b59551c7845374f28e217326eaa03cdade6bf08.
+Tests: cargo test -p forcecraft-gui -> 177 passed, 0 failed (after the fix).
+Display: private nested kwin_wayland virtual output with Xwayland on :3,
+         1500x1000. The server and GUI were disposable; no user settings,
+         production server or real workspace was touched.
+Capture: XGetImage frame capture of the live window, converted to PNG. No
+         frame was fabricated.
+
+Disposable servers
+------------------
+Server A: FORCECRAFT_PORT=18601, FORCECRAFT_ROOT=/tmp/opencode/fc-273/rootA,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=tester.
+          Workspace conn-a (root /tmp/opencode/fc-273/wsA), one submitted file
+          //depot/src/hello-a.txt#1.
+Server B: FORCECRAFT_PORT=18602, FORCECRAFT_ROOT=/tmp/opencode/fc-273/rootB,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=alice.
+          Workspace conn-b (root /tmp/opencode/fc-273/wsB), one submitted file
+          //depot/src/hello-b.txt#1.
+Settings: an isolated FORCECRAFT_GUI_SETTINGS file with only the connection
+          fields, two favourites and two recents.
+
+Observed results
+----------------
+388  Manage Favorite Connections listed A-main (server A, tester, conn-a) and
+     B-side (server B, alice, conn-b). Selecting B-side populated the name
+     field and the server/user/workspace/root details from the stored record.
+
+389  Opening A-main from the Favorite list connected to server A. The title
+     read "conn-a, 127.0.0.1:18601, tester", the workspace combo showed conn-a,
+     Files listed hello-a.txt, the Log named server root rootA, and the status
+     bar showed Connected.
+
+390  Pre-fix B switch: opening B-side connected to server B and listed
+     hello-b.txt with server root rootB, but the navigation workspace combo
+     still said "conn-a" because applying a profile never updated
+     workspace_choice. This is the defect fixed below.
+
+391  Post-fix B switch: the same B-side open showed the workspace combo as
+     conn-b, Files hello-b.txt, Log server root rootB, status Connected, and
+     the settings file held client=conn-b and workspace_choice=conn-b.
+
+392  Renaming the selected favourite to the other favourite's name showed
+     "A favorite named 'A-main' already exists." and left the stored list
+     unchanged.
+
+393  Submitting an empty favourite name showed "A favorite name must be 1-80
+     characters, have no surrounding spaces and no control characters." and
+     left the stored list unchanged.
+
+394  Connecting to 127.0.0.1:18699 (nothing listening) failed visibly: the
+     error banner said "The link to 127.0.0.1:18699 as alice failed.
+     Automatic reconnect is scheduled in 30s (attempt 1).", the status bar
+     said "Connection lost", and the Log held the connection-refused line.
+     A-main, B-side, both recent entries and both server records were still
+     present afterwards; only the active endpoint fields changed.
+
+395  The settings snapshot records the active A connection, both favourites
+     and both recents, and the field order used by the encoded lists. The
+     lists survived the failed attempt and a GUI restart; no secret is stored.
+
+396  After stopping and relaunching the GUI, it loaded the saved A connection,
+     reconnected to server A and showed hello-a.txt. Manage Favorite
+     Connections still listed A-main and B-side, and the active workspace
+     combo was conn-a.
+
+Add/edit/switch/remove coverage
+-------------------------------
+- Add: "Add Current Connection" stored the current server/user/workspace under
+  a name. Two distinct favourites were added (A-main, B-side).
+- Edit: selecting a favourite loads it into the form; the manager's Rename
+  button edits the stored name. Endpoint edits are made by changing the main
+  dialog fields and adding the result under a new name; there is no separate
+  endpoint editor.
+- Switch: the Favorite dropdown applies a profile, and OK (or Open in the
+  manager) connects and persists the identity fields.
+- Remove: Remove deleted the selected favourite, rewrote the saved list and
+  left the other entry intact; after the next load the removed name was gone.
+- Validation: duplicate names are rejected case-insensitively, empty /
+  whitespace-padded / over-long / control-character names are rejected.
+- State: the status bar, title and Environment page report the connection
+  state; the settings file is the persisted authority.
+
+Defect found and fixed
+----------------------
+Applying a connection profile changed server/user/workspace but left
+workspace_choice on the previous workspace, so the navigation combo kept
+naming the old workspace after a switch (frame 390). The combo is a view of the
+active client, so apply_connection_profile now sets workspace_choice from the
+profile client, and connect_current does the same for fields typed directly in
+the dialog. A focused regression test
+(connection_tests::applying_a_profile_syncs_the_workspace_selector) covers the
+profile path. Frames 391 and 396 show the corrected combo.
+
+Residual notes
+--------------
+- Character encoding switching and MFA are explicitly unavailable in the
+  bundled client core; the menu entries stay disabled with a reason. The
+  password-change dialog was not exercised in this run.
+- The failing connection was exercised with a wrong port; an invalid ticket
+  was not separately driven.
+- The connection dialog has no workspace-root field, so a favourite stores the
+  root from the current cwd. B-side therefore records wsA while its workspace
+  mapping is conn-b. The connected Files view uses the server-side workspace
+  root, but local operations still see the stored cwd.
+- Evidence numbers 358-387 belong to parallel agents; this run uses 388-397.
+- Only the X11/Xwayland backend was exercised. The disposable servers and the
+  private display were stopped afterwards.
