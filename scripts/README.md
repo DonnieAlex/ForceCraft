@@ -434,7 +434,7 @@ the surrounding release gate are in
 `audit-third-party.sh` reads the locked dependency graph with `cargo metadata`
 and prints the direct dependencies of each workspace member, followed by
 transitive crates whose licence needs review. It exits nonzero on a licence that
-cannot be satisfied by an Apache-2.0 distribution. See
+cannot be satisfied by an AGPL-3.0-only distribution. See
 [`docs/third-party.md`](../docs/third-party.md).
 
 ```sh

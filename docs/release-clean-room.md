@@ -42,6 +42,9 @@ later.
 - [ ] No vendor icon, logo, screenshot, theme, cursor, translation or other
       visual asset is present.
 - [ ] Generated images have their editable source next to them where practical.
+- [ ] The matching Corresponding Source is available at the release version and
+      the release notes link to it. The project is AGPL-3.0-only; see
+      `docs/licensing.md` for the distribution and network-service obligations.
 - [ ] Third-party dependency licences are compatible with the project licence.
       Run the repeatable audit against the locked graph:
 
