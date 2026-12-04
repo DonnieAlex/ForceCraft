@@ -135,20 +135,25 @@ the store interface; the hotspot queue (section 6) keeps that file single-writer
 | M5 | Done | #9, PR #153; streaming listings and early `-m` |
 | M6 | Done | #10, PR #154; write paths with lazy histories |
 | M7 | Done (measured) | #11, PR #155; bounded cache, store-mode load |
-| M8 | Partial | 1M store+lazy run passed; 10M/load profile not rerun |
+| M8 | Partial (10M accepted) | #219, #220; 1M/10M runs and mixed 300-session load recorded; 64-client profile and parity not rerun |
 
 The 1M store+lazy acceptance run started in 7.4 MiB RSS, listed 1,000,001 rows
 in 4.1 s, restarted in 384 ms and passed backup/restore. See
 [`../gui-parity/evidence/EV-010/124-m7-1m.txt`](../gui-parity/evidence/EV-010/124-m7-1m.txt).
-The plan's 10M and mixed-load targets remain manual M8 work.
+The 10M store+lazy run started in 7.7 MiB RSS, listed 10,000,001 rows in
+38.1 s, restarted in 3.9 s and passed backup/restore; see
+[`../gui-parity/evidence/EV-010/134-m8-10m.txt`](../gui-parity/evidence/EV-010/134-m8-10m.txt).
+The mixed 300-session load is recorded in
+[`../gui-parity/evidence/EV-010/133-mixed-300-load.txt`](../gui-parity/evidence/EV-010/133-mixed-300-load.txt).
+The only M8 acceptance item not rerun after the store/lazy changes is the
+64-client full profile.
 
 Known follow-ups after M7:
 
 - wildcard, bare-basename, `//...`, unbounded `print`/`grep`/`sizes` and the
   first mutating command still materialize the whole map once;
 - string interning was left out of M1;
-- the 10M run, mixed 200/300-session profile and the 64-client profile were not
-  rerun after the store/lazy changes;
+- the 64-client profile was not rerun after the store/lazy changes;
 - unsupported-query fallback is the next memory target.
 
 ## 6. Concurrency and hotspot policy for this plan
