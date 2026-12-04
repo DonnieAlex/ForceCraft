@@ -1,0 +1,173 @@
+P0-14 live check: primary-view columns, sorting and persistence
+Date: 2026-12-04
+Task: #266 / P0-14
+
+Build
+-----
+Base commit: 5101fae (merge of origin/master ec2e227 into
+             issue/266-gui-columns; feature commit 7f073ba).
+GUI: target/debug/forcecraft-gui, debug profile, built after the merge,
+     SHA-256 b5dd081de1a1f34ef356af4226f86ef7421a67c0ac2291dfe5b44915c68016ad.
+Server: target/debug/forcecraft, same tree,
+     SHA-256 0a9414db0a1ff20c1d8f27046a353e67878576f0d84a72939ac7bd44f5047a3d.
+Client: target/debug/fcc, same tree,
+     SHA-256 949593da904a71ae907fc9108539f511a11903d76155873efbbb05428339b53b.
+Tests: cargo test -p forcecraft-gui -> 168 passed, 0 failed.
+Test-only hooks: FORCECRAFT_GUI_SETTINGS, FORCECRAFT_GUI_SOCKET,
+     FORCECRAFT_GUI_SELECT, FORCECRAFT_GUI_OPEN.
+No hook changes product behaviour when unset.
+
+Environment
+-----------
+Server: 127.0.0.1:18166, FORCECRAFT_ROOT=/tmp/opencode/fc-266/root,
+        FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=tester.
+Workspace: accept-ws, user tester, root /tmp/opencode/fc-266/ws,
+        view //depot/... //accept-ws/...
+Extra workspaces: accept-ws2 (root /tmp/opencode/fc-266/ws2, host
+        secondhost) and accept-ws3 (root /tmp/opencode/fc-266/ws3, no host).
+Display: Xwayland DISPLAY=:0 with WAYLAND_DISPLAY unset for the X11 backend.
+        Input was injected with XTest; frames were read from the GUI window
+        with XGetImage/import. The user's settings file was not read or
+        written.
+Settings: isolated flat file selected with FORCECRAFT_GUI_SETTINGS.
+
+Seed
+----
+Change 1 "Initial import for column run" submitted
+//depot/src/alpha.txt#1, //depot/src/beta.txt#1,
+//depot/docs/readme.md#1 and //depot/assets/pixel.png#1.
+Changes 2-11 submitted successive edits of alpha.txt, ending at #11.
+Change 17 submitted beta.txt#2 ("Beta revision 2 for revision sort").
+Changes 13-16 submitted the stream depot/stream specs.
+Pending change 12 ("Pending column run") holds readme.md#1 for edit.
+Renamed stream depot streams with streams //streams/main (mainline),
+//streams/dev (development) and //streams/release (release).
+
+Server values used to check the visible rows
+--------------------------------------------
+fcc files //depot/...
+  //depot/assets/pixel.png#1 - add change 1 (text)
+  //depot/docs/readme.md#1 - add change 1 (text)
+  //depot/src/alpha.txt#11 - edit change 11 (text)
+  //depot/src/beta.txt#2 - edit change 17 (text)
+fcc changes -m 20 -> changes 17..13, 11..1 (16 submitted rows; 12 pending).
+fcc changes -s pending -> Change 12 *pending* 'Pending column run'.
+fcc opened -> //depot/docs/readme.md#1 - edit change 12 (text).
+fcc clients -> accept-ws (root .../ws), accept-ws2 (host secondhost),
+  accept-ws3 (no host), all owner tester.
+fcc streams -> //streams/dev development //streams/main; //streams/main
+  mainline none; //streams/release release //streams/main.
+fcc filelog //depot/src/alpha.txt -> revisions #11..#1, changes 11..1.
+
+Defects found and fixed
+-----------------------
+1. Pending is a grouped tree, so it bypassed the flat sorted_rows path.
+   Clicking Change flipped the header marker but the rows stayed in
+   default-then-12 order (318). pending_rows now sorts the changelist
+   groups by the selected column and moves each expanded group with its
+   parent; the default changelist keeps numeric raw value 0 so Change
+   sorts with the numbered changes. Test:
+   pending_groups_sort_by_the_selected_column_and_keep_children.
+
+2. Revision cells sorted as text. With #1, #2 and #11 present, ascending
+   put #1, #11, #2 (319). parse_sort_number now compares #N/M and #N
+   numerically while leaving date strings on their text path. Tests:
+   revision_sort_is_numeric_across_multi_digit_revisions and
+   sort_numbers_accept_revisions_but_not_dates.
+
+3. A workspace with no Host showed the synthetic text "not recorded".
+   P0-14 requires missing values to render empty, so the cell is now
+   empty. Test: workspace_rows_leave_a_missing_host_empty.
+
+Observed after the fixes (final merged build)
+---------------------------------------------
+320 Files, Revision ascending: pixel #1/1, readme #1/1, beta #2/2,
+    alpha #11/11. Date Modified, Size (4/22/16/18 bytes), Ext, FileType,
+    Depot Location, Have Revision and Revision Status match fcc files and
+    the local workspace files. The Revision column shows #head/head because
+    the files reply is a head listing; Have Revision is the separate cell.
+321 Pending, Change descending: change 12 (1 file) then default (0).
+    User, Change and Description are shown; Files is hidden. The persisted
+    layout is User first at 171 px, then Change at 100, then Description.
+    This frame was captured after a SIGKILL/relaunch using the same settings
+    file, so order, hidden Files, width and sort all survived.
+322 Submitted, Change descending: changes 17..13 then 11..1. Date,
+    Submitted By, Description and Client match fcc changes.
+323 History for //depot/src/alpha.txt, Revision descending: #11..#1 with
+    changelist, date, user, filetype, action and description from fcc
+    filelog.
+324 Streams, Type descending: release, mainline, development. Stream,
+    Stream Root, Parent, Type and Description match fcc streams.
+325 Workspaces, Workspace descending: accept-ws3, accept-ws2, accept-ws.
+    Date accessed, Owner, Host and Root match fcc clients; the missing
+    hosts on accept-ws and accept-ws3 are empty cells, and accept-ws2 shows
+    secondhost. The window was widened to 2100 px for this frame so all
+    five columns are visible; that is a capture aid, not a product default.
+
+Column interaction and reset
+----------------------------
+In the Pending header chooser the run unchecked Files, moved User one
+position left with the arrow control, and dragged the User/Change divider
+from 100 to 171 px. The table immediately showed User, Change, Description
+with Files absent. After the relaunch in 321 the same order, hidden column,
+width and sort were present.
+
+The chooser is opened by right-clicking a header and offers per-column
+checkboxes plus left/right arrow buttons; column widths are changed by
+dragging the header divider (or double-clicking it to fit the title).
+Reset to defaults restored Change, User, Description and Files in schema
+order, all visible, with their default widths (326). The sort direction is
+not modified by Reset.
+
+Empty and unknown saved column values
+-------------------------------------
+Two extra live launches used copies of the same settings file. With
+ui.view.files.columns empty, the chooser and table showed the complete
+default Files schema in default order. With
+ui.view.files.columns=gone:100.0:1;file:250.0:1;revision:90.0:0 the
+unknown `gone` entry was dropped, File stayed first at 250 px, Revision
+stayed hidden, and every missing schema column was appended at its default
+width and visibility. No launch panicked or rendered a blank grid.
+
+Residual
+--------
+[PENDING] Pending still has no Client, Stream, Jobs or Shelved columns.
+The `opened` reply carries the file list and the pending-change fetch fills
+User/Description/Files, but the current model has no per-change job or
+stream data; those cells are omitted rather than synthesized.
+[PENDING] Submitted still has no Stream, Files or Jobs columns because the
+`changes` reply used here carries number/date/user/description/client only.
+[PENDING] Workspaces still has no Stream or Options columns; the client
+list reply carries name/date/root/title. The visible Host column is now
+empty when the server reports no host.
+[PENDING] Files Revision is the head revision from the `files` listing, not
+the have revision; Have Revision is a separate column. A mixed head/have
+cell would be a new column model, not a display fix.
+- The Pending chooser's Reset button resets only the column model; it does
+  not change filter rows or sort, matching the P0-1 persistence split.
+
+Artifacts
+---------
+318-gui-pending-sort-before-fix.png
+    Pre-fix Pending Change descending: marker is down but rows remain
+    default then 12.
+319-gui-files-revision-sort-before-fix.png
+    Pre-fix Files Revision ascending: #1, #1, #11, #2 (text order).
+320-gui-files-columns-sorted.png
+    Files after the fix: revision order and live metadata.
+321-gui-pending-columns-sorted.png
+    Pending after relaunch: persisted User/Change/Description layout,
+    hidden Files, 171 px User and Change descending.
+322-gui-submitted-columns-sorted.png
+    Submitted change order and live metadata.
+323-gui-history-columns-sorted.png
+    File history revision order and live metadata.
+324-gui-streams-columns-sorted.png
+    Streams type order and live metadata.
+325-gui-workspaces-columns-sorted.png
+    Workspaces order, owner, host and root.
+326-gui-columns-reset.png
+    Pending chooser after Reset to defaults: all four columns checked in
+    schema order.
+327-primary-view-columns-live.txt
+    This record.

@@ -713,3 +713,22 @@ visible failures instead of closing as success.
 | `316-open-label-unknown-name.png` | P0-13 | Unknown label name opens a new-spec template with empty fields, not a fabricated existing label. |
 | `317-live-command-dispatch.txt` | P0-13 | Environment, build hashes, seed, step log, audit excerpt, server state and residual notes. |
 
+
+## Primary-view columns live check (2026-12-04)
+
+A third live run used a disposable server and workspace to verify the six
+primary views' columns against `fcc` output, including column order, width,
+visibility, sort and a kill/relaunch cycle.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `318-gui-pending-sort-before-fix.png` | P0-14 | Pre-fix Pending Change descending: the marker flips but the rows stay default then 12. |
+| `319-gui-files-revision-sort-before-fix.png` | P0-14 | Pre-fix Files Revision ascending: #1, #1, #11, #2, the text order. |
+| `320-gui-files-columns-sorted.png` | P0-14 | Files with Revision ascending #1, #1, #2, #11 and live date/size/type/status values. |
+| `321-gui-pending-columns-sorted.png` | P0-14 | Pending after relaunch with the persisted User/Change/Description order, hidden Files, 171 px User width and Change descending. |
+| `322-gui-submitted-columns-sorted.png` | P0-14 | Submitted change order and live date/user/description/client cells. |
+| `323-gui-history-columns-sorted.png` | P0-14 | File history revision order and live changelist/date/user/filetype/action cells. |
+| `324-gui-streams-columns-sorted.png` | P0-14 | Streams type order with live stream/root/parent/type/description cells. |
+| `325-gui-workspaces-columns-sorted.png` | P0-14 | Workspaces order with live owner/date/host/root cells; missing hosts are empty. |
+| `326-gui-columns-reset.png` | P0-14 | Pending column chooser after Reset to defaults: all columns checked in schema order. |
+| `327-primary-view-columns-live.txt` | P0-14 | Build, seed, server values, defects/fixes, persistence, empty/unknown-column checks and residual gaps. |
