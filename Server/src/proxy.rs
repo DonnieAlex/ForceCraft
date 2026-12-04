@@ -31,6 +31,8 @@ const PROXY_VERSION: &str = "ForceCraft-Proxy/LINUX26X86_64/0.1.0";
 const PROXY_VERSION_DATE: &str = "2026/11/23";
 const IDLE_POLL: Duration = Duration::from_millis(5);
 const DEFAULT_MAX_FAULT_PUB_MB: u64 = 100;
+/// The reference proxy documents `proxy.monitor.interval` as 1..=999 seconds.
+const MAX_MONITOR_INTERVAL: u64 = 999;
 
 /// Parsed reference-proxy command line and environment.
 #[derive(Debug, Clone)]
@@ -258,9 +260,7 @@ impl ProxyConfig {
                 continue;
             }
             if let Some(value) = arg.strip_prefix("--monitor-interval=") {
-                self.monitor_interval = value
-                    .parse()
-                    .map_err(|_| format!("invalid --monitor-interval '{value}'"))?;
+                self.monitor_interval = parse_monitor_interval(value)?;
                 continue;
             }
 
@@ -348,13 +348,7 @@ impl ProxyConfig {
                 self.monitor_level = level;
             }
             "proxy.monitor.interval" => {
-                let interval: u64 = value
-                    .parse()
-                    .map_err(|_| format!("invalid proxy.monitor.interval '{value}'"))?;
-                if interval == 0 {
-                    return Err("proxy.monitor.interval must be at least 1 second".to_string());
-                }
-                self.monitor_interval = interval;
+                self.monitor_interval = parse_monitor_interval(value)?;
             }
             "lbr.stat.interval" => {
                 let interval: u64 = value
@@ -471,6 +465,21 @@ fn parse_bool(value: &str) -> Result<bool, String> {
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(format!("invalid boolean '{value}'")),
     }
+}
+
+/// Parse `proxy.monitor.interval`. The value is whole seconds in the range the
+/// reference proxy documents, so a query never waits on a zero or absurdly
+/// large refresh interval.
+fn parse_monitor_interval(value: &str) -> Result<u64, String> {
+    let interval: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid proxy.monitor.interval '{value}'"))?;
+    if !(1..=MAX_MONITOR_INTERVAL).contains(&interval) {
+        return Err(format!(
+            "proxy.monitor.interval must be between 1 and {MAX_MONITOR_INTERVAL} seconds"
+        ));
+    }
+    Ok(interval)
 }
 
 fn parse_listen(value: &str) -> Result<Endpoint, String> {
@@ -803,6 +812,22 @@ fn read_monitor(root: &Path) -> MonitorFile {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
+/// Prepare the monitor for a serving process. A snapshot describes live
+/// transfers and connections, so state left by an earlier process must not be
+/// reported as active. Monitoring level 0 has no snapshot at all.
+fn prepare_monitor(config: &ProxyConfig, database_root: &Path) -> Option<Arc<Monitor>> {
+    let _ = fs::remove_file(database_root.join("monitor.json"));
+    if config.monitor_level == 0 {
+        return None;
+    }
+    Some(Arc::new(Monitor::new(
+        database_root,
+        config.monitor_level,
+        config.monitor_interval,
+        config.stat_interval,
+    )))
+}
+
 /// True when `lbr.stat.interval` has elapsed since the last sample.
 fn stat_window_elapsed(now: u64, last: u64, interval: u64) -> bool {
     now.saturating_sub(last) >= interval.max(1)
@@ -881,33 +906,35 @@ fn sanitize_field(value: &str) -> String {
         .collect()
 }
 
-fn print_monitor_transfers(state: &MonitorFile, summary: bool) {
+/// Render the `-l` / `-l -s` query. Kept separate from the printing wrapper so
+/// the field order and values can be asserted in unit tests.
+fn format_monitor_transfers(state: &MonitorFile, summary: bool, now: u64) -> String {
+    let mut output = String::new();
     if summary {
         let (active_count, total_count, active_bytes, total_bytes) = transfer_totals(state);
-        println!(
-            "File transfers: {active_count} active/{total_count} total, bytes: {active_bytes} active/{total_bytes} total."
-        );
-        println!(
-            "Cache: {} hits/{} misses, {} bytes served, {} bytes stored, {} bytes on disk in {} files.",
+        output.push_str(&format!(
+            "File transfers: {active_count} active/{total_count} total, bytes: {active_bytes} active/{total_bytes} total.\n"
+        ));
+        output.push_str(&format!(
+            "Cache: {} hits/{} misses, {} bytes served, {} bytes stored, {} bytes on disk in {} files.\n",
             state.cache_hits,
             state.cache_misses,
             state.cache_bytes_served,
             state.cache_bytes_stored,
             state.cache_bytes_on_disk,
             state.cache_files_on_disk
-        );
-        return;
+        ));
+        return output;
     }
     for record in &state.transfers {
-        let now = now_epoch();
         let mtime = format_timestamp(if record.mtime > 0 { record.mtime } else { now });
         let rev = if record.rev.is_empty() {
             "1"
         } else {
             record.rev.as_str()
         };
-        println!(
-            "{} {}.{} {} {} {} {} {} {} {} {} {} {}  0 0 0 ",
+        output.push_str(&format!(
+            "{} {}.{} {} {} {} {} {} {} {} {} {} {}  0 0 0 \n",
             record.file,
             rev,
             record.type_code,
@@ -921,36 +948,49 @@ fn print_monitor_transfers(state: &MonitorFile, summary: bool) {
             mtime,
             state.pid,
             format_timestamp(now)
-        );
+        ));
+    }
+    output
+}
+
+fn print_monitor_transfers(state: &MonitorFile, summary: bool) {
+    let output = format_monitor_transfers(state, summary, now_epoch());
+    if !output.is_empty() {
+        print!("{output}");
     }
 }
 
-fn print_monitor_connections(state: &MonitorFile, detail: u8) {
+/// Render the `-m1`..`-m3` query. As in the reference output, an empty
+/// connection table prints nothing at all, including no header.
+fn format_monitor_connections(state: &MonitorFile, detail: u8, now: u64) -> String {
+    let mut output = String::new();
     if state.connections.is_empty() {
-        return;
+        return output;
     }
-    let now = now_epoch();
     match detail {
         1 => {
-            println!("{:>8} {:>8} {:<12}", "pid/thd", "start_tm", "func");
+            output.push_str(&format!(
+                "{:>8} {:>8} {:<12}\n",
+                "pid/thd", "start_tm", "func"
+            ));
             for record in &state.connections {
-                println!(
-                    "{:>8} {:>8} {:<12}",
+                output.push_str(&format!(
+                    "{:>8} {:>8} {:<12}\n",
                     state.pid,
                     format_elapsed(now.saturating_sub(record.started)),
                     record.func
-                );
+                ));
             }
         }
         2 => {
-            println!(
-                "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8}",
+            output.push_str(&format!(
+                "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8}\n",
                 "pid/thd", "client_addr", "start_tm", "func", "snd2clnt", "rcvfrmc", "snd2svr",
                 "rcvfrms"
-            );
+            ));
             for record in &state.connections {
-                println!(
-                    "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8}",
+                output.push_str(&format!(
+                    "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8}\n",
                     state.pid,
                     record.addr,
                     format_elapsed(now.saturating_sub(record.started)),
@@ -959,18 +999,18 @@ fn print_monitor_connections(state: &MonitorFile, detail: u8) {
                     record.recvd_from_client,
                     record.sent_to_server,
                     record.recvd_from_server
-                );
+                ));
             }
         }
         _ => {
-            println!(
-                "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>40}",
+            output.push_str(&format!(
+                "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>40}\n",
                 "pid/thd", "client_addr", "start_tm", "func", "faults", "faultsmb", "snd2clnt",
                 "rcvfrmc", "snd2svr", "rcvfrms", "last_upd", "file"
-            );
+            ));
             for record in &state.connections {
-                println!(
-                    "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>40}",
+                output.push_str(&format!(
+                    "{:>8} {:<15} {:>8} {:<12} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>40}\n",
                     state.pid,
                     record.addr,
                     format_elapsed(now.saturating_sub(record.started)),
@@ -983,9 +1023,17 @@ fn print_monitor_connections(state: &MonitorFile, detail: u8) {
                     record.recvd_from_server,
                     format_elapsed(now.saturating_sub(record.last_update)),
                     record.cur_file
-                );
+                ));
             }
         }
+    }
+    output
+}
+
+fn print_monitor_connections(state: &MonitorFile, detail: u8) {
+    let output = format_monitor_connections(state, detail, now_epoch());
+    if !output.is_empty() {
+        print!("{output}");
     }
 }
 
@@ -1178,16 +1226,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         }),
         None => None,
     };
-    let monitor = if config.monitor_level > 0 {
-        Some(Arc::new(Monitor::new(
-            &database_root,
-            config.monitor_level,
-            config.monitor_interval,
-            config.stat_interval,
-        )))
-    } else {
-        None
-    };
+    let monitor = prepare_monitor(&config, &database_root);
     let state = Arc::new(ProxyState {
         cache,
         config: config.clone(),
@@ -2491,6 +2530,64 @@ mod tests {
     }
 
     #[test]
+    fn monitor_and_stat_intervals_are_bounded_and_default_to_ten() {
+        let defaults = ProxyConfig::parse(&[]).unwrap();
+        assert_eq!(defaults.monitor_interval, 10);
+        assert_eq!(defaults.stat_interval, 10);
+
+        let bounds = ProxyConfig::parse(&[
+            "-vproxy.monitor.interval=1".to_string(),
+            "-vlbr.stat.interval=999".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(bounds.monitor_interval, 1);
+        assert_eq!(bounds.stat_interval, 999);
+
+        for value in ["0", "1000", "nope"] {
+            assert!(
+                ProxyConfig::parse(&[format!("-vproxy.monitor.interval={value}")]).is_err(),
+                "monitor interval {value} must be rejected"
+            );
+            assert!(
+                ProxyConfig::parse(&[format!("--monitor-interval={value}")]).is_err(),
+                "long monitor interval {value} must be rejected"
+            );
+        }
+        for value in ["0", "nope"] {
+            assert!(
+                ProxyConfig::parse(&[format!("-vlbr.stat.interval={value}")]).is_err(),
+                "stat interval {value} must be rejected"
+            );
+        }
+        let long_stat = ProxyConfig::parse(&["-vlbr.stat.interval=1000".to_string()]).unwrap();
+        assert_eq!(long_stat.stat_interval, 1000);
+    }
+
+    #[test]
+    fn parses_cache_purge_threshold_and_explicit_days() {
+        let config = ProxyConfig::parse(&["-vproxy.clearcachethresh=14".to_string()]).unwrap();
+        assert_eq!(config.clear_cache_thresh, 14);
+        assert_eq!(config.cache_purge, None);
+
+        let disabled = ProxyConfig::parse(&["-vproxy.clearcachethresh=0".to_string()]).unwrap();
+        assert_eq!(disabled.clear_cache_thresh, 0);
+
+        let from_option = ProxyConfig::parse(&["--cache-purge".to_string()]).unwrap();
+        assert_eq!(from_option.cache_purge, Some(None));
+
+        let explicit = ProxyConfig::parse(&[
+            "--cache-purge".to_string(),
+            "7".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(explicit.cache_purge, Some(Some(7)));
+
+        let attached = ProxyConfig::parse(&["--cache-purge=9".to_string()]).unwrap();
+        assert_eq!(attached.cache_purge, Some(Some(9)));
+        assert!(ProxyConfig::parse(&["--cache-purge=lots".to_string()]).is_err());
+    }
+
+    #[test]
     fn rejects_invalid_case_and_monitor_levels() {
         assert!(ProxyConfig::parse(&["-vlbr.proxy.case=4".to_string()]).is_err());
         assert!(ProxyConfig::parse(&["-vproxy.monitor.level=9".to_string()]).is_err());
@@ -3348,6 +3445,201 @@ mod tests {
         assert_eq!(state.pid, 0);
         assert_eq!(state.transfers_total, 0);
         assert!(state.transfers.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn transfer_listing_uses_the_documented_field_order() {
+        let state = MonitorFile {
+            pid: 4242,
+            transfers: vec![TransferRecord {
+                file: "//depot/file".to_string(),
+                rev: "4".to_string(),
+                type_name: "binary".to_string(),
+                type_code: 4,
+                state: "active".to_string(),
+                process: "add".to_string(),
+                digest: "ABCD".to_string(),
+                file_size: 5_000_000,
+                server_size: 5_000_000,
+                mtime: 1_700_000_000,
+                ..TransferRecord::default()
+            }],
+            ..MonitorFile::default()
+        };
+
+        let output = format_monitor_transfers(&state, false, 1_700_000_100);
+        assert_eq!(
+            output,
+            concat!(
+                "//depot/file 4.4 binary active add ABCD 5000000 4 ",
+                "2023/11/14 22:13:20 2023/11/14 22:13:20 4242 ",
+                "2023/11/14 22:15:00  0 0 0 \n"
+            )
+        );
+        assert_eq!(
+            format_monitor_transfers(&MonitorFile::default(), false, 0),
+            ""
+        );
+    }
+
+    #[test]
+    fn transfer_summary_reports_active_totals_and_cache_fields() {
+        let state = MonitorFile {
+            transfers: vec![transfer("live", 300)],
+            transfers_total: 7,
+            bytes_total: 1_000,
+            cache_hits: 3,
+            cache_misses: 4,
+            cache_bytes_served: 500,
+            cache_bytes_stored: 600,
+            cache_bytes_on_disk: 700,
+            cache_files_on_disk: 2,
+            ..MonitorFile::default()
+        };
+
+        let output = format_monitor_transfers(&state, true, 0);
+        assert_eq!(
+            output,
+            concat!(
+                "File transfers: 1 active/7 total, bytes: 300 active/1000 total.\n",
+                "Cache: 3 hits/4 misses, 500 bytes served, 600 bytes stored, ",
+                "700 bytes on disk in 2 files.\n"
+            )
+        );
+    }
+
+    #[test]
+    fn connection_queries_expose_the_documented_detail_levels() {
+        let state = MonitorFile {
+            pid: 4242,
+            connections: vec![ConnectionRecord {
+                id: 7,
+                addr: "10.2.0.15".to_string(),
+                started: 1_700_000_000,
+                func: "sync".to_string(),
+                sent_to_client: 2_130,
+                recvd_from_client: 84,
+                sent_to_server: 420,
+                recvd_from_server: 2_466,
+                faults: 95,
+                fault_bytes: 95 * 1024 * 1024,
+                cur_file: "//depot/file".to_string(),
+                last_update: 1_700_000_005,
+                ..ConnectionRecord::default()
+            }],
+            ..MonitorFile::default()
+        };
+        let now = 1_700_000_010;
+
+        let detail1 = format_monitor_connections(&state, 1, now);
+        let lines: Vec<&str> = detail1.lines().collect();
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            vec!["pid/thd", "start_tm", "func"]
+        );
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            vec!["4242", "00:00:10", "sync"]
+        );
+
+        let detail2 = format_monitor_connections(&state, 2, now);
+        let lines: Vec<&str> = detail2.lines().collect();
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            vec![
+                "pid/thd", "client_addr", "start_tm", "func", "snd2clnt", "rcvfrmc", "snd2svr",
+                "rcvfrms"
+            ]
+        );
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            vec![
+                "4242",
+                "10.2.0.15",
+                "00:00:10",
+                "sync",
+                "2130",
+                "84",
+                "420",
+                "2466"
+            ]
+        );
+
+        let detail3 = format_monitor_connections(&state, 3, now);
+        let lines: Vec<&str> = detail3.lines().collect();
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            vec![
+                "pid/thd", "client_addr", "start_tm", "func", "faults", "faultsmb", "snd2clnt",
+                "rcvfrmc", "snd2svr", "rcvfrms", "last_upd", "file"
+            ]
+        );
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            vec![
+                "4242",
+                "10.2.0.15",
+                "00:00:10",
+                "sync",
+                "95",
+                "95",
+                "2130",
+                "84",
+                "420",
+                "2466",
+                "00:00:05",
+                "//depot/file"
+            ]
+        );
+
+        assert_eq!(
+            format_monitor_connections(&MonitorFile::default(), 1, now),
+            ""
+        );
+        assert_eq!(
+            format_monitor_connections(&MonitorFile::default(), 3, now),
+            ""
+        );
+    }
+
+    #[test]
+    fn monitor_startup_clears_state_from_an_earlier_process() {
+        let root = std::env::temp_dir().join(format!(
+            "forcecraft-proxy-monitor-clear-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let stale = br#"{"pid":4242,"level":2,"transfers_total":9,"connections":[{"id":1}]}"#;
+
+        fs::write(root.join("monitor.json"), stale).unwrap();
+        let mut config = ProxyConfig::default();
+        config.monitor_level = 0;
+        assert!(prepare_monitor(&config, &root).is_none());
+        assert!(
+            !root.join("monitor.json").exists(),
+            "disabling monitoring removes the old snapshot"
+        );
+
+        fs::write(root.join("monitor.json"), stale).unwrap();
+        config.monitor_level = 2;
+        config.monitor_interval = 5;
+        config.stat_interval = 6;
+        let monitor = prepare_monitor(&config, &root).expect("monitor enabled");
+        assert_eq!(monitor.level, 2);
+        assert_eq!(monitor.interval, 5);
+        assert_eq!(monitor.stat_interval, 6);
+        assert_eq!(monitor.path(), root.join("monitor.json"));
+        assert!(
+            !root.join("monitor.json").exists(),
+            "a serving process clears the previous process's snapshot"
+        );
+        let state = read_monitor(&root);
+        assert_eq!(state.pid, 0);
+        assert!(state.connections.is_empty());
+        assert!(state.transfers.is_empty());
+
         let _ = fs::remove_dir_all(root);
     }
 
