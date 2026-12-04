@@ -42,11 +42,11 @@ Capture and input
 
 Procedure
   1. Opened Workspaces, selected the custws row and opened the workspace
-     editor (155). The editor shows the loaded values, the four mapping rows
+     editor (170). The editor shows the loaded values, the four mapping rows
      including the exclude line, and the custom options. It does not show a
      fixed //depot/... //custws/... default.
   2. Pressed Save without changing any field. The editor closed and the Log
-     reported "Workspace 'custws' saved." (158). The server row changed at
+     reported "Workspace 'custws' saved." (173). The server row changed at
      2026-12-04 16:07:39.
   3. Read the spec back with `fcc client -o custws` and compared the stored
      SQLite body with the pre-save capture.
@@ -82,7 +82,7 @@ Round-trip result
 New-workspace name collision
   Opening New Workspace and entering the existing name custws produced the
   inline error "A workspace named 'custws' already exists. Open it to edit
-  instead." and the Create path is rejected by validation (157). The dialog
+  instead." and the Create path is rejected by validation (172). The dialog
   did not send a user-client write for the existing name.
 
 Result
@@ -100,6 +100,6 @@ Residual
   a harness detail, not a product issue.
 
 Artifacts
-  155-workspace-editor-existing.png
-  157-new-workspace-existing-name.png
-  158-workspace-save-result.png
+  170-workspace-editor-existing.png
+  172-new-workspace-existing-name.png
+  173-workspace-save-result.png

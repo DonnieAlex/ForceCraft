@@ -133,6 +133,25 @@ the routes were exercised.
 | `153-pending-context-edit-result.png` | P0-0.2 | The context item opens the same changelist editor for change 2. |
 | `154-pending-edit-routing.txt` | P0-0.2 | Environment, seed, input/capture method, server state before/after, and evidence that change 2 stayed pending and only change 1 was submitted. |
 
+## Delete routing live check (2026-12-04)
+
+A disposable loopback server held three depot files and a two-stream hierarchy.
+The Streams context menu deleted `//streams/dev` while the depot file list and
+opened list stayed unchanged. The same live GUI confirmed an untracked local
+file before removing it, and refused the local delete of the tracked
+`src/hello.txt`. The pre-fix frame is included to identify the defect; the
+post-fix frames and the text log are the acceptance record.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `159-gui-delete-stream-dialog.png` | P0-0.1 | Stream Spec editor for `//streams/dev` with the "Delete stream … This cannot be undone." confirmation. |
+| `160-gui-delete-stream-result.png` | P0-0.1 | After Delete, Streams lists only `//streams/main`; the log reports the stream deleted and the workspace still reports 3/3 files. |
+| `161-gui-delete-local-tracked-before-fix.png` | P0-0.1 | Baseline defect: a tracked `src/hello.txt` (`#1`) gets the local delete confirmation. The dialog was cancelled. |
+| `162-gui-delete-local-tracked-refused.png` | P0-0.1 | After the fix, Actions shows Delete Local File disabled for the same tracked selection. |
+| `163-gui-delete-local-confirm.png` | P0-0.1 | Untracked `scratch.txt` gets the explicit local delete confirmation. |
+| `164-gui-delete-local-result.png` | P0-0.1 | After Delete and Refresh, `scratch.txt` is gone from the tree while tracked `src/hello.txt` remains. |
+| `165-gui-delete-routing.txt` | P0-0.1 | Builds and hashes, seed, server before/after output, checks and residual notes. |
+
 ## Workspace editor save round-trip (2026-12-04)
 
 A disposable server held an existing workspace with four custom mappings (one
@@ -145,10 +164,10 @@ inline validation before any write.
 
 | Artifact | Task | Observation |
 |---|---|---|
-| `155-workspace-editor-existing.png` | P0-0.4 | Workspace editor loads custws with every custom mapping (including the exclude line), options, submit options, alt root and line ending; no fixed default mapping is shown. |
-| `156-workspace-save-roundtrip.txt` | P0-0.4 | Environment, binary hashes, seed, capture method, normalized body hashes, stored-spec comparison and residual notes. |
-| `157-new-workspace-existing-name.png` | P0-0.4 | New Workspace with the existing name custws shows the "already exists" validation error and does not create or overwrite. |
-| `158-workspace-save-result.png` | P0-0.4 | The unchanged save closes the editor and the Log reports "Workspace 'custws' saved." |
+| `170-workspace-editor-existing.png` | P0-0.4 | Workspace editor loads custws with every custom mapping (including the exclude line), options, submit options, alt root and line ending; no fixed default mapping is shown. |
+| `171-workspace-save-roundtrip.txt` | P0-0.4 | Environment, binary hashes, seed, capture method, normalized body hashes, stored-spec comparison and residual notes. |
+| `172-new-workspace-existing-name.png` | P0-0.4 | New Workspace with the existing name custws shows the "already exists" validation error and does not create or overwrite. |
+| `173-workspace-save-result.png` | P0-0.4 | The unchanged save closes the editor and the Log reports "Workspace 'custws' saved." |
 
 ## Not covered by this run
 
@@ -279,7 +298,22 @@ without updating its references.
 | `152-pending-context-menu.png` | Pending changelist context menu with "Edit Pending Changelist '2'". |
 | `153-pending-context-edit-result.png` | Context Edit opens the same changelist editor. |
 | `154-pending-edit-routing.txt` | Environment, server state and no-submit checks for the Pending Edit routing run. |
-| `155-workspace-editor-existing.png` | Existing workspace loaded with custom mappings, options, alt root and line ending. |
-| `156-workspace-save-roundtrip.txt` | Environment, hashes and field-by-field comparison for the unchanged workspace save. |
-| `157-new-workspace-existing-name.png` | New Workspace rejects an existing name with inline validation. |
-| `158-workspace-save-result.png` | Editor closes after the save and the Log reports the workspace save. |
+| `155-gui-settings-before-save.png` | Seeded settings loaded into the live GUI before the unrelated save. |
+| `156-gui-settings-after-restart.png` | SIGKILL/relaunch restored the saved window size, tab set, History tab and splitters. |
+| `157-gui-settings-pending-filter.png` | Pending view restored the saved filter rows and column order. |
+| `158-gui-settings-persistence.txt` | Settings persistence run: seed, two save paths, kill/relaunch and residual notes. |
+| `159-gui-delete-stream-dialog.png` | Stream Spec delete confirmation for `//streams/dev`. |
+| `160-gui-delete-stream-result.png` | Streams view and log after the stream spec delete. |
+| `161-gui-delete-local-tracked-before-fix.png` | Baseline defect frame: tracked file receives the local delete confirmation. |
+| `162-gui-delete-local-tracked-refused.png` | Tracked file refuses Delete Local File after the fix. |
+| `163-gui-delete-local-confirm.png` | Untracked file local delete confirmation. |
+| `164-gui-delete-local-result.png` | Untracked file removed while the tracked file remains. |
+| `165-gui-delete-routing.txt` | Environment, server state, checks and residual notes for the delete routing run. |
+| `166-gui-layout-before-kill.png` | Pending view before SIGKILL: 1416x842 window, User is "accept" filter, Description descending sort, hidden Files column and a widened Change column. |
+| `167-gui-layout-after-relaunch.png` | Same window size, tab, filter, column order/width/visibility and sort after SIGKILL and relaunch. |
+| `168-gui-layout-columns-after-relaunch.png` | Columns chooser after relaunch showing the persisted order Change, Description, User with Files unchecked. |
+| `169-gui-layout-persistence.txt` | Environment, seed, GUI-set state, saved keys, kill/relaunch observations and residual notes for the layout persistence run. |
+| `170-workspace-editor-existing.png` | Existing workspace loaded with custom mappings, options, alt root and line ending. |
+| `171-workspace-save-roundtrip.txt` | Environment, hashes and field-by-field comparison for the unchanged workspace save. |
+| `172-new-workspace-existing-name.png` | New Workspace rejects an existing name with inline validation. |
+| `173-workspace-save-result.png` | Editor closes after the save and the Log reports the workspace save. |

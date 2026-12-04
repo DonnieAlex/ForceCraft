@@ -33076,7 +33076,13 @@ impl App {
                     .map(|selection| selection.workspace_path.clone())
                     .filter(|path| !path.is_empty());
                 match path {
-                    Some(path) => self.confirm_delete = Some(path),
+                    Some(path) if !self.selected_local_file_tracked() => {
+                        self.confirm_delete = Some(path)
+                    }
+                    Some(_) => {
+                        self.status =
+                            "Tracked files must be reverted, not removed locally.".to_string()
+                    }
                     None => self.status = "Select a local file to delete".to_string(),
                 }
             }
@@ -33869,6 +33875,7 @@ impl App {
             ),
             item_sc("Refresh All", "F5", Action::RefreshAll),
         ];
+        let delete_local_reason = self.delete_local_reason();
         let actions = vec![
             item_sc(
                 "Get Latest Revision",
@@ -33932,7 +33939,12 @@ impl App {
                 "",
                 "Removing an unopened file from a workspace is not exposed by the client core.",
             ),
-            item("Delete Local File", Action::DeleteLocalFile),
+            item_sc_reason(
+                "Delete Local File",
+                "",
+                Action::DeleteLocalFile,
+                delete_local_reason,
+            ),
             separator(),
             item_sc("Check Out...", "Ctrl+E", Action::Checkout),
             item_disabled_reason(
@@ -34552,6 +34564,41 @@ impl App {
             return selection.tracked;
         }
         false
+    }
+
+    /// Whether the workspace-tree file selected for local removal is tracked by
+    /// the server. Local removal is only safe for untracked files; a tracked
+    /// file must be reverted so the depot record and the workspace stay in step.
+    fn selected_local_file_tracked(&self) -> bool {
+        let Some(selection) = self
+            .selected_tree
+            .as_ref()
+            .filter(|selection| selection.is_file)
+        else {
+            return false;
+        };
+        if selection.pending_action.is_empty() {
+            selection.tracked
+        } else {
+            !matches!(
+                selection.pending_action.as_str(),
+                "add" | "branch" | "move/add"
+            )
+        }
+    }
+
+    /// Why Delete Local File is unavailable for the current selection. The
+    /// action removes an untracked workspace file, so a tracked selection is
+    /// refused and an empty selection explains what is missing.
+    fn delete_local_reason(&self) -> Option<String> {
+        let has_local_file = self.selected_tree.as_ref().is_some_and(|selection| {
+            selection.is_file && !selection.workspace_path.is_empty()
+        });
+        if !has_local_file {
+            return Some("Select a local file to delete.".to_string());
+        }
+        self.selected_local_file_tracked()
+            .then(|| "Tracked files must be reverted, not removed locally.".to_string())
     }
 
     /// The pending action of the selected file, if it is already open.
@@ -72170,6 +72217,74 @@ mod secondary_view_tests {
 }
 
 #[cfg(test)]
+mod delete_routing_tests {
+    use super::*;
+
+    fn test_app(tag: &str) -> (App, SettingsTestGuard) {
+        let settings = SettingsTestGuard::new(tag);
+        let mut app = App::new(egui::Context::default(), None);
+        app.busy = Some(Job::Sync);
+        (app, settings)
+    }
+
+    fn tree_file(path: &str, tracked: bool, pending_action: &str) -> TreeSelection {
+        TreeSelection {
+            id: format!("ws:{path}"),
+            name: basename(path).to_string(),
+            workspace_path: path.to_string(),
+            depot_path: String::new(),
+            is_file: true,
+            tracked,
+            pending_action: pending_action.to_string(),
+        }
+    }
+
+    #[test]
+    fn delete_local_file_refuses_a_tracked_selection() {
+        let (mut app, _settings) = test_app("delete-local-tracked");
+        app.selected_tree = Some(tree_file("/ws/src/hello.txt", true, ""));
+        app.handle_action(Action::DeleteLocalFile);
+        assert!(app.confirm_delete.is_none());
+        assert!(app.status.contains("Tracked files must be reverted"));
+    }
+
+    #[test]
+    fn delete_local_file_confirms_an_untracked_selection() {
+        let (mut app, _settings) = test_app("delete-local-untracked");
+        app.selected_tree = Some(tree_file("/ws/scratch.txt", false, ""));
+        app.handle_action(Action::DeleteLocalFile);
+        assert_eq!(app.confirm_delete.as_deref(), Some("/ws/scratch.txt"));
+    }
+
+    #[test]
+    fn delete_local_file_menu_is_disabled_for_a_tracked_selection() {
+        let (mut app, _settings) = test_app("delete-local-menu");
+        app.selected_tree = Some(tree_file("/ws/src/hello.txt", true, ""));
+        let menus = app.menu_defs();
+        let (_, actions) = menus
+            .iter()
+            .find(|(label, _)| *label == "Actions")
+            .expect("Actions menu");
+        let (enabled, reason) = actions
+            .iter()
+            .find_map(|node| match node {
+                MenuNode::Item {
+                    label,
+                    enabled,
+                    reason,
+                    ..
+                } if label.as_str() == "Delete Local File" => Some((*enabled, reason.clone())),
+                _ => None,
+            })
+            .expect("Delete Local File entry");
+        assert!(!enabled);
+        assert!(reason
+            .expect("disabled reason")
+            .contains("Tracked files must be reverted"));
+    }
+}
+
+#[cfg(test)]
 mod activity_cancel_tests {
     use super::*;
 
@@ -73051,6 +73166,117 @@ mod connection_tests {
             assert_eq!(saved.get("server"), Some(&selected.server));
             assert!(!app.reconnect_pending);
         });
+    }
+}
+
+#[cfg(test)]
+mod settings_persistence_tests {
+    use super::*;
+
+    /// P0-0.3 acceptance: a synthetic key plus saved layout/tab/filter state
+    /// must survive both the five-key connection save and the additive UI
+    /// snapshot save. The guard redirects the process-wide settings path.
+    #[test]
+    fn five_key_and_ui_saves_keep_unknown_keys_and_ui_state() {
+        let guard = SettingsTestGuard::new("persist-unknown");
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("synthetic.p0_0_3".to_string(), "keep-me".to_string());
+        seeded.insert(
+            "server".to_string(),
+            "old.example.com:1666".to_string(),
+        );
+        seeded.insert("ui.version".to_string(), UI_VERSION.to_string());
+        seeded.insert(
+            "ui.tabs".to_string(),
+            "files,pending,history".to_string(),
+        );
+        seeded.insert("ui.current_tab".to_string(), "history".to_string());
+        seeded.insert("ui.window_w".to_string(), "1500".to_string());
+        seeded.insert("ui.window_h".to_string(), "900".to_string());
+        seeded.insert("ui.left_width".to_string(), "321.0".to_string());
+        seeded.insert("ui.bottom_height".to_string(), "210.0".to_string());
+        seeded.insert(
+            "ui.view.pending.filter".to_string(),
+            "1;4;1;1;0:2:EvidenceFilter|1:0:Acceptance".to_string(),
+        );
+        save_settings(&seeded).expect("seed settings");
+
+        let mut app = App::new(egui::Context::default(), None);
+        app.server = "new.example.com:1666".to_string();
+        app.user = "alice".to_string();
+        app.client = "ws".to_string();
+        app.cwd = "/tmp/ws".to_string();
+        app.insecure = true;
+        app.workspace_choice = "ws".to_string();
+
+        // Five-key connection save: existing values update in place and the
+        // synthetic key is preserved.
+        app.persist_settings();
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("synthetic.p0_0_3").map(String::as_str),
+            Some("keep-me")
+        );
+        assert_eq!(
+            stored.get("server").map(String::as_str),
+            Some("new.example.com:1666")
+        );
+        assert_eq!(stored.get("user").map(String::as_str), Some("alice"));
+        assert_eq!(stored.get("client").map(String::as_str), Some("ws"));
+        assert_eq!(stored.get("cwd").map(String::as_str), Some("/tmp/ws"));
+        assert_eq!(stored.get("insecure").map(String::as_str), Some("1"));
+
+        // Additive UI snapshot save: the synthetic key and the restored
+        // layout/tab/filter state still round-trip.
+        app.persist_ui_state();
+        let stored = load_settings_from(guard.path());
+        assert_eq!(
+            stored.get("synthetic.p0_0_3").map(String::as_str),
+            Some("keep-me")
+        );
+        assert_eq!(
+            stored.get("server").map(String::as_str),
+            Some("new.example.com:1666")
+        );
+        assert_eq!(
+            stored.get("ui.tabs").map(String::as_str),
+            Some("files,pending,history")
+        );
+        assert_eq!(
+            stored.get("ui.current_tab").map(String::as_str),
+            Some("history")
+        );
+        assert_eq!(
+            stored.get("ui.window_w").map(String::as_str),
+            Some("1500")
+        );
+        assert_eq!(
+            stored.get("ui.window_h").map(String::as_str),
+            Some("900")
+        );
+        assert_eq!(
+            stored.get("ui.left_width").map(String::as_str),
+            Some("321.0")
+        );
+        assert_eq!(
+            stored.get("ui.bottom_height").map(String::as_str),
+            Some("210.0")
+        );
+        assert_eq!(
+            stored.get("ui.view.pending.filter").map(String::as_str),
+            Some("1;4;1;1;0:2:EvidenceFilter|1:0:Acceptance")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(guard.path())
+                .expect("settings file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "settings file must stay owner-only");
+        }
     }
 }
 

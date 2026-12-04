@@ -1,0 +1,130 @@
+GUI layout and per-view persistence live check — 2026-12-04
+
+Task
+  P0-1 (issue #253): confirm that window size, active tab, column order,
+  column width, column visibility, sort and filter state survive a real kill
+  and relaunch, with the state set through the running GUI rather than only
+  seeded into the settings file.
+
+Build and environment
+  Base commit: 06011aa (origin/master), worktree issue/253-gui-layout.
+  GUI: /tmp/opencode/fc-253/target/debug/forcecraft-gui, built from that
+       worktree, SHA-256
+       6534bbc812ad0bf2f26b86408d855d30de675c65e69e1567a4a8da19ff2b1225.
+  Server: /tmp/opencode/fc-253/target/debug/forcecraft, SHA-256
+       4d065d9daf71482988525ffa0466eaefee76e30a4594478b874ca8930a1294a5,
+       FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_PORT=17893,
+       FORCECRAFT_ROOT=/tmp/opencode/fc-253/root,
+       FORCECRAFT_SUPERUSER=accept.
+  Client: fcc SHA-256
+       a3634d9d0c447a0cf689d02edb65860f77efc84a78a2b946405e9ab95cc77eb7.
+  Workspace: accept-ws, user accept, root /tmp/opencode/fc-253/ws,
+       view //depot/... //accept-ws/...
+  Display: X11 backend through Xwayland on :0. WAYLAND_DISPLAY was unset so
+       the window was an X11 client that XTest could drive.
+  Settings path: /tmp/opencode/fc-253/set-state.conf, selected with
+       FORCECRAFT_GUI_SETTINGS. No real user settings file was read or
+       written; the file mode stayed 0600.
+
+Seed data
+  Change 1 submitted "Layout persistence seed" with
+  //depot/src/hello.txt#1, //depot/src/util.rs#1, //depot/docs/readme.md#1
+  and //depot/assets/pixel.png#1.
+  Change 2 ("Layout pending change", user accept, client accept-ws) holds
+  edits to //depot/src/hello.txt and //depot/src/util.rs.
+  The Pending view therefore shows the default changelist and change 2.
+
+Starting point
+  The isolated settings file held only server, user, client, cwd,
+  workspace_choice and insecure. The first launch showed the default
+  1520x920 window, all tabs, Files active, default Pending columns and no
+  filter. The default window was moved and resized with an X11
+  ConfigureWindow request to 1416x842 before the state below was set.
+  The target size is deliberately different from the default and from the
+  common 1500x900/1400x820 sizes used by earlier runs.
+
+State set through the running GUI
+  - Active tab: clicked "Pending Changelists" in the tab strip.
+  - Filter: changed row 1 from User to User (kept field 0), operator "is",
+    and typed "accept" in the value field. The summary became
+    "User is \"accept\"" with 2 matches, matching the two visible changelists.
+  - Column visibility: right-clicked the Pending header, opened the Columns
+    chooser at (1364,337), unchecked "Files".
+  - Column order: in the same chooser, moved "User" one position right, so the
+    order became Change, Description, User.
+  - Column width: dragged the Change/Description divider from x=896 to x=1000.
+    The stored width changed from 100.0 to 204.0 and the Change column is
+    visibly wider.
+  - Sort: clicked the Description header twice. The first click selected the
+    column ascending, the second set it descending, leaving the down triangle
+    on Description.
+  No settings file edit was used for any of these values.
+
+Saved keys before the kill
+  ui.version=1
+  ui.tabs=files,pending,history,workspaces,submitted,streams
+  ui.current_tab=pending
+  ui.window_w=1416
+  ui.window_h=842
+  ui.left_width=789.0
+  ui.bottom_height=273.0
+  ui.view.pending.columns=change:204.0:1;description:1559.0:1;user:100.0:1;files:60.0:0
+  ui.view.pending.filter=1;4;1;1;0:0:accept|1:0:
+  ui.view.pending.sort=description:0
+  ui.view.pending.details=0
+  File SHA-256 before the kill: e2614f8a29b1e33e996e1a8f76507a58472120e41788dc0e95302a8a1af37a0e.
+  Artifact 166 was captured in this state; the image is 1416x842 pixels,
+  matching the restored inner window size.
+
+Kill and relaunch
+  The GUI process was terminated with SIGKILL, so there was no shutdown flush;
+  the last state was the debounced writer output above. The stale single-
+  instance socket was removed and the same settings file was used for a fresh
+  launch.
+
+Observed after relaunch
+  - Inner window size: 1416x842 (artifact 167, a 1416x842 image).
+  - Pending Changelists is the active tab.
+  - Filter bar shows "User is \"accept\"" and 2 matches; both rows are present.
+  - Columns are Change, Description, User; Files is absent.
+  - The Change column is 204 px wide.
+  - Description carries the descending sort triangle (artifact 167).
+  - The Columns chooser opened after relaunch still lists Change, Description
+    and User checked in that order, with Files unchecked (artifact 168).
+  - The settings file hash after relaunch was identical to the pre-kill hash
+    (e2614f8a29b1e33e996e1a8f76507a58472120e41788dc0e95302a8a1af37a0e),
+    so the relaunch did not lose or rewrite the restored values.
+
+Result
+  Pass for the P0-1 acceptance check. Every value set through the GUI before
+  the SIGKILL — window size, active tab, column order, column width, column
+  visibility, sort column/direction and filter rows/values — returned on the
+  next launch. No production persistence defect was exposed by this run, so
+  no source change was made for issue #253.
+
+Residual
+  [PENDING] Pending filter and sort predicates are persisted and their
+  indicator/count is restored, but the Pending table still draws the raw
+  changelist rows instead of the filtered/sorted row model. A non-matching
+  filter (Files is "23") showed "no matches" while the two changelist rows
+  stayed visible, and the descending Description sort did not reorder them.
+  This is the filter/sort application gap owned by the P0-0.5 workstream
+  (issue #252), not a persistence failure; it was left untouched here to keep
+  file ownership and avoid a duplicate fix. The filter used in the pass
+  evidence matches both rows so the displayed count and rows agree.
+  [PENDING] Window position is not persisted (only the inner size is), as the
+  code comment documents for compositors that may ignore it. The relaunched
+  window therefore appeared at a different position.
+  [PENDING] The run used the X11 backend through Xwayland. A native Wayland
+  compositor may ignore the requested initial size; only the X11 path was
+  exercised.
+
+Artifacts
+  166-gui-layout-before-kill.png        Pending with filter, sort triangle,
+                                         Change width, hidden Files and
+                                         1416x842 window before SIGKILL.
+  167-gui-layout-after-relaunch.png     Same window, tab, filter, column set,
+                                         width and sort after SIGKILL/relaunch.
+  168-gui-layout-columns-after-relaunch.png
+                                         Columns chooser after relaunch showing
+                                         the persisted order and hidden Files.

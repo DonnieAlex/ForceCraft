@@ -1,0 +1,105 @@
+GUI delete routing acceptance — 2026-12-04
+
+Environment
+  host: alinux-pc, private headless KWin session
+        (kwin_wayland --virtual --xwayland), loopback only.
+  server: forcecraft release build from origin/master 99ef537,
+          FORCECRAFT_PORT=17848, FORCECRAFT_ROOT=/tmp/opencode/fc-248/root,
+          FORCECRAFT_SUPERUSER=tester, listening on 127.0.0.1:17848.
+          binary sha256 832223e0e9b9f3002074029e119c7fb13904897cdd7cdab2e7c7e01535019d2e
+  client: fcc release build from the same master source, user tester,
+          workspace ws248, root /tmp/opencode/fc-248/ws,
+          view //depot/... //ws248/...
+          binary sha256 2801d42a31917fa5fa698cb1eeab341018fb91bd1af209df0411385ef4807b63
+  GUI:    debug build in worktree branch issue/248-gui-delete
+          (origin/master 99ef537 plus the tracked-file refusal fix),
+          binary sha256 5abefb8f06e2a71129b583968904f1d3f7759b15cd876f47a770872ab06df044
+  baseline GUI for the before-fix capture: debug build from origin/master
+          99ef537, binary sha256
+          4bdd92bd952b4fde0297e4f31004356da801f34dc04cc76330837d03fdfcb601
+  settings: FORCECRAFT_GUI_SETTINGS=/tmp/opencode/fc-248/gui.conf containing
+          only server=127.0.0.1:17848, user=tester, client=ws248 and
+          cwd=/tmp/opencode/fc-248/ws. No production server or real client
+          root was used.
+
+Seed
+  Change 1 contains //depot/src/hello.txt, //depot/src/util.rs and
+  //depot/docs/readme.md. The workspace root holds the same three files.
+  Stream depot streams contains //streams/main (mainline) and //streams/dev
+  (development, parent //streams/main). A local untracked file
+  /tmp/opencode/fc-248/ws/scratch.txt completes the selection.
+
+Delete Stream
+  Step 1: in the Streams view select //streams/dev, right-click and choose
+          "Delete Stream '//streams/dev'…".
+          Capture 159 is the resulting Stream Spec editor for //streams/dev
+          with the confirmation "Delete stream '//streams/dev'? This cannot be
+          undone." and Delete/Keep buttons.
+  Step 2: press Delete.
+          Capture 160 shows the Streams view listing only //streams/main, the
+          log line "Stream '//streams/dev' deleted." and the workspace status
+          still reporting 3/3 files.
+  Server before (fcc streams, files, opened):
+          Stream //streams/dev development //streams/main 'dev'
+          Stream //streams/main mainline none 'main'
+          //depot/docs/readme.md#1 - add change 1 (text)
+          //depot/src/hello.txt#1 - add change 1 (text)
+          //depot/src/util.rs#1 - add change 1 (text)
+          File(s) not opened on this client.
+  Server after (same commands):
+          Stream //streams/main mainline none 'main'
+          //depot/docs/readme.md#1 - add change 1 (text)
+          //depot/src/hello.txt#1 - add change 1 (text)
+          //depot/src/util.rs#1 - add change 1 (text)
+          File(s) not opened on this client.
+  Result: the delete removes the stream spec. The depot file list is
+          unchanged and no file is opened for delete, so the action is not
+          routed to user-delete on a depot path.
+
+Delete Local File — tracked
+  Before-fix reproduction: with the baseline GUI select the tracked workspace
+          file src/hello.txt (#1), open Actions and choose Delete Local File.
+          Capture 161 shows the "Delete Local File" confirmation for
+          /tmp/opencode/fc-248/ws/src/hello.txt headed "Delete this untracked
+          local file?" even though the file has depot revision #1. Confirming
+          would have removed the workspace file. The dialog was cancelled and
+          no file was lost.
+  After-fix result: with the same tracked selection, Actions shows
+          "Delete Local File" disabled. Capture 162 records that state. The
+          menu reason is "Tracked files must be reverted, not removed
+          locally." and the shared action handler also refuses the path, so a
+          stale or programmatic dispatch cannot delete it. Selecting an
+          untracked file leaves the item enabled.
+
+Delete Local File — untracked
+  Step 1: select scratch.txt (workspace tree row marked local) and choose
+          Actions > Delete Local File.
+          Capture 163 is the confirmation "Delete Local File" showing
+          /tmp/opencode/fc-248/ws/scratch.txt.
+  Step 2: press Delete, then Refresh.
+          Capture 164 shows the workspace tree without scratch.txt while
+          src/hello.txt (#1) remains.
+          Local check before: scratch.txt existed (18 bytes) and
+          src/hello.txt existed (12 bytes).
+          Local check after: scratch.txt is absent; src/hello.txt is
+          unchanged at 12 bytes.
+  Result: deletion requires explicit confirmation, applies only to the local
+          untracked file, and leaves tracked workspace files and server records
+          untouched.
+
+Checks
+  cargo test -p forcecraft-gui delete_routing_tests: 3 passed, 0 failed.
+  scripts/check-evidence-index.sh: ok.
+  ./scripts/check-original-prose.sh: ok.
+
+Residual
+  - The Refresh after the untracked delete records the existing notification
+    "Command error: fcc user-opened; File(s) not opened on this client." This
+    comes from the empty opened-list refresh path, not from the delete action;
+    no file, spec or server record was changed by it.
+  - Stream deletion is refused by the GUI while a child stream exists. The
+    check used //streams/dev, which has no children, so that refusal path was
+    not exercised.
+  - Delete Local File is a local filesystem operation. The refusal path for a
+    tracked file was verified by menu state and the action unit checks; no
+    server mutation was attempted or observed in that path.
