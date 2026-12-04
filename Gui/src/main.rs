@@ -32919,16 +32919,27 @@ impl App {
             Action::ErrorWindow => self.open_error_window(),
             Action::GetLatest => {
                 if self.active_tab == MainTab::Workspaces {
-                    let root = self
-                        .client_root
-                        .clone()
-                        .or_else(|| self.client_spec_root.clone())
-                        .unwrap_or_else(|| self.cwd.clone());
+                    let (root, source) = self.workspace_root();
                     if root.trim().is_empty() {
                         self.status =
                             "No workspace root; open or create a workspace first.".to_string();
                     } else {
-                        self.start(Job::Sync, "user-sync", vec!["-f".to_string(), root]);
+                        // `user-sync` addresses depot paths, not the local root.
+                        // Run the recursive sync with the workspace root as the
+                        // command directory so `...` resolves through the
+                        // current client view.
+                        self.push(
+                            format!("fcc: user-sync -f ... in {root} ({source})"),
+                            false,
+                        );
+                        self.start_with_client_cwd(
+                            Job::Sync,
+                            "user-sync",
+                            vec!["-f".to_string(), "...".to_string()],
+                            None,
+                            None,
+                            Some(root),
+                        );
                     }
                 } else {
                     let paths = self.selection_paths(self.active_tab);
