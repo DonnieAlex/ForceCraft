@@ -148,20 +148,52 @@ in the p4 sense is a long-lived **connection** only for the duration of a
 command. `fccload` therefore validates the 1,000-simultaneous-connection target,
 not 1,000 commands multiplexed on one socket.
 
-## Mixed read/write storm — 1,000 sessions
+## Mixed read/write storm — 300 sessions
 
-`session-storm.sh --mixed` keeps the 1,000-connection barrier but makes odd
-sessions run `user-add` on a distinct local file while even sessions run
-`user-files`. This exercises the write lock, SQLite save and persistence writer
-under the same connection storm.
+`session-storm.sh --mixed` keeps the connection barrier and makes odd sessions
+run `user-add` on a distinct local file while even sessions run `user-files`.
+This exercises the write lock, SQLite save and persistence writer under the
+same connection storm.
+
+All sessions come from the loopback address, so the harness disables the
+per-source-address admission cap for its disposable benchmark server
+(`FORCECRAFT_MAX_CONNECTIONS_PER_IP=0`); a stock server keeps its 256 default.
+Without the override the unchanged 300-session run rejected 44 connections
+during the handshake and logged `per-IP connection limit 256 reached`.
+
+| Path | Sessions | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Req/s | Peak threads | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default | 300 | 300 | 0 | 2.70 | 31.00 | 31.13 | 31.21 | 2,877 | 256 | 22 MiB |
+| store+lazy | 300 | 300 | 0 | 33.30 | 69.03 | 70.20 | 70.59 | 2,041 | 304 | 57 MiB |
+
+Values are the median of three runs on commit `93b2188`; individual run p50
+ranged 1.71-3.51 ms on the default path and 28.62-38.86 ms on the store+lazy
+path. `store+lazy` sets `FORCECRAFT_METADATA_STORE=1` and
+`FORCECRAFT_METADATA_LAZY_REVISIONS=1`; both flags remain off by default. The
+small-root store latency is recorded with the run in
+[`133-mixed-300-load.txt`](gui-parity/evidence/EV-010/133-mixed-300-load.txt).
+
+Reproduce:
+
+```sh
+cargo build --release -p forcecraft -p forcecraft-client
+PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
+FORCECRAFT_METADATA_STORE=1 FORCECRAFT_METADATA_LAZY_REVISIONS=1 \
+  PARITY_TMPDIR=/tmp/opencode scripts/session-storm.sh --sessions 300 --mixed
+```
+
+### Historical 1,000-session mixed run (2026-11-28, before the per-IP cap)
 
 | Mode | Sessions | Count | Errors | p50 ms | p95 ms | p99 ms | Max ms | Peak threads | Peak RSS |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | mixed read/add | 1,000 | 1,000 | 0 | 113.0 | 236.3 | 262.1 | 270.0 | 987 | 56 MiB |
 
+That run predates the per-source-address admission cap; the same command with
+default limits now stops at 256 connections from one address.
+
 The script reverts the created opens after the report. This is a write-open
-storm, not 1,000 concurrent submits; submit durability and throughput are
-covered by the full CLI profile.
+storm, not 300 concurrent submits; submit durability and throughput are covered
+by the full CLI profile.
 
 ## Metadata scale — 1,000,000 files
 
@@ -225,8 +257,9 @@ against the opened base revision and advances the have record to the new head.
 
 - The CLI profiles cover 64 clients and 128–256 concurrent commands; the storm
   harness separately covers 1,000 simultaneous connections.
-- Mixed read/write storms at 1,000 sessions, TLS, and multi-host networking are
-  not yet profiled.
+- The mixed storm is profiled at 300 sessions on loopback; TLS, multi-host
+  networking and storms above the default 256-connection per-address cap are
+  not part of the published mixed numbers.
 - Every operation forks a client process; server CPU is ~2 s, so the client
   scheduler and process startup bound the published throughput.
 - Metrics are single-host loopback; network RTT, TLS and real disk are not

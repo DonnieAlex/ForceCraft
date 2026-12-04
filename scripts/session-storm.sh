@@ -76,6 +76,12 @@ if [[ $CURRENT != unlimited && $CURRENT -lt $NEEDED ]]; then
     }
 fi
 
+# Every session in this benchmark comes from the loopback address, so the
+# default per-source-address admission cap would reject storms above 256
+# connections. The disposable benchmark server disables that cap unless the
+# caller asks for a specific value; production servers keep their default.
+export FORCECRAFT_MAX_CONNECTIONS_PER_IP=${FORCECRAFT_MAX_CONNECTIONS_PER_IP:-0}
+
 SANDBOX=$(mktemp -d "$SANDBOX_BASE/forcecraft-storm.XXXXXX") || exit 1
 ROOT="$SANDBOX/root"
 HOME_DIR="$SANDBOX/home"
