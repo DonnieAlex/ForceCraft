@@ -147,9 +147,9 @@ bundle_info_ok() {
     local path=$1 info=$1/bundle.info
     [[ -f $info && ! -L $info && -r $info ]] || return 1
     grep -qx 'verified=1' "$info" || return 1
-    grep -q '^snapshot=' "$info" || return 1
-    grep -q '^created=' "$info" || return 1
-    grep -q '^source=' "$info" || return 1
+    grep -q '^snapshot=.\+' "$info" || return 1
+    grep -q '^created=.\+' "$info" || return 1
+    grep -q '^source=.\+' "$info" || return 1
 }
 
 bundle_created() {
