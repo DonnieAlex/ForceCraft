@@ -3,6 +3,7 @@
 //! Implements the p4 wire protocol for the official `p4` client over plain TCP
 //! or TLS (`ssl:host:port`). Each command arrives on its own connection.
 
+use forcecraft::auditchain;
 use forcecraft::auditship;
 use forcecraft::merge::{merge, MergeStats};
 use forcecraft::protocol::{decode, encode, Message};
@@ -957,7 +958,29 @@ thread_local! {
     static PERSIST_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-static AUDIT_LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+static AUDIT_LOG: OnceLock<Mutex<Option<AuditSink>>> = OnceLock::new();
+
+/// Set `FORCECRAFT_AUDIT_CHAIN=1` to link local audit records with hashes.
+const AUDIT_CHAIN_ENV: &str = "FORCECRAFT_AUDIT_CHAIN";
+
+fn audit_chain_enabled() -> bool {
+    std::env::var(AUDIT_CHAIN_ENV)
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// Cached local audit file plus the chain position when chaining is on.
+struct AuditSink {
+    file: File,
+    chain: Option<AuditChainState>,
+}
+
+struct AuditChainState {
+    prev: String,
+    seq: u64,
+    /// `<log>.head`, which lets a verifier notice a shortened tail.
+    anchor_path: std::path::PathBuf,
+}
 
 thread_local! {
     /// Counts tracked-state mutations performed by this thread. A request
@@ -1060,20 +1083,106 @@ fn audit_record(
         "args": args,
         "result": result,
     });
-    let Ok(line) = serde_json::to_string(&value) else {
-        return;
+    let line = match path.as_deref() {
+        Some(path) => append_audit_value(path, &value),
+        None => {
+            warn_chain_without_file();
+            serde_json::to_string(&value).ok()
+        }
     };
     // Local file work owns the handle mutex only for the write; the network
     // enqueue below is a non-blocking `try_send` from outside that lock.
-    if let Some(path) = path.as_deref() {
-        write_audit_line(path, &line);
-    }
-    if let Some(shipper) = shipper {
+    if let (Some(shipper), Some(line)) = (shipper, line) {
         shipper.enqueue(&line);
     }
 }
 
+/// Warn once when chaining is requested without a local file to chain.
+fn warn_chain_without_file() {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    if audit_chain_enabled() {
+        WARNED.get_or_init(|| {
+            eprintln!(
+                "forcecraft: {AUDIT_CHAIN_ENV} needs FORCECRAFT_AUDIT_LOG; shipping stays unchained"
+            );
+        });
+    }
+}
+
+/// Append one record, sealing it into the chain when that mode is enabled.
+///
+/// Returns the line that was written (or would have been written) so the
+/// shipper forwards exactly the local content, chain members included.
+fn append_audit_value(path: &str, value: &serde_json::Value) -> Option<String> {
+    let base = serde_json::to_string(value).ok();
+    let slot = AUDIT_LOG.get_or_init(|| Mutex::new(None));
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(error) => error.into_inner(),
+    };
+    if guard.is_none() {
+        match open_audit_sink(path) {
+            Ok(sink) => *guard = Some(sink),
+            Err(error) => {
+                eprintln!("forcecraft: cannot open audit log {path}: {error}");
+                return base;
+            }
+        }
+    }
+    rotate_audit_if_needed(&mut guard, path);
+    let Some(sink) = guard.as_mut() else {
+        return base;
+    };
+    if let Some(chain) = sink.chain.as_mut() {
+        let seq = chain.seq.saturating_add(1);
+        let mut sealed = value.clone();
+        if let Some(object) = sealed.as_object_mut() {
+            object.insert("seq".to_string(), serde_json::json!(seq));
+        }
+        match auditchain::seal(&chain.prev, &mut sealed) {
+            Ok(hash) => {
+                let Ok(line) = serde_json::to_string(&sealed) else {
+                    return base;
+                };
+                if writeln!(sink.file, "{line}").is_err() {
+                    return base;
+                }
+                let _ = sink.file.flush();
+                let _ = sink.file.sync_data();
+                chain.prev = hash;
+                chain.seq = seq;
+                let anchor = auditchain::Anchor {
+                    hash: chain.prev.clone(),
+                    records: seq,
+                };
+                if let Err(error) =
+                    auditchain::write_anchor(std::path::Path::new(path), &anchor)
+                {
+                    eprintln!(
+                        "forcecraft: cannot update audit chain anchor {}: {error}",
+                        chain.anchor_path.display()
+                    );
+                }
+                return Some(line);
+            }
+            Err(error) => {
+                eprintln!("forcecraft: cannot seal audit record: {error}");
+            }
+        }
+    }
+    // Chaining disabled, or sealing failed: keep the historical record shape.
+    let Some(line) = base else { return None };
+    let _ = writeln!(sink.file, "{line}");
+    let _ = sink.file.flush();
+    Some(line)
+}
+
 /// Append one rendered line to the local audit file, rotating at the size cap.
+///
+/// Raw lines bypass the optional chain. Production records go through
+/// [`append_audit_value`]; this remains the low-level writer for rotation tests
+/// and callers that already hold a complete line.
+#[cfg(test)]
 fn write_audit_line(path: &str, line: &str) {
     let slot = AUDIT_LOG.get_or_init(|| Mutex::new(None));
     let mut guard = match slot.lock() {
@@ -1081,14 +1190,104 @@ fn write_audit_line(path: &str, line: &str) {
         Err(error) => error.into_inner(),
     };
     if guard.is_none() {
-        match open_audit_file(path) {
-            Ok(file) => *guard = Some(file),
+        match open_audit_sink(path) {
+            Ok(sink) => *guard = Some(sink),
             Err(error) => {
                 eprintln!("forcecraft: cannot open audit log {path}: {error}");
                 return;
             }
         }
     }
+    rotate_audit_if_needed(&mut guard, path);
+    let Some(sink) = guard.as_mut() else { return };
+    let _ = writeln!(sink.file, "{line}");
+    let _ = sink.file.flush();
+}
+
+/// Open the log and, when enabled, recover the chain position from the file
+/// tail and compare it with the anchor sidecar.
+fn open_audit_sink(path: &str) -> std::io::Result<AuditSink> {
+    let file = open_audit_file(path)?;
+    let chain = if audit_chain_enabled() {
+        Some(open_chain_state(path))
+    } else {
+        None
+    };
+    Ok(AuditSink { file, chain })
+}
+
+fn open_chain_state(path: &str) -> AuditChainState {
+    let log = std::path::Path::new(path);
+    let mut prev = auditchain::GENESIS_HASH.to_string();
+    let mut seq = 0u64;
+    match last_audit_record(path) {
+        Ok(Some(value)) => {
+            let hash = value.get("hash").and_then(serde_json::Value::as_str);
+            let record_seq = value.get("seq").and_then(serde_json::Value::as_u64);
+            if let (Some(hash), Some(record_seq)) = (hash, record_seq) {
+                if auditchain::is_hash(hash) && record_seq > 0 {
+                    prev = hash.to_string();
+                    seq = record_seq;
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("forcecraft: cannot read the audit log tail {path}: {error}");
+        }
+    }
+    match auditchain::read_anchor(log) {
+        Ok(Some(anchor)) => {
+            if anchor.records != seq || anchor.hash != prev {
+                eprintln!(
+                    "forcecraft: audit chain head does not match {path}; continuing from the file tail"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("forcecraft: cannot read the audit chain anchor for {path}: {error}");
+        }
+    }
+    AuditChainState {
+        prev,
+        seq,
+        anchor_path: auditchain::anchor_path(log),
+    }
+}
+
+/// Read the last non-empty line of the audit file, within the bounded tail
+/// window. One record is far smaller than that window when the writer is ours.
+fn last_audit_record(path: &str) -> std::io::Result<Option<serde_json::Value>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(None);
+    }
+    let take = len.min(64 * 1024) as usize;
+    file.seek(SeekFrom::Start(len - take as u64))?;
+    let mut buffer = vec![0u8; take];
+    file.read_exact(&mut buffer)?;
+    let text = String::from_utf8_lossy(&buffer);
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if take < len as usize && !lines.is_empty() {
+        // The window begins mid-line; drop that fragment.
+        lines.remove(0);
+    }
+    let Some(line) = lines.last() else {
+        return Ok(None);
+    };
+    serde_json::from_str(line)
+        .map(Some)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// Rotate before a write when the active file reached the size cap. A rotation
+/// starts a new chain segment and resets its anchor.
+fn rotate_audit_if_needed(guard: &mut Option<AuditSink>, path: &str) {
     let max = std::env::var("FORCECRAFT_AUDIT_MAX_BYTES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -1099,22 +1298,27 @@ fn write_audit_line(path: &str, line: &str) {
         .unwrap_or(4);
     let needs_rotation = guard
         .as_ref()
-        .and_then(|file| file.metadata().ok())
+        .and_then(|sink| sink.file.metadata().ok())
         .map(|meta| meta.len() >= max)
         .unwrap_or(false);
-    if needs_rotation {
-        rotate_audit_log(path, backups);
-        match open_audit_file(path) {
-            Ok(file) => *guard = Some(file),
-            Err(error) => {
-                eprintln!("forcecraft: cannot reopen audit log {path}: {error}");
-                return;
-            }
+    if !needs_rotation {
+        return;
+    }
+    rotate_audit_log(path, backups);
+    if audit_chain_enabled() {
+        let anchor = auditchain::Anchor {
+            hash: auditchain::GENESIS_HASH.to_string(),
+            records: 0,
+        };
+        let _ = auditchain::write_anchor(std::path::Path::new(path), &anchor);
+    }
+    match open_audit_sink(path) {
+        Ok(sink) => *guard = Some(sink),
+        Err(error) => {
+            eprintln!("forcecraft: cannot reopen audit log {path}: {error}");
+            *guard = None;
         }
     }
-    let Some(file) = guard.as_mut() else { return };
-    let _ = writeln!(file, "{line}");
-    let _ = file.flush();
 }
 
 /// Pending audit record for one request. Created before dispatch and dropped at
@@ -26591,13 +26795,20 @@ mod audit_tests {
         std::env::set_var("FORCECRAFT_AUDIT_LOG", log);
         std::env::remove_var("FORCECRAFT_AUDIT_MAX_BYTES");
         std::env::remove_var("FORCECRAFT_AUDIT_MAX_BACKUPS");
+        std::env::remove_var(AUDIT_CHAIN_ENV);
         reset_audit_log_for_tests();
+    }
+
+    fn start_audit_chain(log: &std::path::Path) {
+        start_audit(log);
+        std::env::set_var(AUDIT_CHAIN_ENV, "1");
     }
 
     fn stop_audit() {
         std::env::remove_var("FORCECRAFT_AUDIT_LOG");
         std::env::remove_var("FORCECRAFT_AUDIT_MAX_BYTES");
         std::env::remove_var("FORCECRAFT_AUDIT_MAX_BACKUPS");
+        std::env::remove_var(AUDIT_CHAIN_ENV);
         stop_replication_env();
         reset_audit_log_for_tests();
     }
@@ -26953,6 +27164,194 @@ mod audit_tests {
         reset_audit_log_for_tests();
         write_audit_line(&directory.to_string_lossy(), "{\"seq\":0002}");
         assert!(directory.is_dir());
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn append_chain_records(_log: &std::path::Path, count: usize) {
+        for index in 0..count {
+            audit_record(
+                "alice",
+                "wsa",
+                "user-typemap",
+                &format!("-i {index}"),
+                None,
+                AUDIT_STATE_CHANGED,
+            );
+        }
+    }
+
+    fn rewrite_audit_lines(log: &std::path::Path, lines: &[serde_json::Value]) {
+        let text = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(log, text).unwrap();
+    }
+
+    #[test]
+    fn audit_chain_links_records_and_verifies() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("chain-valid");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+
+        append_chain_records(&log, 4);
+
+        let lines = audit_lines(&log);
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert_eq!(lines[0]["prev"], auditchain::GENESIS_HASH);
+        assert_eq!(lines[0]["seq"], 1);
+        for index in 0..4 {
+            assert_eq!(lines[index]["seq"], index as u64 + 1);
+            if index > 0 {
+                assert_eq!(lines[index]["prev"], lines[index - 1]["hash"]);
+            }
+            // The chain members are digests and a counter, not record content.
+            for key in ["prev", "hash"] {
+                let value = lines[index][key].as_str().unwrap();
+                assert!(auditchain::is_hash(value), "{key} is not a digest: {value}");
+            }
+        }
+
+        let report = auditchain::verify_path(&log).unwrap();
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.records, 4);
+        assert!(report.anchored, "the writer must maintain the anchor");
+        assert!(auditchain::anchor_path(&log).exists());
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_chain_edited_record_reports_its_line() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("chain-edit");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        append_chain_records(&log, 3);
+
+        let mut lines = audit_lines(&log);
+        lines[1]["args"] = serde_json::json!("tampered");
+        rewrite_audit_lines(&log, &lines);
+
+        let report = auditchain::verify_path(&log).unwrap();
+        assert!(!report.ok(), "an edited record must not verify");
+        let failure = report.failure.unwrap();
+        assert_eq!(failure.line, Some(2), "{failure:?}");
+        assert!(failure.message.contains("hash"), "{failure:?}");
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_chain_reordered_records_report_the_first_bad_link() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("chain-reorder");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        append_chain_records(&log, 3);
+
+        let mut lines = audit_lines(&log);
+        lines.swap(0, 1);
+        rewrite_audit_lines(&log, &lines);
+
+        let report = auditchain::verify_path(&log).unwrap();
+        assert!(!report.ok(), "reordered records must not verify");
+        let failure = report.failure.unwrap();
+        assert_eq!(failure.line, Some(1), "{failure:?}");
+        assert!(
+            failure.message.contains("genesis") || failure.message.contains("hash"),
+            "{failure:?}"
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_chain_truncated_tail_is_detected_by_the_anchor() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("chain-truncate");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        append_chain_records(&log, 3);
+
+        let lines = audit_lines(&log);
+        rewrite_audit_lines(&log, &lines[..2]);
+
+        let report = auditchain::verify_path(&log).unwrap();
+        assert!(!report.ok(), "a shortened tail must not verify");
+        let failure = report.failure.unwrap();
+        assert_eq!(failure.line, Some(3), "{failure:?}");
+        assert!(
+            failure.message.contains("truncated tail"),
+            "{failure:?}"
+        );
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_chain_survives_a_restart() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("chain-restart");
+        let log = root.join("audit.log");
+        start_audit_chain(&log);
+        append_chain_records(&log, 2);
+
+        // Simulate a process restart: drop the cached handle, keep the path.
+        reset_audit_log_for_tests();
+        append_chain_records(&log, 2);
+
+        let lines = audit_lines(&log);
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert_eq!(lines[2]["prev"], lines[1]["hash"]);
+        assert_eq!(lines[2]["seq"], 3);
+        let report = auditchain::verify_path(&log).unwrap();
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.records, 4);
+
+        stop_audit();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_chain_disabled_keeps_the_default_record_schema() {
+        let _serial = AUDIT_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("chain-disabled");
+        let log = root.join("audit.log");
+        start_audit(&log);
+        assert!(!audit_chain_enabled());
+
+        append_chain_records(&log, 2);
+
+        let lines = audit_lines(&log);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        let expected = ["args", "client", "func", "ip", "result", "time", "user"]
+            .iter()
+            .map(|key| key.to_string())
+            .collect::<BTreeSet<_>>();
+        for line in &lines {
+            assert_eq!(
+                line.as_object()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                expected
+            );
+        }
+        assert!(
+            !auditchain::anchor_path(&log).exists(),
+            "disabled mode must not leave a chain anchor"
+        );
 
         stop_audit();
         let _ = std::fs::remove_dir_all(&root);

@@ -1,0 +1,62 @@
+Audit hash chain — 2026-12-04
+
+`FORCECRAFT_AUDIT_CHAIN=1` (with `FORCECRAFT_AUDIT_LOG`) adds `seq`, `prev`
+and `hash` to each local audit record and keeps a `<log>.head` anchor. The
+default record shape, rotation and shipping are unchanged when the variable is
+unset; there is no chain state and no anchor file in that mode.
+
+## Record members
+
+- `seq`: 1-based position in the current file segment.
+- `prev`: previous record's `hash`, or 64 zeros for the first record.
+- `hash`: `SHA-256("forcecraft-audit-chain-v1\n" + prev + "\n" + body)`,
+  where `body` is the compact JSON object with `prev` and `hash` removed and
+  keys sorted. `prev` is hashed once and removed from the body.
+- The chain carries digests and a counter only; it adds no field values and no
+  secret material to the record.
+
+## Genesis and rotation
+
+The first record in a file uses `prev` = 64 zeros. Rotation renames the active
+file and starts a new segment at `seq` 1 with genesis in the new active file.
+Each rotated file verifies on its own; only the active segment has a `.head`
+anchor.
+
+## Verifier
+
+`Server/src/bin/forcecraft-audit-verify.rs`, built as
+`target/debug/forcecraft-audit-verify`, validates a file and prints the first
+broken physical line (or the end condition). Exit status 0 intact, 1 broken,
+2 unreadable. Without an anchor it validates all links and notes that a
+shortened tail cannot be ruled out.
+
+## Tests
+
+Targeted command:
+
+```sh
+CARGO_TARGET_DIR=/home/alessio/OpenCodeProjects/p4d/ForceCraft/target \
+  cargo test -p forcecraft --bin forcecraft audit
+```
+
+The six chain acceptance tests cover a valid chain (link and digest shape), an
+edited record, reordered records, a truncated tail caught by the anchor,
+restart continuity, and disabled mode (the original seven-member record and no
+anchor file). The module
+also has unit tests for genesis, canonical hashing, an edited record, reorder,
+truncation, rewritten anchor, and a legacy unchained prefix.
+
+## Residual
+
+- The digest is unkeyed SHA-256. It makes accidental changes and naive edits
+  visible, but it is not a signature. An attacker who can rewrite the log can
+  recompute the chain, and one who can also rewrite or delete the anchor
+  removes the tail check. Ship records to an off-host collector for that threat
+  model.
+- A rotation window is not anchor-crossed: rotated files verify structurally
+  without a per-segment anchor.
+- The anchor is updated after the log line is flushed and synced, so a crash
+  between the two can leave the anchor a few records behind; the verifier
+  reports such a lag as a note, not a failure.
+- With shipping but no local audit file there is no chain; the server warns
+  once and ships the base record.
