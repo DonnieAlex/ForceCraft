@@ -692,14 +692,54 @@ without updating its references.
 | `306-all-open-scrolled.png` | Post-fix clipped/scrolled all-open strip with HTML active; "+" stays fixed. |
 | `307-tab-lifecycle-live.txt` | Environment, seed, steps, settings snapshots, overflow fix and residual notes. |
 
+## Command dispatch live check (2026-12-04)
+
+A disposable loopback server held three depot files and a label. The live
+debug GUI invoked representative commands from the toolbar, a menu and a
+context menu; each visible command text was compared with the server audit
+record and the returned listing. A server refusal and an invalid name stayed
+visible failures instead of closing as success.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `308-toolbar-refresh-dispatch.png` | P0-13 | Toolbar Refresh; the Files table stays at 3/3 and the Log lists the same three depot paths returned by the server. |
+| `309-activity-command-log.png` | P0-13 | Activity names `fcc user-files //...` with 3 items, plus user-have and user-opened for the same refresh. |
+| `310-actions-checkout-dispatch.png` | P0-13 | Actions > Check Out on util.rs; Activity and Log report `fcc user-edit //depot/src/util.rs`, and the file opens in the default changelist. |
+| `311-context-menu-commands.png` | P0-13 | File-row context menu with enabled commands and grayed entries (Mark for Add, Delete Local File, Change Filetype, Shelve), no silent placeholders. |
+| `312-context-mark-delete-dispatch.png` | P0-13 | Context Mark for Delete on util.rs; the Log reports the delete and the Pending view shows one open file. |
+| `313-context-disabled-mark-add.png` | P0-13 | Clicking the grayed Mark for Add on a tracked file does nothing; no command reaches the server. |
+| `314-context-revert-refused.png` | P0-13 | Context Revert Files on a modified unopened file is refused by the server; the red banner and Log show `file(s) not opened on this client.` |
+| `315-open-label-invalid-name.png` | P0-13 | Empty Open Label Spec name: inline `Enter a name.` and no command sent. |
+| `316-open-label-unknown-name.png` | P0-13 | Unknown label name opens a new-spec template with empty fields, not a fabricated existing label. |
+| `317-live-command-dispatch.txt` | P0-13 | Environment, build hashes, seed, step log, audit excerpt, server state and residual notes. |
+
+
+## Primary-view columns live check (2026-12-04)
+
+A third live run used a disposable server and workspace to verify the six
+primary views' columns against `fcc` output, including column order, width,
+visibility, sort and a kill/relaunch cycle.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `318-gui-pending-sort-before-fix.png` | P0-14 | Pre-fix Pending Change descending: the marker flips but the rows stay default then 12. |
+| `319-gui-files-revision-sort-before-fix.png` | P0-14 | Pre-fix Files Revision ascending: #1, #1, #11, #2, the text order. |
+| `320-gui-files-columns-sorted.png` | P0-14 | Files with Revision ascending #1, #1, #2, #11 and live date/size/type/status values. |
+| `321-gui-pending-columns-sorted.png` | P0-14 | Pending after relaunch with the persisted User/Change/Description order, hidden Files, 171 px User width and Change descending. |
+| `322-gui-submitted-columns-sorted.png` | P0-14 | Submitted change order and live date/user/description/client cells. |
+| `323-gui-history-columns-sorted.png` | P0-14 | File history revision order and live changelist/date/user/filetype/action cells. |
+| `324-gui-streams-columns-sorted.png` | P0-14 | Streams type order with live stream/root/parent/type/description cells. |
+| `325-gui-workspaces-columns-sorted.png` | P0-14 | Workspaces order with live owner/date/host/root cells; missing hosts are empty. |
+| `326-gui-columns-reset.png` | P0-14 | Pending column chooser after Reset to defaults: all columns checked in schema order. |
+| `327-primary-view-columns-live.txt` | P0-14 | Build, seed, server values, defects/fixes, persistence, empty/unknown-column checks and residual gaps. |
 ## Time-lapse view live check (2026-12-04)
 
 A disposable loopback server and private virtual display held five revisions of
 `//depot/alpha.txt` from two users, a single-revision file and the refusal
 cases. The GUI was launched at fixed revision bounds for the state frames and
-driven with XTest for the Previous/Next and slider steps. Numbers 308-337
-belong to concurrent GUI verification agents and are not present in this
-branch; the live-check log records that gap.
+driven with XTest for the Previous/Next and slider steps. Numbers 308-327 are the earlier command-dispatch and primary-view checks;
+328-337 (P1-1) belong to an unmerged concurrent branch and are not present
+here. The live-check log records that gap.
 
 | Artifact | Task | Observation |
 |---|---|---|
