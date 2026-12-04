@@ -761,7 +761,6 @@ visible failures instead of closing as success.
 | `316-open-label-unknown-name.png` | P0-13 | Unknown label name opens a new-spec template with empty fields, not a fabricated existing label. |
 | `317-live-command-dispatch.txt` | P0-13 | Environment, build hashes, seed, step log, audit excerpt, server state and residual notes. |
 
-
 ## Primary-view columns live check (2026-12-04)
 
 A third live run used a disposable server and workspace to verify the six
@@ -780,6 +779,7 @@ visibility, sort and a kill/relaunch cycle.
 | `325-gui-workspaces-columns-sorted.png` | P0-14 | Workspaces order with live owner/date/host/root cells; missing hosts are empty. |
 | `326-gui-columns-reset.png` | P0-14 | Pending column chooser after Reset to defaults: all columns checked in schema order. |
 | `327-primary-view-columns-live.txt` | P0-14 | Build, seed, server values, defects/fixes, persistence, empty/unknown-column checks and residual gaps. |
+
 ## Time-lapse view live check (2026-12-04)
 
 A disposable loopback server and private virtual display held five revisions of
@@ -806,3 +806,24 @@ the earlier command-dispatch, primary-view and revision-graph checks.
 | `tlv-no-history-fixed.png` | P1-2 | Missing path: server error plus "Revision #1 is unavailable; see the error above." after the fix. |
 | `tlv-nul-refusal.png` | P1-2 | NUL-byte text refusal with the corrected error sentence. |
 | `tlv-large-limit.png` | P1-2 | 11.7 MB revision refused at the 8 MiB cap with the corrected error sentence. |
+
+## Preview pane live check (2026-12-04)
+
+A disposable loopback server held a text file, a Markdown file, a 96x64 PNG, a
+binary blob, an archive-named payload and two oversized text files. The live
+debug GUI opened the Preview tab from a selection, exercised the empty and
+over-cap states, and populated the pending Diff Summary. The run also exposed
+one date-formatting defect in the file metadata, fixed with two targeted tests.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `348-gui-preview-text.png` | P1-3 | Workspace text with a line-number gutter, preserved tabs and the `hello.txt workspace` source label. |
+| `349-gui-preview-image.png` | P1-3 | 96x64 PNG rendered in Fit mode with 1:1/zoom controls and the image dimensions. |
+| `350-gui-preview-markdown.png` | P1-3 | Markdown headings, emphasis, inline code, list, link label and fenced code render in the safe local renderer. |
+| `351-gui-preview-binary.png` | P1-3 | NUL-containing binary shows the explicit `Binary file: no text preview is available` message. |
+| `352-gui-preview-no-selection.png` | P1-3 | No selection: `Select a single file to preview.` with no stale content. |
+| `353-gui-preview-over-cap-default.png` | P1-3 | 9.1 MiB text refused by the default 8 MiB cap with the size and limit in the reason. |
+| `354-gui-preview-over-cap-env-1mib.png` | P1-3 | `FORCECRAFT_GUI_PREVIEW_MAX_MB=1` refuses a 1.5 MiB file at the 1.0 MiB limit. |
+| `355-gui-preview-over-cap-invalid-env.png` | P1-3 | `FORCECRAFT_GUI_PREVIEW_MAX_MB=0` falls back to the 8 MiB default instead of disabling the cap. |
+| `356-gui-preview-diff-summary.png` | P1-3 | Pending Diff Summary for `hello.txt` shows `+3 -1 (workspace vs head)` and the whitespace/context controls. |
+| `357-gui-preview-live.txt` | P1-3 | Environment, seed, per-frame observations, the UTC date fix and residual notes. |
