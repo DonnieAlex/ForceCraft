@@ -563,3 +563,13 @@ without updating its references.
 | `265-gui-preferences-stale-cancel-text.png` | Defect frame: Performance page claims Cancel stays disabled. |
 | `266-gui-preferences-cancel-text-fixed.png` | Corrected cancellation copy after the fix. |
 | `267-live-refresh-activity-errors.txt` | Environment, seed, steps, defect/fix, checks and residual limits for the P0-10 run. |
+| `268-gui-selection-shift-range.png` | Click file01 then Shift-click file10: 10 contiguous rows selected, 15/15 files, scope unchanged. |
+| `269-gui-selection-ctrl-toggle.png` | Ctrl-click adds file12 and removes file04 from the range, leaving 10 rows selected. |
+| `270-gui-selection-ctrl-a.png` | Ctrl-A selects all 15 visible rows with the focused selection colour. |
+| `271-gui-selection-keyboard-nav.png` | End/PageUp/PageDown/Home/arrows move the lead and leave notes.md selected. |
+| `272-gui-selection-shift-arrows.png` | Home plus nine Shift-ArrowDown presses extend the range to file01..file10. |
+| `273-gui-selection-refresh.png` | Refresh keeps all 15 rows and the same 10-row selection. |
+| `274-gui-selection-copy.png` | Edit > Copy with 10 rows selected; the clipboard holds exactly those 10 depot paths. |
+| `275-gui-selection-mark-delete.png` | Delete acts on the 10-row selection; Pending and the Log list only file01..file10. |
+| `276-gui-selection-revert.png` | GUI Revert of the bulk delete returns Pending to Files 0 and clears the opens. |
+| `277-live-selection-keyboard.txt` | Environment, seed, steps, two defects with fixes/tests, server checks and residuals for the P0-9 run. |
