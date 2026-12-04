@@ -13,6 +13,12 @@
 //! pin, and `--insecure` cannot be combined with it. The chain and name check
 //! is delegated to rustls' `WebPkiServerVerifier`; this module only loads the
 //! anchors and turns a verification failure into an explicit message.
+//!
+//! `--proxy` (or `FORCECRAFT_PROXY`) routes the TCP connection through an
+//! HTTP CONNECT or SOCKS5 proxy before TLS starts. The proxy only changes how
+//! the socket reaches the server: the TLS server name, certificate pin and CA
+//! checks still apply to the configured server address. A failed proxy
+//! handshake is an error; there is no direct-connection fallback.
 
 use crate::protocol::{decode, encode, Message};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -22,7 +28,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -153,6 +159,257 @@ impl ServerAddr {
             format!("[{}]:{}", self.host, self.port)
         } else {
             format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// The proxy protocol used to reach the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyKind {
+    /// `CONNECT host:port HTTP/1.1` over a plain proxy connection.
+    HttpConnect,
+    /// SOCKS5 with no authentication (RFC 1928).
+    Socks5,
+}
+
+/// A configured proxy endpoint. The tunnel target is always the server from
+/// [`ServerAddr`], never the proxy host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyConfig {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+}
+
+impl ProxyConfig {
+    /// Parse a proxy setting. `none` and `off` explicitly disable a proxy that
+    /// would otherwise come from the environment or a settings file.
+    pub fn parse_optional(spec: &str) -> Result<Option<Self>, String> {
+        let spec = spec.trim();
+        if spec.is_empty()
+            || spec.eq_ignore_ascii_case("none")
+            || spec.eq_ignore_ascii_case("off")
+        {
+            return Ok(None);
+        }
+        Self::parse(spec).map(Some)
+    }
+
+    /// `http://host:port`, `socks5://host:port`, `socks5h://host:port`, or a
+    /// bare `host:port` (HTTP CONNECT). The scheme is case-insensitive.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let spec = spec.trim();
+        let (kind, rest) = match spec.split_once("://") {
+            Some((scheme, rest)) => {
+                let kind = match scheme.to_ascii_lowercase().as_str() {
+                    "http" => ProxyKind::HttpConnect,
+                    "socks5" | "socks5h" => ProxyKind::Socks5,
+                    other => {
+                        return Err(format!(
+                            "unsupported proxy scheme '{other}' (use http, socks5 or socks5h)"
+                        ))
+                    }
+                };
+                (kind, rest)
+            }
+            None => (ProxyKind::HttpConnect, spec),
+        };
+        let (host, port) = parse_proxy_host_port(rest, spec)?;
+        Ok(Self { kind, host, port })
+    }
+
+    fn connect_endpoint(&self) -> Result<TcpStream, String> {
+        TcpStream::connect((self.host.as_str(), self.port))
+            .map_err(|error| format!("connect proxy {}:{}: {error}", self.host, self.port))
+    }
+
+    /// Negotiate the tunnel to `host:port` over an already connected proxy
+    /// socket. Any rejection is an error; the caller never retries directly.
+    fn negotiate(&self, stream: &mut TcpStream, host: &str, port: u16) -> Result<(), String> {
+        match self.kind {
+            ProxyKind::HttpConnect => self.http_connect(stream, host, port),
+            ProxyKind::Socks5 => self.socks5_connect(stream, host, port),
+        }
+    }
+
+    fn http_connect(&self, stream: &mut TcpStream, host: &str, port: u16) -> Result<(), String> {
+        let label = format!("HTTP CONNECT proxy {}:{}", self.host, self.port);
+        let target = display_host_port(host, port);
+        let request =
+            format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: keep-alive\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|error| format!("{label}: send request: {error}"))?;
+        stream.flush().ok();
+
+        let head = read_http_response_head(stream)
+            .map_err(|error| format!("{label}: read response: {error}"))?;
+        let head = String::from_utf8_lossy(&head);
+        let status = head.lines().next().unwrap_or("").trim();
+        let mut parts = status.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        let code = parts.next().and_then(|code| code.parse::<u16>().ok());
+        match (version.starts_with("HTTP/"), code) {
+            (true, Some(200)) => Ok(()),
+            (_, Some(code)) => Err(format!("{label}: tunnel rejected with status {code}")),
+            _ => Err(format!("{label}: malformed response '{status}'")),
+        }
+    }
+
+    fn socks5_connect(&self, stream: &mut TcpStream, host: &str, port: u16) -> Result<(), String> {
+        let label = format!("SOCKS5 proxy {}:{}", self.host, self.port);
+        stream
+            .write_all(&[0x05, 0x01, 0x00])
+            .map_err(|error| format!("{label}: send greeting: {error}"))?;
+        let mut reply = [0u8; 2];
+        stream
+            .read_exact(&mut reply)
+            .map_err(|error| format!("{label}: read greeting reply: {error}"))?;
+        if reply[0] != 0x05 {
+            return Err(format!(
+                "{label}: unsupported protocol version {:#04x}",
+                reply[0]
+            ));
+        }
+        if reply[1] != 0x00 {
+            return Err(format!(
+                "{label}: no acceptable authentication method (reply {:#04x})",
+                reply[1]
+            ));
+        }
+
+        let mut request = vec![0x05, 0x01, 0x00];
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => {
+                request.push(0x01);
+                request.extend_from_slice(&ip.octets());
+            }
+            Ok(IpAddr::V6(ip)) => {
+                request.push(0x04);
+                request.extend_from_slice(&ip.octets());
+            }
+            Err(_) => {
+                let name = host.as_bytes();
+                if name.is_empty() || name.len() > 255 {
+                    return Err(format!("{label}: host name is not valid for SOCKS5"));
+                }
+                request.push(0x03);
+                request.push(name.len() as u8);
+                request.extend_from_slice(name);
+            }
+        }
+        request.extend_from_slice(&port.to_be_bytes());
+        stream
+            .write_all(&request)
+            .map_err(|error| format!("{label}: send connect request: {error}"))?;
+        stream.flush().ok();
+
+        let mut head = [0u8; 4];
+        stream
+            .read_exact(&mut head)
+            .map_err(|error| format!("{label}: read connect reply: {error}"))?;
+        if head[0] != 0x05 {
+            return Err(format!(
+                "{label}: unsupported protocol version {:#04x}",
+                head[0]
+            ));
+        }
+        if head[1] != 0x00 {
+            return Err(format!(
+                "{label}: tunnel rejected (reply {:#04x})",
+                head[1]
+            ));
+        }
+        let mut skip = match head[3] {
+            0x01 => vec![0u8; 4 + 2],
+            0x04 => vec![0u8; 16 + 2],
+            0x03 => {
+                let mut length = [0u8; 1];
+                stream
+                    .read_exact(&mut length)
+                    .map_err(|error| format!("{label}: read bound address: {error}"))?;
+                vec![0u8; length[0] as usize + 2]
+            }
+            other => {
+                return Err(format!(
+                    "{label}: unsupported address type {other:#04x}"
+                ))
+            }
+        };
+        stream
+            .read_exact(&mut skip)
+            .map_err(|error| format!("{label}: read bound address: {error}"))?;
+        Ok(())
+    }
+}
+
+fn parse_proxy_host_port(rest: &str, spec: &str) -> Result<(String, u16), String> {
+    let rest = rest.trim();
+    let (host, port) = if let Some(rest) = rest.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err(format!(
+                "invalid proxy address '{spec}' (missing ']' in IPv6 host)"
+            ));
+        };
+        let Some(port) = tail.strip_prefix(':') else {
+            return Err(format!(
+                "invalid proxy address '{spec}' (expected [ipv6]:port)"
+            ));
+        };
+        (host, port)
+    } else {
+        match rest.rsplit_once(':') {
+            Some((host, port))
+                if !host.is_empty() && !port.is_empty() && !host.contains(':') =>
+            {
+                (host, port)
+            }
+            _ => {
+                return Err(format!(
+                    "invalid proxy address '{spec}' (expected host:port)"
+                ))
+            }
+        }
+    };
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("invalid port in proxy address '{spec}'"))?;
+    if port == 0 {
+        return Err(format!("invalid port in proxy address '{spec}'"));
+    }
+    Ok((host.to_string(), port))
+}
+
+fn display_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Read one proxy response header, stopping at the blank line. The cap keeps a
+/// misbehaving proxy from growing the buffer without bound.
+fn read_http_response_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let read = stream.read(&mut byte)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "proxy closed the connection before the response header ended",
+            ));
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return Ok(head);
+        }
+        if head.len() > 16 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy response header is too large",
+            ));
         }
     }
 }
@@ -740,7 +997,7 @@ pub struct Link {
 }
 
 pub fn connect(addr: &ServerAddr, policy: TrustPolicy) -> Result<Link, String> {
-    connect_with_cancel(addr, policy, None)
+    connect_with_proxy(addr, policy, None, None)
 }
 
 pub fn connect_with_cancel(
@@ -748,22 +1005,27 @@ pub fn connect_with_cancel(
     policy: TrustPolicy,
     cancel: Option<&CancelToken>,
 ) -> Result<Link, String> {
+    connect_with_proxy(addr, policy, cancel, None)
+}
+
+/// Connect directly, or through `proxy` when one is configured. The proxy is
+/// only a transport step: `addr` still names the TLS server and supplies the
+/// certificate identity.
+pub fn connect_with_proxy(
+    addr: &ServerAddr,
+    policy: TrustPolicy,
+    cancel: Option<&CancelToken>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Link, String> {
     if let Some(token) = cancel {
         if token.is_cancelled() {
             return Err(cancelled_message());
         }
     }
     if addr.tls {
-        connect_tls(addr, policy, cancel)
+        connect_tls(addr, policy, cancel, proxy)
     } else {
-        let tcp = TcpStream::connect((addr.host.as_str(), addr.port))
-            .map_err(|e| format!("connect {}:{}: {e}", addr.host, addr.port))?;
-        tcp.set_nodelay(true).ok();
-        tcp.set_read_timeout(Some(Duration::from_secs(120))).ok();
-        tcp.set_write_timeout(Some(Duration::from_secs(120))).ok();
-        if let Some(token) = cancel {
-            token.register(&tcp)?;
-        }
+        let tcp = open_socket(addr, proxy, cancel)?;
         Ok(Link {
             conn: Conn::Plain(tcp),
             cert: None,
@@ -771,10 +1033,36 @@ pub fn connect_with_cancel(
     }
 }
 
+/// Open the TCP socket and finish any proxy tunnel before the caller starts
+/// TLS or protocol traffic. Registering the socket first lets a cancellation
+/// interrupt a blocked proxy handshake as well as a later read.
+fn open_socket(
+    addr: &ServerAddr,
+    proxy: Option<&ProxyConfig>,
+    cancel: Option<&CancelToken>,
+) -> Result<TcpStream, String> {
+    let mut tcp = match proxy {
+        Some(proxy) => proxy.connect_endpoint()?,
+        None => TcpStream::connect((addr.host.as_str(), addr.port))
+            .map_err(|e| format!("connect {}:{}: {e}", addr.host, addr.port))?,
+    };
+    tcp.set_nodelay(true).ok();
+    tcp.set_read_timeout(Some(Duration::from_secs(120))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(120))).ok();
+    if let Some(token) = cancel {
+        token.register(&tcp)?;
+    }
+    if let Some(proxy) = proxy {
+        proxy.negotiate(&mut tcp, &addr.host, addr.port)?;
+    }
+    Ok(tcp)
+}
+
 fn connect_tls(
     addr: &ServerAddr,
     policy: TrustPolicy,
     cancel: Option<&CancelToken>,
+    proxy: Option<&ProxyConfig>,
 ) -> Result<Link, String> {
     ensure_provider();
 
@@ -849,16 +1137,10 @@ fn connect_tls(
     let conn = ClientConnection::new(Arc::new(config), name)
         .map_err(|e| format!("TLS setup failed: {e}"))?;
 
-    let tcp = TcpStream::connect((addr.host.as_str(), addr.port))
-        .map_err(|e| format!("connect {}:{}: {e}", addr.host, addr.port))?;
-    tcp.set_nodelay(true).ok();
-    tcp.set_read_timeout(Some(Duration::from_secs(120))).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(120))).ok();
-    if let Some(token) = cancel {
-        // Register the raw socket before the handshake so a cancel also wakes
-        // a TLS read, not just a plain one.
-        token.register(&tcp)?;
-    }
+    // The proxy tunnel is established before rustls sees the socket, so the
+    // TLS server name and certificate checks stay bound to the configured
+    // server address.
+    let tcp = open_socket(addr, proxy, cancel)?;
 
     let mut stream = rustls::StreamOwned::new(conn, tcp);
     // Drive the handshake now so certificate errors name the right step.
@@ -1377,6 +1659,216 @@ mod tests {
         for secret in ["PRIVATE KEY", "BEGIN"] {
             assert!(!error.contains(secret), "error leaked {secret}: {error}");
         }
+    }
+
+    #[test]
+    fn proxy_addresses_parse_explicit_schemes_and_bare_http() {
+        let http = ProxyConfig::parse("http://proxy.example:8080").unwrap();
+        assert_eq!(http.kind, ProxyKind::HttpConnect);
+        assert_eq!((http.host.as_str(), http.port), ("proxy.example", 8080));
+
+        let socks = ProxyConfig::parse("SOCKS5://[::1]:1080").unwrap();
+        assert_eq!(socks.kind, ProxyKind::Socks5);
+        assert_eq!((socks.host.as_str(), socks.port), ("::1", 1080));
+
+        let bare = ProxyConfig::parse("proxy.example:3128").unwrap();
+        assert_eq!(bare.kind, ProxyKind::HttpConnect);
+        assert_eq!(bare.port, 3128);
+
+        assert_eq!(ProxyConfig::parse_optional("none").unwrap(), None);
+        assert_eq!(ProxyConfig::parse_optional(" OFF ").unwrap(), None);
+        assert_eq!(
+            ProxyConfig::parse_optional("http://proxy.example:1")
+                .unwrap()
+                .unwrap()
+                .port,
+            1
+        );
+
+        for bad in [
+            "https://proxy.example:8080",
+            "proxy.example",
+            "proxy.example:0",
+            "proxy.example:not-a-port",
+            "[::1]8080",
+        ] {
+            assert!(ProxyConfig::parse(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    /// Relay bytes in both directions until both sides close.
+    fn relay(client: TcpStream, server: TcpStream) {
+        let mut client_read = client.try_clone().unwrap();
+        let mut server_write = server.try_clone().unwrap();
+        let up = std::thread::spawn(move || {
+            let _ = io::copy(&mut client_read, &mut server_write);
+            let _ = server_write.shutdown(Shutdown::Write);
+        });
+        let mut server_read = server;
+        let mut client_write = client;
+        let _ = io::copy(&mut server_read, &mut client_write);
+        let _ = client_write.shutdown(Shutdown::Write);
+        let _ = up.join();
+    }
+
+    fn accepting(listener: &std::net::TcpListener) -> u16 {
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn http_connect_proxy_tunnels_a_plain_connection() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = accepting(&target);
+        let target_thread = std::thread::spawn(move || {
+            let (mut stream, _) = target.accept().unwrap();
+            let mut request = [0u8; 5];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"hello");
+            stream.write_all(b"world").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let head = read_http_response_head(&mut stream).unwrap();
+            let text = String::from_utf8_lossy(&head);
+            let expected = format!("CONNECT 127.0.0.1:{target_port} HTTP/1.1");
+            assert_eq!(text.lines().next(), Some(expected.as_str()));
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .unwrap();
+            let server = TcpStream::connect(("127.0.0.1", target_port)).unwrap();
+            relay(stream, server);
+        });
+
+        let addr = ServerAddr::parse(&format!("127.0.0.1:{target_port}")).unwrap();
+        let proxy = ProxyConfig {
+            kind: ProxyKind::HttpConnect,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let mut link = connect_with_proxy(&addr, TrustPolicy::AcceptAny, None, Some(&proxy))
+            .expect("HTTP CONNECT tunnel opens");
+        link.conn.write_all(b"hello").unwrap();
+        link.conn.flush().unwrap();
+        let mut reply = [0u8; 5];
+        link.conn.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"world");
+        drop(link);
+
+        target_thread.join().unwrap();
+        proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn socks5_proxy_tunnels_a_plain_connection() {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = accepting(&target);
+        let target_thread = std::thread::spawn(move || {
+            let (mut stream, _) = target.accept().unwrap();
+            stream.write_all(b"ready").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            stream.write_all(&[0x05, 0x00]).unwrap();
+
+            let mut request = [0u8; 4];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, [0x05, 0x01, 0x00, 0x01]);
+            let mut address = [0u8; 6];
+            stream.read_exact(&mut address).unwrap();
+            assert_eq!(&address[..4], &[127, 0, 0, 1]);
+            assert_eq!(u16::from_be_bytes([address[4], address[5]]), target_port);
+            stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .unwrap();
+
+            let server = TcpStream::connect(("127.0.0.1", target_port)).unwrap();
+            relay(stream, server);
+        });
+
+        let addr = ServerAddr::parse(&format!("127.0.0.1:{target_port}")).unwrap();
+        let proxy = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let mut link = connect_with_proxy(&addr, TrustPolicy::AcceptAny, None, Some(&proxy))
+            .expect("SOCKS5 tunnel opens");
+        let mut reply = [0u8; 5];
+        link.conn.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ready");
+        drop(link);
+
+        target_thread.join().unwrap();
+        proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn http_proxy_rejection_fails_closed() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let _ = read_http_response_head(&mut stream).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .unwrap();
+        });
+
+        let addr = ServerAddr::parse("127.0.0.1:1").unwrap();
+        let proxy = ProxyConfig {
+            kind: ProxyKind::HttpConnect,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let error = connect_with_proxy(&addr, TrustPolicy::AcceptAny, None, Some(&proxy))
+            .err()
+            .expect("a rejected tunnel is an error");
+        assert!(error.contains("HTTP CONNECT"), "{error}");
+        assert!(error.contains("407"), "{error}");
+        proxy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn socks5_rejection_fails_closed() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = accepting(&proxy);
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            stream.write_all(&[0x05, 0x00]).unwrap();
+            let mut request = [0u8; 4];
+            stream.read_exact(&mut request).unwrap();
+            let mut address = [0u8; 6];
+            stream.read_exact(&mut address).unwrap();
+            stream
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .unwrap();
+        });
+
+        let addr = ServerAddr::parse("127.0.0.1:1666").unwrap();
+        let proxy = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+        };
+        let error = connect_with_proxy(&addr, TrustPolicy::AcceptAny, None, Some(&proxy))
+            .err()
+            .expect("a rejected tunnel is an error");
+        assert!(error.contains("SOCKS5"), "{error}");
+        assert!(error.contains("rejected"), "{error}");
+        proxy_thread.join().unwrap();
     }
 }
 
