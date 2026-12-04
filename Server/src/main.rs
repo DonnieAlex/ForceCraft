@@ -10104,7 +10104,7 @@ fn handle_client<S: ClientIo + Send>(
                                     };
                                     if let Some(probe) = probe {
                                         let mut status = None;
-                                        if !probe.source_is_base && safe_callback {
+                                        if !probe.source_is_base && safe_callback && callback {
                                             // Ask the client to hash its own copy;
                                             // the server never opens the path.
                                             send_resolve_safe_check(&mut stream, &probe)?;
