@@ -42,7 +42,7 @@ Seeded settings (excerpt)
 
 Save 1 — unrelated UI snapshot
   The GUI was launched with the connection dialog open so the seed state was
-  visible before any save (artifact 151). It connected to the disposable
+  visible before any save (artifact 155). It connected to the disposable
   server and loaded two depot files.
   Action: the window was resized from 1500x900 to 1400x820 with an X11
   ConfigureWindow request. The debounced UI snapshot writer then ran.
@@ -70,14 +70,14 @@ Kill / relaunch
   Action: after save 1 the GUI was terminated with SIGKILL (no shutdown
   flush), then relaunched against the same settings file and the live
   disposable server.
-  Observed in artifact 152:
+  Observed in artifact 156:
     - inner window restored to 1400x820;
     - tab strip contains exactly Files in Folder, Pending Changelists and
       History, with History active;
     - left tree width is the saved 321 px and the bottom log area is the
       saved 210 px;
     - the GUI reconnected and listed the two seeded depot files.
-  A copy of the file with ui.current_tab=pending was used for artifact 153 so
+  A copy of the file with ui.current_tab=pending was used for artifact 157 so
   the Pending view could be captured without synthetic input. It shows the two
   saved filter rows ("User starts with EvidenceFilter", "Workspace is
   Acceptance"), the matching filter summary, and the saved column order
@@ -106,9 +106,9 @@ Residual
   write was not observed.
 
 Artifacts
-  151-gui-settings-before-save.png   seeded GUI before save 1 (connected,
+  155-gui-settings-before-save.png   seeded GUI before save 1 (connected,
                                      connection dialog open)
-  152-gui-settings-after-restart.png SIGKILL/relaunch: restored window size,
+  156-gui-settings-after-restart.png SIGKILL/relaunch: restored window size,
                                      tab set and History tab, saved splitters
-  153-gui-settings-pending-filter.png Pending view: restored filter rows and
+  157-gui-settings-pending-filter.png Pending view: restored filter rows and
                                      column order
