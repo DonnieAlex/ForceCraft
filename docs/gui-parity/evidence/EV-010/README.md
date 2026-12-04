@@ -609,6 +609,16 @@ without updating its references.
 | `226-gui-resolve-merged-result.png` | `tgt_c.txt` resolved (Merged) after the fix; the log shows `user-resolve -af` and the server reports "- edit from //depot/src_c.txt". |
 | `227-gui-resolve-am-before-fix.png` | Pre-fix defect frame: `user-resolve -am` returned "automatic merge needs local workspace access"; the record stayed unresolved. |
 | `228-gui-resolve-live.txt` | Environment, seed, three accept paths, the `-am` defect and fix, server content checks and residual notes. |
+| `288-gui-workspace-new-fields.png` | New Workspace with mapws details: root, alt root, description and custom option/line-ending fields. |
+| `289-gui-workspace-test-mapping.png` | Non-default view rows and Test Mapping for `//depot/src/hello.txt` -> `//mapws/proj/src/hello.txt` with its local path. |
+| `290-gui-workspace-validate.png` | Validate reports "Validation passed. Nothing was sent to the server." and Create stays enabled. |
+| `291-gui-workspace-created.png` | After Create: the workspace list includes mapws and the Log reports "Workspace 'mapws' saved." |
+| `292-gui-workspace-reloaded.png` | Reopened mapws editor: saved Root, AltRoots, Options, SubmitOptions and LineEnd are loaded in the structured form. |
+| `293-gui-workspace-spec.txt` | Server read-back of mapws with the include/exclude view, alt root, options and description. |
+| `294-gui-workspace-sync.png` | Selected mapws row and Get Latest; the Log shows the recursive sync into `/tmp/opencode/fc-259/ws/proj/...`. |
+| `295-gui-workspace-synced-files.txt` | Files, sizes and SHA-256 values created through the mapping, plus the exclude residual. |
+| `296-gui-workspace-stream-editor.png` | streamws editor with Stream `//streams/main`, Root and option fields loaded from the server. |
+| `297-gui-workspace-live.txt` | Environment, build hashes, seed, steps, the Get Latest routing fix and residual notes for the P0-7 run. |
 | `278-gui-saved-filter-pending-unfiltered.png` | P0-11 | Pending, no filter: 3 matches and default/change 2/change 4 rows. |
 | `279-gui-saved-filter-builtin-applied.png` | P0-11 | Built-in my-workspace-plus-shelved filter: 1 match, only change 2, checked box visible. |
 | `280-gui-saved-filter-save-dialog.png` | P0-11 | Save Filter dialog with the name entered and Save enabled. |
