@@ -243,6 +243,9 @@ pub struct Config {
     pub verbose: bool,
     pub tickets: PathBuf,
     pub trust: PathBuf,
+    /// Local destination for `print -o`. When set, print bodies go to this
+    /// file instead of the terminal sink and may use download resume.
+    pub print_output: Option<PathBuf>,
 }
 
 pub struct Outcome {
@@ -303,6 +306,9 @@ pub struct Session<'a> {
     cancel: Option<CancelToken>,
     /// The server advertised the ForceCraft download-resume extension.
     download_resume: bool,
+    /// Append-only sink for a non-resumable `print -o` body. A resumable open
+    /// takes over through the normal download part and this file is dropped.
+    print_sink: Option<fs::File>,
 }
 
 
@@ -350,6 +356,7 @@ impl<'a> Session<'a> {
             tracked: Vec::new(),
             cancel,
             download_resume,
+            print_sink: None,
         })
     }
 
@@ -364,6 +371,21 @@ impl<'a> Session<'a> {
             Err(net::cancelled_message())
         } else {
             Ok(())
+        }
+    }
+
+    /// Route raw output to the `print -o` file when one is open, otherwise to
+    /// the front-end sink. Print bodies are streamed, so this stays bounded.
+    fn emit_output(&mut self, data: &[u8]) {
+        match self.print_sink.as_mut().map(|sink| sink.write_all(data)) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                self.print_sink = None;
+                self.error = true;
+                self.ui
+                    .line(&format!("fcc: write print output: {error}"), true);
+            }
+            None => self.ui.text(data),
         }
     }
 
@@ -405,8 +427,43 @@ impl<'a> Session<'a> {
                 .put("resolveAck", "1")
                 .put("resolveSafeCallback", "1");
         }
+        if func == "user-print" {
+            if let Some(path) = self.cfg.print_output.clone() {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                {
+                    Ok(file) => {
+                        self.print_sink = Some(file);
+                        if self.download_resume {
+                            // Only a file-backed print can resume. The path is
+                            // echoed back in the open so the client can verify
+                            // the server targeted the file it chose.
+                            let print_path = path.to_string_lossy().into_owned();
+                            cmd.put("printResume", "1")
+                                .put("printPath", print_path.as_str());
+                        }
+                    }
+                    Err(error) => {
+                        self.error = true;
+                        self.ui.line(
+                            &format!(
+                                "fcc: cannot write print output {}: {error}",
+                                path.display()
+                            ),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
         self.send(&cmd)?;
         self.drive()?;
+        if let Some(sink) = self.print_sink.take() {
+            let _ = sink.sync_all();
+        }
 
         Ok(Outcome {
             spec: self.spec,
@@ -444,7 +501,7 @@ impl<'a> Session<'a> {
                 "client-Message" => self.show_message(&msg),
                 "client-OutputText" | "client-OutputBinary" => {
                     if let Some(data) = msg.get(b"data") {
-                        self.ui.text(data);
+                        self.emit_output(data);
                     }
                 }
                 "client-OutputData" => {
@@ -687,7 +744,23 @@ impl<'a> Session<'a> {
         let handle = msg.get_str("handle").unwrap_or("dl").to_string();
         let path = msg.get_str("path").unwrap_or("").to_string();
         let perms = msg.get_str("perms").unwrap_or("ro").to_string();
-        let target = self.safe_workspace_path(&path);
+        let print_open = msg.get_str("print") == Some("1");
+        // A print body may target a file the user named on the command line,
+        // which is not necessarily inside the workspace. Only accept the exact
+        // path this session configured; the server cannot redirect it.
+        let target = if print_open {
+            match self.cfg.print_output.as_deref() {
+                Some(expected) if Path::new(&path) == expected => Some(expected.to_path_buf()),
+                _ => None,
+            }
+        } else {
+            self.safe_workspace_path(&path)
+        };
+        if print_open && target.is_some() {
+            // The resumable part owns the output now; release the fallback
+            // append handle so the part can be renamed over the target.
+            self.print_sink = None;
+        }
         let expected_size = msg
             .get_str("fileSize")
             .or_else(|| msg.get_str("serverSize"))
@@ -1215,7 +1288,7 @@ impl<'a> Session<'a> {
                 "client-Message" => self.show_message(&msg),
                 "client-OutputText" | "client-OutputBinary" => {
                     if let Some(data) = msg.get(b"data") {
-                        self.ui.text(data);
+                        self.emit_output(data);
                     }
                 }
                 "flush1" => self.answer_flush(&msg)?,
@@ -2421,6 +2494,7 @@ mod tests {
             verbose: false,
             tickets: std::env::temp_dir().join(format!("fc-tickets-{suffix}")),
             trust: std::env::temp_dir().join(format!("fc-trust-{suffix}")),
+            print_output: None,
         }
     }
 
@@ -2632,18 +2706,26 @@ mod tests {
     }
 
     fn write_file_message(data: &[u8]) -> Message {
+        write_file_message_for("sync", data)
+    }
+
+    fn write_file_message_for(handle: &str, data: &[u8]) -> Message {
         let mut m = Message::new();
         m.put("data", data.to_vec())
-            .put("handle", "sync")
+            .put("handle", handle)
             .put("func", "client-WriteFile");
         m
     }
 
     fn close_file_message() -> Message {
+        close_file_message_for("sync")
+    }
+
+    fn close_file_message_for(handle: &str) -> Message {
         let mut m = Message::new();
         m.put("data", Vec::<u8>::new())
             .put("commit", "")
-            .put("handle", "sync")
+            .put("handle", handle)
             .put("func", "client-CloseFile");
         m
     }
@@ -2655,6 +2737,14 @@ mod tests {
     }
 
     fn greeting(stream: &mut std::net::TcpStream, advertise: bool) -> Message {
+        greeting_for(stream, advertise, "user-sync")
+    }
+
+    fn greeting_for(
+        stream: &mut std::net::TcpStream,
+        advertise: bool,
+        expected_func: &str,
+    ) -> Message {
         let hello = decode(stream).unwrap().unwrap();
         assert_eq!(hello.func(), Some("protocol"));
         assert_eq!(
@@ -2669,8 +2759,30 @@ mod tests {
         }
         send_message(stream, &reply);
         let command = decode(stream).unwrap().unwrap();
-        assert_eq!(command.func(), Some("user-sync"));
+        assert_eq!(command.func(), Some(expected_func));
         command
+    }
+
+    fn print_open_message(
+        path: &Path,
+        size: u64,
+        digest: &str,
+        resume: bool,
+    ) -> Message {
+        let mut m = Message::new();
+        m.put("path", path.to_string_lossy().into_owned())
+            .put("perms", "rw")
+            .put("type", "000")
+            .put("serverSize", size.to_string())
+            .put("fileSize", size.to_string())
+            .put("digest", digest)
+            .put("handle", "print")
+            .put("print", "1");
+        if resume {
+            m.put("resumeSupported", "1");
+        }
+        m.put("func", "client-OpenFile");
+        m
     }
 
     fn read_resume_request(stream: &mut std::net::TcpStream) -> Message {
@@ -2685,8 +2797,18 @@ mod tests {
         size: u64,
         digest: &str,
     ) {
+        accept_resume_for(stream, "sync", offset, size, digest)
+    }
+
+    fn accept_resume_for(
+        stream: &mut std::net::TcpStream,
+        handle: &str,
+        offset: u64,
+        size: u64,
+        digest: &str,
+    ) {
         let mut m = Message::new();
-        m.put("handle", "sync")
+        m.put("handle", handle)
             .put("offset", offset.to_string())
             .put("fileSize", size.to_string())
             .put("digest", digest)
@@ -2982,6 +3104,234 @@ mod tests {
         let (file, offset, _context) = open_resume_part(&part, 5).unwrap();
         assert_eq!(offset, 0);
         assert_eq!(file.metadata().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn print_config(port: u16, dir: &Path, target: Option<&Path>) -> Config {
+        let mut cfg = sync_config(port, dir);
+        cfg.print_output = target.map(Path::to_path_buf);
+        cfg
+    }
+
+    #[test]
+    fn file_backed_print_keeps_a_part_then_finishes_at_the_offset() {
+        let dir = temp_dir("print-resume").canonicalize().unwrap();
+        let target = dir.join("print.out");
+        let data = b"the whole printed revision, split across attempts".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+        let part = download_part_path(&target, size, &digest);
+        let prefix_len = 18;
+
+        // First attempt: the server offers the exact body, the client sends its
+        // empty part offset, then the connection drops before close.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_first = target.clone();
+        let digest_first = digest.clone();
+        let prefix = data[..prefix_len].to_vec();
+        let first = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let command = greeting_for(&mut stream, true, "user-print");
+            assert_eq!(command.get_str("printResume"), Some("1"));
+            assert_eq!(
+                command.get_str("printPath"),
+                Some(target_first.to_string_lossy().as_ref())
+            );
+            send_message(
+                &mut stream,
+                &print_open_message(&target_first, size, &digest_first, true),
+            );
+            let request = read_resume_request(&mut stream);
+            assert_eq!(request.get_str("handle"), Some("print"));
+            assert_eq!(request.get_str("offset"), Some("0"));
+            accept_resume_for(&mut stream, "print", 0, size, &digest_first);
+            send_message(&mut stream, &write_file_message_for("print", &prefix));
+            // Returning drops the stream without close or release.
+        });
+
+        {
+            let mut ui = SilentUi;
+            let cfg = print_config(port, &dir, Some(&target));
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            let result = session.run("user-print", &[String::from("//depot/asset.bin")]);
+            assert!(result.is_err(), "the interrupted print reports an error");
+        }
+        first.join().unwrap();
+        assert_eq!(fs::read(&part).unwrap(), data[..prefix_len].to_vec());
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            Vec::<u8>::new(),
+            "an incomplete print is never published"
+        );
+
+        // Second attempt: the retained part length is offered and the server
+        // sends only the tail; the whole body then verifies and is published.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_second = target.clone();
+        let digest_second = digest.clone();
+        let tail = data[prefix_len..].to_vec();
+        let second = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, true, "user-print");
+            send_message(
+                &mut stream,
+                &print_open_message(&target_second, size, &digest_second, true),
+            );
+            let request = read_resume_request(&mut stream);
+            assert_eq!(
+                request.get_str("offset"),
+                Some(prefix_len.to_string().as_str())
+            );
+            accept_resume_for(&mut stream, "print", prefix_len as u64, size, &digest_second);
+            send_message(&mut stream, &write_file_message_for("print", &tail));
+            send_message(&mut stream, &close_file_message_for("print"));
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        {
+            let mut ui = SilentUi;
+            let cfg = print_config(port, &dir, Some(&target));
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            let outcome = session
+                .run("user-print", &[String::from("//depot/asset.bin")])
+                .unwrap();
+            assert!(!outcome.error);
+        }
+        second.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert!(!part.exists(), "a completed print removes its part");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_print_offset_restarts_and_the_part_is_cleaned_up() {
+        let dir = temp_dir("print-restart").canonicalize().unwrap();
+        let target = dir.join("print.out");
+        let data = b"the server rejects the stale print prefix".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+        let part = download_part_path(&target, size, &digest);
+        fs::write(&part, &data[..8]).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_server = target.clone();
+        let digest_server = digest.clone();
+        let body = data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            greeting_for(&mut stream, true, "user-print");
+            send_message(
+                &mut stream,
+                &print_open_message(&target_server, size, &digest_server, true),
+            );
+            let request = read_resume_request(&mut stream);
+            assert_eq!(request.get_str("offset"), Some("8"));
+            // The stale prefix is rejected: the server restarts at zero.
+            accept_resume_for(&mut stream, "print", 0, size, &digest_server);
+            send_message(&mut stream, &write_file_message_for("print", &body));
+            send_message(&mut stream, &close_file_message_for("print"));
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        {
+            let mut ui = SilentUi;
+            let cfg = print_config(port, &dir, Some(&target));
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            let outcome = session
+                .run("user-print", &[String::from("//depot/asset.bin")])
+                .unwrap();
+            assert!(!outcome.error);
+        }
+        server.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert!(!part.exists(), "the restarted body replaces the stale part");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_terminal_print_never_asks_for_resume() {
+        let dir = temp_dir("print-terminal").canonicalize().unwrap();
+        let data = b"terminal print body".to_vec();
+        let digest = md5_hex(&data);
+        let size = data.len() as u64;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let command = greeting_for(&mut stream, true, "user-print");
+            // No file destination means no print resume fields and no wait.
+            assert_eq!(command.get_str("printResume"), None);
+            assert_eq!(command.get_str("printPath"), None);
+            let mut out = Message::new();
+            out.put("data", body.clone())
+                .put("commit", "")
+                .put("func", "client-OutputBinary");
+            send_message(&mut stream, &out);
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+            assert_eq!(size, body.len() as u64);
+            assert_eq!(digest, md5_hex(&body));
+        });
+
+        let mut ui = RecordingUi {
+            lines: Vec::new(),
+            texts: Vec::new(),
+            debug: Vec::new(),
+        };
+        let outcome = {
+            let cfg = print_config(port, &dir, None);
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            session
+                .run("user-print", &[String::from("//depot/asset.bin")])
+                .unwrap()
+        };
+        server.join().unwrap();
+        assert!(!outcome.error);
+        assert_eq!(ui.texts.concat(), data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_without_the_capability_writes_the_print_file_without_resuming() {
+        let dir = temp_dir("print-nonresume").canonicalize().unwrap();
+        let target = dir.join("print.out");
+        let data = b"whole print body from a plain server".to_vec();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = data.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // The client advertises, but this server does not negotiate.
+            let command = greeting_for(&mut stream, false, "user-print");
+            assert_eq!(command.get_str("printResume"), None);
+            let mut out = Message::new();
+            out.put("data", body.clone())
+                .put("commit", "")
+                .put("func", "client-OutputBinary");
+            send_message(&mut stream, &out);
+            send_message(&mut stream, &release_message());
+            let _ = decode(&mut stream);
+        });
+
+        {
+            let mut ui = SilentUi;
+            let cfg = print_config(port, &dir, Some(&target));
+            let session = Session::open(&cfg, &mut ui).unwrap();
+            let outcome = session
+                .run("user-print", &[String::from("//depot/asset.bin")])
+                .unwrap();
+            assert!(!outcome.error);
+        }
+        server.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), data);
         let _ = fs::remove_dir_all(&dir);
     }
 }

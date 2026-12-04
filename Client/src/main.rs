@@ -199,7 +199,7 @@ fn real_main(
     };
     // Send the operands plus the move options the server needs. Option values
     // such as a changelist number or filetype are never mistaken for paths.
-    let server_args: Vec<String> = match &move_command {
+    let mut server_args: Vec<String> = match &move_command {
         Some(mv) => {
             let mut args = Vec::new();
             if mv.preview {
@@ -229,6 +229,16 @@ fn real_main(
         None => cmd_args.clone(),
     };
 
+    // `print -o <file>` is a client-side redirection. Keep the operand list the
+    // server understands and remember the destination for file-backed output.
+    let print_output = if command == "print" {
+        let (args, output) = parse_print_output(&server_args)?;
+        server_args = args;
+        output.map(|path| session_local_path(&cwd, &path))
+    } else {
+        None
+    };
+
     let addr = ServerAddr::parse(&port)?;
 
     let needs_spec = is_spec_command(&command) && cmd_args.iter().any(|a| a == "-i");
@@ -255,6 +265,7 @@ fn real_main(
         verbose: opts.verbose,
         tickets,
         trust,
+        print_output,
     };
 
     let outcome = {
@@ -526,6 +537,28 @@ fn parse_move_command(args: &[String]) -> Result<MoveCommand, String> {
     command.from = positional[positional.len() - 2].clone();
     command.to = positional[positional.len() - 1].clone();
     Ok(command)
+}
+
+/// Split `print -o <file>` from the operands sent to the server. The output
+/// path is optional and unrelated options stay untouched.
+fn parse_print_output(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
+    let mut server = Vec::new();
+    let mut output = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-o" {
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| "option -o needs a file path".to_string())?;
+            output = Some(value.clone());
+        } else {
+            server.push(arg.clone());
+        }
+        index += 1;
+    }
+    Ok((server, output))
 }
 
 /// Resolve a command-line path against the session working directory.
@@ -945,7 +978,7 @@ fn help_text(topic: Option<&str>) -> String {
     );
     let _ = writeln!(text, "  files [path...]       list depot files");
     let _ = writeln!(text, "  fstat [path...]       stat depot files");
-    let _ = writeln!(text, "  print [-q] [-a] [p]   print depot file content");
+    let _ = writeln!(text, "  print [-q] [-a] [-o file]   print depot file content");
     let _ = writeln!(text, "  sync [-f] [-n] [p]    synchronize the workspace");
     let _ = writeln!(
         text,
@@ -1052,6 +1085,20 @@ mod tests {
             "fcc-move-{tag}-{}-{nonce}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn print_output_option_is_split_from_server_operands() {
+        let (args, output) =
+            parse_print_output(&strings(&["-q", "-o", "out.bin", "//depot/a.bin"])).unwrap();
+        assert_eq!(args, strings(&["-q", "//depot/a.bin"]));
+        assert_eq!(output.as_deref(), Some("out.bin"));
+
+        let (args, output) = parse_print_output(&strings(&["//depot/a.bin"])).unwrap();
+        assert_eq!(args, strings(&["//depot/a.bin"]));
+        assert_eq!(output, None);
+
+        assert!(parse_print_output(&strings(&["-o"])).is_err());
     }
 
     #[test]

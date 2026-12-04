@@ -17636,6 +17636,7 @@ impl App {
             verbose: false,
             tickets: net::tickets_path(),
             trust: net::trust_path(),
+            print_output: None,
         })
     }
 

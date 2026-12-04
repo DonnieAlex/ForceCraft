@@ -1,10 +1,11 @@
 # Resumable transfers
 
-ForceCraft resumes **uploads** (submit and shelve) and **fcc/GUI downloads**
-(`sync`-driven file opens). Upload resume is negotiated on `client-SendFile`;
-download resume is a ForceCraft-only extension negotiated in the `protocol`
-handshake. A client that does not advertise the extension still gets the
-original server push and restarts from zero when interrupted.
+ForceCraft resumes **uploads** (submit and shelve), **fcc/GUI downloads**
+(`sync`-driven file opens), and **file-backed `fcc print -o` output**. Upload
+resume is negotiated on `client-SendFile`; download and print resume are
+ForceCraft-only extensions negotiated in the `protocol` handshake. A client that
+does not advertise the extension still gets the original server push and
+restarts from zero when interrupted.
 
 ## How a download resumes
 
@@ -34,11 +35,40 @@ whose key no longer matches the advertised size/digest are discarded rather
 than resumed. A successful download renames the part into place, so no stale
 part remains.
 
+## How a file-backed print resumes
+
+1. `fcc print -o <file>` resolves the destination locally, strips `-o` from the
+   operands sent to the server, and records the file. The server never reads or
+   writes that path.
+2. With the resume capability negotiated, the client adds `printResume=1` and
+   `printPath=<file>` to `user-print` only when exactly one revision is in the
+   request. A terminal print and a multi-file print do not send either field.
+3. For that single revision the server reuses the download open sequence: it
+   sends `client-OpenFile` with the exact `fileSize` and `digest`, the same
+   `resumeSupported=1` marker, and a `print` handle. It waits for
+   `client-ResumeFile` and replies with `dm-OpenFile` and the accepted offset.
+4. The server streams only the remaining revision bytes as ordinary
+   `client-WriteFile` frames, then closes with the whole-file size and digest.
+   The client keeps a stable part beside the destination, verifies the prefix
+   and the completed body with the same rules as a sync download, and renames
+   the part into place only on a size and MD5 match.
+5. If the requested offset, size or digest is stale, the server restarts at
+   zero. If the local part is stale or longer than the advertised size, the
+   client discards it before writing. A rejected or interrupted print leaves
+   its part (or removes it on a verification failure) exactly like a download;
+   a successful print removes it.
+
+A `print` without `-o` writes to the terminal sink and cannot seek, so it keeps
+the original `client-OutputBinary` stream with no resume request. A multi-file
+`-o` print also uses the original full stream because one offset cannot describe
+several revision digests.
+
 ## Residual limits
 
-- Resume covers `sync` file opens. `print` uses `client-OutputBinary` and still
-  restarts; the other server-push opens (revert, unshelve, integrate, remote
-  resolve) remain full transfers because they are not the large-asset path.
+- Resume covers `sync` file opens and single-revision `fcc print -o`. A print to
+  a terminal or to multiple files still restarts; the other server-push opens
+  (revert, unshelve, integrate, remote resolve) remain full transfers because
+  they are not the large-asset path.
 - Two processes writing the same workspace target with the same revision can
   contend for one part name. A single client connection drives one sync at a
   time, and the close-time digest rejects a mixed body instead of publishing
@@ -95,6 +125,11 @@ The same rule protects downloads: reference clients never send
 `downloadResume`, so they see no `resumeSupported` field, no `dm-OpenFile`
 reply and no wait. Their `sync` output is byte-identical to the pre-change
 server.
+
+For print, reference clients never send `printResume` or `printPath`, so the
+server emits the original header and `client-OutputBinary` body without an open
+frame or offset wait. Their `print` output is unchanged even when they use their
+own `-o` and byte-range options, which stay client-side.
 
 ## Abandoned uploads
 

@@ -177,6 +177,7 @@ fn main() {
                 verbose: false,
                 tickets: tickets.clone(),
                 trust: trust.clone(),
+                print_output: None,
             };
             let _ = std::thread::Builder::new()
                 .name(format!("fccload-{index}"))
