@@ -5517,6 +5517,7 @@ fn default_mainline_name(depot: &str, depth: usize) -> String {
 /// the remaining text is the path or mapping the client will generate.
 fn validate_stream_paths(raw: &str) -> Result<(), String> {
     let mut saw_path = false;
+    let mut seen_paths: Vec<String> = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -5541,6 +5542,10 @@ fn validate_stream_paths(raw: &str) -> Result<(), String> {
                 "Stream path '{path}' must not contain a revision specifier."
             ));
         }
+        if seen_paths.iter().any(|seen| seen == path) {
+            return Err(format!("Duplicate stream path '{path}'."));
+        }
+        seen_paths.push(path.to_string());
         saw_path = true;
     }
     if !saw_path {
@@ -5641,6 +5646,17 @@ fn validate_stream_record_with_depot(
         if !(parent.is_empty() || parent == "none") {
             return Err("A mainline stream cannot have a parent.".to_string());
         }
+        let prefix = format!("//{depot}/");
+        if let Some(existing) = st.streams.values().find(|stream| {
+            stream.name.starts_with(&prefix)
+                && stream.name != record.name
+                && (stream.kind.is_empty() || stream.kind == "mainline")
+        }) {
+            return Err(format!(
+                "Depot '{depot}' already has a mainline stream '{}'.",
+                existing.name
+            ));
+        }
     } else {
         if parent.is_empty() || parent == "none" {
             return Err(format!(
@@ -5656,8 +5672,18 @@ fn validate_stream_record_with_depot(
         if parent == record.name {
             return Err("A stream cannot be its own parent.".to_string());
         }
-        if !st.streams.contains_key(parent) {
+        let Some(parent_record) = st.streams.get(parent) else {
             return Err(format!("Parent stream '{parent}' doesn't exist."));
+        };
+        let parent_kind = if parent_record.kind.is_empty() {
+            "mainline"
+        } else {
+            parent_record.kind.as_str()
+        };
+        if parent_kind == "task" {
+            return Err(format!(
+                "Task stream '{parent}' cannot have child streams."
+            ));
         }
     }
     validate_stream_paths(&record.paths)?;
@@ -5693,6 +5719,32 @@ fn resolve_stream_template_name(requested: Option<&str>, st: &State) -> String {
     }
 }
 
+/// Resolve the Parent value for a new child form. A full stream path is kept,
+/// a bare depot name selects that depot's mainline, a bare child name is read
+/// relative to the parent depot, and an empty value keeps the resolved default.
+fn resolve_stream_parent_name(
+    requested: Option<&str>,
+    depot: &str,
+    fallback: &str,
+    st: &State,
+) -> String {
+    match requested.map(str::trim) {
+        Some(value) if value.is_empty() => fallback.to_string(),
+        Some(value) if value.eq_ignore_ascii_case("none") => "none".to_string(),
+        Some(value) if value.starts_with("//") => value.to_string(),
+        Some(value) if st.depots.contains_key(value) => {
+            let depth = st
+                .depots
+                .get(value)
+                .and_then(|record| parse_stream_depth(value, &record.stream_depth).ok())
+                .unwrap_or(1);
+            default_mainline_name(value, depth)
+        }
+        Some(value) => format!("//{depot}/{value}"),
+        None => fallback.to_string(),
+    }
+}
+
 fn new_mainline_record(depot: &str, depth: usize, user: &str) -> StreamRecord {
     StreamRecord {
         name: default_mainline_name(depot, depth),
@@ -5707,6 +5759,15 @@ fn new_mainline_record(depot: &str, depth: usize, user: &str) -> StreamRecord {
         change: 0,
         client: String::new(),
     }
+}
+
+/// Render a list field with one indented entry per line so a saved spec can be
+/// read back by the same field parser.
+fn spec_list_block(raw: &str) -> String {
+    raw.lines()
+        .map(|line| format!("\t{}", line.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Render a stream record in the same spec shape used by `p4 stream -o`.
@@ -5735,7 +5796,7 @@ fn stream_spec_text(stream: &StreamRecord) -> String {
         } else {
             &stream.parent_view
         },
-        stream.paths
+        spec_list_block(&stream.paths)
     )
 }
 
@@ -14500,14 +14561,14 @@ fn handle_client<S: ClientIo + Send>(
                             s.description,
                             s.options,
                             if s.parent_view.is_empty() { "inherit" } else { &s.parent_view },
-                            s.paths
+                            spec_list_block(&s.paths)
                         ),
                         None => {
                             let requested_type =
                                 flag_value(&args, "-t").unwrap_or_default();
                             let requested_parent =
                                 flag_value(&args, "-P").unwrap_or_default();
-                            let (full, depot_has_stream, default_parent) = {
+                            let (full, depot, depot_has_stream, default_parent) = {
                                 let st = state.read_ok();
                                 let full = resolve_stream_template_name(name.as_deref(), &st);
                                 let depot = parse_stream_name(&full)
@@ -14526,7 +14587,7 @@ fn handle_client<S: ClientIo + Send>(
                                     })
                                     .map(|stream| stream.name.clone())
                                     .unwrap_or_else(|| "none".to_string());
-                                (full, has_stream, default_parent)
+                                (full, depot, has_stream, default_parent)
                             };
                             let kind = if !requested_type.is_empty() {
                                 requested_type
@@ -14537,10 +14598,14 @@ fn handle_client<S: ClientIo + Send>(
                             };
                             let parent = if kind == "mainline" {
                                 "none".to_string()
-                            } else if !requested_parent.is_empty() {
-                                requested_parent
                             } else {
-                                default_parent
+                                let st = state.read_ok();
+                                resolve_stream_parent_name(
+                                    Some(requested_parent.as_str()),
+                                    &depot,
+                                    &default_parent,
+                                    &st,
+                                )
                             };
                             let options = if kind == "mainline" {
                                 "allsubmit unlocked notoparent nofromparent mergedown"
@@ -22138,6 +22203,31 @@ mod stream_creation_tests {
         )
     }
 
+    fn child_spec(depot: &str, stream: &str, parent: &str, kind: &str, paths: &str) -> String {
+        let rendered = paths
+            .lines()
+            .map(|line| format!("\t{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Stream:\t//{depot}/{stream}\n\nOwner:\talice\n\nName:\t{stream}\n\nParent:\t{parent}\n\nType:\t{kind}\n\nDescription:\n\tCreated by alice.\n\nOptions:\tallsubmit unlocked toparent fromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n{rendered}\n"
+        )
+    }
+
+    fn create_stream_depot_with_mainline(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        depot: &str,
+    ) {
+        let frames = run(
+            root,
+            state,
+            &[update_spec("dm-UpdateDepotSpec", &stream_depot_spec(depot, "1"))],
+        );
+        assert!(saved(&frames, depot), "{frames:#?}");
+        assert!(state.read_ok().streams.contains_key(&format!("//{depot}/main")));
+    }
+
     #[test]
     fn stream_depot_form_creates_the_depot_and_default_mainline() {
         let root = scratch("depot-create");
@@ -22400,6 +22490,272 @@ mod stream_creation_tests {
         );
         assert!(saved(&frames, "//proj/main"), "{frames:#?}");
         assert!(state.read_ok().streams.contains_key("//proj/main"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_stream_is_created_from_a_valid_parent() {
+        let root = scratch("child-create");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let st = state.read_ok();
+        let child = st.streams.get("//proj/dev").expect("child record");
+        assert_eq!(child.kind, "development");
+        assert_eq!(child.parent, "//proj/main");
+        assert_eq!(child.paths, "share ...");
+        assert!(st.changes.contains_key(&child.change));
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_template_defaults_a_bare_parent_to_the_mainline() {
+        let root = scratch("child-template");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-stream",
+                &["-o", "-t", "development", "-P", "main", "//proj/dev"],
+            )],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Stream:\t//proj/dev"), "{spec}");
+        assert!(spec.contains("Parent:\t//proj/main"), "{spec}");
+        assert!(spec.contains("Type:\tdevelopment"), "{spec}");
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args(
+                "user-stream",
+                &["-o", "-t", "development", "//proj/review"],
+            )],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Parent:\t//proj/main"), "{spec}");
+
+        let frames = run(&root, &state, &[update_spec("dm-UpdateStreamSpec", &spec)]);
+        assert!(saved(&frames, "//proj/review"), "{frames:#?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_depth_and_path_mismatches_leave_no_records() {
+        let root = scratch("child-mismatch");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let before = {
+            let st = state.read_ok();
+            (st.streams.len(), st.changes.len(), st.next_change)
+        };
+
+        for (stream, parent, kind, paths) in [
+            ("dev/tool", "//proj/main", "development", "share ..."),
+            ("ma@in", "//proj/main", "development", "share ..."),
+            ("dev", "//proj/main", "bogus", "share ..."),
+            ("dev", "//proj/main", "development", "bogus ..."),
+        ] {
+            let frames = run(
+                &root,
+                &state,
+                &[update_spec(
+                    "dm-UpdateStreamSpec",
+                    &child_spec("proj", stream, parent, kind, paths),
+                )],
+            );
+            assert!(
+                has_fmt(&frames, "Stream not saved:"),
+                "{stream} {parent} {kind} {paths} -> {frames:#?}"
+            );
+        }
+
+        let st = state.read_ok();
+        assert_eq!(
+            (st.streams.len(), st.changes.len(), st.next_change),
+            before
+        );
+        assert_eq!(st.streams.len(), 1);
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wrong_child_parent_is_rejected_without_mutation() {
+        let root = scratch("child-wrong-parent");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let before = {
+            let st = state.read_ok();
+            (st.streams.len(), st.changes.len(), st.next_change)
+        };
+
+        for parent in ["//proj/missing", "//proj", "//other/main"] {
+            let frames = run(
+                &root,
+                &state,
+                &[update_spec(
+                    "dm-UpdateStreamSpec",
+                    &child_spec("proj", "dev", parent, "development", "share ..."),
+                )],
+            );
+            assert!(
+                has_fmt(&frames, "Stream not saved:"),
+                "{parent} -> {frames:#?}"
+            );
+        }
+
+        {
+            let mut st = state.write_ok();
+            st.streams.insert(
+                "//proj/task".to_string(),
+                StreamRecord {
+                    name: "//proj/task".to_string(),
+                    kind: "task".to_string(),
+                    parent: "//proj/main".to_string(),
+                    paths: "share ...".to_string(),
+                    ..StreamRecord::default()
+                },
+            );
+        }
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "taskchild", "//proj/task", "development", "share ..."),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "cannot have child streams"), "{frames:#?}");
+        assert!(!state.read_ok().streams.contains_key("//proj/taskchild"));
+
+        let st = state.read_ok();
+        assert_eq!(st.streams.len(), before.0 + 1);
+        assert_eq!(st.changes.len(), before.1);
+        assert_eq!(st.next_change, before.2);
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_child_paths_are_rejected() {
+        let root = scratch("child-duplicate-paths");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let before = {
+            let st = state.read_ok();
+            (st.streams.len(), st.changes.len(), st.next_change)
+        };
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec(
+                    "proj",
+                    "dev",
+                    "//proj/main",
+                    "development",
+                    "share ...\nshare ...",
+                ),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "Duplicate stream path"), "{frames:#?}");
+        assert!(!state.read_ok().streams.contains_key("//proj/dev"));
+
+        let st = state.read_ok();
+        assert_eq!(
+            (st.streams.len(), st.changes.len(), st.next_change),
+            before
+        );
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_mainline_in_the_same_depot_is_rejected() {
+        let root = scratch("second-mainline");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        let before = {
+            let st = state.read_ok();
+            (st.streams.len(), st.changes.len(), st.next_change)
+        };
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "other", "none", "mainline", "share ..."),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "already has a mainline"), "{frames:#?}");
+        assert!(!state.read_ok().streams.contains_key("//proj/other"));
+
+        let st = state.read_ok();
+        assert_eq!(
+            (st.streams.len(), st.changes.len(), st.next_change),
+            before
+        );
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_edit_of_an_existing_child_still_saves() {
+        let root = scratch("child-edit");
+        let state = admin_state();
+        create_stream_depot_with_mainline(&root, &state, "proj");
+        run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateStreamSpec",
+                &child_spec("proj", "dev", "//proj/main", "development", "share ..."),
+            )],
+        );
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-stream", &["-o", "//proj/dev"])],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Update:"), "{spec}");
+        let edited = spec.replace("Created by alice.", "Edited by alice.");
+        assert_ne!(edited, spec);
+
+        let frames = run(&root, &state, &[update_spec("dm-UpdateStreamSpec", &edited)]);
+        assert!(saved(&frames, "//proj/dev"), "{frames:#?}");
+        let st = state.read_ok();
+        assert_eq!(st.streams.len(), 2);
+        assert_eq!(
+            st.streams.get("//proj/dev").expect("child").description,
+            "Edited by alice."
+        );
+        drop(st);
 
         let _ = std::fs::remove_dir_all(&root);
     }
