@@ -26,6 +26,12 @@ set, and must never be used as product features:
   selection-driven view.
 - `FORCECRAFT_GUI_FIND=<pattern>` (and optional `FORCECRAFT_GUI_FIND_SCOPE`)
   runs a Find File query for capture.
+- `FORCECRAFT_GUI_REVGRAPH_FILTERS=<key=value;…>` overrides the revision
+  graph filter fields after the history loads. It accepts raw text (including
+  malformed input the settings loader would reject) so the inline validation
+  can be captured.
+- `FORCECRAFT_GUI_REVGRAPH_EXPORT=<path>` writes the filtered graph to that SVG
+  path once the history loads.
 - Existing `FORCECRAFT_GUI_TAB`, `_LEFT`, `_DIALOG`, `_MENU`, `_CONTEXT`,
   `_DETAILS`, `_ACTIVITY`, `_PREF_PAGE` open views/dialogs for capture.
 
