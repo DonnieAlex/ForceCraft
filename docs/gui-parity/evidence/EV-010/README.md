@@ -284,6 +284,42 @@ reply.
 | `217-shelve-failed-retained.png` | P0-5 | After closing the failed dialog, change 3 remains pending with its file, the shelf list is empty and the error notification names the path. |
 | `218-live-shelve-unshelve.txt` | P0-5 | Build hashes, seed, GUI steps, server before/after output, the two fixes, checks and residual notes. |
 
+## Background refresh, activity and error window live check (2026-12-04)
+
+A disposable loopback server and a private X11/Xwayland display carried the
+live GUI through timed refresh, a server stop, the error window, reconnect and a
+cancelled command. A file submitted outside the GUI appeared in the Files table
+and tree after the timer without F5. Stopping the server left the rows visible
+but marked the link lost and showed the elapsed refresh age, so stale rows were
+not presented as fresh. The error list recorded three distinct failing commands
+and Previous/Next moved through them. Reconnect returned the client to
+"Connected" and refreshed the active view. The run also exposed a copy defect:
+Preferences said cancellation was unavailable even though the Activity window
+could stop a running command. The page now describes the wired client-boundary
+cancel path, with a regression test.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `249-gui-files-before-refresh.png` | P0-10 | Files with three seeded rows, status "Connected" and "Refreshed just now". |
+| `250-gui-files-after-auto-refresh.png` | P0-10 | A file submitted outside the GUI appears after the timed refresh; hello.txt also moved to #3. No F5 or Refresh was pressed. |
+| `251-gui-activity-popup.png` | P0-10 | Activity lists 12 commands with state, duration and item counts; footer shows the last refresh age. |
+| `252-gui-before-server-stop.png` | P0-10 | Last connected frame before the server is stopped. |
+| `253-gui-server-stopped.png` | P0-10 | "Connection lost", "Refreshed 25.2s ago", red error badge and a reconnect banner naming the 30-second retry. |
+| `254-gui-error-window.png` | P0-10 | Errors: "1 of 1", command user-files, connection refused; Copy/Clear enabled and Previous/Next disabled for one entry. |
+| `255-gui-second-error-pending.png` | P0-10 | Pending tab after the timer adds a second failing command. |
+| `256-gui-error-window-three.png` | P0-10 | Three distinct errors (user-files, user-info, user-opened); "3 of 3". |
+| `257-gui-error-previous.png` | P0-10 | Previous moves to "2 of 3" (user-info) with Next enabled. |
+| `258-gui-error-first.png` | P0-10 | Previous reaches "1 of 3" (user-files); Next enabled and Previous disabled at the oldest entry. |
+| `259-gui-reconnect-menu.png` | P0-10 | Connection menu offers Reconnect while the link is down. |
+| `260-gui-reconnected.png` | P0-10 | After Reconnect: "Connected" and "Refreshed 2.3s ago"; the old errors remain reviewable. |
+| `261-gui-activity-after-reconnect.png` | P0-10 | The empty-open reply after reconnect is recorded as completed user-opened, not failed. |
+| `262-gui-cancel-running.png` | P0-10 | Blocked command shown as running with elapsed time and an enabled Cancel button. |
+| `263-gui-cancelling.png` | P0-10 | Cancel logs "cancellation requested" and "Operation cancelled"; the entry is marked cancelled. |
+| `264-gui-cancelled.png` | P0-10 | Final cancelled state with duration and no running command. |
+| `265-gui-preferences-stale-cancel-text.png` | P0-10 | Defect frame: Performance page wrongly says Cancel stays disabled because the core has no cancellation hook. |
+| `266-gui-preferences-cancel-text-fixed.png` | P0-10 | Fixed copy describes client-boundary cancellation and the server-side completion caveat. |
+| `267-live-refresh-activity-errors.txt` | P0-10 | Build, seed, steps, exact observations, the copy defect and fix, checks and residual limits. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
@@ -298,7 +334,8 @@ supervised acceptance run:
 - bookmarks/Go To, custom tools and HTML, print/export dialogs (submit is
   covered by the 2026-12-04 submit check above; shelve/unshelve by the
   2026-12-04 shelve check; resolve by the earlier workflow smoke);
-- connection loss/reconnect and dismissal persistence across restarts.
+- dismissal persistence across restarts (connection loss, timed refresh and
+  reconnect are covered by the 2026-12-04 refresh/activity/error check).
 
 Statuses therefore remain `Implemented (live verification pending)` until each
 task’s own acceptance check is exercised and recorded.
@@ -487,3 +524,22 @@ without updating its references.
 | `226-gui-resolve-merged-result.png` | `tgt_c.txt` resolved (Merged) after the fix; the log shows `user-resolve -af` and the server reports "- edit from //depot/src_c.txt". |
 | `227-gui-resolve-am-before-fix.png` | Pre-fix defect frame: `user-resolve -am` returned "automatic merge needs local workspace access"; the record stayed unresolved. |
 | `228-gui-resolve-live.txt` | Environment, seed, three accept paths, the `-am` defect and fix, server content checks and residual notes. |
+| `249-gui-files-before-refresh.png` | Initial Files view with three live rows, "Connected" and "Refreshed just now". |
+| `250-gui-files-after-auto-refresh.png` | Timed refresh adds later.txt and hello.txt #3 without F5. |
+| `251-gui-activity-popup.png` | Activity popup with 12 completed commands, durations, item counts and refresh age. |
+| `252-gui-before-server-stop.png` | Connected frame immediately before the server is stopped. |
+| `253-gui-server-stopped.png` | Link lost: stale rows, "Refreshed 25.2s ago", error badge and reconnect banner. |
+| `254-gui-error-window.png` | One-entry Errors window with command, message and disabled Previous/Next. |
+| `255-gui-second-error-pending.png` | Pending view after the timer records a second failing command. |
+| `256-gui-error-window-three.png` | Errors window with three distinct failing commands, "3 of 3". |
+| `257-gui-error-previous.png` | Previous moves to "2 of 3" and enables Next. |
+| `258-gui-error-first.png` | Previous reaches the oldest entry; Next enabled, Previous disabled. |
+| `259-gui-reconnect-menu.png` | Connection menu with Reconnect available while the link is down. |
+| `260-gui-reconnected.png` | Manual reconnect returns "Connected" and "Refreshed 2.3s ago". |
+| `261-gui-activity-after-reconnect.png` | Empty-open reply after reconnect is completed, not failed. |
+| `262-gui-cancel-running.png` | Running command with elapsed time and enabled Cancel. |
+| `263-gui-cancelling.png` | Cancellation requested and the command marked cancelled. |
+| `264-gui-cancelled.png` | Final cancelled state with duration and no running command. |
+| `265-gui-preferences-stale-cancel-text.png` | Defect frame: Performance page claims Cancel stays disabled. |
+| `266-gui-preferences-cancel-text-fixed.png` | Corrected cancellation copy after the fix. |
+| `267-live-refresh-activity-errors.txt` | Environment, seed, steps, defect/fix, checks and residual limits for the P0-10 run. |
