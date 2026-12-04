@@ -142,6 +142,29 @@ impl Connection {
             Connection::Stdio { .. } => None,
         }
     }
+
+    /// True for a connection whose transport is TLS, in either direction.
+    pub fn is_tls(&self) -> bool {
+        matches!(
+            self,
+            Connection::ServerTls(_) | Connection::ClientTls(_)
+        )
+    }
+
+    /// The authenticated peer leaf certificate, when this is a TLS server
+    /// connection and the client presented one. The handshake must have
+    /// completed (normally by reading or writing a frame) before this returns
+    /// a certificate.
+    pub fn peer_certificate(&self) -> Option<&[u8]> {
+        match self {
+            Connection::ServerTls(s) => s
+                .conn
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|cert| cert.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 impl Read for Connection {
@@ -309,6 +332,23 @@ impl FrameStream {
             self.conn.flush()
         } else {
             write_frame(&mut self.conn, msg)
+        }
+    }
+
+    /// Send a TLS close_notify and flush it. Plain connections are a no-op.
+    /// Test harnesses and orderly shutdown paths use this so the peer sees a
+    /// clean TLS end instead of an unexpected EOF.
+    pub fn send_tls_close_notify(&mut self) -> io::Result<()> {
+        match &mut self.conn {
+            Connection::ClientTls(stream) => {
+                stream.conn.send_close_notify();
+                stream.flush()
+            }
+            Connection::ServerTls(stream) => {
+                stream.conn.send_close_notify();
+                stream.flush()
+            }
+            Connection::Plain(_) | Connection::Stdio { .. } => Ok(()),
         }
     }
 
@@ -1265,6 +1305,18 @@ pub fn load_server_tls(
     cert_path: &str,
     key_path: &str,
 ) -> Result<Arc<rustls::ServerConfig>, String> {
+    load_server_tls_with_client_ca(cert_path, key_path, None)
+}
+
+/// Load the inbound certificate/key pair and, when `client_ca` is set, require
+/// a client certificate signed by that CA. The CA file must contain at least
+/// one usable certificate; a missing, empty or malformed file fails closed
+/// with the path in the error instead of silently disabling client auth.
+pub fn load_server_tls_with_client_ca(
+    cert_path: &str,
+    key_path: &str,
+    client_ca: Option<&str>,
+) -> Result<Arc<rustls::ServerConfig>, String> {
     install_crypto();
     let certs = load_certs(cert_path)?;
     #[cfg(unix)]
@@ -1283,8 +1335,26 @@ pub fn load_server_tls(
     ))
     .map_err(|e| format!("read private key from {key_path}: {e}"))?
     .ok_or_else(|| format!("no private key found in {key_path}"))?;
-    let config = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
-        .with_no_client_auth()
+    let builder = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12]);
+    let builder = match client_ca {
+        Some(ca_path) => {
+            let ca_certs = load_certs(ca_path)
+                .map_err(|e| format!("client CA {ca_path}: {e}"))?;
+            let mut roots = rustls::RootCertStore::empty();
+            let (added, _) = roots.add_parsable_certificates(ca_certs);
+            if added == 0 {
+                return Err(format!(
+                    "client CA {ca_path} contains no usable CA certificates"
+                ));
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .map_err(|e| format!("build client certificate verifier for {ca_path}: {e}"))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let config = builder
         .with_single_cert(certs, key)
         .map_err(|e| format!("TLS configuration: {e}"))?;
     Ok(Arc::new(config))
