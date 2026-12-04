@@ -398,12 +398,50 @@ read-only loading was not exercised.
 | `286-gui-saved-filter-empty-name.png` | P0-11 | Empty name: Save is disabled and the hint remains visible. |
 | `287-gui-saved-filter-invalid-settings.png` | P0-11 | Malformed settings: only the valid `Good` and clamped `Clamped` filters load; the invalid name, non-state value and empty-name entry are absent. |
 
+## Revision Graph live check (2026-12-04)
+
+A fresh disposable server held two workspaces and a multi-action history: three
+revisions by `tester@graph-ws`, one by `bob@bob-ws`, branch revisions and a
+delete revision. The debug GUI ran on a private nested `kwin_wayland` Wayland
+output with an isolated settings file and instance socket; the built-in PPM
+capture hook produced the frames, so the user's real display and settings file
+were not touched.
+
+Each filtered capture loaded the visible `ui.revgraph.*` keys at startup (the
+same keys the filter bar persists). The invalid-input frame used the
+`FORCECRAFT_GUI_REVGRAPH_FILTERS` acceptance hook to keep malformed date/change
+text, which the settings loader normally rejects; the export frame used
+`FORCECRAFT_GUI_REVGRAPH_EXPORT`, which calls the same export function as the
+SVG button.
+
+The run exposed one real defect: a failed `user-filelog` still painted "No
+revisions match the current filters." on the canvas, contradicting the error
+banner. The empty-canvas text now names the read failure instead, and
+`revgraph_tests::empty_canvas_distinguishes_loading_errors_and_filters` covers
+the three states. The filter predicate moved to `filter_revision_nodes` so the
+date/change/client/lane/deleted composition is tested directly.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `328-gui-revgraph-unfiltered.png` | P1-1 | `//depot/live.txt`, 4 of 4: #4 branch, #3 edit, #2 edit, #1 add with edges; #4 details show change 11, tester, graph-ws, lane integrated. |
+| `329-gui-revgraph-date-range.png` | P1-1 | From 2020/01/01 To 2026/12/04: 4 of 4, the inclusive date range keeps every revision. |
+| `330-gui-revgraph-no-history.png` | P1-1 | `//depot/ghost.txt`: the server error "no such file(s)." and the corrected "could not be read" canvas message; no fake filter result. |
+| `331-gui-revgraph-filter-empty.png` | P1-1 | From 2026/12/05: 0 of 4, "No revisions match the current filters.", SVG export disabled. |
+| `332-gui-revgraph-change-client-filter.png` | P1-1 | Change 10 plus Client bob-ws: 1 of 4, only #3 edit (change 10, bob@bob-ws). |
+| `333-gui-revgraph-lane-filter.png` | P1-1 | Branch/lane "integrated" plus Integration only: 1 of 4, only the #4 branch node and its integrated lane details. |
+| `334-gui-revgraph-deleted-filter.png` | P1-1 | `//depot/graph.txt` with Deleted unchecked: 5 of 6; delete revision #6 is absent (6 of 6 with the box checked). |
+| `335-gui-revgraph-invalid-filter.png` | P1-1 | Raw From 2026/13/40 and Change abc: both inline validation messages, and the graph stays at 4 of 4 instead of hiding rows. |
+| `336-revision-graph-main-export.svg` | P1-1 | Exported main lane: 3 of 4 revisions, nodes #1-#3, two edges, no #4; valid XML, 2,932 bytes. |
+| `337-live-revgraph.txt` | P1-1 | Build hashes, seed, environment, filter/export steps, server `filelog` output, the defect and fix, tests and residual limits. |
+
 ## Not covered by this run
 
 These require input automation or multi-step interaction and remain open for a
 supervised acceptance run:
 
-- filtering/zooming/exporting from the revision graph and stream graph;
+- filtering/zooming/exporting from the stream graph; the revision graph filters
+  and export are covered by the 2026-12-04 check above, but true branch lanes
+  still wait on a core reply that reports integration sources;
 - stepping TLV revisions and changing color modes;
 - activating a Find result, folder history, history filter and revision
   actions (Get Rev/Diff/Annotate);
@@ -691,6 +729,16 @@ without updating its references.
 | `305-all-open-before-fix.png` | Pre-fix overflow: all-open tabs are unreachable past the view-mode control. |
 | `306-all-open-scrolled.png` | Post-fix clipped/scrolled all-open strip with HTML active; "+" stays fixed. |
 | `307-tab-lifecycle-live.txt` | Environment, seed, steps, settings snapshots, overflow fix and residual notes. |
+| `328-gui-revgraph-unfiltered.png` | P1-1 | Live graph for live.txt: 4 nodes and edges, #4 branch selected with change/user/client/lane details. |
+| `329-gui-revgraph-date-range.png` | P1-1 | Inclusive From/To date range keeps all four revisions. |
+| `330-gui-revgraph-no-history.png` | P1-1 | Missing path shows the server error and the corrected read-failure message. |
+| `331-gui-revgraph-filter-empty.png` | P1-1 | Future-only date range hides every revision and disables export. |
+| `332-gui-revgraph-change-client-filter.png` | P1-1 | Change 10 plus client bob-ws leaves only revision #3. |
+| `333-gui-revgraph-lane-filter.png` | P1-1 | Derived integrated lane plus Integration only leaves the branch node. |
+| `334-gui-revgraph-deleted-filter.png` | P1-1 | Deleted unchecked hides the delete revision (5 of 6). |
+| `335-gui-revgraph-invalid-filter.png` | P1-1 | Malformed date and change show inline errors without hiding the graph. |
+| `336-revision-graph-main-export.svg` | P1-1 | Exported main lane: three nodes, two edges, no branch node; valid XML. |
+| `337-live-revgraph.txt` | P1-1 | Environment, seed, filter/export checks, defect/fix, tests and residual limits. |
 
 ## Command dispatch live check (2026-12-04)
 
@@ -737,9 +785,8 @@ visibility, sort and a kill/relaunch cycle.
 A disposable loopback server and private virtual display held five revisions of
 `//depot/alpha.txt` from two users, a single-revision file and the refusal
 cases. The GUI was launched at fixed revision bounds for the state frames and
-driven with XTest for the Previous/Next and slider steps. Numbers 308-327 are the earlier command-dispatch and primary-view checks;
-328-337 (P1-1) belong to an unmerged concurrent branch and are not present
-here. The live-check log records that gap.
+driven with XTest for the Previous/Next and slider steps. Numbers 308-337 are
+the earlier command-dispatch, primary-view and revision-graph checks.
 
 | Artifact | Task | Observation |
 |---|---|---|

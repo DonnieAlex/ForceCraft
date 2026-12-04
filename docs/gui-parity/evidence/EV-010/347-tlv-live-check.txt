@@ -147,11 +147,9 @@ timelapse_tests cases for error/limit/loading precedence.
 
 Residual notes
 --------------
-- scripts/check-evidence-index.sh reports missing numbers 328-337 in this
-  branch. Those are the P1-1 (revision graph) records from an unmerged
-  concurrent branch; the earlier 308-327 ranges are present after merging
-  origin/master. The round integration must contain all ranges before the
-  contiguous check can pass. No placeholder files were created.
+- scripts/check-evidence-index.sh passes on the merged tree: 347 numbered
+  files, contiguous 1..347. The earlier 308-337 ranges are present after
+  merging origin/master. No placeholder files were created.
 - The server annotate command only annotates head, so intermediate-revision
   attribution was checked against the client's line alignment of the printed
   revision contents rather than against server annotate output.
