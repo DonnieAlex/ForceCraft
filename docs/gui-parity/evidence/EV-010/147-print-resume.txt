@@ -1,0 +1,77 @@
+fcc-only print resume for file-backed output — 2026-12-04
+
+Protocol shape (smallest safe extension):
+  client protocol greeting: downloadResume=1
+  server protocol reply:    downloadResume=1 (echoed only when requested)
+  client user-print:        printResume=1 + printPath=<local file>
+                            (only for one revision and only when a file is set)
+  server -> client:         client-OpenFile(path=<printPath>, handle=print,
+                                         print=1, resumeSupported=1,
+                                         exact fileSize + digest)
+  client -> server:         client-ResumeFile(handle=print, offset, fileSize,
+                                              digest)
+  server -> client:         dm-OpenFile(handle=print, offset, fileSize, digest,
+                                       status=resume|restart)
+  server -> client:         client-WriteFile from the accepted offset, then the
+                            existing client-CloseFile with whole-file digest.
+
+The server never opens or writes printPath. It only echoes the path the client
+chose; the client accepts the open only when it matches the local `-o` target.
+
+Reference clients send none of the print fields and receive no open/reply
+frame. Their header plus client-OutputBinary body is unchanged, including when
+they use their own client-side `-o` and byte-range options.
+
+What resumes:
+  - `fcc print -o <file>` with the negotiated capability and one revision.
+  - The client keeps a stable part beside the target, offers its length,
+    re-hashes the prefix, and verifies size/MD5 before renaming the part.
+
+What does not resume:
+  - print to the terminal (no seekable destination);
+  - a multi-file `-o` print (one offset cannot describe several digests);
+  - servers or brokers that do not echo downloadResume.
+
+Offset acceptance:
+  resume only when requested size == revision size, requested digest matches,
+  the revision digest is non-empty, and offset <= size.
+  stale offset, wrong size, wrong/missing digest -> offset 0 and the full body.
+
+Focused tests (all green):
+  cargo test -p forcecraft-client
+    80 lib tests, including
+    file_backed_print_keeps_a_part_then_finishes_at_the_offset
+    a_stale_print_offset_restarts_and_the_part_is_cleaned_up
+    a_terminal_print_never_asks_for_resume
+    a_server_without_the_capability_writes_the_print_file_without_resuming
+    19 bin tests, including
+    print_output_option_is_split_from_server_operands
+  cargo test -p forcecraft --bin forcecraft
+    241 tests, including
+    file_backed_print_resumes_from_the_requested_offset
+    stale_print_offset_wrong_size_and_digest_restart_at_zero
+    a_reference_print_client_gets_the_original_output_stream
+    a_terminal_print_never_negotiates_resume
+  cargo check -p forcecraft -> ok
+  ./scripts/check-original-prose.sh -> ok
+
+Scale note:
+  Tests use small loopback bodies. The print resume path reads the CAS blob in
+  64 KiB frames from the accepted offset and never buffers a whole asset on the
+  server. The client hashes its retained prefix in 64 KiB windows before
+  offering the offset.
+
+Live loopback check:
+  fresh debug server + fcc, 36-byte binary revision:
+    fcc -v print -o out.bin //depot/f.txt showed client-OpenFile,
+    client-ResumeFile and dm-OpenFile, published out.bin matched the source,
+    and no .forcecraft-dl-*.part remained.
+  a pre-seeded 10-byte part named for the exact target/size/digest was consumed
+  and removed by the following print, and the published body matched.
+
+Residual:
+  Terminal and multi-file prints restart by design. Other server-push opens
+  (revert, unshelve, integrate, remote resolve) are unchanged. A part whose
+  length matches but whose bytes are wrong is caught by the close-time digest
+  and deleted. A broker that synthesizes a protocol reply does not advertise
+  resume, so brokered prints use the original full stream.

@@ -8550,7 +8550,15 @@ fn handle_client<S: ClientIo + Send>(
             }
 
             "user-print" => {
-                send_print(&mut stream, state, root, &user, &msg)?;
+                send_print(
+                    &mut stream,
+                    &mut deferred,
+                    state,
+                    root,
+                    &user,
+                    &msg,
+                    download_resume,
+                )?;
             }
 
             "user-filelog" => {
@@ -20735,11 +20743,13 @@ fn send_output_binary_from_blob(
 
 
 fn send_print(
-    stream: &mut impl Write,
+    stream: &mut (impl Read + Write),
+    deferred: &mut Vec<Message>,
     state: &Arc<RwLock<State>>,
     root: &str,
     user: &str,
     msg: &Message,
+    download_resume: bool,
 ) -> std::io::Result<()> {
     let args: Vec<String> = msg
         .args()
@@ -20880,6 +20890,19 @@ fn send_print(
             &[("argc", depot)],
         )?;
     }
+    // A file-backed print may reuse the download-resume extension. It is only
+    // safe for one selected revision because the open carries one exact
+    // size/digest pair; anything else keeps the original stream.
+    let print_target = if download_resume
+        && msg.get_str("printResume") == Some("1")
+        && selected.len() == 1
+    {
+        msg.get_str("printPath")
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
     if selected.is_empty() {
         if label_error || had_match {
             return send_release(stream);
@@ -20919,6 +20942,7 @@ fn send_print(
         if all_revs {
             revisions.sort_by(|a, b| b.rev.cmp(&a.rev));
         }
+        let single_revision = revisions.len() == 1;
         for revision in revisions {
         let rev = format!("#{}", revision.rev);
         let is_head = revision.rev == rec.head_rev;
@@ -20967,6 +20991,37 @@ fn send_print(
             .any(|e| e.depot == depot && e.rev == revision.rev);
         let binary = rec.head_type.starts_with("binary");
         if !archived {
+            if let Some(target) = print_target.as_deref().filter(|_| single_revision) {
+                let (size, digest) = stored_size_digest(
+                    &revision.content,
+                    revision.content_size,
+                    &revision.content_digest,
+                );
+                let size_text = size.to_string();
+                let mut of = Message::new();
+                of.put("path", target)
+                    .put("perms", "rw")
+                    .put("type", wire_file_type(&rec.head_type))
+                    .put("serverSize", size_text.as_str())
+                    .put("fileSize", size_text.as_str())
+                    .put("digest", digest.as_str())
+                    .put("handle", "print")
+                    .put("print", "1")
+                    .put("func", "client-OpenFile");
+                send_open_file_download(
+                    stream,
+                    deferred,
+                    of,
+                    "print",
+                    root,
+                    &revision.content,
+                    &revision.content_id,
+                    size,
+                    &digest,
+                    true,
+                )?;
+                continue;
+            }
             if binary {
                 if content_streams_from_blob(&revision.content, &revision.content_id) {
                     send_output_binary_from_blob(stream, root, &revision.content_id)?;
@@ -27320,11 +27375,21 @@ mod metadata_read_tests {
         assert!(log_text.contains("//depot/a.txt"));
         assert!(log_text.contains("change 1"));
 
-        let mut printed = Vec::new();
+        let mut printed = std::io::Cursor::new(Vec::new());
+        let mut print_deferred = Vec::new();
         let mut print_msg = Message::new();
         print_msg.put("", "//depot/a.txt");
-        send_print(&mut printed, &state, &root_s, "alice", &print_msg).unwrap();
-        let print_text = String::from_utf8_lossy(&printed);
+        send_print(
+            &mut printed,
+            &mut print_deferred,
+            &state,
+            &root_s,
+            "alice",
+            &print_msg,
+            false,
+        )
+        .unwrap();
+        let print_text = String::from_utf8_lossy(printed.get_ref());
         assert!(print_text.contains("//depot/a.txt"));
         assert!(print_text.contains("#1"));
 
@@ -29195,10 +29260,27 @@ mod download_resume_tests {
         m
     }
 
+    fn print_message(cwd: &str, target: Option<&str>) -> Message {
+        let mut m = Message::new();
+        m.put("", "//depot/a.bin")
+            .put("func", "user-print")
+            .put("user", "alice")
+            .put("client", "ws")
+            .put("cwd", cwd);
+        if let Some(target) = target {
+            m.put("printResume", "1").put("printPath", target);
+        }
+        m
+    }
+
     fn resume_message(offset: u64, size: u64, digest: &str) -> Message {
+        resume_message_for("sync", offset, size, digest)
+    }
+
+    fn resume_message_for(handle: &str, offset: u64, size: u64, digest: &str) -> Message {
         let mut m = Message::new();
         m.put("func", "client-ResumeFile")
-            .put("handle", "sync")
+            .put("handle", handle)
             .put("offset", offset.to_string())
             .put("fileSize", size.to_string())
             .put("digest", digest);
@@ -29261,6 +29343,78 @@ mod download_resume_tests {
         let bytes = output.lock().unwrap().clone();
         let _ = std::fs::remove_dir_all(&root);
         decode_all(&bytes)
+    }
+
+    fn run_print(
+        content: &[u8],
+        resume_cap: bool,
+        target: Option<&str>,
+        request: Option<Message>,
+    ) -> Vec<Message> {
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("print");
+        let root_s = root.to_string_lossy().into_owned();
+        let mut body_content = content.to_vec();
+        let mut content_id = String::new();
+        let mut content_size = 0u64;
+        let mut content_digest = String::new();
+        store_content_blob(
+            &root_s,
+            &mut body_content,
+            &mut content_id,
+            &mut content_size,
+            &mut content_digest,
+        )
+        .unwrap();
+        let state = Arc::new(RwLock::new(state_with_file(
+            &[],
+            &content_id,
+            content_size,
+            &content_digest,
+        )));
+        let (persist, _batches) = spawn_persist_writer_with_window(
+            root_s.clone(),
+            Arc::clone(&state),
+            Duration::ZERO,
+        );
+        let mut messages = vec![protocol_message(resume_cap), print_message(&root_s, target)];
+        if let Some(request) = request {
+            messages.push(request);
+        }
+        let mut input = Vec::new();
+        for message in &messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let cert_map: Option<Arc<ClientCertMap>> = None;
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream, None, None, &root_s, &state, &monitors, 1, &persist, false, cert_map,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&root);
+        decode_all(&bytes)
+    }
+
+    fn output_binary_body(frames: &[Message]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for frame in frames {
+            if frame.func() == Some("client-OutputBinary") {
+                if let Some(data) = frame.get(b"data") {
+                    body.extend_from_slice(data);
+                }
+            }
+        }
+        body
     }
 
     fn body(frames: &[Message]) -> Vec<u8> {
@@ -29385,6 +29539,98 @@ mod download_resume_tests {
             "no extra reply for a reference client"
         );
         assert_eq!(body(&frames), content);
+    }
+
+    #[test]
+    fn file_backed_print_resumes_from_the_requested_offset() {
+        let content = b"0123456789".to_vec();
+        let digest = md5_hex(&content);
+        let target = "/tmp/forcecraft-print-resume.out";
+        let frames = run_print(
+            &content,
+            true,
+            Some(target),
+            Some(resume_message_for("print", 4, content.len() as u64, &digest)),
+        );
+
+        let open = frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OpenFile"))
+            .expect("print open frame");
+        assert_eq!(open.get_str("handle"), Some("print"));
+        assert_eq!(open.get_str("print"), Some("1"));
+        assert_eq!(open.get_str("path"), Some(target));
+        assert_eq!(open.get_str("resumeSupported"), Some("1"));
+        assert_eq!(open.get_str("fileSize"), Some("10"));
+        assert_eq!(open.get_str("digest"), Some(digest.as_str()));
+        let accepted = frames
+            .iter()
+            .find(|frame| frame.func() == Some("dm-OpenFile"))
+            .expect("print resume reply");
+        assert_eq!(accepted.get_str("offset"), Some("4"));
+        assert_eq!(accepted.get_str("status"), Some("resume"));
+        assert_eq!(body(&frames), b"456789".to_vec());
+        assert!(
+            output_binary_body(&frames).is_empty(),
+            "a resumable print does not also use the OutputBinary body"
+        );
+    }
+
+    #[test]
+    fn stale_print_offset_wrong_size_and_digest_restart_at_zero() {
+        let content = b"0123456789".to_vec();
+        let digest = md5_hex(&content);
+        let size = content.len() as u64;
+        let target = "/tmp/forcecraft-print-restart.out";
+        let cases = [
+            resume_message_for("print", size + 5, size, &digest),
+            resume_message_for("print", 4, size - 1, &digest),
+            resume_message_for("print", 4, size, "00000000000000000000000000000000"),
+        ];
+        for request in cases {
+            let frames = run_print(&content, true, Some(target), Some(request));
+            let accepted = frames
+                .iter()
+                .find(|frame| frame.func() == Some("dm-OpenFile"))
+                .expect("print resume reply");
+            assert_eq!(accepted.get_str("offset"), Some("0"));
+            assert_eq!(accepted.get_str("status"), Some("restart"));
+            assert_eq!(body(&frames), content, "the whole print body is resent");
+        }
+    }
+
+    #[test]
+    fn a_reference_print_client_gets_the_original_output_stream() {
+        let content = b"0123456789".to_vec();
+        let frames = run_print(&content, false, Some("/tmp/forcecraft-print-plain.out"), None);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-OpenFile")),
+            "no open/resume frame for a reference client"
+        );
+        assert!(
+            !frames.iter().any(|frame| frame.func() == Some("dm-OpenFile")),
+            "no resume reply for a reference client"
+        );
+        assert_eq!(output_binary_body(&frames), content);
+    }
+
+    #[test]
+    fn a_terminal_print_never_negotiates_resume() {
+        let content = b"0123456789".to_vec();
+        let frames = run_print(&content, true, None, None);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame.func() == Some("client-OpenFile")),
+            "a terminal print has no file target to resume"
+        );
+        assert!(
+            !frames.iter().any(|frame| frame.func() == Some("dm-OpenFile")),
+            "a terminal print never waits for an offset"
+        );
+        assert_eq!(output_binary_body(&frames), content);
     }
 }
 

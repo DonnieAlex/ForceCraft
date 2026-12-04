@@ -38,6 +38,7 @@ fcc add file.txt
 fcc submit -d "first change"
 fcc files //...
 fcc print //depot/file.txt
+fcc print -o asset.bin //depot/big.bin   # file-backed output can resume
 ```
 
 The client determines its workspace root from the current directory. A client
@@ -71,7 +72,7 @@ Workspace and history:
 
 ```
 info, login [-s], logout, passwd [user]
-files, fstat, print [-q] [-a], sync [-f] [-n] [-q]
+files, fstat, print [-q] [-a] [-o file], sync [-f] [-n] [-q]
 add, edit, open, delete, move, revert, opened
 submit [-d text] [-c change], changes, describe
 where, have, dirs, status, sizes, filelog, annotate, grep
