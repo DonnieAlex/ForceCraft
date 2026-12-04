@@ -12,7 +12,8 @@ Server: target/debug/forcecraft, same tree,
      SHA-256 b7e14efccf6023858d5e90515e554b215a636ff8f25388cde10f8074b996482c
 Client: target/debug/fcc, same tree,
      SHA-256 1289e8692c63de2eb03e233d6b9abcefff27ea3f492261ae2d44deb96b2d468c
-Tests: cargo test -p forcecraft-gui -> 167 passed, 0 failed
+Tests: cargo test -p forcecraft-gui -> 167 passed, 0 failed at the live run;
+       168 passed after merging origin/master into the branch
 Test-only hooks used: FORCECRAFT_GUI_SETTINGS, _SOCKET, _SELECT, _OPEN,
 _SCREENSHOT, _SCREENSHOT_DELAY, _SCREENSHOT_EXIT, _REVGRAPH_FILTERS and
 _REVGRAPH_EXPORT. Every hook is inert unless set; filter/export hooks call the
