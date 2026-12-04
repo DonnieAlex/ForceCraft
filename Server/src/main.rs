@@ -5402,6 +5402,313 @@ fn label_spec_text(label: &LabelRecord) -> String {
     )
 }
 
+const DEPOT_TYPES: &[&str] = &[
+    "local", "remote", "stream", "spec", "archive", "tangent", "unload", "extension", "trait",
+    "graph",
+];
+const STREAM_TYPES: &[&str] = &[
+    "mainline",
+    "development",
+    "release",
+    "virtual",
+    "task",
+    "sparsedev",
+    "sparserel",
+];
+const MAX_STREAM_DEPTH: usize = 10;
+
+/// A depot name is a single path component. It cannot carry the separators,
+/// wildcards or revision punctuation that depot paths reserve, and it must fit
+/// the depot spec's name field.
+fn valid_depot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("...")
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !name
+            .chars()
+            .any(|c| matches!(c, '@' | '#' | '*' | '%' | '"'))
+}
+
+/// One component below the depot in a stream path.
+fn valid_stream_component(component: &str) -> bool {
+    !component.is_empty()
+        && component != "."
+        && component != ".."
+        && component != "..."
+        && !component.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !component
+            .chars()
+            .any(|c| matches!(c, '@' | '#' | '*' | '%' | '"' | '\\'))
+}
+
+/// Split a stream name into its depot and the number of components below it.
+/// The component count is the stream depth the depot must allow.
+fn parse_stream_name(name: &str) -> Result<(String, usize), String> {
+    let rest = name.strip_prefix("//").ok_or_else(|| {
+        format!("Stream '{name}' must be a depot path such as //depot/main.")
+    })?;
+    let mut parts = rest.split('/');
+    let depot = parts.next().unwrap_or_default();
+    if !valid_depot_name(depot) {
+        return Err(format!("Invalid depot name '{depot}' in stream '{name}'."));
+    }
+    let components: Vec<&str> = parts.collect();
+    if components.is_empty() || components.len() > MAX_STREAM_DEPTH {
+        return Err(format!(
+            "Stream '{name}' must be 1 to {MAX_STREAM_DEPTH} levels below //{depot}/."
+        ));
+    }
+    if let Some(bad) = components.iter().find(|part| !valid_stream_component(part)) {
+        return Err(format!("Invalid stream path component '{bad}' in '{name}'."));
+    }
+    Ok((depot.to_string(), components.len()))
+}
+
+/// Read a depot `StreamDepth` value. An empty field means one level. A numeric
+/// value is the level count; a `//depot/...` value is accepted by counting the
+/// components that follow the depot name.
+fn parse_stream_depth(depot: &str, raw: &str) -> Result<usize, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(1);
+    }
+    if let Ok(depth) = raw.parse::<usize>() {
+        if (1..=MAX_STREAM_DEPTH).contains(&depth) {
+            return Ok(depth);
+        }
+        return Err(format!(
+            "StreamDepth must be between 1 and {MAX_STREAM_DEPTH}."
+        ));
+    }
+    let rest = raw
+        .strip_prefix("//")
+        .ok_or_else(|| "StreamDepth must be a number or a depot-relative path.".to_string())?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.first().copied() != Some(depot) {
+        return Err(format!("StreamDepth must start with //{depot}/."));
+    }
+    let depth = parts.len().saturating_sub(1);
+    if depth == 0 || depth > MAX_STREAM_DEPTH || parts.iter().any(|part| part.is_empty()) {
+        return Err(format!(
+            "StreamDepth must name between 1 and {MAX_STREAM_DEPTH} components below //{depot}/."
+        ));
+    }
+    Ok(depth)
+}
+
+/// The default mainline name for a depot. At the usual depth of one this is
+/// `//<depot>/main`; deeper depots get placeholder directory components so
+/// the generated stream still satisfies the depot depth.
+fn default_mainline_name(depot: &str, depth: usize) -> String {
+    if depth <= 1 {
+        format!("//{depot}/main")
+    } else {
+        let dirs: Vec<String> = (1..depth).map(|level| level.to_string()).collect();
+        format!("//{depot}/{}/main", dirs.join("/"))
+    }
+}
+
+/// Validate a `Paths:` list. The path type is a short compatibility token;
+/// the remaining text is the path or mapping the client will generate.
+fn validate_stream_paths(raw: &str) -> Result<(), String> {
+    let mut saw_path = false;
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let kind = parts.next().unwrap_or_default();
+        if !matches!(
+            kind,
+            "share" | "isolate" | "import" | "import+" | "exclude"
+        ) {
+            return Err(format!("Invalid stream path type '{kind}'."));
+        }
+        let Some(path) = parts.next() else {
+            return Err(format!("Stream path '{kind}' needs a depot path."));
+        };
+        // Paths are relative to the stream root or absolute depot paths. A
+        // revision specifier would bind the view to one revision, so reject
+        // it before it can be saved.
+        if path.contains('@') || path.contains('#') {
+            return Err(format!(
+                "Stream path '{path}' must not contain a revision specifier."
+            ));
+        }
+        saw_path = true;
+    }
+    if !saw_path {
+        return Err("Stream spec must contain at least one Paths entry.".to_string());
+    }
+    Ok(())
+}
+
+/// Validate a depot record before it is written. A stream depot may not change
+/// its depth once it contains streams, and a name that another spec kind owns
+/// is refused.
+fn validate_depot_record(st: &State, record: &DepotRecord) -> Result<(), String> {
+    if !valid_depot_name(&record.name) {
+        return Err(format!("Invalid depot name '{}'.", record.name));
+    }
+    let kind = if record.kind.is_empty() {
+        "local"
+    } else {
+        record.kind.as_str()
+    };
+    if !DEPOT_TYPES.contains(&kind) {
+        return Err(format!("Unknown depot type '{kind}'."));
+    }
+    if kind == "stream" {
+        let depth = parse_stream_depth(&record.name, &record.stream_depth)?;
+        if let Some(existing) = st.depots.get(&record.name) {
+            let old_depth = parse_stream_depth(&record.name, &existing.stream_depth)?;
+            if old_depth != depth
+                && st
+                    .streams
+                    .keys()
+                    .any(|name| name.starts_with(&format!("//{}/", record.name)))
+            {
+                return Err(
+                    "StreamDepth cannot change while the depot contains streams.".to_string(),
+                );
+            }
+        }
+    }
+    if matches!(
+        kind,
+        "local" | "remote" | "stream" | "spec" | "archive" | "unload" | "tangent"
+    ) && (record.map.is_empty() || !record.map.contains("..."))
+    {
+        return Err("Depot Map must contain '...'.".to_string());
+    }
+    if !st.depots.contains_key(&record.name)
+        && (st.clients.contains_key(&record.name)
+            || st.label_specs.contains_key(&record.name)
+            || st.labels.contains_key(&record.name)
+            || st.branches.contains_key(&record.name)
+            || st
+                .streams
+                .keys()
+                .any(|name| name.starts_with(&format!("//{}/", record.name))))
+    {
+        return Err(format!("The name '{}' is already in use.", record.name));
+    }
+    Ok(())
+}
+
+/// Validate a stream record against its depot, type, parent and path rules.
+/// `extra_depot` lets a depot and its first mainline be validated together
+/// before either record is written.
+fn validate_stream_record_with_depot(
+    st: &State,
+    record: &StreamRecord,
+    extra_depot: Option<&DepotRecord>,
+) -> Result<(), String> {
+    let (depot, depth) = parse_stream_name(&record.name)?;
+    let depot_record = st
+        .depots
+        .get(&depot)
+        .or_else(|| extra_depot.filter(|candidate| candidate.name == depot));
+    let Some(depot_record) = depot_record else {
+        return Err(format!("Depot '{depot}' doesn't exist."));
+    };
+    if depot_record.kind != "stream" {
+        return Err(format!("Depot type for '{depot}' must be 'stream'."));
+    }
+    let expected_depth = parse_stream_depth(&depot, &depot_record.stream_depth)?;
+    if depth != expected_depth {
+        return Err(format!(
+            "Stream '{}' must be {expected_depth} level(s) below //{depot}/.",
+            record.name
+        ));
+    }
+    let kind = if record.kind.is_empty() {
+        "development"
+    } else {
+        record.kind.as_str()
+    };
+    if !STREAM_TYPES.contains(&kind) {
+        return Err(format!("Invalid stream type '{kind}'."));
+    }
+    let parent = record.parent.trim();
+    if kind == "mainline" {
+        if !(parent.is_empty() || parent == "none") {
+            return Err("A mainline stream cannot have a parent.".to_string());
+        }
+    } else {
+        if parent.is_empty() || parent == "none" {
+            return Err(format!(
+                "A {kind} stream must name a parent stream."
+            ));
+        }
+        let (parent_depot, parent_depth) = parse_stream_name(parent)?;
+        if parent_depot != depot || parent_depth != expected_depth {
+            return Err(format!(
+                "Parent stream '{parent}' must be in the same depot at the same depth."
+            ));
+        }
+        if parent == record.name {
+            return Err("A stream cannot be its own parent.".to_string());
+        }
+        if !st.streams.contains_key(parent) {
+            return Err(format!("Parent stream '{parent}' doesn't exist."));
+        }
+    }
+    validate_stream_paths(&record.paths)?;
+    Ok(())
+}
+
+fn validate_stream_record(st: &State, record: &StreamRecord) -> Result<(), String> {
+    validate_stream_record_with_depot(st, record, None)
+}
+
+/// Resolve the name a new stream form should propose. A full depot path is
+/// kept as given. A bare depot name becomes its default mainline, and no name
+/// keeps the historical `//depot/main` default.
+fn resolve_stream_template_name(requested: Option<&str>, st: &State) -> String {
+    match requested {
+        Some(name) if name.starts_with("//") && name.len() > 2 => name.to_string(),
+        Some(depot) if !depot.is_empty() => {
+            let depth = st
+                .depots
+                .get(depot)
+                .and_then(|record| parse_stream_depth(depot, &record.stream_depth).ok())
+                .unwrap_or(1);
+            default_mainline_name(depot, depth)
+        }
+        _ => {
+            let depth = st
+                .depots
+                .get("depot")
+                .and_then(|record| parse_stream_depth("depot", &record.stream_depth).ok())
+                .unwrap_or(1);
+            default_mainline_name("depot", depth)
+        }
+    }
+}
+
+fn new_mainline_record(depot: &str, depth: usize, user: &str) -> StreamRecord {
+    StreamRecord {
+        name: default_mainline_name(depot, depth),
+        owner: user.to_string(),
+        time: unix_now(),
+        description: format!("Created by {user}."),
+        kind: "mainline".to_string(),
+        parent: "none".to_string(),
+        parent_view: "inherit".to_string(),
+        options: "allsubmit unlocked notoparent nofromparent mergedown".to_string(),
+        paths: "share ...".to_string(),
+        change: 0,
+        client: String::new(),
+    }
+}
+
 /// Render a stream record in the same spec shape used by `p4 stream -o`.
 fn stream_spec_text(stream: &StreamRecord) -> String {
     format!(
@@ -6982,6 +7289,9 @@ fn handle_client<S: ClientIo + Send>(
                     )?;
                     send_release(&mut stream)?;
                 } else {
+                    let requested_kind = flag_value(&args, "-t")
+                        .or_else(|| flag_value(&args, "--type"))
+                        .unwrap_or_default();
                     let existing = { state.read_ok().depots.get(&name).cloned() };
                     let data = match existing {
                         Some(d) => format!(
@@ -6997,16 +7307,31 @@ fn handle_client<S: ClientIo + Send>(
                                 String::new()
                             }
                         ),
-                        None if name == "depot" => format!(
+                        None if name == "depot" && requested_kind.is_empty() => format!(
                             "# A ForceCraft Depot Specification.\n#\n\nDepot:\tdepot\n\nDate:\t{}\n\nDescription:\n\tDefault depot\n\nType:\tlocal\n\nMap:\tdepot/...\n",
                             fmt_date_time(unix_now())
                         ),
-                        None => format!(
-                            "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\t<enter description here>\n\nType:\tlocal\n\nMap:\t{}/...\n",
-                            name,
-                            fmt_date_time(unix_now()),
-                            name
-                        ),
+                        None => {
+                            let kind = if requested_kind.is_empty() {
+                                "local"
+                            } else {
+                                requested_kind.as_str()
+                            };
+                            let depth_line = if kind == "stream" {
+                                format!("StreamDepth:\t//{name}/1\n\n")
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "# A ForceCraft Depot Specification.\n#\n\nDepot:\t{}\n\nDate:\t{}\n\nDescription:\n\tCreated by {}.\n\nType:\t{}\n\n{}Map:\t{}/...\n",
+                                name,
+                                fmt_date_time(unix_now()),
+                                user,
+                                kind,
+                                depth_line,
+                                name
+                            )
+                        }
                     };
                     send_spec(&mut stream, &data)?;
                 }
@@ -7023,10 +7348,92 @@ fn handle_client<S: ClientIo + Send>(
                     let kind = spec_field(&spec, "Type").unwrap_or_else(|| "local".to_string());
                     let map = spec_field(&spec, "Map").unwrap_or_else(|| format!("{}/...", name));
                     let stream_depth = spec_field(&spec, "StreamDepth").unwrap_or_default();
-                    state.write_ok().depots.insert(
-                        name.clone(),
-                        DepotRecord { name: name.clone(), time: unix_now(), description: desc, kind, map, stream_depth },
-                    );
+                    let depth = if kind == "stream" {
+                        match parse_stream_depth(&name, &stream_depth) {
+                            Ok(depth) => depth,
+                            Err(reason) => {
+                                send_message_line(
+                                    &mut stream,
+                                    "805379470",
+                                    "Depot not saved: %reason%",
+                                    &[("reason", &reason)],
+                                )?;
+                                send_release(&mut stream)?;
+                                continue 'session;
+                            }
+                        }
+                    } else {
+                        1
+                    };
+                    let record = DepotRecord {
+                        name: name.clone(),
+                        time: unix_now(),
+                        description: desc,
+                        kind: kind.clone(),
+                        map,
+                        stream_depth: if kind == "stream" {
+                            depth.to_string()
+                        } else {
+                            String::new()
+                        },
+                    };
+                    let is_new = { state.read_ok().depots.get(&name).is_none() };
+                    // A new stream depot is created together with its first
+                    // mainline. Existing depots keep the ordinary edit path so
+                    // repeated saves and manual edits do not add streams.
+                    let mainline = if is_new && kind == "stream" {
+                        Some(new_mainline_record(&name, depth, &user))
+                    } else {
+                        None
+                    };
+                    let validation = {
+                        let st = state.read_ok();
+                        validate_depot_record(&st, &record).and_then(|_| {
+                            if let Some(mainline) = &mainline {
+                                validate_stream_record_with_depot(
+                                    &st,
+                                    mainline,
+                                    Some(&record),
+                                )?;
+                            }
+                            Ok(())
+                        })
+                    };
+                    if let Err(reason) = validation {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "Depot not saved: %reason%",
+                            &[("reason", &reason)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
+                    {
+                        let mut st = state.write_ok();
+                        if let Some(mut mainline) = mainline {
+                            let change = st.next_change;
+                            st.next_change += 1;
+                            mainline.change = change;
+                            let stream_name = mainline.name.clone();
+                            st.changes.insert(
+                                change,
+                                ChangeRecord {
+                                    number: change,
+                                    user: user.clone(),
+                                    client: client.clone(),
+                                    time: unix_now(),
+                                    description: format!("Stream {stream_name} saved."),
+                                    files: Vec::new(),
+                                    status: "submitted".to_string(),
+                                    shelved: Vec::new(),
+                                    unsubmitted: false,
+                                },
+                            );
+                            st.streams.insert(stream_name, mainline);
+                        }
+                        st.depots.insert(name.clone(), record);
+                    }
                     send_message_line(
                         &mut stream,
                         "301996258",
@@ -13978,26 +14385,27 @@ fn handle_client<S: ClientIo + Send>(
             "user-stream" => {
                 let args = msg.args();
                 if let Some(name) = last_nonflag_arg(&msg) {
-                    if let Some(rest) = name.strip_prefix("//") {
-                        let depot = rest.split('/').next().unwrap_or("");
-                        let (exists, kind) = {
-                            let st = state.read_ok();
-                            match st.depots.get(depot) {
-                                Some(record) => (true, record.kind.clone()),
-                                None if depot == "depot" => (true, "local".to_string()),
-                                None => (false, String::new()),
-                            }
-                        };
-                        if exists && kind != "stream" {
-                            send_message_line(
-                                &mut stream,
-                                "822220069",
-                                "Depot type for '%depot%' must be 'stream'.",
-                                &[("depot", depot)],
-                            )?;
-                            send_release(&mut stream)?;
-                            continue;
+                    let depot = name
+                        .strip_prefix("//")
+                        .and_then(|rest| rest.split('/').next())
+                        .unwrap_or(name.as_str());
+                    let (exists, kind) = {
+                        let st = state.read_ok();
+                        match st.depots.get(depot) {
+                            Some(record) => (true, record.kind.clone()),
+                            None if depot == "depot" => (true, "local".to_string()),
+                            None => (false, String::new()),
                         }
+                    };
+                    if exists && kind != "stream" {
+                        send_message_line(
+                            &mut stream,
+                            "822220069",
+                            "Depot type for '%depot%' must be 'stream'.",
+                            &[("depot", depot)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue;
                     }
                 }
                 if args.iter().any(|a| *a == b"-i".as_slice()) {
@@ -14095,15 +14503,60 @@ fn handle_client<S: ClientIo + Send>(
                             s.paths
                         ),
                         None => {
-                            let full = name.unwrap_or_else(|| "//depot/main".to_string());
+                            let requested_type =
+                                flag_value(&args, "-t").unwrap_or_default();
+                            let requested_parent =
+                                flag_value(&args, "-P").unwrap_or_default();
+                            let (full, depot_has_stream, default_parent) = {
+                                let st = state.read_ok();
+                                let full = resolve_stream_template_name(name.as_deref(), &st);
+                                let depot = parse_stream_name(&full)
+                                    .map(|(depot, _)| depot)
+                                    .unwrap_or_default();
+                                let prefix = format!("//{depot}/");
+                                let has_stream =
+                                    st.streams.keys().any(|stream| stream.starts_with(&prefix));
+                                let default_parent = st
+                                    .streams
+                                    .values()
+                                    .find(|stream| {
+                                        stream.name.starts_with(&prefix)
+                                            && (stream.kind.is_empty()
+                                                || stream.kind == "mainline")
+                                    })
+                                    .map(|stream| stream.name.clone())
+                                    .unwrap_or_else(|| "none".to_string());
+                                (full, has_stream, default_parent)
+                            };
+                            let kind = if !requested_type.is_empty() {
+                                requested_type
+                            } else if depot_has_stream {
+                                "development".to_string()
+                            } else {
+                                "mainline".to_string()
+                            };
+                            let parent = if kind == "mainline" {
+                                "none".to_string()
+                            } else if !requested_parent.is_empty() {
+                                requested_parent
+                            } else {
+                                default_parent
+                            };
+                            let options = if kind == "mainline" {
+                                "allsubmit unlocked notoparent nofromparent mergedown"
+                            } else {
+                                "allsubmit unlocked toparent fromparent mergedown"
+                            };
                             let short = full.rsplit('/').next().unwrap_or("main").to_string();
                             format!(
-                                "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\tdevelopment\n\nDescription:\n\tCreated by {}.\n\nOptions:\tallsubmit unlocked toparent fromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n",
+                                "# A ForceCraft Stream Specification.\n#\n\nStream:\t{}\n\nOwner:\t{}\n\nName:\t{}\n\nParent:\t{}\n\nType:\t{}\n\nDescription:\n\tCreated by {}.\n\nOptions:\t{}\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n",
                                 full,
                                 user,
                                 short,
-                                "none",
-                                user
+                                parent,
+                                kind,
+                                user,
+                                options
                             )
                         }
                     };
@@ -14125,6 +14578,32 @@ fn handle_client<S: ClientIo + Send>(
                     let parent_view = spec_field(&spec, "ParentView").unwrap_or_else(|| "inherit".to_string());
                     let options = spec_field(&spec, "Options").unwrap_or_default();
                     let paths = spec_field(&spec, "Paths").unwrap_or_default();
+                    let record = StreamRecord {
+                        name: name.clone(),
+                        owner,
+                        time: unix_now(),
+                        description: desc,
+                        kind,
+                        parent,
+                        parent_view,
+                        options,
+                        paths,
+                        change: 0,
+                        client: client.clone(),
+                    };
+                    if let Err(reason) = {
+                        let st = state.read_ok();
+                        validate_stream_record(&st, &record)
+                    } {
+                        send_message_line(
+                            &mut stream,
+                            "805379470",
+                            "Stream not saved: %reason%",
+                            &[("reason", &reason)],
+                        )?;
+                        send_release(&mut stream)?;
+                        continue 'session;
+                    }
                     {
                         let mut st = state.write_ok();
                         let n = st.next_change;
@@ -14146,17 +14625,8 @@ fn handle_client<S: ClientIo + Send>(
                         st.streams.insert(
                             name.clone(),
                             StreamRecord {
-                                name: name.clone(),
-                                owner,
-                                time: unix_now(),
-                                description: desc,
-                                kind,
-                                parent,
-                                parent_view,
-                                options,
-                                paths,
                                 change: n,
-                                client: client.clone(),
+                                ..record
                             },
                         );
                     }
@@ -21501,6 +21971,437 @@ mod type_lock_tests {
         let conflict = exclusive_open_conflict(&st, "w2", "//depot/a.bin");
         assert_eq!(conflict, Some(("u1".to_string(), "w1".to_string())));
         assert_eq!(exclusive_open_conflict(&st, "w1", "//depot/a.bin"), None);
+    }
+}
+
+#[cfg(test)]
+mod stream_creation_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct MemStream {
+        input: Cursor<Vec<u8>>,
+        output: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ClientIo for MemStream {
+        fn finish(&mut self) {}
+        fn set_timeout(&mut self, _timeout: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forcecraft-stream-{tag}-{}",
+            random_hex(8)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn admin_state() -> Arc<RwLock<State>> {
+        let state = Arc::new(RwLock::new(default_state()));
+        state.write_ok().protects = "super user alice * //...\n".to_string();
+        state
+    }
+
+    fn request(func: &str, user: &str, client: &str) -> Message {
+        let mut message = Message::new();
+        message.put("func", func).put("user", user).put("client", client);
+        message
+    }
+
+    fn with_args(func: &str, args: &[&str]) -> Message {
+        let mut message = request(func, "alice", "wsa");
+        for arg in args {
+            message.put("", *arg);
+        }
+        message
+    }
+
+    fn update_spec(func: &str, data: &str) -> Message {
+        let mut message = request(func, "alice", "wsa");
+        message.put("data", data);
+        message
+    }
+
+    fn decode_all(bytes: &[u8]) -> Vec<Message> {
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Some(message) = decode(&mut reader).unwrap() {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn run(
+        root: &std::path::Path,
+        state: &Arc<RwLock<State>>,
+        messages: &[Message],
+    ) -> Vec<Message> {
+        // The audit tests install a process-wide log; keep these protocol runs
+        // from interleaving with the request that inspects it.
+        let _serial = super::audit_tests::AUDIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = root.to_string_lossy().into_owned();
+        let mut input = Vec::new();
+        for message in messages {
+            input.extend(encode(message));
+        }
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stream = MemStream {
+            input: Cursor::new(input),
+            output: Arc::clone(&output),
+        };
+        let (persist, _batches) = spawn_persist_writer(root.clone(), Arc::clone(state));
+        let monitors = Arc::new(Mutex::new(Vec::new()));
+        let cert_map: Option<Arc<ClientCertMap>> = None;
+        let admission = Arc::new(AdmissionStats::default());
+        handle_client(
+            stream,
+            None,
+            None,
+            &root,
+            state,
+            &monitors,
+            1,
+            &persist,
+            false,
+            cert_map,
+            &admission,
+        )
+        .unwrap();
+        let bytes = output.lock().unwrap().clone();
+        decode_all(&bytes)
+    }
+
+    fn spec_output(frames: &[Message]) -> String {
+        frames
+            .iter()
+            .find(|frame| frame.func() == Some("client-OutputData"))
+            .and_then(|frame| frame.get_str("data"))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn has_fmt(frames: &[Message], needle: &str) -> bool {
+        frames.iter().any(|frame| {
+            frame
+                .get_str("fmt0")
+                .map(|text| text.contains(needle))
+                .unwrap_or(false)
+        })
+    }
+
+    fn has_field(frames: &[Message], key: &str, needle: &str) -> bool {
+        frames.iter().any(|frame| {
+            frame
+                .get_str(key)
+                .map(|text| text.contains(needle))
+                .unwrap_or(false)
+        })
+    }
+
+    fn saved(frames: &[Message], name: &str) -> bool {
+        has_fmt(frames, "saved.") && has_field(frames, "domainName", name)
+    }
+
+    fn stream_depot_spec(depot: &str, depth: &str) -> String {
+        format!(
+            "Depot:\t{depot}\n\nDescription:\n\tCreated by alice.\n\nType:\tstream\n\nStreamDepth:\t{depth}\n\nMap:\t{depot}/...\n"
+        )
+    }
+
+    fn mainline_spec(depot: &str) -> String {
+        format!(
+            "Stream:\t//{depot}/main\n\nOwner:\talice\n\nName:\tmain\n\nParent:\tnone\n\nType:\tmainline\n\nDescription:\n\tCreated by alice.\n\nOptions:\tallsubmit unlocked notoparent nofromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\tshare ...\n"
+        )
+    }
+
+    #[test]
+    fn stream_depot_form_creates_the_depot_and_default_mainline() {
+        let root = scratch("depot-create");
+        let state = admin_state();
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-depot", &["-o", "-t", "stream", "proj"])],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Type:\tstream"), "{spec}");
+        assert!(spec.contains("StreamDepth:\t//proj/1"), "{spec}");
+        assert!(spec.contains("Map:\tproj/..."), "{spec}");
+
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", &spec)]);
+        assert!(saved(&frames, "proj"), "{frames:#?}");
+
+        let st = state.read_ok();
+        let depot = st.depots.get("proj").expect("depot record");
+        assert_eq!(depot.kind, "stream");
+        assert_eq!(depot.stream_depth, "1");
+        let mainline = st.streams.get("//proj/main").expect("mainline record");
+        assert_eq!(mainline.kind, "mainline");
+        assert_eq!(mainline.parent, "none");
+        assert_eq!(mainline.paths, "share ...");
+        assert!(st.changes.contains_key(&mainline.change));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mainline_template_defaults_to_the_depot_main_path() {
+        let root = scratch("mainline-template");
+        let state = admin_state();
+        {
+            let mut st = state.write_ok();
+            st.depots.insert(
+                "proj".to_string(),
+                DepotRecord {
+                    name: "proj".to_string(),
+                    time: 1,
+                    description: String::new(),
+                    kind: "stream".to_string(),
+                    map: "proj/...".to_string(),
+                    stream_depth: "1".to_string(),
+                },
+            );
+        }
+
+        let frames = run(
+            &root,
+            &state,
+            &[with_args("user-stream", &["-o", "-t", "mainline", "proj"])],
+        );
+        let spec = spec_output(&frames);
+        assert!(spec.contains("Stream:\t//proj/main"), "{spec}");
+        assert!(spec.contains("Parent:\tnone"), "{spec}");
+        assert!(spec.contains("Type:\tmainline"), "{spec}");
+
+        let frames = run(&root, &state, &[update_spec("dm-UpdateStreamSpec", &spec)]);
+        assert!(saved(&frames, "//proj/main"), "{frames:#?}");
+        assert!(state.read_ok().streams.contains_key("//proj/main"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_local_depot_does_not_implicitly_create_a_stream() {
+        let root = scratch("manual-depot");
+        let state = admin_state();
+        let spec = "Depot:\tlocaldepot\n\nDescription:\n\tA local depot.\n\nType:\tlocal\n\nMap:\tlocaldepot/...\n";
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", spec)]);
+        assert!(saved(&frames, "localdepot"), "{frames:#?}");
+        let st = state.read_ok();
+        assert!(st.depots.contains_key("localdepot"));
+        assert!(st.streams.is_empty());
+        assert!(st.changes.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_depot_name_and_depth_leave_no_records() {
+        let root = scratch("bad-depot");
+        let state = admin_state();
+
+        let bad_name = "Depot:\tbad/name\n\nType:\tstream\n\nStreamDepth:\t1\n\nMap:\tbad/name/...\n";
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", bad_name)]);
+        assert!(has_fmt(&frames, "Depot not saved:"), "{frames:#?}");
+
+        let bad_depth = "Depot:\tproj\n\nType:\tstream\n\nStreamDepth:\t0\n\nMap:\tproj/...\n";
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", bad_depth)]);
+        assert!(has_fmt(&frames, "Depot not saved:"), "{frames:#?}");
+
+        let bad_map = "Depot:\tproj\n\nType:\tstream\n\nStreamDepth:\t1\n\nMap:\tproj\n";
+        let frames = run(&root, &state, &[update_spec("dm-UpdateDepotSpec", bad_map)]);
+        assert!(has_fmt(&frames, "Depot not saved:"), "{frames:#?}");
+
+        let st = state.read_ok();
+        assert!(st.depots.is_empty());
+        assert!(st.streams.is_empty());
+        assert!(st.changes.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_stream_path_parent_and_depth_leave_no_records() {
+        let root = scratch("bad-stream");
+        let state = admin_state();
+        {
+            let mut st = state.write_ok();
+            st.depots.insert(
+                "proj".to_string(),
+                DepotRecord {
+                    name: "proj".to_string(),
+                    time: 1,
+                    description: String::new(),
+                    kind: "stream".to_string(),
+                    map: "proj/...".to_string(),
+                    stream_depth: "1".to_string(),
+                },
+            );
+        }
+
+        for (name, parent, kind, paths) in [
+            ("//proj", "none", "mainline", "share ..."),
+            ("//proj/dev/tool", "none", "mainline", "share ..."),
+            ("//proj/ma@in", "none", "mainline", "share ..."),
+            ("//proj/main", "//proj/other", "mainline", "share ..."),
+            ("//proj/main", "none", "development", "share ..."),
+            ("//proj/main", "none", "mainline", ""),
+            ("//proj/main", "none", "mainline", "bogus ..."),
+            ("//proj/main", "none", "mainline", "share docs/...@1"),
+        ] {
+            let spec = format!(
+                "Stream:\t{name}\n\nParent:\t{parent}\n\nType:\t{kind}\n\nDescription:\n\tBad.\n\nOptions:\tallsubmit unlocked notoparent nofromparent mergedown\n\nParentView:\tinherit\n\nPaths:\n\t{paths}\n"
+            );
+            let frames = run(&root, &state, &[update_spec("dm-UpdateStreamSpec", &spec)]);
+            assert!(
+                has_fmt(&frames, "Stream not saved:"),
+                "{name} {parent} {kind} {paths} -> {frames:#?}"
+            );
+        }
+
+        let st = state.read_ok();
+        assert!(st.streams.is_empty());
+        assert!(st.changes.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_depot_name_is_rejected() {
+        let root = scratch("duplicate-depot");
+        let state = admin_state();
+        state.write_ok().label_specs.insert(
+            "proj".to_string(),
+            LabelRecord {
+                name: "proj".to_string(),
+                ..LabelRecord::default()
+            },
+        );
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateDepotSpec",
+                &stream_depot_spec("proj", "1"),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "already in use"), "{frames:#?}");
+        let st = state.read_ok();
+        assert!(!st.depots.contains_key("proj"));
+        assert!(st.streams.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_mainline_leaves_no_partial_depot() {
+        let root = scratch("duplicate-stream");
+        let state = admin_state();
+        {
+            let mut st = state.write_ok();
+            st.streams.insert(
+                "//proj/main".to_string(),
+                StreamRecord {
+                    name: "//proj/main".to_string(),
+                    kind: "mainline".to_string(),
+                    parent: "none".to_string(),
+                    paths: "share ...".to_string(),
+                    ..StreamRecord::default()
+                },
+            );
+        }
+
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateDepotSpec",
+                &stream_depot_spec("proj", "1"),
+            )],
+        );
+        assert!(has_field(&frames, "reason", "already"), "{frames:#?}");
+        let st = state.read_ok();
+        assert!(!st.depots.contains_key("proj"));
+        assert_eq!(st.streams.len(), 1);
+        assert!(st.streams.contains_key("//proj/main"));
+        assert!(st.changes.is_empty());
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deeper_stream_depot_gets_a_depth_matching_mainline() {
+        let root = scratch("deep-depot");
+        let state = admin_state();
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateDepotSpec",
+                &stream_depot_spec("proj", "2"),
+            )],
+        );
+        assert!(saved(&frames, "proj"), "{frames:#?}");
+        let st = state.read_ok();
+        assert_eq!(st.depots.get("proj").unwrap().stream_depth, "2");
+        assert!(st.streams.contains_key("//proj/1/main"));
+        drop(st);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manually_supplied_mainline_spec_is_validated_and_saved() {
+        let root = scratch("manual-stream");
+        let state = admin_state();
+        run(
+            &root,
+            &state,
+            &[update_spec(
+                "dm-UpdateDepotSpec",
+                &stream_depot_spec("proj", "1"),
+            )],
+        );
+        let frames = run(
+            &root,
+            &state,
+            &[update_spec("dm-UpdateStreamSpec", &mainline_spec("proj"))],
+        );
+        assert!(saved(&frames, "//proj/main"), "{frames:#?}");
+        assert!(state.read_ok().streams.contains_key("//proj/main"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
