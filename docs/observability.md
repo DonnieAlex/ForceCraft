@@ -108,6 +108,13 @@ protection, retention and clock correlation.
 Audit records carry `result: state-changed|no-state-change`. This is a
 best-effort signal, not proof that a failed or refused command changed nothing.
 
+Local examples are in
+[`examples/observability/`](../examples/observability/README.md): environment
+files for the audit file and UDP/TCP shipping, a stdlib collector with
+rotation and validation, a systemd unit, and a text/HTML summary script. They
+bind to loopback, contain no credentials, and validate with
+`examples/observability/check-examples.sh`.
+
 ## 5. Content cache and transfer limits
 
 `FORCECRAFT_CONTENT_CACHE_BYTES` (default 64 MiB),

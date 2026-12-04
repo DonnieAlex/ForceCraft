@@ -332,6 +332,17 @@ broker audited the commands. It also runs the official `p4` client through the
 chain when `P4BIN` exists. `SERVER_BIN`, `PROXY_BIN`, `BROKER_BIN`, and `FCC`
 override the release binary defaults.
 
+## Observability examples
+
+[`examples/observability/`](../examples/observability/README.md) has sample
+server environment files for the local audit file and UDP/TCP shipping,
+metadata/admission/proxy settings, a stdlib collector with rotation, a systemd
+unit and a local text/HTML summary. Run
+`examples/observability/check-examples.sh` to validate the configs and exercise
+both collector transports on loopback. No hosted service or credentials are
+required; see [`docs/observability.md`](../docs/observability.md) for the
+signal definitions.
+
 ## Issue board (`issueboard.py`, `board-bootstrap.py`)
 
 `scripts/issueboard.py` is the agent-facing GitHub issue-board CLI. It uses the
