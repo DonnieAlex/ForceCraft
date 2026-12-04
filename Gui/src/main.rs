@@ -9445,6 +9445,26 @@ fn tlv_text_lines(text: &str) -> (Vec<String>, Vec<bool>) {
     (lines, crlf)
 }
 
+/// Message for the document pane when the selected revision has no cached
+/// content. A server or decode error takes precedence: claiming that a
+/// configured limit stopped the load would hide the actual reason.
+fn tlv_missing_content_message(
+    has_error: bool,
+    stopped: bool,
+    selected_rev: u32,
+    cached: usize,
+) -> String {
+    if has_error {
+        format!("Revision #{selected_rev} is unavailable; see the error above.")
+    } else if stopped {
+        format!(
+            "Revision #{selected_rev} is not cached; loading stopped at a configured limit."
+        )
+    } else {
+        format!("Loading revision #{selected_rev}… {cached} of the bound range cached.")
+    }
+}
+
 fn sanitize_graph_text(value: &str, max: usize) -> String {
     value
         .trim()
@@ -49066,16 +49086,12 @@ impl App {
                         if self.tlv.loading {
                             ui.spinner();
                         }
-                        let message = if self.tlv.stopped {
-                            format!(
-                                "Revision #{selected_rev} is not cached; loading stopped at a configured limit."
-                            )
-                        } else {
-                            format!(
-                                "Loading revision #{selected_rev}… {} of the bound range cached.",
-                                self.tlv.contents.len()
-                            )
-                        };
+                        let message = tlv_missing_content_message(
+                            self.tlv.error.is_some(),
+                            self.tlv.stopped,
+                            selected_rev,
+                            self.tlv.contents.len(),
+                        );
                         ui.label(RichText::new(message).color(TEXT_DIM));
                     });
                 }
@@ -76081,5 +76097,27 @@ mod tab_lifecycle_tests {
             reloaded.torn_tabs,
             vec![MainTab::History, MainTab::Pending]
         );
+    }
+}
+
+#[cfg(test)]
+mod timelapse_tests {
+    use super::*;
+
+    #[test]
+    fn missing_content_message_prefers_the_error_over_the_limit_note() {
+        let message = tlv_missing_content_message(true, true, 1, 0);
+        assert!(message.contains("unavailable"));
+        assert!(!message.contains("configured limit"));
+    }
+
+    #[test]
+    fn missing_content_message_distinguishes_limit_and_loading() {
+        let stopped = tlv_missing_content_message(false, true, 3, 2);
+        assert!(stopped.contains("configured limit"));
+
+        let loading = tlv_missing_content_message(false, false, 5, 4);
+        assert!(loading.starts_with("Loading revision #5"));
+        assert!(loading.contains("4 of the bound range cached"));
     }
 }
