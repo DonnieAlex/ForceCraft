@@ -15,6 +15,27 @@ cargo build --release -p forcecraft-gui
 The window works on Wayland or X11 and needs no system GUI toolkits beyond the
 usual Wayland/X11 client libraries.
 
+## Platform support and OS integration
+
+Linux x86_64 is the supported target. Windows has build groundwork but no
+supported artifact, and macOS is not supported.
+
+The client can open a selected local file through a chosen program (**Open
+With…**), remember that choice per extension, and reveal a path in the tree or
+the desktop file manager (**Show In**). It does not register file associations
+with the OS: no installer or package writes a `.desktop` association, MIME
+definition or registry entry, and the **Register File Associations with the
+OS…** menu item is disabled. The client reads no launch path arguments, so an
+association would raise the window without opening the file.
+
+On Unix a second launch focuses the running window through a private per-user
+socket (mode `0600`, path derived from `XDG_RUNTIME_DIR` or overridable with
+`FORCECRAFT_GUI_SOCKET`); a stale socket or a failed bind starts a new window.
+Windows has no single-instance listener, so each launch is a separate process;
+macOS is unsupported and untested. See
+[`docs/os-integration.md`](../docs/os-integration.md) for the full behaviour and
+the optional manual menu launcher.
+
 ## Layout
 
 - Region stack: 24 px menu bar, 66 px toolbar, 39 px address bar, a 789 px

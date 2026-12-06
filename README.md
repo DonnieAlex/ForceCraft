@@ -23,6 +23,15 @@ cargo build --release
 # target/release/forcecraft-gui      desktop client
 ```
 
+## Platform support
+
+Linux x86_64 is the supported target and the only platform with a published
+release artifact. Windows has build groundwork (a native-service installer and
+platform source branches) but no supported artifact and no release archive.
+macOS is not supported. See
+[OS integration and platform support](docs/os-integration.md) for the desktop
+client's Open With, file-association and single-instance behaviour.
+
 Run the server:
 
 ```sh
@@ -43,9 +52,13 @@ Documentation:
 - [Server storage, locking and typemap roadmap](docs/server-usability-roadmap.md) — scale, large-asset, typemap UI and locking plan.
 - [Server proxy](Server/SERVER_PROXY.md) — `forcecraft-proxy` cache, TLS, monitoring.
 - [Server broker](Server/SERVER_BROKER.md) — `forcecraft-broker` policies, filters, redirection.
-- [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — automated
-  Linux/Windows service installers, production setup, first super user, users,
-  protections, reverse proxy.
+- [Installation guide](Server/INSTALLATION_INSTRUCTIONS.md) — the supported
+  Linux systemd installer, production setup, first super user, users,
+  protections, reverse proxy; the Windows service script is unsupported build
+  groundwork.
+- [OS integration and platform support](docs/os-integration.md) — platform
+  support, Open With, file associations, Show In and Unix single-instance
+  focus.
 - [Client README](Client/README.md) — `fcc` usage, trust, tickets, limitations.
 - [Server restore runbook](docs/restore-runbook.md) — verify a bundle, restore,
   roll back and check the result.
