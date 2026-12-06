@@ -1157,3 +1157,50 @@ filter/sort menu was dismissed by its own opening click after one frame.
 | [`tree-folder-click-fixed.png`](tree-folder-click-fixed.png) | P1-16 | After the folder-address fix the same folder selection refreshes with no error. |
 | [`tree-filter-menu-before-fix-open.png`](tree-filter-menu-before-fix-open.png) | P1-16 | Defect frame: the filter menu in the frame that opened it. |
 | [`tree-filter-menu-before-fix-gone.png`](tree-filter-menu-before-fix-gone.png) | P1-16 | Defect frame: the next frame with no further click, when the menu had already vanished. |
+## Notification surface live check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:18883 held one submitted change and
+three files. The live debug GUI drove real notification sources: Log Off and
+Reconnect produced informational notices, a cleared server field produced the
+reconnect warning, an invalid endpoint and a stopped server produced command
+errors, and repeated refreshes aggregated them per command family. Dismissal,
+Dismiss All, the severity filters, the empty state, the persistent-dismissal
+restart, the non-modal banner and the modal-suppression rule were exercised. No
+product defect required a code change.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `488-gui-notification-center-seeded.png` | P1-17 | The centre holds the single read, locally generated update notice with 0 unread; filters read All (1), Info (1), Warning (0), Error (0), and Message of the Day is disabled with its no-core-command reason. |
+| `489-gui-notification-center-empty-after-relaunch.png` | P1-17 | After Dismiss All and a kill/relaunch the centre is empty (0 notifications, 0 unread, all counters 0, badge 0) and the update notice does not return; the settings line still records `d=update-check-placeholder`. |
+| `490-gui-notification-dismiss-aggregation.png` | P1-17 | Dismissing the user-files error drops exactly that row (8/8 to 7/7, Error 4 to 3, badge 8 to 7) while the other aggregated rows and their x3/x8/x13 counters remain. |
+| `491-gui-notification-info-stack.png` | P1-17 | Log Off, Reconnect attempt and Reconnected stack as three distinct unread info rows with ages, bodies and Connection... actions. |
+| `492-gui-notification-warning-banner.png` | P1-17 | Reconnect with an empty server field sends no command and raises the warning "Reconnect not started" in both the centre and the amber top-right banner. |
+| `493-gui-notification-error-filter.png` | P1-17 | The Error filter shows the two command-error rows with their exact core messages and Show Errors actions, with Info and Warning excluded. |
+| `494-gui-notification-error-banner.png` | P1-17 | A refresh failure raises the red non-modal banner with the newest error title/body and Open/Dismiss controls over the unchanged Files view. |
+| `495-gui-notification-confirmation-unobstructed.png` | P1-17 | The Delete Local File confirmation for `scratch.txt` stays complete and clickable with an unread error pending; no notification or banner is painted over the modal. |
+| `496-gui-notification-many-unread.png` | P1-17 | Eight notifications (Info 3, Warning 1, Error 4) with x4/x3/x8 aggregation plus connection-lost x13 stay scrollable and responsive while automatic reconnect keeps retrying. |
+| [`notification-clear-errors-retained.png`](notification-clear-errors-retained.png) | P1-17 | Support frame: Dismiss All leaves zero notifications and an explicit empty state while the Errors window keeps its 15 recorded entries. |
+| [`497-live-notifications.txt`](497-live-notifications.txt) | P1-17 | Environment, build hashes, seed, per-frame observations, the settings excerpt, the confirmation-suppression check and residual limits (MOTD unavailable, 60-item cap not reached live). |
+## Unloaded surface live check (2026-12-06)
+
+A disposable loopback server held two workspaces, two labels, a stream depot
+with a mainline and a development stream, and a three-file depot. The live
+debug GUI opened the Unloaded surface, unloaded a workspace and a label through
+their context menus, reloaded both through the surface, and exercised the
+stream section, filters, the empty state, a stale reload target and server
+restart persistence. Two defects were fixed: the workspace context menu had no
+unload entry, and the filter-bar Unloaded... control always opened Streams.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `498-gui-unloaded-empty.png` | P2-1 | Empty state: the Workspaces section says "0 archived workspaces" and "No archived objects match these filters."; Show deleted is rendered disabled. |
+| `499-gui-workspace-menu-before-after.png` | P2-1 | Workspace context menu before the fix (left: no unload entry) and after (right: "Unload Workspace 'old-ws'..." and "Open Unloaded Workspaces..."). |
+| `500-unload-workspace-confirm.png` | P2-1 | "Unload Workspace 'old-ws'?" confirmation with the archive/restore note; Unload and Cancel. |
+| `501-unloaded-workspaces-list.png` | P2-1 | Workspaces section after unload: "1 archived workspaces", old-ws with owner accept, type workspace, root /tmp/opencode/fc-284/oldws, date and a Reload... control; the main view no longer lists old-ws. |
+| `502-workspace-reloaded.png` | P2-1 | After the reload confirmation the surface is empty again and the main Workspaces view shows both workspaces; the server again lists accept-ws and old-ws and `fcc unloaded` is empty. |
+| `503-unloaded-labels-list.png` | P2-1 | Labels section opened from the Labels view's Unloaded... control (Labels, not Streams): "1 archived labels", rel-1 with owner, type label, date and description. |
+| `504-unloaded-streams-list.png` | P2-1 | Streams section: "1 archived streams", //streams/dev, type development, parent //streams/main, owner and description. |
+| `505-unloaded-filter-empty.png` | P2-1 | Name filter "zzz" hides the one archived row and says "No archived objects match these filters." while the section count stays "1 archived workspaces". |
+| `506-unloaded-stale-reload.png` | P2-1 | A row whose object was reloaded server-side keeps its stale entry; Reload... now shows "Error: Workspace 'old-ws': Client 'old-ws' is already loaded." and Status "failed". |
+| `507-live-unloaded.txt` | P2-1 | Environment, build hashes, seed, per-step observations, the two fixes and tests, restart persistence, [PENDING] items and residual limits. |
+
