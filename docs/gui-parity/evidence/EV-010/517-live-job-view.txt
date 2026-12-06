@@ -1,0 +1,155 @@
+Job view builder live check — 2026-12-06
+
+Task
+  P2-2 (issue #285): build a job view with conditions and table columns,
+  save it, reload it, verify the rows against the server, and reuse it as a
+  Pending filter. The run also covers an invalid job view and an empty
+  result. Only a real defect the run exposed is fixed.
+
+Build and environment
+  Host: alinux-pc. Private kwin_wayland virtual session with Xwayland on
+        DISPLAY=:2, 1600x1000. The shared host display was not used.
+  Branch: issue/285-gui-job-builder; worktree ../fc-wt-285.
+  Base: 07d0124 (origin/master at the branch start).
+  Server: target/debug/forcecraft, 127.0.0.1:18685,
+          FORCECRAFT_ROOT=/tmp/opencode/fc-285/root,
+          FORCECRAFT_BIND=127.0.0.1, FORCECRAFT_SUPERUSER=accept,
+          SHA-256
+          ccb7257aa4514848a3fe500ce6a5ba959dceb49828570caecaa8603dd08474c0.
+  Client: target/debug/fcc, user accept, workspace accept-ws,
+          root /tmp/opencode/fc-285/ws, view //depot/... //accept-ws/...,
+          SHA-256
+          04bcd512a4675cf36604d017d54aaae8d8430a13c8fd73e5f00ed058987fd848.
+  GUI:    target/debug/forcecraft-gui debug build from this branch with the
+          layout fix, SHA-256
+          48978d640c1974b2e478a4fdf0860fc66d35eb05938f44516302e9858da865c5.
+          Frame 508 is the same branch before the layout fix.
+  Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET under
+          /tmp/opencode/fc-285. Window 1500x920, default 789 px navigation
+          pane, so the right panel is about 700 px wide.
+  Input/capture: XTest pointer and keyboard events on the private Xwayland
+          display and ImageMagick import of the live window. No composed
+          screenshots and no fabricated frames.
+
+Seed
+  Change 1 "Seed files for job view check" added
+  //depot/src/alpha.txt, //depot/src/beta.txt and //depot/docs/readme.md.
+  Four jobs were created with `fcc job -i`:
+    JOB-001  open    accept  "Asset review pending"
+    JOB-002  closed  alice   "Asset review closed"
+    JOB-003  open    alice   "Build pipeline follow-up"
+    JOB-004  open    accept  (empty description)
+  Numbered change 2 "Job bridge alpha work" holds an edit of alpha.txt and
+  numbered change 3 "Job bridge build work" holds an edit of beta.txt; the
+  default changelist holds an edit of readme.md. `fcc fix` associated JOB-001
+  with change 2 and JOB-003 with change 3. The server was the authority for
+  every row; no demo data was shown.
+
+Method
+  The GUI opened on the Jobs view with the default view: four matches with
+  JOB-001..JOB-004, status, date, user and description. The New Job View
+  builder added three conditions (Status is open, Description contains
+  "Asset", User is accept), which produced the query
+  `user-jobs -m 2000 -e status=open -e description=Asset -e user=accept`;
+  the core ORs the -e filters, so the AND is completed on the reply. Saving
+  applied the view to the live list. The Jobs table header menu hid Date and
+  moved User before Date. The GUI was killed and relaunched with the same
+  settings, and the saved view, columns and Pending bridge were checked
+  again. Use in Pending resolved the matching job to changes through
+  `user-fixes`.
+
+Observed results
+  508  Default window before the fix. The Jobs filter row put the view
+       selector, six management actions and both Pending-bridge buttons on
+       one line. `Use in Pending` was cut at the right edge and
+       `Clear Pending` was off-screen, so the row required for acceptance
+       could not be clicked at the default layout.
+  509  Same default layout after the fix: the view selector and management
+       actions are on the first row, `Use in Pending` and `Clear Pending` on
+       the second, followed by the quick filter, the applied query and the
+       two explanatory notes. The table starts below the taller filter area;
+       all four live jobs are visible.
+  510  New Job View with Name "Asset open" and three conditions: Status is
+       open, Description contains Asset, User is accept. The query preview,
+       the inline validation state and the Create action are visible.
+  511  Saved and applied "Asset open": the filter summary says
+       `job view "Asset open"`, the count is `1 match`, and the only row is
+       JOB-001 with status open, user accept and description
+       "Asset review pending". Date is hidden and User is shown before
+       Description, matching the header changes made in this run.
+  512  Invalid job view: a valid name with an empty condition value reports
+       `Condition 1 needs a value.`; Create is disabled and no view is
+       written.
+  516  Invalid job view: the duplicate name "Asset open" reports
+       `A job view named "Asset open" already exists.`; Create is disabled.
+  513  Empty result: the saved view "Closed accept" (Status is closed AND
+       User is accept) reports `no matches` and
+       `No jobs match job view "Closed accept".` No row is synthesized.
+  514  After SIGTERM and relaunch the Jobs view returns with "Asset open"
+       selected and applied, `1 match`, JOB-001, and the same
+       Job/Status/User/Description column order with Date hidden.
+  515  Use in Pending switched to the Pending view with
+       `job view "Asset open" (1 linked change(s))`, `1 match`, and only
+       change 2 "Job bridge alpha work". The default changelist and change 3
+       are absent.
+  Support  gui-pending-job-view-cleared.png: clicking `clear job view`
+       removes the bridge and Pending returns to `3 matches` (default,
+       change 2 and change 3).
+
+Server state and reload
+  `fcc jobs`:
+    JOB-001 on 2026/12/06 by accept *open* 'Asset review pending '
+    JOB-002 on 2026/12/06 by alice *closed* 'Asset review closed '
+    JOB-003 on 2026/12/06 by alice *open* 'Build pipeline follow-up '
+    JOB-004 on 2026/12/06 by accept *open*
+  `fcc fixes -j JOB-001` -> JOB-001 fixed by change 2 (open).
+  `fcc fixes -j JOB-003` -> JOB-003 fixed by change 3 (open).
+  `fcc changes -s pending` -> changes 3 and 2; `fcc opened` -> readme.md in
+  the default change, alpha.txt in change 2 and beta.txt in change 3.
+  The saved settings contained:
+    ui.jobviews.v1.127.0.0.1:18685|accept|accept-ws.last=Asset%20open
+    ui.jobviews.v1.127.0.0.1:18685|accept|accept-ws.view.Asset%20open=status|is|open;description|contains|Asset;user|is|accept
+    ui.jobviews.v1.127.0.0.1:18685|accept|accept-ws.view.Closed%20accept=status|is|closed;user|is|accept
+    ui.view.jobs.columns=job:100.0:1;status:100.0:1;user:140.0:1;date:150.0:0;description:1559.0:1
+  The rows drawn after relaunch match the same server listing and fix links.
+
+Defect found and fixed
+  At the default 1500x920 window with the default 789 px navigation pane the
+  Jobs filter row clipped its last controls. `Use in Pending` was partly
+  outside the panel and `Clear Pending` was unreachable, so the P2-2
+  acceptance path could not be completed without resizing the window.
+  The action bar now uses two wrapped rows: view selection and management on
+  the first, the Pending bridge on the second. The expanded Jobs filter area
+  reserves the extra row with `JOB_VIEW_FILTER_HEIGHT` (184 px) while the
+  Branch and Labels filter areas keep their existing height.
+  Tests added in `job_view_layout_tests`:
+    - job_view_action_groups_fit_the_default_panel
+    - job_view_filter_area_reserves_both_action_rows
+
+Targeted checks
+  cargo test -p forcecraft-gui job_view_layout_tests -> 2 passed.
+  cargo test -p forcecraft-gui -> 187 passed, 0 failed.
+  scripts/check-original-prose.sh -> ok.
+  scripts/check-evidence-index.sh -> the numbered files 508-517 are unique
+    and contiguous with each other; the check also reports the reserved
+    438-507 gap that belongs to the other in-flight GUI evidence runs.
+
+Residual
+  - [PENDING] The job view model stores conditions only. Jobs table column
+    order and visibility are persisted per view but shared by every saved
+    job view; a per-job-view column bundle is not implemented.
+  - [PENDING] The core has no file-path filter for jobs and `user-jobs`
+    returns no file data, so a job view cannot constrain Pending by path.
+    The builder states this limit.
+  - [PENDING] Job-name and "is not empty" predicates run on the reply
+    because the core has no equivalent filter; `-m 2000` bounds the query
+    and a larger job set was not exercised.
+  - [PENDING] Status is a free-text exact match. The builder offers no
+    status chooser and does not validate against open/closed/suspended.
+  - [PENDING] The permission-error path was not exercised for `user-jobs`;
+    the empty result and the inline validation paths were.
+  - [PENDING] Per-connection isolation is enforced by the encoded key but
+    was only exercised on one connection in this run.
+  - [PENDING] A view whose matching jobs have no fixes reports the documented
+    empty bridge; this run's jobs both had fixes, so that branch is not
+    captured live here.
