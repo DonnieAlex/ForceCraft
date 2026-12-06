@@ -989,3 +989,29 @@ each character on its own line.
 | `427-gui-html-subset-help.png` | P1-10 | HTML API Help lists the supported subset, the disabled-by-design features (scripts, API, windows, actions, remote URLs, images, stylesheets, frames, plugins, network) and the 256 KiB/5000-line limits. |
 | [`html-table-before-fix.png`](html-table-before-fix.png) | P1-10 | Defect frame: the same table before the fix renders header text one character per line (`C/a/p/a`, `S/t/a/t`). |
 | [`live-custom-tools-html.txt`](live-custom-tools-html.txt) | P1-10 | Environment, build hashes, seed, step log, safety-boundary observations, the table fix and its tests, checks and residual limits. |
+
+## History viewer live check (2026-12-06)
+
+A disposable loopback server held four revisions of `//depot/src/app.txt`
+(one by a second user), a deleted file, a notes change and a label. The live
+debug GUI opened file and folder history, compared the rows and details with
+the server replies, applied a user filter, opened a revision pair diff, ran
+annotate, and exercised the invalid-target and no-change states. The run
+exposed three display defects: the header named the workspace path instead of
+the depot target, the right-hand detail fields fell outside the default pane,
+and the folder Files tab count was hard-coded to zero. The fixes are covered
+by `history_view_tests`.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `468-file-history-rows.png` | P1-15 | File history for `//depot/src/app.txt` lists revisions #4..#1 with the live change, date, user, filetype, action and description. The header names the depot target. |
+| `469-file-history-revision-details.png` | P1-15 | Selecting #2 shows the revision, date, submitter, workspace, action, changelist 2, filetype text and the description inside the visible pane. |
+| `470-file-history-filter-user.png` | P1-15 | The User filter `bob` reports "1 of 4 match" and draws only revision #3. |
+| `471-get-revision-core-gap.png` | P1-15 | Get Rev on #1 sends `user-sync //depot/src/app.txt#1`; the core rejects the #rev form with "no such file(s)" (the CLI fails identically). |
+| `472-history-diff-previous.png` | P1-15 | Diff Prev on #3 opens Left Revision #2 vs Right Revision #3, +1/-1, with the `line three` → `line three bob` change. |
+| `473-history-annotate.png` | P1-15 | Annotate on #2 opens Time-lapse View with bounds #1-#2 and per-line attribution 1, 2, 1 from the printed revisions. |
+| `474-folder-history-rows.png` | P1-15 | Folder history for `//depot/src` lists 5 changes with the live per-change file lists. |
+| `475-folder-history-details.png` | P1-15 | Change 6 details show the date, user, client, files `1: util.rs` and description; the Files tab reads 1. |
+| `476-history-invalid-target.png` | P1-15 | An unmapped workspace folder leaves an explicit "Select a depot folder in the tree first." state. |
+| `477-history-no-history.png` | P1-15 | `//depot/empty` reports 0 change(s) and "The server returned no changes for this folder." |
+| [`live-history-viewer.txt`](live-history-viewer.txt) | P1-15 | Environment, seed, server output, per-frame observations, the three fixes and residual limits. |

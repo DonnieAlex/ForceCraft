@@ -5580,6 +5580,22 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
+/// Column anchors for the History details form. The form is drawn inside the
+/// right pane, which can be much narrower than the window when the navigation
+/// tree is open. Keep the right-hand field group inside the pane instead of
+/// placing it at a fixed window width.
+fn history_detail_positions(rect: Rect) -> (f32, f32, f32, f32) {
+    let left_x = rect.left() + 20.0;
+    let value_x = rect.left() + 150.0;
+    let right_label_x = if rect.width() >= 1200.0 {
+        rect.left() + 880.0
+    } else {
+        (rect.left() + rect.width() * 0.62).min(rect.right() - 160.0)
+    };
+    let right_value_x = (right_label_x + 130.0).min(rect.right() - 20.0);
+    (left_x, value_x, right_label_x, right_value_x)
+}
+
 fn history_folder_files_label(files: &[String]) -> String {
     if files.is_empty() {
         return "not reported by the core".to_string();
@@ -27899,6 +27915,16 @@ impl App {
         }
     }
 
+    /// Path named by the History header. File history is fetched and filtered
+    /// by depot path, so the header must not show the mapped workspace path.
+    fn history_header_path(&self) -> String {
+        if self.history_is_file() {
+            self.history_depot_path().trim_end_matches('/').to_string()
+        } else {
+            self.history_folder_path()
+        }
+    }
+
     fn history_request(&self) -> Result<(HistoryMode, String, u32), String> {
         let limit = self.history.limit.clamp(1, HISTORY_MAX_LIMIT);
         if self.history_is_file() {
@@ -37380,11 +37406,7 @@ impl App {
                 HEADER_LINE_TOP,
             );
             let is_file = self.history_is_file();
-            let path = if is_file {
-                self.history_file_path().trim_end_matches('/').to_string()
-            } else {
-                self.history_folder_path()
-            };
+            let path = self.history_header_path();
             self.draw_history_header_toolbar(ui, header, is_file, &path);
             top += 26.0;
         }
@@ -42748,6 +42770,16 @@ impl App {
         self.history.selected_change
     }
 
+    fn history_selected_change_files(&self) -> usize {
+        self.history_selected_change()
+            .and_then(|number| {
+                self.history_current_entry()
+                    .and_then(|entry| entry.changes.iter().find(|change| change.number == number))
+            })
+            .map(|change| change.files.len())
+            .unwrap_or(0)
+    }
+
     fn history_file_rows(&self) -> Vec<TableRow> {
         let depot = self.history_depot_path();
         if depot.is_empty() {
@@ -43940,7 +43972,7 @@ impl App {
                 } else {
                     vec![
                         "Details".to_string(),
-                        "Files (0)".to_string(),
+                        format!("Files ({})", self.history_selected_change_files()),
                         "Diff Summary".to_string(),
                     ]
                 }
@@ -44619,10 +44651,7 @@ impl App {
         } else {
             node.description.split_whitespace().collect::<Vec<_>>().join(" ")
         };
-        let left_x = rect.left() + 20.0;
-        let value_x = rect.left() + 150.0;
-        let right_label_x = rect.left() + 880.0;
-        let right_value_x = rect.left() + 1010.0;
+        let (left_x, value_x, right_label_x, right_value_x) = history_detail_positions(rect);
         let left = [
             ("Revision:", revision_text.as_str()),
             ("Date submitted:", date.as_str()),
@@ -44738,10 +44767,7 @@ impl App {
             return;
         };
         let painter = ui.painter();
-        let left_x = rect.left() + 20.0;
-        let value_x = rect.left() + 150.0;
-        let right_label_x = rect.left() + 880.0;
-        let right_value_x = rect.left() + 1010.0;
+        let (left_x, value_x, right_label_x, right_value_x) = history_detail_positions(rect);
         let number = change.number.to_string();
         let date = self.display_date(&change.date);
         let files = history_folder_files_label(&change.files);
@@ -76819,5 +76845,75 @@ mod timelapse_tests {
         let loading = tlv_missing_content_message(false, false, 5, 4);
         assert!(loading.starts_with("Loading revision #5"));
         assert!(loading.contains("4 of the bound range cached"));
+    }
+}
+
+#[cfg(test)]
+mod history_view_tests {
+    use super::*;
+
+    #[test]
+    fn file_history_header_names_the_depot_target() {
+        let _settings = SettingsTestGuard::new("history-header");
+        let mut app = App::new(egui::Context::default(), None);
+        app.active_tab = MainTab::History;
+        app.selected_tree = Some(TreeSelection {
+            id: "depot-src-app".to_string(),
+            name: "app.txt".to_string(),
+            workspace_path: "/tmp/ws/src/app.txt".to_string(),
+            depot_path: "//depot/src/app.txt".to_string(),
+            is_file: true,
+            tracked: true,
+            pending_action: String::new(),
+        });
+
+        assert_eq!(app.history_header_path(), "//depot/src/app.txt");
+    }
+
+    #[test]
+    fn history_detail_right_column_stays_inside_a_narrow_pane() {
+        for left in [0.0, 805.0] {
+            for width in [720.0, 755.0, 900.0, 1200.0, 1560.0] {
+                let rect = Rect::from_min_size(Pos2::new(left, 0.0), Vec2::new(width, 175.0));
+                let (_, value_x, right_label_x, right_value_x) =
+                    history_detail_positions(rect);
+                assert!(
+                    right_label_x > value_x + 100.0,
+                    "left and right columns overlap at width {width}"
+                );
+                assert!(
+                    right_value_x < rect.right() - 10.0,
+                    "right column leaves the pane at width {width}"
+                );
+                assert!(right_label_x < right_value_x);
+            }
+        }
+    }
+
+    #[test]
+    fn folder_history_files_tab_counts_the_selected_change() {
+        let _settings = SettingsTestGuard::new("history-folder-count");
+        let mut app = App::new(egui::Context::default(), None);
+        app.active_tab = MainTab::History;
+        let key = history_cache_key(HistoryMode::Folder, "//depot/src", 200);
+        let change = HistoryChange {
+            number: 6,
+            files: vec!["//depot/src/util.rs".to_string()],
+            ..HistoryChange::default()
+        };
+        app.history
+            .cache
+            .insert(
+                key.clone(),
+                HistoryCacheEntry {
+                    changes: vec![change],
+                    loaded: true,
+                    ..HistoryCacheEntry::default()
+                },
+            );
+        app.history.key = Some(key);
+        app.history.selected_change = Some(6);
+
+        assert_eq!(app.detail_labels(MainTab::History)[1], "Files (1)");
     }
 }
