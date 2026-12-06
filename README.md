@@ -56,6 +56,9 @@ Documentation:
   Linux systemd installer, production setup, first super user, users,
   protections, reverse proxy; the Windows service script is unsupported build
   groundwork.
+- [Fresh-server stream operator runbook](docs/streams-runbook.md) — create a
+  stream depot, mainline and child, associate a workspace, set permissions,
+  back up and upgrade a stream server, and recover from validation failures.
 - [OS integration and platform support](docs/os-integration.md) — platform
   support, Open With, file associations, Show In and Unix single-instance
   focus.
