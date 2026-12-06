@@ -1258,6 +1258,106 @@ cannot draw, so it now uses an ASCII `->` relation.
 | [`folder-diff-capped.png`](folder-diff-capped.png) | P2-3 | Support frame: both sides `@L3` (2,001 files) report Total 2000 · Identical 2000 plus "One or both queries were capped at 2000 files ... the classification and counts may be incomplete." |
 | [`live-image-folder-diff.txt`](live-image-folder-diff.txt) | P2-3 | Environment, build hashes, seed and server `@L1`/`@L2`/`@L3` output, per-frame observations, the ASCII-arrow fix and its test, checks, [PENDING] content-digest/folder-cap items and residual limits. |
 
+## File thumbnails live check (2026-12-06)
+
+A disposable loopback server and an `//depot/assets` folder of eleven image and
+non-image files exercised the Files view as List and as Small (80), Medium (120)
+and Large (160) thumbnails. The live GUI also covered a missing workspace copy,
+the exposed per-file MiB preference at 1 and 8 MiB, a 300-image folder for the
+bounded cache, and a 160 -> List switch with a retained selection. The run
+needed no product fix: the PNG tiles, the explicit reasons, the preference
+boundary and the memory plateau all matched the implementation. Only PNG
+pixels decode in this build, so the other image formats are recorded as
+unsupported rather than rendered.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `528-gui-thumbs-80-assets.png` | P2-4 | Files in Thumbnails 80 over `//depot/assets/` (11 of 11 files, seven columns): blue.png, red.png, mid.png and tall.png render as images; gif/zip/binary/broken/huge/large/mega/jpg/text rows show type icons with reason lines and the live status check. |
+| `529-gui-thumbs-120-assets.png` | P2-4 | Thumbnails 120 for the same folder: five columns, the same order and the same image/icon mix. |
+| `530-gui-thumbs-160-reasons.png` | P2-4 | Thumbnails 160: four columns with the format reasons readable (GIF/JPG unsupported, broken PNG header) and the 33.0 MiB, 8.3 MiB and 5000x5000 refusals; mid.png renders. |
+| `531-gui-thumbs-not-local.png` | P2-4 | `blue.png` removed from the workspace: the depot row keeps `#1/1 · current` and its tile becomes a type icon with the reason "not local" instead of a stale or fabricated thumbnail. |
+| `532-gui-thumbs-max-mb1-refused.png` | P2-4 | `ui.files.thumbs.max_mb=1`: the 6.9 MiB mid.png is refused (`image is 6.9 MiB; thumbnails stop at 1 MiB`) while blue.png and red.png still render. |
+| `533-gui-thumbs-max-mb8-rendered.png` | P2-4 | Default `ui.files.thumbs.max_mb=8`: the same mid.png renders; large.png (8.3 MiB) and huge.png (33.0 MiB) remain refused. |
+| `534-gui-thumbs-list-selection.png` | P2-4 | Switching 160 -> List keeps the selected large.png highlighted, with its 8,655,141-byte size and the same eleven rows; the view-mode label becomes "List". |
+| `535-gui-thumbs-many-top.png` | P2-4 | `//depot/many/` (300 of 300 files) at Thumbnails 80, img001..img021 visible; GUI VmRSS 209,824 kB before scrolling. |
+| `536-gui-thumbs-many-bottom.png` | P2-4 | The end of the same folder: img274..img300 render correctly; VmRSS 363,812 kB after the first pass and 366,864 kB after two more full cycles, a plateau under the 48-megapixel cache cap. |
+| [`537-live-thumbnails.txt`](537-live-thumbnails.txt) | P2-4 | Environment, build hashes, seed sizes, exact refusal strings, cache constants and RSS measurements, the new `thumbnail_tests`, checks and [PENDING] items (Maya option, PNG-only decoding, hidden cache counters, tooltip capture, folder-address navigation). |
+## Localisation, charset and dates live check (2026-12-06)
+
+A disposable loopback server held four depot files, including a UTF-8 path and
+content, two submitted changes, a label and one archived workspace. The live
+debug GUI switched the date layout and clock controls, checked server and local
+time, exercised the invalid-value fallback, rendered non-ASCII server text, and
+read the fixed charset state in the connection surface. The run exposed and
+fixed two real defects: the Unloaded surface bypassed the shared date formatter,
+and the bundled font families had no CJK glyphs.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `538-gui-display-preferences.png` | P2-9 | Display page: date layout, time layout, seconds and server/local time zone are live controls with a formatted sample; language and encoding controls are disabled with their core reasons. |
+| `539-gui-iso-eu-submitted.png` | P2-9 | Submitted Changelists with ISO (top, `2026-12-06`) and EU (bottom, `06/12/2026`); both live changes use the selected layout. |
+| `540-gui-workspaces-vs-unloaded-before.png` | P2-9 | Before the fix: the main Workspaces view renders `2026-12-06` while the Unloaded surface renders the same server date as `2026/12/06`. |
+| `541-gui-invalid-display-settings-fallback.png` | P2-9 | Persisted `mars-42`/`warp`/`orbital` values fall back to OS default, 24-hour and Server time on load without an error dialog. |
+| `542-gui-nonascii-preview-before.png` | P2-9 | Before the font fix: accented Latin and Greek render, but Japanese text and the file name are replacement boxes. |
+| `543-gui-connection-charset.png` | P2-9 | Connection Environment reports `UTF-8 (wire charset=1)` from the fixed core; "Choose Character Encoding..." is disabled. |
+| `544-gui-unloaded-date-fixed.png` | P2-9 | After the fix: the Unloaded surface shows old-ws as `2026-12-06`, matching the main Workspaces view. |
+| `545-gui-nonascii-preview-fixed.png` | P2-9 | After the fix: the Japanese file name, tree row, log line and preview render alongside the Latin and Greek text. |
+| `546-gui-server-vs-local-time.png` | P2-9 | Left: server time with ISO and 24-hour (`2026-12-06 12:31 UTC`). Right: the same instant in local time (Europe/Rome) with US, 12-hour and seconds (`12/06/2026 01:31:15 PM`). |
+| `547-live-localisation.txt` | P2-9 | Environment, build hashes, seed, per-step observations, the two fixes and tests, [PENDING] language/charset items and residual limits. |
+
+## Help surface live check (2026-12-06)
+
+A disposable loopback server held two files across changes 2 and 3. The live
+debug GUI on a private nested Xwayland display opened the Help menu, System
+Info, Debugging Info, What's New, Help Contents, HTML API Help and About,
+copied the two diagnostic reports through the X clipboard, saved a report, and
+repeated System Info/Debugging Info with no configured connection. The
+external manual check used a logging `xdg-open` stub and an empty PATH. The run
+exposed two defects: System Info (and the Window menu reason) still described
+single-instance reuse as unimplemented, and a failed Help Contents launch
+produced no visible error. Both are fixed in this branch with targeted tests.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `548-system-info-live.png` | P2-11 | System Info from the live connection: app 0.1.0, server ForceCraft/LINUX26X86_64/0.1.0, address, user, workspace, root source, connection/TLS, settings/ticket/trust paths, OS, language, credential state and reply age. The single-instance row now describes the Unix focus socket. |
+| `549-help-menu-live.png` | P2-11 | Help menu: System Info (Ctrl+I), Debugging Info, What's New, Help Contents / Documentation, disabled Online Help/Support/Message of the Day with reasons, local update placeholder, Notifications and About. |
+| `550-debugging-info-live.png` | P2-11 | Debugging Info: live connection, idle job, six open tabs, notification/error counts, recent `user-files`/`user-have`/`user-opened`/`user-info` timings, no errors, the last 20 log lines and the redacted settings keys. |
+| `551-whats-new-live.png` | P2-11 | Local What's New: ForceCraft 0.1.0, the six shipped entries, non-authoritative notice, "Core / network feed: not available" and the local update placeholder. |
+| `552-about-live.png` | P2-11 | About ForceCraft: logo, Version 0.1.0, clean-room description, copyright and Rev. ForceCraft/0.1.0 matching the other Help tabs. |
+| `553-html-api-help-live.png` | P2-11 | HTML API Help: supported subset, disabled-by-design scripts/API/windows/actions/remote schemes/images/stylesheets/frames/plugins/network, post-action reason and the 256 KiB/5000-line limits that match the constants. |
+| `554-help-contents-opened.png` | P2-11 | Help Contents resolved the local README and handed the absolute path to the logging `xdg-open`; the Log names the same path and no network target was used. |
+| `555-system-info-no-connection.png` | P2-11 | No connection: server version/uptime are explicitly unavailable, the info reply is "not read yet", the state is "disconnected (link lost)" and the root comes from the cwd fallback. |
+| `556-debugging-info-empty.png` | P2-11 | No connection: two failed commands (`user-info`, `user-clients -h`), their Connection refused errors and the two matching log lines; no successful connection is fabricated. |
+| [`557-live-help-surface.txt`](557-live-help-surface.txt) | P2-11 | Environment, build hashes, seed, per-frame observations, clipboard/report excerpts, both defects and fixes, tests, checks and residual limits. |
+| [`system-info-before-fix.png`](system-info-before-fix.png) | P2-11 | Support frame: the pre-fix System Info row claimed single-instance reuse was not implemented. |
+| [`help-contents-no-opener.png`](help-contents-no-opener.png) | P2-11 | Support frame: with no `xdg-open` the Log now shows the red "Could not open ...README.md: No such file or directory (os error 2)" line instead of a silent failure. |
+
+## OS integration live check (2026-12-06)
+
+A disposable loopback server on 127.0.0.1:19395 held a four-file workspace.
+The live debug GUI exercised Open With with an argv/cwd-logging target
+program, persisted a per-extension association and default, reused it through
+the Files-row context menu, opened a file and its containing folder through a
+PATH-first system-opener stub, and checked the explicit OS-registration
+limits. Single-instance reuse was checked with a second launch, a stale
+socket, a competing focused window and a command-line path argument. Three
+defects were fixed: Open failed on synced depot rows before the client spec
+loaded (and failed silently), Files-row context Open With was disabled, and
+the dialog repeated a stale "single-instance not implemented" claim.
+
+| Artifact | Task | Observation |
+|---|---|---|
+| `558-gui-open-with-before-fix.png` | P2-12 | Defect frame: Open With for `note.txt` says "Single-instance reuse is not implemented: this app has no IPC listener"; the Unix socket implementation and the P2 status say otherwise. |
+| `559-gui-context-open-with-disabled.png` | P2-12 | Defect frame: the Files-row context menu for a synced `pixel.bin` shows `Open With...` greyed out although the local file exists. |
+| `560-gui-open-with-after-fix.png` | P2-12 | After the fix: target `/tmp/opencode/fc-295/ws/src/note.txt`, file with `.txt` association key, remembered program/arguments, `Remember this program for .txt`, `Set as default for .txt`, the in-app OS-association limit and the corrected Unix single-instance note. |
+| `561-gui-manage-associations.png` | P2-12 | Manage Associations after restart: `.txt` -> `/tmp/opencode/fc-295/bin/fake-editor [default]`, args `"%f" --folder "%d"`, default-on-open checked, Save/Remove/Set Default/Clear Default/Reset All and the in-app-only scope note. |
+| `562-gui-context-open-with-after-fix.png` | P2-12 | After the fix the same Files-row context entry is enabled and opens Open With on `/tmp/opencode/fc-295/ws/src/note.txt`; no depot-only rejection. |
+| `563-gui-open-missing-visible.png` | P2-12 | Failure path: with `docs/readme.md` removed locally, File > Open writes the red Log line `open: File is not available locally: /tmp/opencode/fc-295/ws/docs/readme.md`; the missing Size cell stays empty. |
+| `564-gui-os-association-disabled.png` | P2-12 | File menu: `Register File Associations with the OS...` is disabled; Open With/Manage Associations state that only the in-app extension map is stored. |
+| [`565-xdg-open-fallback.txt`](565-xdg-open-fallback.txt) | P2-12 | System-opener dispatch log: Open sends the local file `/tmp/opencode/fc-295/ws/docs/readme.md`; Show In > File Browser sends the folder `/tmp/opencode/fc-295/ws/docs`; no shell is involved. |
+| [`566-single-instance.txt`](566-single-instance.txt) | P2-12 | Second launch exits 0 in 2-3 ms with one process/window; stale socket is replaced by a 0600 Unix socket and a new window; a competing focused window keeps focus and ForceCraft gets `_NET_WM_STATE_DEMANDS_ATTENTION`; a CLI path is ignored. |
+| [`567-live-os-integration.txt`](567-live-os-integration.txt) | P2-12 | Environment, build hashes, seed, launch argv/cwd, association settings, the three fixes and their four tests, checks, [PENDING] OS registration/path forwarding/macOS/Windows items and residual limits. |
+
 ## Context menus, double-click and drop live check (2026-12-06)
 
 A disposable loopback server held a four-file depot, a numbered pending

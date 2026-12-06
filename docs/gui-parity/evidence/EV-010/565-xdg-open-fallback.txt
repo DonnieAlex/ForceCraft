@@ -1,0 +1,60 @@
+OS opener dispatch live check (P2-12, issue #295)
+Date: 2026-12-06
+
+Environment
+-----------
+Private kwin_wayland virtual output with Xwayland (DISPLAY=:4, 1600x1000).
+Live debug GUI from branch issue/295-gui-os-integration, SHA-256
+ca3f3979af439b877f644afdb996811e56836351e314caaca387fff8b6902468.
+Disposable loopback server on 127.0.0.1:19395
+(FORCECRAFT_ROOT=/tmp/opencode/fc-295/root) and workspace accept-ws at
+/tmp/opencode/fc-295/ws.
+
+The GUI was started with /tmp/opencode/fc-295/bin first in PATH. That
+directory contains an executable xdg-open stub that writes its argv to
+/tmp/opencode/fc-295/xdg-open.log and exits 0. It never runs a shell and
+draws no window, so the stub log is the visible result of the dispatch.
+The application itself invoked the system opener by name through an
+argv-only std::process::Command; no shell interpolation was involved.
+
+Steps and observed log
+----------------------
+1. Files > readme.md selected. File > Open. readme.md has no .md Open With
+   association, so the application falls through to the system opener for
+   the resolved local path:
+
+   start=1796563395.594356584
+   program=xdg-open-stub
+   argc=1
+   arg0=/tmp/opencode/fc-295/ws/docs/readme.md
+   end
+
+2. Same readme.md selected. File > Show In > File Browser. The application
+   resolves the parent folder and asks the system opener for it:
+
+   start=1796563498.401363242
+   program=xdg-open-stub
+   argc=1
+   arg0=/tmp/opencode/fc-295/ws/docs
+   end
+
+Result
+------
+Both commands reached the stub exactly once with the expected absolute local
+path (file for Open, containing folder for Show In). No shell or sh -c
+process appeared, and the GUI reported no error.
+
+Defect exposed before the fix: File > Open on a synced //depot row resolved
+the target only through the client view. A normal startup has not loaded the
+workspace spec yet, so open_external reported "File is not in this workspace"
+and never called the opener. The failure was also invisible because the
+message was stored only in the transient status field. The run fixed the
+resolution to prefer the authoritative `have` local mapping and added a red
+Log entry for every failed open (563-gui-open-missing-visible.png).
+
+Residual
+--------
+The launch is non-blocking by design; the child exit status is not tracked.
+A real desktop opener decides what application handles the file. File
+associations registered with the desktop environment are not implemented
+(see 567-live-os-integration.txt).

@@ -1,0 +1,191 @@
+OS integration live check (P2-12, issue #295)
+Date: 2026-12-06
+
+Build and environment
+---------------------
+Base commit: 41ebca3 (origin/master), branch issue/295-gui-os-integration,
+             worktree ../fc-wt-295.
+GUI: target/debug/forcecraft-gui, debug build from this tree after the three
+     fixes below, SHA-256
+     ca3f3979af439b877f644afdb996811e56836351e314caaca387fff8b6902468.
+Server: target/debug/forcecraft, SHA-256
+        d2d7c2d378802aca739029e64476b99c1b9ee55205bc9af7887d2375c6d79a19,
+        FORCECRAFT_PORT=19395, FORCECRAFT_BIND=127.0.0.1,
+        FORCECRAFT_ROOT=/tmp/opencode/fc-295/root,
+        FORCECRAFT_SUPERUSER=accept. Loopback only; disposable root.
+Client: target/debug/fcc, SHA-256
+        14913ed847ab768f6d2f34940dc94b633e171681e728f6b0ebe46c28bdd4221c.
+Display: private kwin_wayland virtual output with Xwayland on :4, 1600x1000;
+         the GUI client area was 1600x977.
+Settings: isolated FORCECRAFT_GUI_SETTINGS and FORCECRAFT_GUI_SOCKET under
+          /tmp/opencode/fc-295. No production server, real workspace, user
+          settings file or desktop association was changed.
+Capture: ImageMagick `import -window` frames plus the built-in PPM capture
+         hook for the clean Open With state. Pointer/key input used XTest
+         through a local ctypes helper. No frame was fabricated or edited.
+         The system opener was replaced by a PATH-first stub that logs argv;
+         the Open With target program was a stub that logs argv and cwd.
+
+Workspace and seed
+------------------
+accept-ws (user accept, root /tmp/opencode/fc-295/ws,
+view //depot/... //accept-ws/...).
+
+Change 1 "OS integration seed":
+  //depot/src/note.txt       #1 add text  ("alpha / beta / gamma")
+  //depot/src/session.log    #1 add text
+  //depot/docs/readme.md     #1 add text
+  //depot/assets/pixel.bin   #1 add text
+
+Representative commands
+-----------------------
+$ fcc client -i < client.spec
+$ fcc add src/note.txt src/session.log docs/readme.md assets/pixel.bin
+$ fcc submit -d "OS integration seed"
+$ fcc sync -f //depot/...
+$ fcc files //depot/...
+  //depot/assets/pixel.bin#1 - add change 1 (text)
+  //depot/docs/readme.md#1 - add change 1 (text)
+  //depot/src/note.txt#1 - add change 1 (text)
+  //depot/src/session.log#1 - add change 1 (text)
+
+Open With and associations
+--------------------------
+Open With was exercised from File > Open With and from a Files-row context
+menu. The target program was /tmp/opencode/fc-295/bin/fake-editor with the
+argument template "%f" --folder "%d"; it records argv and cwd. Remember for
+.txt and Set as default for .txt were enabled, then checked again after
+restart. Fake output (repeated identically for the direct launch and the
+remembered/default launch):
+
+  program=fake-editor
+  cwd=/tmp/opencode/fc-295/ws/src
+  argc=3
+  arg0=/tmp/opencode/fc-295/ws/src/note.txt
+  arg1=--folder
+  arg2=/tmp/opencode/fc-295/ws/src
+
+Settings excerpt after saving:
+  ui.openwith.program=/tmp/opencode/fc-295/bin/fake-editor
+  ui.openwith.args="%f" --folder "%d"
+  ui.openwith.v1.txt=/tmp/opencode/fc-295/bin/fake-editor|"%f" --folder "%d"
+  ui.openwith.default_ext=txt
+  ui.openwith.default_on_open=1
+
+Manage Associations (561) lists .txt, the program, the argument template,
+the [default] marker, Save/Remove/Set Default/Clear Default/Reset All, the
+default-on-open checkbox, the in-app-only scope note and the explicit OS
+association/single-instance limits.
+
+OS registration limits
+----------------------
+File > "Register File Associations with the OS..." is disabled in the File
+menu (564). The Open With and Manage Associations dialogs state that the
+running app cannot register or change OS file associations, that a native
+file picker is unavailable (type the executable path), and that only the
+in-app extension map is stored. No .desktop file, MIME type or xdg-mime call
+is written or installed.
+
+Observed defects and fixes
+--------------------------
+1. Open on a synced //depot row failed before the client spec was loaded.
+   `open_external` resolved only through `client_view`; a normal startup has
+   not loaded the client spec, so File > Open (and the row double-click /
+   Enter route) reported the file as not in the workspace and never called
+   the opener. The status message was also not shown in the status bar.
+   Fix: `open_local_target` prefers the authoritative `have` local mapping
+   for depot paths and falls back to the mapped view; open_external and
+   Show In File Browser use it, and every failed open is appended as a red
+   Log entry. 563 shows the visible failure after removing the local file:
+   "open: File is not available locally: /tmp/opencode/fc-295/ws/docs/readme.md".
+2. Files-row context > Open With... was disabled even for a synced file.
+   The row context built both workspace_path and depot_path from the depot
+   path, and the target resolver rejected a `//` workspace slot as
+   depot-only. Fix: `openwith_target_from_menu` treats a `//` workspace
+   value as the depot slot and resolves through the mapped local file.
+   559 shows the greyed entry before the fix; 562 shows the enabled entry
+   and the dialog resolving /tmp/opencode/fc-295/ws/src/note.txt after it.
+3. The Open With dialog and Window menu said "Single-instance reuse is not
+   implemented: this app has no IPC listener...", contradicting the Unix
+   socket focus implementation and the P2 task status. Fix: the note is now
+   platform-gated and says Unix reuse is implemented (second launch asks
+   the running window to focus and exits), and that launch paths are not
+   forwarded. 558 shows the stale text; 560 shows the corrected text.
+
+Single instance
+---------------
+A second launch with the same settings and private socket exits 0 in 2-3 ms
+and leaves one process and one window. A stale regular file at the socket
+path is removed, replaced by a fresh 0600 Unix socket and a new window is
+opened. With a competing focused window, the compositor kept the competitor
+active and added _NET_WM_STATE_DEMANDS_ATTENTION to ForceCraft; the visible
+focus result therefore depends on the compositor policy ([PENDING]). Full
+commands and xprop output are in 566-single-instance.txt.
+
+System opener fallback
+----------------------
+File > Open on readme.md (no .md association) and File > Show In > File
+Browser both reached the xdg-open stub with the exact local file or parent
+folder. The two log entries are reproduced in 565-xdg-open-fallback.txt.
+No shell was involved.
+
+Tests and checks
+----------------
+Targeted tests added in Gui/src/main.rs under os_integration_tests:
+  - depot_open_uses_the_have_listing_before_a_client_spec_loads
+  - file_row_context_menu_resolves_open_with_from_the_depot_slot
+  - instance_socket_delivers_focus_and_reports_a_stale_socket
+  - single_instance_note_describes_the_implemented_focus_reuse
+
+$ cargo test -p forcecraft-gui
+  222 passed; 0 failed after merging origin/master 06d5f5e (214 at the live run)
+$ cargo test -p forcecraft-gui os_integration
+  4 passed; 0 failed
+$ ./scripts/check-original-prose.sh
+  ok
+$ ./scripts/check-evidence-index.sh
+  all 1-527 files plus 558-567 are present and indexed; the only reported
+  gaps are 528-557, which belong to parallel agent runs that had not merged
+  when this branch was prepared.
+
+[PENDING]
+---------
+- OS file-association registration and desktop packaging (MIME types,
+  .desktop entries, xdg-mime/xdg-settings installation): not implemented;
+  the app only stores an in-app extension map and the menu entry is
+  disabled with that reason. Reason: no packaging or privileged desktop
+  registration path exists in this build.
+- Launch paths and single-instance path forwarding: the Unix socket carries
+  only "focus". A second launch with a file argument does not open or select
+  that path. Reason: the listener protocol and startup path handling are not
+  implemented beyond focus reuse.
+- Native executable picker in Open With: unavailable; the dialog asks for a
+  typed program path. Reason: no file-picker integration in this build.
+- Visible focus under a competing window: compositor focus-stealing policy
+  can leave the window flagged for attention instead of active. Reason:
+  environment policy; the socket message and focus command are delivered.
+- macOS: unsupported target; no behaviour was tested or documented.
+- Windows: build groundwork only; the non-Unix build has no instance
+  listener and its note says reuse is not implemented. No Windows behaviour
+  was tested.
+
+Residual limits
+---------------
+- Launches are non-blocking and child exit status is not tracked.
+- The opener stubs prove dispatch, not which desktop application would open
+  the file on a real desktop.
+- Only the Linux X11/Xwayland path was exercised; native Wayland window
+  activation was not tested.
+- Show In File Browser opens the containing folder; selecting the file in a
+  file manager is not requested from the OS.
+
+Merge follow-up
+---------------
+origin/master 06d5f5e (thumbnails 528-537, localisation 538-547, Help
+548-557) was merged into issue/295-gui-os-integration. The help/open-with
+code merged without behavioural loss: the Help Contents opener keeps the
+boolean open_external result, while this branch keeps its have-first path
+resolution and the red failure Log line. The single-instance summary used by
+System Info is preserved alongside the more detailed Open With note. The
+evidence index is contiguous 1..567 and cargo test -p forcecraft-gui reports
+222 passed after the merge.
