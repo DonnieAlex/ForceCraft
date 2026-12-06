@@ -466,6 +466,19 @@ const NOTIFICATION_WHATS_NEW_REASON: &str =
     "Opens locally maintained, non-authoritative release notes shipped with this build. \
      No server release-notes or update feed exists, and no network request is made.";
 
+// Update and analytics policy (docs/decisions/0002-update-analytics.md).
+// Neither feature has a hosted endpoint in this build. The constants are the
+// explicit gate: an unset endpoint keeps the control disabled and no request is
+// attempted. Do not add a compiled-in host or a fallback destination here.
+const UPDATE_CHECK_ENDPOINT: Option<&str> = None;
+const ANALYTICS_ENDPOINT: Option<&str> = None;
+const PREF_UPDATE_REASON: &str =
+    "Unavailable: this build has no update service or endpoint, so no version check is \
+     performed and no server is contacted.";
+const PREF_ANALYTICS_REASON: &str =
+    "Unavailable: this build has no analytics service or endpoint, so no usage data is \
+     collected or sent.";
+
 // Help surface (P2-11). The notes are local and deliberately non-authoritative;
 // every version shown comes from `CARGO_PKG_VERSION` so About, System Info and
 // What's New cannot disagree.
@@ -2777,6 +2790,18 @@ fn help_today_stamp() -> String {
 /// so this function never fabricates a feed or performs a network request.
 fn help_release_feed() -> Option<String> {
     None
+}
+
+/// Update and analytics gates from decision 0002. Both endpoints are unset in
+/// this build, so the controls stay disabled and no request can be attempted.
+/// A future opt-in must replace the `None` with explicit configuration and
+/// fail closed for an unset, blank or invalid value.
+fn update_check_enabled() -> bool {
+    UPDATE_CHECK_ENDPOINT.is_some()
+}
+
+fn analytics_enabled() -> bool {
+    ANALYTICS_ENDPOINT.is_some()
 }
 
 #[derive(Clone, Default)]
@@ -18150,7 +18175,7 @@ impl App {
             pref_ip_tickets: false,
             pref_logoff_close: false,
             pref_no_expand: false,
-            pref_auto_updates: true,
+            pref_auto_updates: false,
             pref_usage_data: false,
             pref_autoreconnect: true,
             pref_reconnect_secs: "30".to_string(),
@@ -56582,19 +56607,27 @@ impl App {
         );
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.pref_auto_updates,
-                "Automatically check for updates",
-            );
+            ui.add_enabled(
+                update_check_enabled(),
+                egui::Checkbox::new(
+                    &mut self.pref_auto_updates,
+                    "Automatically check for updates",
+                ),
+            )
+            .on_hover_text(PREF_UPDATE_REASON);
             ui.label(
                 RichText::new("◈")
                     .color(Color32::from_rgb(0xE0, 0xC3, 0x41)),
             );
         });
-        ui.checkbox(
-            &mut self.pref_usage_data,
-            "Contribute your anonymous usage data to help us improve our products",
-        );
+        ui.add_enabled(
+            analytics_enabled(),
+            egui::Checkbox::new(
+                &mut self.pref_usage_data,
+                "Contribute your anonymous usage data to help us improve our products",
+            ),
+        )
+        .on_hover_text(PREF_ANALYTICS_REASON);
         ui.horizontal(|ui| {
             ui.checkbox(
                 &mut self.pref_autoreconnect,
@@ -70857,6 +70890,32 @@ mod help_surface_tests {
         let mut app = test_app();
         assert!(!app.open_external("/nonexistent/forcecraft-help-manual.md"));
         assert!(app.status.contains("File is not available locally"));
+    }
+}
+
+#[cfg(test)]
+mod update_policy_tests {
+    use super::*;
+
+    #[test]
+    fn update_and_analytics_are_off_with_no_endpoint() {
+        // Decision 0002: no hosted update or analytics endpoint exists. The
+        // gate must fail closed, and both controls must start off.
+        assert!(UPDATE_CHECK_ENDPOINT.is_none());
+        assert!(ANALYTICS_ENDPOINT.is_none());
+        assert!(!update_check_enabled());
+        assert!(!analytics_enabled());
+
+        let _settings = SettingsTestGuard::new("update-policy");
+        let app = App::new(egui::Context::default(), None);
+        assert!(!app.pref_auto_updates);
+        assert!(!app.pref_usage_data);
+
+        // The remaining update surface is local and non-authoritative.
+        assert!(help_release_feed().is_none());
+        assert!(PREF_UPDATE_REASON.contains("no update service"));
+        assert!(PREF_ANALYTICS_REASON.contains("no analytics service"));
+        assert!(NOTIFICATION_UPDATE_BODY.contains("no server was contacted"));
     }
 }
 
