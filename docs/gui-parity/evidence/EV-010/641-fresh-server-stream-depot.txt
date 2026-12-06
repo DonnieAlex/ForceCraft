@@ -1,0 +1,92 @@
+Fresh-server stream acceptance: depot and mainline
+Issue #166 (S8), 2026-12-06
+Server/client: target/debug builds from branch issue/166-stream-acceptance
+(code fix commit c8e6e52), FORCECRAFT_PORT=18766, FORCECRAFT_BIND=127.0.0.1,
+FORCECRAFT_ROOT=/tmp/opencode/fc-s8-166/root, FORCECRAFT_SUPERUSER=admin.
+Client user admin; workspaces proj-dev, proj-main and proj-rel under
+/tmp/opencode/fc-s8-166. Transcript commands and output follow.
+
+===== info =====
+
+$ fcc info
+User name: admin
+Client name: proj-dev
+Client host: almalinux-pc
+Client unknown.
+Current directory: /tmp/opencode/fc-s8-166/ws
+Peer address: 127.0.0.1:57502
+Client address: 127.0.0.1
+Server address: 127.0.0.1:18766
+Server root: /tmp/opencode/fc-s8-166/root
+Server date: 2026/12/06 17:55:50 +0000 GMT
+Server uptime: 00:00:00
+Server version: ForceCraft/LINUX26X86_64/0.1.0 (2026/11/22)
+Server license: none
+Case Handling: sensitive
+
+===== depot and mainline =====
+
+$ fcc depot -o -t stream proj > proj.depot
+
+$ cat proj.depot
+# A ForceCraft Depot Specification.
+#
+#  Depot:       Depot name.
+#  Owner:       The user that created the depot.
+#  Date:        Time this form was last written.
+#  Description: Free-form note for this depot.
+#  Type:        Depot kind: local, remote, stream, spec, archive, tangent,
+#               unload, extension, trait or graph. The default is local.
+#  Address:     Connection address for a remote depot.
+#  Suffix:      Suffix applied to saved specs (spec depots).
+#  StreamDepth: Stream depth for this depot (stream depots).
+#  Map:         Path translation rule; it must contain '...'.
+#  SpecMap:     Optional list of spec kinds recorded in a spec depot.
+
+Depot:	proj
+
+Date:	2026/12/06 17:55:50
+
+Description:
+	Created by admin.
+
+Type:	stream
+
+StreamDepth:	//proj/1
+
+Map:	proj/...
+
+
+$ fcc depot -i < proj.depot
+Depot proj saved.
+
+$ fcc streams
+Stream //proj/main mainline none 'main'
+
+$ fcc stream -o //proj/main
+# A ForceCraft Stream Specification.
+#
+
+Stream:	//proj/main
+
+Update:	2026/12/06 17:55:50
+
+Access:	2026/12/06 17:55:50
+
+Owner:	admin
+
+Name:	main
+
+Parent:	none
+
+Type:	mainline
+
+Description:
+	Created by admin.
+
+Options:	allsubmit unlocked notoparent nofromparent mergedown
+
+ParentView:	inherit
+
+Paths:
+	share ...

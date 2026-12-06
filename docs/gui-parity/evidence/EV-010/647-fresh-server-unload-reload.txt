@@ -1,0 +1,32 @@
+Fresh-server stream acceptance: stream unload and reload
+Issue #166 (S8), 2026-12-06
+Server/client: target/debug builds from branch issue/166-stream-acceptance
+(code fix commit c8e6e52), FORCECRAFT_PORT=18766, FORCECRAFT_BIND=127.0.0.1,
+FORCECRAFT_ROOT=/tmp/opencode/fc-s8-166/root, FORCECRAFT_SUPERUSER=admin.
+Client user admin; workspaces proj-dev, proj-main and proj-rel under
+/tmp/opencode/fc-s8-166. Transcript commands and output follow.
+
+===== unload and reload =====
+
+$ fcc unload -s //proj/rel
+Stream //proj/rel unloaded.
+
+$ fcc streams //proj/... (after unload)
+Stream //proj/dev development //proj/main 'dev'
+Stream //proj/main mainline none 'main'
+
+$ fcc unloaded -s
+Unloaded Stream //proj/rel owner=admin date=2026/12/06 type=release parent=//proj/main description='Created by admin.'
+
+$ fcc streams //proj/rel (unloaded target is absent)
+//proj/rel - no such stream.
+
+$ fcc reload -s //proj/rel
+Stream //proj/rel reloaded.
+
+$ fcc streams //proj/... (after reload)
+Stream //proj/dev development //proj/main 'dev'
+Stream //proj/main mainline none 'main'
+Stream //proj/rel release //proj/main 'rel'
+
+$ fcc unloaded -s (after reload)

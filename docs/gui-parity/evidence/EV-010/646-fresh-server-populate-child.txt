@@ -1,0 +1,51 @@
+Fresh-server stream acceptance: populate a child stream
+Issue #166 (S8), 2026-12-06
+Server/client: target/debug builds from branch issue/166-stream-acceptance
+(code fix commit c8e6e52), FORCECRAFT_PORT=18766, FORCECRAFT_BIND=127.0.0.1,
+FORCECRAFT_ROOT=/tmp/opencode/fc-s8-166/root, FORCECRAFT_SUPERUSER=admin.
+Client user admin; workspaces proj-dev, proj-main and proj-rel under
+/tmp/opencode/fc-s8-166. Transcript commands and output follow.
+
+$ fcc stream -o -t release -P //proj/main //proj/rel > rel.stream
+
+$ fcc stream -i < rel.stream
+Stream //proj/rel saved.
+
+$ fcc streams //proj/...
+Stream //proj/dev development //proj/main 'dev'
+Stream //proj/main mainline none 'main'
+Stream //proj/rel release //proj/main 'rel'
+
+$ fcc populate -n -r -S //proj/rel -P //proj/main
+2 files branched.
+
+$ fcc populate -r -S //proj/rel -P //proj/main
+2 files branched (change 6).
+
+$ fcc changes //proj/rel/...
+Change 6 on 2026/12/06 by admin@proj-dev 'Populated files.'
+
+$ fcc print //proj/rel/alpha.txt
+//proj/main/alpha.txt#1 - add change 4 (text)
+from mainline alpha
+//proj/rel/alpha.txt#1 - branch change 6 (text)
+from mainline alpha
+
+$ fcc -c proj-rel client -o > proj-rel.client
+
+$ append Stream: //proj/rel
+
+$ fcc -c proj-rel client -i < proj-rel.client
+Client proj-rel saved.
+
+$ fcc -c proj-rel files //proj/rel/...
+//proj/rel/alpha.txt#1 - branch change 6 (text)
+//proj/rel/docs/beta.txt#1 - branch change 6 (text)
+
+$ fcc -c proj-rel sync
+//proj/rel/alpha.txt#1 - refreshing /tmp/opencode/fc-s8-166/ws-rel/alpha.txt
+//proj/rel/docs/beta.txt#1 - refreshing /tmp/opencode/fc-s8-166/ws-rel/docs/beta.txt
+
+$ cat alpha.txt docs/beta.txt
+from mainline alpha
+from mainline beta
