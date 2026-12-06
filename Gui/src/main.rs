@@ -13787,6 +13787,32 @@ const JOB_VIEW_RESULT_LIMIT: usize = 2000;
 const JOB_BRIDGE_MAX_JOBS: usize = 500;
 const JOB_VIEW_DEFAULT_POS: (f32, f32) = (240.0, 140.0);
 const JOB_VIEW_DEFAULT_SIZE: (f32, f32) = (760.0, 520.0);
+/// Height of the expanded Jobs filter area. Two action rows (view management
+/// and the Pending bridge), the quick-filter row, the query row and the two
+/// explanatory notes need more space than the single-row layout the other
+/// filtered views use.
+const JOB_VIEW_FILTER_HEIGHT: f32 = 184.0;
+/// Width budget of the action controls in the default 1500 px window with the
+/// default 789 px navigation pane. Controls that exceed this wrap or clip.
+#[cfg(test)]
+const JOB_VIEW_DEFAULT_PANEL_WIDTH: f32 = 692.0;
+#[cfg(test)]
+const JOB_VIEW_MANAGE_ACTIONS: [&str; 6] =
+    ["Apply", "New…", "Save As…", "Edit…", "Rename…", "Delete"];
+#[cfg(test)]
+const JOB_VIEW_BRIDGE_ACTIONS: [&str; 2] = ["Use in Pending", "Clear Pending"];
+
+/// Approximate natural width of one action row, used by the layout test.
+#[cfg(test)]
+fn job_view_action_width(ctx: &egui::Context, labels: &[&str]) -> f32 {
+    const BUTTON_PADDING: f32 = 18.0;
+    const SPACING: f32 = 6.0;
+    labels
+        .iter()
+        .map(|label| text_width(ctx, label, 13.0) + BUTTON_PADDING)
+        .sum::<f32>()
+        + SPACING * labels.len().saturating_sub(1) as f32
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum JobViewField {
@@ -37412,7 +37438,9 @@ impl App {
                 | MainTab::GitReferences
         ) {
             150.0
-        } else if matches!(tab, MainTab::Branches | MainTab::Labels | MainTab::Jobs) {
+        } else if matches!(tab, MainTab::Jobs) {
+            JOB_VIEW_FILTER_HEIGHT
+        } else if matches!(tab, MainTab::Branches | MainTab::Labels) {
             161.0
         } else {
             0.0
@@ -39048,10 +39076,9 @@ impl App {
             self.handle_action(Action::JobViewClearPending);
         }
         if filter.expanded {
-            let bottom = if matches!(
-                tab,
-                MainTab::Jobs | MainTab::Branches | MainTab::Labels
-            ) {
+            let bottom = if tab == MainTab::Jobs {
+                rect.top() + JOB_VIEW_FILTER_HEIGHT
+            } else if matches!(tab, MainTab::Branches | MainTab::Labels) {
                 rect.top() + 161.0
             } else {
                 rect.top() + 150.0
@@ -39088,7 +39115,10 @@ impl App {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.add_space(4.0);
                 let mut selected_choice: Option<Option<usize>> = None;
-                ui.horizontal(|ui| {
+                // View management and the Pending bridge are separate rows:
+                // the combined control set is wider than the default right
+                // panel and the bridge buttons were clipped off-screen.
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Job view:").color(TEXT_DIM));
                     let selected_text = choice
                         .clone()
@@ -39174,6 +39204,8 @@ impl App {
                     if delete.clicked() {
                         self.handle_action(Action::JobViewDelete);
                     }
+                });
+                ui.horizontal_wrapped(|ui| {
                     let use_pending = ui.add_enabled(
                         use_reason.is_none(),
                         egui::Button::new("Use in Pending").small(),
@@ -76897,5 +76929,47 @@ mod timelapse_tests {
         let loading = tlv_missing_content_message(false, false, 5, 4);
         assert!(loading.starts_with("Loading revision #5"));
         assert!(loading.contains("4 of the bound range cached"));
+    }
+}
+
+#[cfg(test)]
+mod job_view_layout_tests {
+    use super::*;
+
+    #[test]
+    fn job_view_action_groups_fit_the_default_panel() {
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        let selector = text_width(&ctx, "Job view:", 13.0) + 220.0 + 6.0;
+        let manage = job_view_action_width(&ctx, &JOB_VIEW_MANAGE_ACTIONS);
+        let bridge = job_view_action_width(&ctx, &JOB_VIEW_BRIDGE_ACTIONS);
+        let _ = ctx.end_pass();
+
+        assert!(
+            selector + manage <= JOB_VIEW_DEFAULT_PANEL_WIDTH,
+            "management row needs {:.0}px but the default panel is {JOB_VIEW_DEFAULT_PANEL_WIDTH}px",
+            selector + manage
+        );
+        assert!(
+            bridge <= JOB_VIEW_DEFAULT_PANEL_WIDTH,
+            "bridge row needs {:.0}px but the default panel is {JOB_VIEW_DEFAULT_PANEL_WIDTH}px",
+            bridge
+        );
+        assert!(
+            selector + manage + bridge > JOB_VIEW_DEFAULT_PANEL_WIDTH,
+            "the two rows must be split; one combined row must not fit"
+        );
+    }
+
+    #[test]
+    fn job_view_filter_area_reserves_both_action_rows() {
+        // Top pad, four 20 px rows (view management, bridge, quick filter,
+        // query), four 4 px gaps and up to three wrapped note lines at 15 px.
+        let content = 4.0 + 4.0 * 20.0 + 4.0 * 4.0 + 3.0 * 15.0;
+        let area = JOB_VIEW_FILTER_HEIGHT - 35.0;
+        assert!(
+            content <= area,
+            "content needs {content}px but the expanded Jobs filter area is {area}px"
+        );
     }
 }
