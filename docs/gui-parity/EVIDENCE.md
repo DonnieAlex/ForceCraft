@@ -33,11 +33,11 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 | **EV-007** | Settings persistence inspection: only `server`, `user`, `client`, `cwd`, `insecure` are saved; layout/tabs/columns/filters are not | Implementation source | Available | `Gui/src/main.rs` anchors `settings_path`, `load_settings`, `save_settings`, `App::new`, `persist_settings` | Direct source |
 | **EV-008** | Command/menu coverage inspection: `Action::Noop` remains; 161 `Noop` references in menu definitions; many commands are shells | Implementation source | Available | `Gui/src/main.rs` anchors `Action`, `handle_action`, `menu_defs` | Direct source |
 | **EV-009** | Build/check of the GUI after the P0-0 safety gate | Build | Available | `cargo build -p forcecraft-gui` clean at commit `3c7fb86` | Direct build |
-| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-06): disposable server/workspace, 715 numbered records across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), theme re-verification, the GUI accessibility audit (focus order, labels, disabled reasons and contrast), the GUI MFA login challenge and the fixed-UTF-8 charset limits, the GUI thumbnail cache eviction pass, and the P0/P1/P2 acceptance checks | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
+| **EV-010** | Live GUI and CLI acceptance runs (2026-11-27 through 2026-12-06): disposable server/workspace, 717 numbered records across Files, Pending, Submitted, History, Streams, Workspaces, specs, Stream Graph, Dashboard, Find File, Revision Graph, TLV, Diff, Preview, Connection, Notifications, stream workspace defaults, CLI/GUI stream creation parity, server strict-WAL SIGKILL/counter checks, stream populate/import, the repository/DVCS command surface, the live desktop DVCS subset, the native administration panel (built and re-verified), the local search and review-service boundary (re-verified), theme re-verification, the GUI accessibility audit (focus order, labels, disabled reasons and contrast), the GUI MFA login challenge and the fixed-UTF-8 charset limits, the GUI thumbnail cache eviction pass, the HTML tab sanitizer tests, and the P0/P1/P2 acceptance checks | Runtime | Available | [`evidence/EV-010/`](evidence/EV-010/README.md) | High for rendered live data; residual per-run limits are recorded in each section |
 | **EV-011** | Companion source audit: per-action wiring matrix, view/dialog states, filter facade, persistence surface, destructive-action risks, ownership hotspots. Includes `action-inventory.csv` (338 action rows) and `dialog-view-inventory.csv` (82 rows). | Implementation source audit | Available | [`SOURCE-AUDIT.md`](SOURCE-AUDIT.md), [`action-inventory.csv`](action-inventory.csv), [`dialog-view-inventory.csv`](dialog-view-inventory.csv) | High for source anchors; medium for "live" semantics (command fired, reply not asserted) |
 
-> Index refresh (2026-12-06): the EV-010 numbered set is complete at 715
-> records, contiguous 1–715, and every record is named here or in
+> Index refresh (2026-12-06): the EV-010 numbered set is complete at 717
+> records, contiguous 1–717, and every record is named here or in
 > `evidence/EV-010/README.md`. Issue #164 added the stream workspace and
 > CLI/GUI stream parity records 598–607; issue #210 added the strict-WAL
 > SIGKILL/counter records 608–609; issue #162 added the stream populate/import
@@ -50,10 +50,11 @@ parallel or not yet run), **Superseded** (kept for history), **Rejected**
 > the search and review boundary re-verification records 666–675; issue #290
 > added the theme re-verification records 676–685; issue #192 added the GUI
 > accessibility records 686–695; issue #197 added the GUI MFA/charset records
-> 696–705; issue #201 added the GUI thumbnail cache eviction records 706–715.
+> 696–705; issue #201 added the GUI thumbnail cache eviction records 706–715;
+> issue #202 added the HTML tab sanitizer records 716–717.
 > The
-> workspace test list on this branch is 851 tests (server 457 = 191 lib + 266
-> bin; client 122 = 98 lib + 24 fcc; GUI 272) across nine unit targets plus two
+> workspace test list on this branch is 860 tests (server 457 = 191 lib + 266
+> bin; client 122 = 98 lib + 24 fcc; GUI 281) across nine unit targets plus two
 > empty doc-test targets. Parity was not re-run for this refresh; 69/69 client
 > and 81/81 server remain the last recorded matrix results.
 

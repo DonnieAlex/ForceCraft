@@ -18819,6 +18819,9 @@ fn parse_html_document(source: &str) -> Result<HtmlDoc, String> {
     if lower.contains("<script") {
         state.warn("Script blocks were removed; script execution is disabled.");
     }
+    if lower.contains("<style") {
+        state.warn("Style blocks were removed; stylesheets are not applied.");
+    }
     if lower.contains("url(") || lower.contains("http://") || lower.contains("https://") {
         state.warn("Remote and embedded resource references were ignored; no network fetch is made.");
     }
@@ -80837,6 +80840,46 @@ mod html_tests {
         }
     }
 
+    fn block_text(block: &HtmlBlock) -> String {
+        match block {
+            HtmlBlock::Heading(_, runs) | HtmlBlock::Paragraph(runs) | HtmlBlock::Quote(runs) => {
+                html_runs_text(runs)
+            }
+            HtmlBlock::ListItem { runs, .. } => html_runs_text(runs),
+            HtmlBlock::Table { rows, .. } => rows
+                .iter()
+                .flatten()
+                .map(|cell| html_runs_text(cell))
+                .collect::<Vec<_>>()
+                .join(" "),
+            HtmlBlock::Pre(text) => text.clone(),
+            HtmlBlock::Rule => String::new(),
+        }
+    }
+
+    fn rendered_text(doc: &HtmlDoc) -> String {
+        doc.blocks
+            .iter()
+            .map(block_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn warnings_text(doc: &HtmlDoc) -> String {
+        doc.warnings.join("\n")
+    }
+
+    fn parse_ok(source: &str) -> HtmlDoc {
+        parse_html_document(source).unwrap_or_else(|error| panic!("document parses: {error}"))
+    }
+
+    fn parse_err(source: &str) -> String {
+        match parse_html_document(source) {
+            Ok(_) => panic!("document should be refused"),
+            Err(error) => error,
+        }
+    }
+
     #[test]
     fn table_cells_render_as_single_unwrapped_labels() {
         let doc = parse_html_document(
@@ -80904,6 +80947,291 @@ mod html_tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("Remote")));
+    }
+
+    #[test]
+    fn script_style_frames_and_plugins_leave_no_executable_text() {
+        let doc = parse_ok(
+            "<script>alert('script-body')</script>\
+             <style>body { background: url(http://127.0.0.1/style) }</style>\
+             <iframe src=\"http://127.0.0.1/frame\"></iframe>\
+             <object data=\"http://127.0.0.1/object\"></object>\
+             <embed src=\"http://127.0.0.1/plugin\">\
+             <p>after</p>",
+        );
+        let text = rendered_text(&doc);
+        assert!(text.contains("after"));
+        for retained in [
+            "script-body",
+            "body {",
+            "background",
+            "127.0.0.1",
+            "iframe",
+            "object",
+            "embed",
+        ] {
+            assert!(
+                !text.contains(retained),
+                "unsafe construct leaked {retained:?} into {text:?}"
+            );
+        }
+
+        let warnings = warnings_text(&doc);
+        assert!(warnings.contains("Script blocks were removed"), "{warnings}");
+        assert!(warnings.contains("Style blocks were removed"), "{warnings}");
+        assert!(
+            warnings.contains("Images, stylesheets, frames, forms and plugin content are stripped."),
+            "{warnings}"
+        );
+        assert!(warnings.contains("Remote and embedded resource"), "{warnings}");
+    }
+
+    #[test]
+    fn remote_images_links_and_stylesheets_keep_only_local_text() {
+        let doc = parse_ok(
+            "<img src=\"https://example.invalid/probe.png\">\
+             <a href=\"https://example.invalid/page\">readable label</a>\
+             <link rel=\"stylesheet\" href=\"https://example.invalid/site.css\">\
+             <p>body text</p>",
+        );
+        let text = rendered_text(&doc);
+        assert!(text.contains("readable label"));
+        assert!(text.contains("body text"));
+        for retained in [
+            "example.invalid",
+            "probe.png",
+            "site.css",
+            "https://",
+            "<img",
+            "<link",
+        ] {
+            assert!(
+                !text.contains(retained),
+                "remote reference leaked {retained:?} into {text:?}"
+            );
+        }
+
+        let warnings = warnings_text(&doc);
+        assert!(warnings.contains("Links are shown as readable text"), "{warnings}");
+        assert!(
+            warnings.contains("Images, stylesheets, frames, forms and plugin content are stripped."),
+            "{warnings}"
+        );
+        assert!(warnings.contains("Remote and embedded resource"), "{warnings}");
+    }
+
+    #[test]
+    fn javascript_and_data_urls_are_removed_and_reported() {
+        let doc = parse_ok(
+            "<a href=\"JaVaScRiPt:alert(1)\">click me</a>\
+             <img src=\"data:image/png;base64,AAAA\">\
+             <div style=\"background:url(javascript:alert(2))\">styled</div>",
+        );
+        let text = rendered_text(&doc);
+        assert!(text.contains("click me"));
+        assert!(text.contains("styled"));
+        for retained in ["alert", "javascript:", "JaVaScRiPt:", "data:", "base64"] {
+            assert!(
+                !text.contains(retained),
+                "URL payload leaked {retained:?} into {text:?}"
+            );
+        }
+
+        let warnings = warnings_text(&doc);
+        assert!(
+            warnings.contains("javascript: and data: URLs were ignored"),
+            "{warnings}"
+        );
+    }
+
+    #[test]
+    fn event_handler_attributes_are_inert() {
+        let doc = parse_ok(
+            "<div onclick=\"alert('click')\" onmouseover=\"steal()\">visible</div>\
+             <b onfocus=\"alert('focus')\">bold</b>\
+             <img src=\"local.png\" onerror=\"alert('image')\">",
+        );
+        let text = rendered_text(&doc);
+        assert!(text.contains("visible"));
+        assert!(text.contains("bold"));
+        for retained in [
+            "onclick",
+            "onmouseover",
+            "onfocus",
+            "onerror",
+            "alert",
+            "steal",
+        ] {
+            assert!(
+                !text.contains(retained),
+                "event handler leaked {retained:?} into {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn entity_encoded_tags_are_rendered_as_literal_text() {
+        let doc = parse_ok("&lt;script&gt;alert(1)&lt;/script&gt;<p>safe text</p>");
+        let text = rendered_text(&doc);
+        assert!(
+            text.contains("<script>alert(1)</script>"),
+            "entity-encoded markup should stay visible text: {text:?}"
+        );
+        assert!(text.contains("safe text"));
+        let warnings = warnings_text(&doc);
+        assert!(
+            !warnings.contains("Script blocks were removed"),
+            "entity-encoded markup must not be reported as an executed script: {warnings}"
+        );
+    }
+
+    #[test]
+    fn malformed_nesting_stays_inside_the_subset() {
+        let doc = parse_ok(
+            "<b><i>odd</b> tail</i><p>one<div>two</div></p></li></table>\
+             <table><tr><td>cell</table>",
+        );
+        let text = rendered_text(&doc);
+        for expected in ["odd", "tail", "one", "two", "cell"] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        assert!(
+            !text.contains('<') && !text.contains('>'),
+            "markup leaked into rendered text: {text:?}"
+        );
+        let last_paragraph = doc.blocks.iter().rev().find_map(|block| match block {
+            HtmlBlock::Paragraph(runs) => Some(runs),
+            _ => None,
+        });
+        if let Some(runs) = last_paragraph {
+            assert!(runs.iter().all(|run| !run.bold), "bold formatting leaked");
+        }
+    }
+
+    #[test]
+    fn document_limits_are_inclusive_at_the_documented_boundary() {
+        let at_size = "a".repeat(HTML_MAX_BYTES);
+        assert_eq!(at_size.len(), HTML_MAX_BYTES);
+        assert!(parse_html_document(&at_size).is_ok());
+
+        let over_size = "a".repeat(HTML_MAX_BYTES + 1);
+        let error = parse_err(&over_size);
+        assert!(error.contains("256 KiB"), "{error}");
+
+        let at_lines = format!("{}x", "x\n".repeat(HTML_MAX_LINES - 1));
+        assert_eq!(at_lines.lines().count(), HTML_MAX_LINES);
+        assert!(parse_html_document(&at_lines).is_ok());
+
+        let over_lines = format!("{}x", "x\n".repeat(HTML_MAX_LINES));
+        assert_eq!(over_lines.lines().count(), HTML_MAX_LINES + 1);
+        let error = parse_err(&over_lines);
+        assert!(error.contains("5000"), "{error}");
+
+        let error = parse_err("<p>a\0b</p>");
+        assert!(error.contains("NUL"), "{error}");
+    }
+
+    #[test]
+    fn table_list_and_pre_subset_keeps_structure_and_formatting() {
+        let doc = parse_ok(
+            "<h1>Title</h1>\
+             <p>Hello <b>bold</b> and <i>italic</i> and <code>code</code>.</p>\
+             <ul><li>one</li><li>two<ul><li>nested</li></ul></li></ul>\
+             <ol><li>first</li><li>second</li></ol>\
+             <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>\
+             <pre>line1\n  line2</pre>\
+             <blockquote><p>quoted</p></blockquote><hr>",
+        );
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+
+        assert!(doc.blocks.iter().any(|block| matches!(
+            block,
+            HtmlBlock::Heading(1, runs) if html_runs_text(runs) == "Title"
+        )));
+
+        let paragraph = doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                HtmlBlock::Paragraph(runs) => Some(runs),
+                _ => None,
+            })
+            .expect("paragraph");
+        assert!(paragraph.iter().any(|run| run.text == "bold" && run.bold));
+        assert!(paragraph
+            .iter()
+            .any(|run| run.text == "italic" && run.italic));
+        assert!(paragraph.iter().any(|run| run.text == "code" && run.code));
+
+        let items = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                HtmlBlock::ListItem {
+                    depth, marker, runs, ..
+                } => Some((*depth, marker.as_str(), html_runs_text(runs))),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(items.contains(&(0, "•", "one".to_string())));
+        assert!(items.contains(&(0, "•", "two".to_string())));
+        assert!(items
+            .iter()
+            .any(|(depth, marker, text)| *depth == 1
+                && marker.trim() == "•"
+                && text == "nested"));
+        assert!(items.contains(&(0, "1.", "first".to_string())));
+        assert!(items.contains(&(0, "2.", "second".to_string())));
+
+        let table = doc
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                HtmlBlock::Table { header, rows } => Some((*header, rows)),
+                _ => None,
+            })
+            .expect("table");
+        assert!(table.0, "a th row marks the table header");
+        assert_eq!(table.1.len(), 2);
+        assert_eq!(html_runs_text(&table.1[0][0]), "A");
+        assert_eq!(html_runs_text(&table.1[1][1]), "2");
+
+        assert!(doc
+            .blocks
+            .iter()
+            .any(|block| matches!(block, HtmlBlock::Pre(text) if text == "line1\n  line2")));
+        assert!(doc
+            .blocks
+            .iter()
+            .any(|block| matches!(block, HtmlBlock::Quote(runs) if html_runs_text(runs) == "quoted")));
+        assert!(doc.blocks.iter().any(|block| matches!(block, HtmlBlock::Rule)));
+    }
+
+    #[test]
+    fn remote_references_and_remote_paths_attempt_no_network_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener
+            .set_nonblocking(true)
+            .expect("listener stays non-blocking");
+        let address = listener.local_addr().expect("listener address");
+
+        let source = format!(
+            "<img src=\"http://{address}/probe.png\">\
+             <link rel=\"stylesheet\" href=\"http://{address}/site.css\">\
+             <a href=\"http://{address}/page\">label</a>"
+        );
+        let doc = parse_ok(&source);
+        assert!(rendered_text(&doc).contains("label"));
+        assert!(warnings_text(&doc).contains("Remote"));
+
+        let error = read_html_file(&format!("http://{address}/doc.html"))
+            .expect_err("remote paths are refused");
+        assert!(error.contains("Remote"), "{error}");
+
+        match listener.accept() {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+            Ok(_) => panic!("the HTML tab opened a network connection"),
+        }
     }
 }
 

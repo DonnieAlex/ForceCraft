@@ -1,0 +1,74 @@
+# HTML tab sanitizer tests (issue #202, 2026-12-06)
+
+Scope: parser-level acceptance for the sandboxed HTML tab. No live GUI frame
+was captured for this run; the sanitizer is a pure local parser, so focused
+unit tests plus a loopback listener cover the network and subset claims. The
+existing egui table-cell test still covers the render path.
+
+Command:
+  cargo test -p forcecraft-gui html -j 4
+
+Result:
+  running 12 tests
+  test export_table_tests::csv_and_html_escape_headers_and_values ... ok
+  test html_tests::entity_encoded_tags_are_rendered_as_literal_text ... ok
+  test html_tests::event_handler_attributes_are_inert ... ok
+  test html_tests::javascript_and_data_urls_are_removed_and_reported ... ok
+  test html_tests::malformed_nesting_stays_inside_the_subset ... ok
+  test html_tests::remote_images_links_and_stylesheets_keep_only_local_text ... ok
+  test html_tests::remote_references_and_remote_paths_attempt_no_network_connection ... ok
+  test html_tests::script_and_remote_references_are_stripped ... ok
+  test html_tests::script_style_frames_and_plugins_leave_no_executable_text ... ok
+  test html_tests::table_cells_render_as_single_unwrapped_labels ... ok
+  test html_tests::table_list_and_pre_subset_keeps_structure_and_formatting ... ok
+  test html_tests::document_limits_are_inclusive_at_the_documented_boundary ... ok
+
+  test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 269 filtered out
+
+The filter also matches the unrelated export-table test; the html_tests module
+now holds 11 tests: two pre-existing and nine added here (full suite grew from
+272 to 281).
+
+Coverage added:
+
+- script_style_frames_and_plugins_leave_no_executable_text: <script>,
+  <style>, <iframe>, <object> and <embed> bodies and attributes never reach
+  rendered text; script/style/stripped/remote warnings are present.
+- remote_images_links_and_stylesheets_keep_only_local_text: <img>, <link> and
+  <a> with https URLs leave only the local label and body text; the URL,
+  path and tag names are absent; link/stripped/remote warnings are present.
+- javascript_and_data_urls_are_removed_and_reported: mixed-case javascript:
+  and data: URLs in href/src/style leave no payload; the warning names both
+  schemes.
+- event_handler_attributes_are_inert: onclick/onmouseover/onfocus/onerror
+  attributes and their alert/steal payloads are absent while visible text stays.
+- entity_encoded_tags_are_rendered_as_literal_text: &lt;script&gt; markup is
+  shown as text and is not reported as a removed script block.
+- malformed_nesting_stays_inside_the_subset: crossed bold/italic, unclosed
+  containers and stray </li>/</table> closers produce text without leaked
+  markup or bold formatting.
+- document_limits_are_inclusive_at_the_documented_boundary: exactly 256 KiB
+  and exactly 5000 lines parse; one byte and one line over are refused with
+  the documented messages; a NUL byte is refused.
+- table_list_and_pre_subset_keeps_structure_and_formatting: headings,
+  bold/italic/code runs, bulleted and ordered lists with nested depth, table
+  header and cells, a pre block with preserved newlines/indent, blockquote and
+  rule all survive with no warnings.
+- remote_references_and_remote_paths_attempt_no_network_connection: a
+  non-blocking loopback listener is bound, a document with http image,
+  stylesheet and link references is parsed, and read_html_file is asked for an
+  http path. The remote path is refused and listener.accept() returns
+  WouldBlock, so no connection was attempted.
+
+Defect exposed and fixed:
+
+Before this change, <style> blocks were skipped without adding any warning,
+while <script> blocks and every other stripped element (frames, plugins,
+images, stylesheets by tag) added an explicit warning. A reader could not tell
+why the stylesheet text had disappeared. parse_html_document now adds
+"Style blocks were removed; stylesheets are not applied." when the source
+contains <style. The documented safe subset, element handling and rendering
+are otherwise unchanged.
+
+No network code is present in the tokenizer, parser or local-file reader; the
+listener assertion above confirms the tested paths make no connection.
